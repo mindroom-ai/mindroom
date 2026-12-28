@@ -71,9 +71,10 @@ assert_contains "$work_dir/enabled.yaml" 'location = /authentication-recovery-pr
 printf '%s\n' \
   'nginx:' \
   '  httpSnippet: |' \
-  "    log_format test_json escape=json '{\"uri\":\"\$request_uri\",\"chart\":\"{{ .Chart.Name }}\"}';" \
+  "    log_format test_json escape=json '{\"uri\":\"\$mindroom_client_log_path\",\"chart\":\"{{ .Chart.Name }}\"}';" \
   '  serverSnippet: |' \
   '    access_log /dev/stdout test_json;' \
+  '    access_log /dev/stdout main;' \
   > "$work_dir/access-log-values.yaml"
 render "$work_dir/custom.yaml" \
   --values "$work_dir/access-log-values.yaml" \
@@ -152,6 +153,9 @@ expect_render_failure "authenticationRecovery.timeoutMs must be an integer from 
 yq -r 'select(.data["default.conf"]) | .data["default.conf"]' \
   "$work_dir/custom.yaml" \
   > "$work_dir/default.conf"
+yq -r 'select(.data["nginx.conf"]) | .data["nginx.conf"]' \
+  "$work_dir/custom.yaml" \
+  > "$work_dir/nginx.conf"
 mkdir -p "$work_dir/html"
 printf '%s\n' 'window.__AUTHENTICATION_RECOVERY__ = { status: "loaded" };' \
   > "$work_dir/html/authentication-recovery.js"
@@ -161,6 +165,7 @@ printf '%s\n' '<!doctype html><title>client</title>' > "$work_dir/html/index.htm
 printf '%s\n' 'self.addEventListener("fetch", () => {});' > "$work_dir/html/sw.js"
 
 docker run --rm \
+  --volume "$work_dir/nginx.conf:/etc/nginx/nginx.conf:ro" \
   --volume "$work_dir/default.conf:/etc/nginx/conf.d/default.conf:ro" \
   --volume "$work_dir/html:/usr/share/nginx/html:ro" \
   nginx:alpine nginx -t
@@ -168,6 +173,7 @@ docker run --rm \
 docker run --detach --rm \
   --name "$container_name" \
   --publish 127.0.0.1::8080 \
+  --volume "$work_dir/nginx.conf:/etc/nginx/nginx.conf:ro" \
   --volume "$work_dir/default.conf:/etc/nginx/conf.d/default.conf:ro" \
   --volume "$work_dir/html:/usr/share/nginx/html:ro" \
   nginx:alpine >/dev/null
@@ -191,13 +197,23 @@ curl --fail --silent --dump-header "$work_dir/asset.headers" \
 assert_contains "$work_dir/asset.headers" "Cache-Control: no-store"
 assert_contains "$work_dir/asset.headers" "Content-Type: application/javascript"
 cmp "$work_dir/html/authentication-recovery.js" "$work_dir/asset.js"
-expected_log='{"uri":"/authentication-recovery.js","chart":"mindroom-client"}'
+login_path=/chat/login/matrix.example/
+curl --fail --silent --output /dev/null \
+  --referer "https://chat.example$login_path?loginToken=MARKER" "$base_url$login_path?loginToken=MARKER"
+expected_log="{\"uri\":\"$login_path\",\"chart\":\"mindroom-client\"}"
+expected_main_log="\"GET $login_path HTTP/1.1\" 200 "
 for _ in $(seq 1 50); do
   docker logs "$container_name" 2>/dev/null > "$work_dir/access.log"
-  rg -F --quiet "$expected_log" "$work_dir/access.log" && break
+  if rg -F --quiet -e 'MARKER' "$work_dir/access.log" ||
+    { rg -F --quiet "$expected_log" "$work_dir/access.log" &&
+      rg -F --quiet "$expected_main_log" "$work_dir/access.log"; }; then
+    break
+  fi
   sleep 0.1
 done
+assert_not_contains "$work_dir/access.log" 'MARKER'
 assert_contains "$work_dir/access.log" "$expected_log"
+assert_contains "$work_dir/access.log" "$expected_main_log"
 probe_status="$(curl --silent --output /dev/null --dump-header "$work_dir/probe.headers" \
   --write-out '%{http_code}' "$base_url/authentication-recovery-probe")"
 test "$probe_status" = 204 || fail "expected recovery probe status 204, got $probe_status"

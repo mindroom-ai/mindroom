@@ -113,9 +113,16 @@ def _agent_user_ids(room_id: str, config: Config, runtime_paths: RuntimePaths) -
     return user_ids
 
 
-async def joined_room_members(connection: HTTPConnection, user_id: str, room_id: str) -> Mapping[str, str | None]:
-    """Return the authoritative joined roster, only to a user who belongs to it."""
-    read_members = ensure_app_state(connection.app).room_members
+async def joined_room_members(
+    connection: HTTPConnection,
+    user_id: str,
+    room_id: str,
+    *,
+    for_listing: bool = False,
+) -> Mapping[str, str | None]:
+    """Return the authoritative joined roster to a member, skipping crypto refresh for listings."""
+    state = ensure_app_state(connection.app)
+    read_members = state.room_members_for_listing if for_listing else state.room_members
     if read_members is None:
         raise HTTPException(503, "Room membership is unavailable.")
     members = await read_members(room_id)

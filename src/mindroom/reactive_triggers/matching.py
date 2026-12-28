@@ -37,6 +37,8 @@ __all__ = [
     "lookup_data_key",
     "matches_external_event",
     "matches_room_message",
+    "matches_room_message_pattern",
+    "matches_room_message_scope",
     "observed_room_message_denials",
 ]
 
@@ -98,20 +100,43 @@ def matches_room_message(
     runtime_paths: RuntimePaths,
 ) -> bool:
     """Return whether a normalized event matches a room_message source specification."""
-    if event.source_type != "room_message" or event.room_id != spec.room_id:
-        return False
-    if spec.thread_id is not None and event.thread_id != spec.thread_id:
-        return False
-    if spec.senders and not _matches_configured_senders(
-        spec.senders,
-        event.actor,
-        config=config,
-        runtime_paths=runtime_paths,
-    ):
-        return False
-    if spec.pattern is not None:
-        return _matches_bounded_pattern(spec.pattern, event.text or "", room_id=spec.room_id)
-    return True
+    return (
+        event.source_type == "room_message"
+        and matches_room_message_scope(
+            spec,
+            room_id=event.room_id,
+            thread_id=event.thread_id,
+            actor=event.actor,
+            config=config,
+            runtime_paths=runtime_paths,
+        )
+        and matches_room_message_pattern(spec, event.text)
+    )
+
+
+def matches_room_message_scope(
+    spec: RoomMessageSourceSpec,
+    *,
+    room_id: str | None,
+    thread_id: str | None,
+    actor: str | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> bool:
+    """Check room, thread, and sender without depending on the current body."""
+    return (
+        room_id == spec.room_id
+        and (spec.thread_id is None or thread_id == spec.thread_id)
+        and (
+            not spec.senders
+            or _matches_configured_senders(spec.senders, actor, config=config, runtime_paths=runtime_paths)
+        )
+    )
+
+
+def matches_room_message_pattern(spec: RoomMessageSourceSpec, text: str | None) -> bool:
+    """Check the optional body pattern once an eligible message is ready to process."""
+    return spec.pattern is None or _matches_bounded_pattern(spec.pattern, text or "", room_id=spec.room_id)
 
 
 def matches_external_event(spec: ExternalEventSourceSpec, event: TriggerEvent) -> bool:

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 
+import mindroom.custom_tools.chat_ui as chat_ui_module
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
 from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.tools import offered_toolkits
@@ -30,6 +31,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.chat_ui import ChatUITools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.serper import SerperTools
@@ -80,6 +82,7 @@ from tests.agent_tool_helpers import detached_policy
 from tests.approval_card_helpers import card_is_terminal, pending_card
 from tests.approval_continuation_helpers import approval_continuation
 from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
+from tests.chat_ui_contract_fixture import make_chat_ui_context, sent_chat_ui_content
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
@@ -3385,7 +3388,7 @@ async def test_cancelled_task_runs_nothing_and_offers_no_other_way(
 
 @pytest.mark.asyncio
 async def test_misspelled_argument_is_refused_when_scheduling() -> None:
-    """An argument the tool does not take is refused up front instead of failing after the approval is spent."""
+    """An invalid argument is refused up front, before posting an approval card."""
     context = _tool_context(_gated_config())
     request = AsyncMock(return_value=True)
 
@@ -3398,6 +3401,148 @@ async def test_misspelled_argument_is_refused_when_scheduling() -> None:
         await _schedule_from_tool(arguments_json='{"channel": "U1", "txet": "typo"}')
 
     request.assert_not_awaited()
+    context.client.room_put_state.assert_not_awaited()
+
+
+_CHAT_NAVIGATION_SCHEDULE_CASES = (
+    pytest.param(
+        {"destination": "room/panel/computer"},
+        "This agent has no Computer panel",
+        id="no-worker-computer",
+    ),
+    pytest.param({"destination": "room/panel/computer"}, None, id="worker-computer"),
+    pytest.param({"destination": "settings/unknown"}, "Unknown destination", id="unknown-destination"),
+    pytest.param(
+        {"destination": "settings/notifications", "params": {"setting": "messageSpacing"}},
+        "Invalid destination parameters",
+        id="setting-on-wrong-page",
+    ),
+    pytest.param(
+        {"destination": "room/panel/computer", "params": {"room": "!other:test"}},
+        "must use the current room",
+        id="wrong-room",
+    ),
+    pytest.param(
+        {"destination": "room/panel/computer", "params": {"thread": "$other"}},
+        "must use the current thread",
+        id="wrong-thread",
+    ),
+    pytest.param(
+        {"destination": "room/panel/computer", "params": {"agent": "stranger"}},
+        "Only this agent",
+        id="wrong-agent",
+    ),
+    pytest.param(
+        {"destination": "settings/general", "params": {"setting": "messageSpacing"}},
+        None,
+        id="focused-legacy-alias",
+    ),
+    pytest.param({"destination": "room/panel/members"}, None, id="members"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("arguments", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+async def test_schedule_chat_navigation_validates_destination_before_posting_approval(
+    arguments: dict[str, object],
+    error: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only supported Chat navigation arguments reach an ordinary scheduled approval card."""
+    context = _tool_context(_gated_config("open_ui"))
+    request = AsyncMock(return_value=True)
+    agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
+    if error is None and arguments["destination"] == "room/panel/computer":
+        monkeypatch.setattr(chat_ui_module, "worker_computer_provider", lambda *_: "browser")
+
+    with (
+        scheduled_call_approvals(request_scheduled_call_approval=request),
+        tool_runtime_context(context),
+        _responders(context.config, "general"),
+        pytest.raises(SchedulingError, match=error) if error is not None else nullcontext(),
+    ):
+        await agent.call(
+            "schedule_tool_call",
+            tool_name="open_ui",
+            arguments_json=json.dumps(arguments),
+            execute_at="2030-01-02T09:00:00-05:00",
+            description="Open Chat destination",
+        )
+
+    if error is None:
+        request.assert_awaited_once()
+        assert request.await_args.args[0].arguments_json == canonical_arguments(arguments)
+        assert request.await_args.kwargs["any_arguments_offered"] is True
+    else:
+        request.assert_not_awaited()
+        context.client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("arguments", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+async def test_scheduled_chat_navigation_validates_destination_before_spending_approval(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+    arguments: dict[str, object],
+    error: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid stored calls send once, and invalid stored arguments leave their approval untouched."""
+    journal = journal_database()
+    manager = _manager(journal, tmp_path, [])
+    context = make_chat_ui_context(
+        tmp_path,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        requester_id=_REQUESTER,
+        agent_name="general",
+    )
+    destination = arguments["destination"]
+    if error is None and destination == "room/panel/computer":
+        monkeypatch.setattr(chat_ui_module, "worker_computer_provider", lambda *_: "browser")
+    binding = replace(
+        _binding(),
+        agent_name=context.agent_name,
+        toolkit_name="chat_ui",
+        tool_name="open_ui",
+        arguments_json=canonical_arguments(arguments),
+    )
+    try:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=_REQUESTER,
+            scheduled_for_text="9:00 AM EDT",
+            any_arguments_offered=True,
+        )
+        assert (await _decide(manager, "approved", scheduled_scope=ANY_ARGUMENTS)).consumed
+        assert await _arm(manager) == "armed"
+        assert await _binding_column(journal, "armed_scope") == ANY_ARGUMENTS
+
+        agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
+        result = await _run(manager, agent, context=context)
+
+        if error is None:
+            assert isinstance(result, str)
+            assert json.loads(result)["status"] == "ok"
+            assert await _binding_column(journal, "outcome") == "completed"
+            assert await _binding_column(journal, "consumed_at_ns") is not None
+            context.client.room_send.assert_awaited_once()
+            action = sent_chat_ui_content(context)["io.mindroom.ui_action"]
+            assert isinstance(action, dict)
+            if destination == "room/panel/members":
+                assert action["action"] == "open_panel"
+                assert action["panel"] == "members"
+            elif destination == "room/panel/computer":
+                assert action["action"] == "show_computer"
+            else:
+                assert action["destination"] == "settings/appearance"
+                assert action["params"] == {"setting": "messageSpacing"}
+        else:
+            assert error in _failed_answer(result)
+            assert await _binding_column(journal, "consumed_at_ns") is None
+            context.client.room_send.assert_not_awaited()
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -3613,16 +3758,16 @@ def test_both_start_goal_offers_reject_scheduling() -> None:
         assert unschedulable_reason("start_goal", function) is not None
 
 
-def test_outside_an_agent_run_no_call_can_be_stored() -> None:
+def test_outside_an_agent_run_no_call_can_be_stored(tmp_path: Path) -> None:
     """Without an agent run's functions bound, scheduling finds no tool to store."""
     with pytest.raises(SchedulingError) as exc_info:
-        prepare_scheduled_call("post_slack_message", '{"channel": "U1"}')
+        prepare_scheduled_call("post_slack_message", '{"channel": "U1"}', context=make_chat_ui_context(tmp_path))
 
     assert str(exc_info.value) == "`post_slack_message` is not one of this agent's tools in this conversation."
 
 
 @pytest.mark.asyncio
-async def test_prepare_scheduled_call_allows_explicit_null_only_for_derived_nullable_optionals() -> None:
+async def test_prepare_scheduled_call_allows_explicit_null_only_for_derived_nullable_optionals(tmp_path: Path) -> None:
     """Scheduled calls admit explicit null for derived ``X | None = None`` and reject it for non-nullable/authored."""
 
     def derived_lookup(query: str, tag: str | None = None, count: int = 5) -> str:
@@ -3648,14 +3793,16 @@ async def test_prepare_scheduled_call_allows_explicit_null_only_for_derived_null
     }
     (binder,) = bind_live_tools(functions, ())
 
+    context = make_chat_ui_context(tmp_path)
+
     async def check(_arguments: dict[str, object]) -> object:
-        resolved, parsed = prepare_scheduled_call("derived_lookup", '{"query": "hi", "tag": null}')
+        resolved, parsed = prepare_scheduled_call("derived_lookup", '{"query": "hi", "tag": null}', context=context)
         assert resolved.function.parameters["properties"]["tag"] == {"type": "string"}
         assert parsed == {"query": "hi", "tag": None}
         with pytest.raises(SchedulingError, match="do not match the tool's current parameters"):
-            prepare_scheduled_call("derived_lookup", '{"query": "hi", "count": null}')
+            prepare_scheduled_call("derived_lookup", '{"query": "hi", "count": null}', context=context)
         with pytest.raises(SchedulingError, match="do not match the tool's current parameters"):
-            prepare_scheduled_call("authored_lookup", '{"query": "hi", "tag": null}')
+            prepare_scheduled_call("authored_lookup", '{"query": "hi", "tag": null}', context=context)
         return "ok"
 
     call = ToolCall(
@@ -3705,10 +3852,13 @@ async def test_compat_parameters_allow_hidden_kwargs_without_reopening_disabled_
     }
     (binder,) = bind_live_tools(functions, ())
 
+    context = make_chat_ui_context(tmp_path)
+
     async def verify_prepare(_arguments: dict[str, object]) -> object:
         resolved, parsed = prepare_scheduled_call(
             "post_slack_message",
             canonical_arguments(compat_args),
+            context=context,
         )
         assert "legacy_tag" not in resolved.function.parameters["properties"]
         assert parsed == compat_args
@@ -3717,6 +3867,7 @@ async def test_compat_parameters_allow_hidden_kwargs_without_reopening_disabled_
             prepare_scheduled_call(
                 "serper",
                 '{"action": "web", "query": "hi", "url": "https://example.org"}',
+                context=context,
             )
         return "ok"
 

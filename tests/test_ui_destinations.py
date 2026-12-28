@@ -1,0 +1,242 @@
+"""Contract for the packaged Chat navigation declarations and discovery links."""
+
+from __future__ import annotations
+
+import json
+from importlib.resources import files
+
+import pytest
+
+from mindroom.custom_tools.ui_destinations import (
+    _load_catalog,
+    _parse_catalog,
+    search_ui_destinations,
+    validate_ui_destination,
+)
+from mindroom.matrix.ui_destination_links import is_mindroom_ui_href
+
+
+def test_published_targets_and_aliases_round_trip() -> None:
+    """Every exported built-in has a valid shareable link and resolves using its own schema."""
+    for entry in _load_catalog().destinations:
+        assert is_mindroom_ui_href(entry.url)
+        if entry.auto_openable:
+            valid = validate_ui_destination(entry.target_destination, entry.fixed_params)
+            expected = "settings/appearance" if entry.target_destination == "settings" else entry.target_destination
+            assert valid.destination == expected
+            assert valid.params == entry.fixed_params
+            for alias in entry.aliases:
+                assert validate_ui_destination(alias).destination == expected
+
+
+@pytest.mark.parametrize("defect", ["version", "duplicate", "url", "required", "regex", "enum_by", "platforms"])
+def test_bad_publication_is_rejected(defect: str) -> None:
+    """Reject a broken exporter snapshot instead of silently shipping incorrect links."""
+    data = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
+    entry = data["destinations"][0]
+    if defect == "version":
+        data["schema_version"] = 2
+    elif defect == "duplicate":
+        data["destinations"].append(entry)
+    elif defect == "url":
+        entry["url"] = "https://example.org/"
+    elif defect == "required":
+        del entry["scope"]
+    elif defect == "platforms":
+        entry["availability"]["platforms"] = ["unknown"]
+    elif defect == "enum_by":
+        tour = next(item for item in data["destinations"] if item["id"] == "dialog/tour")
+        step = next(spec for spec in tour["params"] if spec["name"] == "step")
+        step["enum_by"]["values"]["quick"].append("madeUpStep")
+    else:
+        pattern = data["patterns"][0]["segments"]
+        pattern[next(iter(pattern))] = "["
+    with pytest.raises(ValueError, match=r"schema_version|Duplicate|Invalid|scope|platforms"):
+        _parse_catalog(json.dumps(data))
+
+
+@pytest.mark.parametrize(
+    ("query", "kind", "expected"),
+    [
+        ("notificationSound", "setting", "settings/notifications?setting=notificationSound"),
+        ("messageSpacing", "setting", "settings/appearance?setting=messageSpacing"),
+        ("room panel members", "room_panel", "room/panel/members?room=%21room%3Aexample.org&thread=%24root"),
+    ],
+)
+def test_discovery_returns_a_ready_to_use_link(query: str, kind: str, expected: str) -> None:
+    """The catalog returns the exact tile or panel and binds the current room/thread for room links."""
+    results = search_ui_destinations(query, kind=kind, limit=1, room_id="!room:example.org", thread_id="$root")
+    (result,) = results["results"]
+    assert result["url"] == f"mindroom://ui/{expected}"
+    assert result["markdown"] == f"[{result['title']}]({result['url']})"
+    assert result["destination"] == expected.split("?", maxsplit=1)[0]
+    assert result["params"]
+    assert is_mindroom_ui_href(result["url"])
+    assert results["patterns"] == []
+
+
+def test_fixed_setting_discovery_only_offers_its_value() -> None:
+    """The fixed tile preserves optional room context without offering sibling settings."""
+    (result,) = search_ui_destinations("model", kind="room_setting", limit=1)["results"]
+    assert result["fixed_params"] == {"setting": "model"}
+    assert {spec["name"] for spec in result["params"]} == {"setting", "room", "thread"}
+    setting = next(spec for spec in result["params"] if spec["name"] == "setting")
+    assert setting["enum"] == ("model",)
+
+
+def test_exact_alias_outranks_substring_matches() -> None:
+    """A legacy destination ID still finds the canonical page before broader matches."""
+    (result,) = search_ui_destinations("settings/general", limit=1)["results"]
+    assert result["destination"] == "settings/appearance"
+    assert result["url"] == "mindroom://ui/settings/appearance"
+
+
+def test_settings_root_keeps_its_passive_discovery_link() -> None:
+    """Only an active request replaces the Settings root with a definite section."""
+    (result,) = search_ui_destinations("settings", kind="settings_root")["results"]
+    assert result["destination"] == "settings"
+    assert result["url"] == "mindroom://ui/settings"
+
+
+def test_discovery_preserves_platform_restrictions() -> None:
+    """Discovery reports platform requirements without claiming the client meets them."""
+    (result,) = search_ui_destinations("settings/thisMac", kind="settings_page", limit=1)["results"]
+    assert result["destination"] == "settings/thisMac"
+    assert result["availability"] == {"platforms": ("desktop",), "requires": ("desktop_features",)}
+
+
+def test_plugin_discovery_never_claims_a_plugin_is_enabled() -> None:
+    """Discovery publishes a template, not the local plugin inventory or a speculative link."""
+    results = search_ui_destinations("plugin", kind="plugin_page")
+    assert results["results"] == []
+    (pattern,) = results["patterns"]
+    assert pattern["url_template"] == "mindroom://ui/page/plugin/{pluginId}"
+    assert pattern["availability"]["requires"] == ("plugin_enabled",)
+    assert pattern["optional_tail_segments"]["max"] == 3
+    assert "markdown" not in pattern
+
+
+def test_discovery_exposes_the_tour_length_restriction() -> None:
+    """A search result describes the same combinations that open_ui can accept."""
+    (result,) = search_ui_destinations("dialog/tour", kind="dialog", limit=1)["results"]
+    step = next(spec for spec in result["params"] if spec["name"] == "step")
+    assert "snooze" in step["enum"]
+    assert step["enum_by"]["param"] == "level"
+    assert "filters" in step["enum_by"]["values"]["quick"]
+    assert "snooze" not in step["enum_by"]["values"]["quick"]
+
+
+def test_legacy_wire_does_not_claim_newer_settings() -> None:
+    """Older Chat understands the established section spelling, not all current pages."""
+    wire = validate_ui_destination("settings/privacy").wire
+    assert wire is not None
+    assert wire.legacy_value == "devices"
+    assert validate_ui_destination("settings/archived-rooms").wire is None
+    assert validate_ui_destination("settings/privacy", {"setting": "exportKeys"}).wire is None
+
+
+@pytest.mark.parametrize(
+    ("path", "params", "canonical"),
+    [
+        ("settings", {}, "settings/appearance"),
+        ("settings/general", {}, "settings/appearance"),
+        ("settings", {"setting": "notificationSound"}, "settings/notifications"),
+        ("connections/agents", {"server": "https://example.org:8448", "agent": "researcher"}, "connections/agents"),
+        (
+            "room/panel/plugin/acme/inspector",
+            {"room": "#demo:example.org", "thread": "$root"},
+            "room/panel/plugin/acme/inspector",
+        ),
+        ("dialog/tour", {"level": "quick", "step": "filters"}, "dialog/tour"),
+        ("dialog/tour", {"level": "full", "step": "snooze"}, "dialog/tour"),
+        ("dialog/tour", {"step": "snooze"}, "dialog/tour"),
+        ("dialog/tour", {"level": "quick"}, "dialog/tour"),
+        ("page/plugin/acme", {}, "page/plugin/acme"),
+        ("page/plugin/acme/stats/daily/trends", {}, "page/plugin/acme/stats/daily/trends"),
+    ],
+)
+def test_validate_canonicalizes_only_known_targets(path: str, params: dict[str, str], canonical: str) -> None:
+    """IDs, aliases, settings focus, and enabled-plugin patterns use the same validator."""
+    validated = validate_ui_destination(path, params)
+    assert validated.destination == canonical
+    assert validated.params == params
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        "https://example.test:8443",
+        "http://localhost:8400/",
+        "http://127.0.0.1:9000",
+        "http://[::1]:9000",
+        "https://[2001:db8:0:0:0:0:0:1]/",
+        "https://[::ffff:192.0.2.1]:443",
+        "https://bücher.test",
+        "https://xn--bcher-kva.test",
+    ],
+)
+def test_connections_preserves_supported_origins(server: str) -> None:
+    """Accept the same conventional origins as Chat without rewriting the destination parameters."""
+    assert validate_ui_destination("connections/models", {"server": server}).params == {"server": server}
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [
+        ("page/unknown", {}),
+        ("dialog/tour", {"level": "quick", "step": "snooze"}),
+        ("settings", {"unknown": "true"}),
+        ("settings", {"setting": "noSuchSetting"}),
+        ("settings", {"setting": "messageSpacing", "unknown": "true"}),
+        ("settings/appearance", {"setting": "notificationSound"}),
+        ("settings/notifications", {"unknown": "true"}),
+        ("room/panel/members", {"room": "https://example.org"}),
+        ("room/panel/plugin/acme/../inspector", {}),
+        ("page/plugin/acme/stats/daily/trends/history", {}),
+        ("page/plugin/acme", {"subpath": "stats"}),
+        *(
+            ("connections/models", {"server": server})
+            for server in (
+                "ftp://example.org",
+                "https://u@example.org",
+                "https://example.org/path",
+                "https://example.org?",
+                "https://example.org:70000",
+                "https://example.org:notaport",
+                "https://999.999.999.999",
+                "https://server.123",
+                "https://[2001::db8::1]",
+                "https://[:::1]",
+                "https://[192.0.2.1]",
+                "https://example.test:65536",
+                "https://xn--a.test",
+            )
+        ),
+    ],
+)
+def test_invalid_targets_are_not_requests(path: str, params: dict[str, str]) -> None:
+    """Never turn a different action or unrelated URL into a navigation notice."""
+    with pytest.raises(ValueError, match=r"Unknown destination|Use a destination ID|Invalid destination parameters"):
+        validate_ui_destination(path, params)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "mindroom://auth/login?loginToken=example",
+        "mindroom://person@ui/settings",
+        "mindroom://ui:80/settings",
+        "mindroom://ui/../settings",
+        "mindroom://ui/settings%2Fappearance",
+        "mindroom://ui/page/search?term=%00",
+        "mindroom://ui/page/search?term=%FF",
+        "mindroom://ui/page/search?term=bad%",
+        "mindroom://ui/page/search?term=one&%74erm=two",
+        "mindroom://ui/page/search?term=%5c",
+        "mindroom://ui/page/search?term=one#two",
+        "mindroom://ui/page/search?term=" + "a" * 256,
+    ],
+)
+def test_unsafe_or_ambiguous_hrefs_are_not_destinations(url: str) -> None:
+    """Syntax-only acceptance cannot activate a non-navigation MindRoom URL."""
+    assert not is_mindroom_ui_href(url)
