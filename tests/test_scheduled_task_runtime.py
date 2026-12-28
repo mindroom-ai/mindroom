@@ -547,7 +547,7 @@ async def test_restore_names_a_room_whose_state_it_cannot_read(tmp_path: Path) -
     """A room whose state a joining bot cannot read starts no runner, and the log says which room."""
     config, runtime_paths, ids = _config_and_ids(tmp_path)
     bot = scheduling_bot(make_matrix_client_mock(user_id=ids["general"]), agent_name="general")
-    bot.client.room_get_state = AsyncMock(return_value=nio.RoomGetStateError("unavailable", "M_UNKNOWN"))
+    bot.client.room_get_state = AsyncMock(return_value=nio.RoomGetStateError("denied", "M_FORBIDDEN"))
     runtime = _runtime(runtime_paths, config, {"general": bot})
 
     with capture_logs() as logs:
@@ -556,6 +556,88 @@ async def test_restore_names_a_room_whose_state_it_cannot_read(tmp_path: Path) -
     assert restored == 0
     assert not runtime._runners
     assert [log["room_id"] for log in logs if log["event"] == "scheduled_task_room_state_unread"] == [ROOM_ID]
+    assert not runtime._recoveries
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    ["deliver", "release", "leave", "rejoin", "unretained", "new_client", "stop", "exhaust"],
+)
+async def test_transient_schedule_discovery_recovers_only_while_join_is_current(  # noqa: C901, PLR0915
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """Retry a real setup restore, without reusing its callback or restoring for a stale bot or join."""
+    bot = native_bot
+    room = _SharedRoom({bot.agent_user.user_id: 100})
+    bot.client = client = room.client(bot.agent_user.user_id)
+    bot.config.matrix_sync.mode = "classic"
+    client.rooms.clear()  # Classic can deliver before the cache sees the room.
+    runtime = bot.orchestrator.scheduled_tasks
+    await bot._room_lifecycle._remember_invited_room(ROOM_ID)
+    principal = bot.journal_principal()
+    await admit_room_membership(principal, ROOM_ID, "join")
+    await persist_scheduled_task_state(
+        client,
+        ROOM_ID,
+        _SLOT_ID,
+        _workflow(),
+        config=bot.config,
+        owner_id=client.user_id,
+        writers=runtime,
+    )
+    healthy_read = client.room_get_state.side_effect
+    retry_entered, resume_read = asyncio.Event(), asyncio.Event()
+
+    async def read_state(room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+        if client.room_get_state.await_count == 1:
+            return nio.RoomGetStateError("temporary outage", "M_UNKNOWN", http_status=503)
+        retry_entered.set()
+        await resume_read.wait()
+        if outcome == "exhaust":
+            raise TimeoutError
+        return await healthy_read(room_id)
+
+    client.room_get_state.side_effect = read_state
+    monkeypatch.setattr(scheduling_runtime, "_DISCOVERY_RETRY_DELAYS", (0, 0))
+    snapshots: list[nio.RoomGetStateResponse] = []
+
+    with patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=_delivered()) as execute:
+        assert await runtime.restore_room(bot, ROOM_ID, on_full_state=snapshots.append) == 0
+        await asyncio.wait_for(retry_entered.wait(), timeout=2)
+        if outcome == "release":
+            await runtime.release({bot.agent_name})
+        elif outcome in {"leave", "rejoin"}:
+            await admit_room_membership(principal, ROOM_ID, "leave")
+            if outcome == "rejoin":
+                await admit_room_membership(principal, ROOM_ID, "join")
+        elif outcome == "unretained":
+            await bot._room_lifecycle.forget_invited_room(ROOM_ID)
+        elif outcome == "new_client":
+            bot.client = room.client(bot.agent_user.user_id)
+        elif outcome == "stop":
+            await runtime.stop()
+
+        resume_read.set()
+        assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+        if outcome == "deliver":
+            if running := runtime._runners.get(_SLOT_ID):
+                await asyncio.wait_for(running[1], timeout=2)
+            execute.assert_awaited_once()
+            assert execute.await_args.args[0] is client
+            assert room.task(_SLOT_ID)["content"]["status"] == "completed"
+        else:
+            execute.assert_not_awaited()
+            assert room.task(_SLOT_ID)["content"]["status"] == "pending"
+    if outcome in {"deliver", "exhaust"}:
+        assert client.room_get_state.await_count == (2 if outcome == "deliver" else 3)
+    assert not snapshots
+    assert not runtime._recoveries
+    assert not runtime._discovery_retries
+    assert not runtime._runners
 
 
 @pytest.mark.asyncio
