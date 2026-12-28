@@ -1743,7 +1743,7 @@ export function Knowledge() {
               <CardContent className="py-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant="outline">
-                    Files: {status?.file_count ?? 0}
+                    Files: {status?.file_count ?? "Unknown"}
                   </Badge>
                   <Badge
                     variant={
@@ -1758,11 +1758,12 @@ export function Knowledge() {
                   </Badge>
                   {(status?.mode ?? settingsMode) === "semantic" ? (
                     <Badge variant="outline">
-                      Indexed: {status?.indexed_count ?? 0}
+                      Indexed: {status?.indexed_count ?? "Unknown"}
                     </Badge>
                   ) : null}
                   <Badge variant="outline">
-                    Total Size: {formatBytes(listing?.total_size ?? 0)}
+                    Total Size:{" "}
+                    {listing ? formatBytes(listing.total_size) : "Unknown"}
                   </Badge>
                   {status?.refreshing ||
                   status?.refresh_state === "refreshing" ? (
@@ -2005,7 +2006,7 @@ export function Knowledge() {
                         <tr>
                           <td
                             colSpan={columns.length}
-                            className="px-4 py-8 text-center text-muted-foreground"
+                            className="px-4 py-8 text-left text-muted-foreground sm:text-center"
                           >
                             {!listing
                               ? "File listing unavailable."

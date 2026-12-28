@@ -561,13 +561,18 @@ describe("Knowledge", () => {
     expect(
       screen.queryByText("./knowledge_docs/alpha", { selector: "code" }),
     ).not.toBeInTheDocument();
-    expect(screen.queryByText("Total Size: 17 B")).not.toBeInTheDocument();
+    expect(screen.getByText("Files: Unknown")).toBeInTheDocument();
+    expect(screen.getByText("Indexed: Unknown")).toBeInTheDocument();
+    expect(screen.getByText("Total Size: Unknown")).toBeInTheDocument();
+    expect(screen.getByText("File listing unavailable.")).toBeInTheDocument();
 
     setKnowledgeApiMock({ ...payloads, beta: sharedFilePayloads("beta", 29) });
     fireEvent.click(screen.getByRole("button", { name: /^alpha /i }));
     await screen.findByText("Total Size: 17 B");
     fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
     await screen.findByText("Total Size: 29 B");
+    expect(screen.getByText("Files: 1")).toBeInTheDocument();
+    expect(screen.getByText("Indexed: 0")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Delete shared.md" }),
     ).toBeEnabled();
