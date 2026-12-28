@@ -157,13 +157,17 @@ class ThreadSnoozeRuntime:
         self._pending_sends: dict[_ThreadKey, _Entry] = {}
         self._changed = asyncio.Event()
 
-    def track(self, snooze: Snooze) -> None:
-        """Index a snooze without treating a sync echo as proof it supersedes a pending notice."""
+    def track(self, snooze: Snooze, *, verified_write: bool = False) -> None:
+        """Index a snooze, discarding a pending notice immediately only on a verified write."""
         key = snooze.room_id, snooze.thread_root_id
         pending = self._pending_sends.get(key)
-        if pending is not None and _same_snooze(pending.snooze, snooze):
-            # A late copy of the snooze whose wake message is waiting.
-            return
+        if pending is not None:
+            if verified_write:
+                del self._pending_sends[key]
+                self._changed.set()
+            elif _same_snooze(pending.snooze, snooze):
+                # A late copy of the snooze whose wake message is waiting.
+                return
         entry = self._snoozes.get(key)
         if entry is not None and _same_snooze(entry.snooze, snooze):
             # The same snooze observed again keeps its entry, so a wake in progress and a pending retry delay stand.
