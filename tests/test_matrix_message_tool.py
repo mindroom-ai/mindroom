@@ -1844,7 +1844,6 @@ async def test_matrix_message_read_room_happy_path() -> None:
     assert [(message["event_id"], message["body"]) for message in payload["messages"]] == [("$evt", "hello")]
     ctx.client.room_messages.assert_awaited_once_with(
         ctx.room_id,
-        start=None,
         limit=5,
         direction=nio.MessageDirection.back,
         message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
@@ -2292,7 +2291,6 @@ async def test_matrix_message_read_room_sentinel_uses_room_timeline() -> None:
     assert "thread_id" not in payload
     ctx.client.room_messages.assert_awaited_once_with(
         ctx.room_id,
-        start=None,
         limit=5,
         direction=nio.MessageDirection.back,
         message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},

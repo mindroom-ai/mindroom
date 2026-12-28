@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
+from mindroom.matrix_content_keys import is_tool_approval_notice
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import (
     ApprovalGrant,
@@ -491,7 +491,7 @@ def maintain(transaction: Transaction, principal_id: str, *, grant_id: str | Non
             continue
         content = json.loads(str(row["resolution_json"]))
         content["auto_approval"] = grant.wire()
-        if content.get(TOOL_APPROVAL_CONTENT_KEY) is True:
+        if is_tool_approval_notice(content):
             approval_cards.set_card_body(content, f"{content['body']} · Auto-approval stopped")
         outbox.enqueue(
             transaction,

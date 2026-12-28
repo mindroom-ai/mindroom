@@ -30,6 +30,7 @@ from mindroom.matrix.thread_mutation_impact import (
     event_thread_membership_known,
     redaction_thread_membership_known,
 )
+from mindroom.matrix_content_keys import is_tool_approval_event
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.requester_identity import (
     equivalent_requester_ids,
@@ -692,12 +693,12 @@ class MatrixApiTools(Toolkit):
                     "Use put_state instead."
                 ),
             )
-        if not await cls._relation_targets_visible(context, room_id, content):
+        if not await cls._relation_targets_allowed(context, room_id, content):
             return cls._error_payload(**fields, message="A related event is unavailable.")
         return None
 
     @staticmethod
-    async def _relation_targets_visible(
+    async def _relation_targets_allowed(
         context: ToolRuntimeContext,
         room_id: str,
         content: dict[str, object],
@@ -706,13 +707,17 @@ class MatrixApiTools(Toolkit):
         if not isinstance(relates_to, dict):
             return True
         reply = relates_to.get("m.in_reply_to")
-        targets = [relates_to.get("event_id"), reply.get("event_id") if isinstance(reply, dict) else None]
+        original_id = relates_to.get("event_id")
+        targets = [original_id, reply.get("event_id") if isinstance(reply, dict) else None]
         if not any(isinstance(target, str) and target for target in targets):
             return True
         window = await read_room_history_window(context, room_id)
         for target in targets:
             if isinstance(target, str) and target and not await window.allows_event(target):
                 return False
+        # Keep the existing visibility and thread checks for an unreadable edit target.
+        if relates_to.get("rel_type") == "m.replace" and isinstance(original_id, str) and original_id:
+            return not is_tool_approval_event(await window.authorized_event_source(original_id))
         return True
 
     async def _send_event(  # noqa: PLR0911

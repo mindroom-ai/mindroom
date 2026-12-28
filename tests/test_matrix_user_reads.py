@@ -19,7 +19,6 @@ from mindroom.custom_tools.matrix_user_reads import (
     search_messages,
 )
 from mindroom.matrix.user_masquerade import create_user_masquerade_client
-from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
 from tests.matrix_user_helpers import (
     OWNER,
     ROOM,
@@ -510,54 +509,6 @@ async def test_an_oversized_room_list_says_what_to_do(client: nio.AsyncClient, h
 
 # A page of ``ROOM``'s messages, leaving out what a call does not name.
 _messages = partial(read_messages, room_id=ROOM, event_id=None, thread_id=None, page_token=None, limit=None)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("view", ["room", "thread", "around", "search"])
-async def test_approval_notices_and_edits_stay_out_of_requester_history(
-    client: nio.AsyncClient,
-    homeserver: FakeHomeserver,
-    view: str,
-) -> None:
-    """Keep ordinary notices, even when a marked edit is bundled with one or returned on its own."""
-    notice = {"msgtype": "m.notice", "body": "Ordinary notice"}
-    card = {**notice, "body": "Review the arguments", TOOL_APPROVAL_CONTENT_KEY: True}
-
-    def marked_edit(event_id: str, target: str) -> dict[str, object]:
-        return room_event(
-            event_id,
-            "m.room.message",
-            {**notice, "m.relates_to": {"rel_type": "m.replace", "event_id": target}, "m.new_content": card},
-            room_id=ROOM,
-            minute=2,
-        )
-
-    edit = marked_edit("$edit", "$notice")
-    original = room_event(
-        "$notice",
-        "m.room.message",
-        notice,
-        room_id=ROOM,
-        unsigned={"m.relations": {"m.replace": edit}},
-    )
-    approval = room_event("$approval", "m.room.message", card, room_id=ROOM, minute=1)
-    match view:
-        case "room":
-            homeserver.answers[MESSAGES_PATH] = {"chunk": [edit, approval, original]}
-            result = await _messages(client)
-        case "thread":
-            homeserver.answers[f"{ROOM_PATH}/event/$notice"] = original
-            homeserver.answers[f"/_matrix/client/v1/rooms/{ROOM}/relations/$notice/m.thread"] = {"chunk": [approval]}
-            result = await _messages(client, thread_id="$notice")
-        case "around":
-            homeserver.answers[f"{ROOM_PATH}/context/$approval"] = {"event": approval, "events_before": [original]}
-            result = await _messages(client, event_id="$approval")
-        case _:
-            homeserver.answers[SEARCH_PATH] = search_answer(approval, original, marked_edit("$other-edit", "$other"))
-            result = await search_messages(client, "notice", room_id=ROOM, page_token=None, limit=None)
-
-    expected = message_line("$notice", "Ordinary notice")
-    assert result["messages"] == [f"{ROOM} | {expected}" if view == "search" else expected]
 
 
 def _encrypted_event(event_id: str, *, minute: int = 0, edits: str | None = None) -> dict[str, object]:

@@ -65,9 +65,9 @@ def cards(room_id: str, limit: int) -> list[dict[str, Any]]:
     statuses: dict[str, str] = {}
     for event in _room_events(room_id, limit):
         content = event.get("content", {})
-        replacement = content.get("m.new_content")
-        marked = content.get(CARD_TYPE) is True or (
-            isinstance(replacement, dict) and replacement.get(CARD_TYPE) is True
+        marked = any(
+            isinstance(layer, dict) and layer.get("msgtype") == "m.notice" and layer.get(CARD_TYPE) is True
+            for layer in (content, content.get("m.new_content"))
         )
         if event["type"] != CARD_TYPE and not (event["type"] == "m.room.message" and marked):
             continue

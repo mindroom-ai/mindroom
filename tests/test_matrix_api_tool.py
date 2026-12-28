@@ -29,7 +29,7 @@ from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchRespon
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.matrix_content_keys import STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, TOOL_APPROVAL_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -286,6 +286,8 @@ async def test_matrix_api_send_event_happy_path() -> None:
             id="nested-edit",
         ),
         pytest.param({"body": "hello", STREAM_STATUS_KEY: "completed"}, id="io-namespace"),
+        pytest.param({"msgtype": "m.notice", TOOL_APPROVAL_CONTENT_KEY: True}, id="approval-card"),
+        pytest.param({"m.new_content": {"msgtype": "m.notice", TOOL_APPROVAL_CONTENT_KEY: True}}, id="approval-edit"),
         pytest.param(
             {"body": "* Call failed", "m.new_content": {"body": "Call failed", "chat.mindroom.call_failure": {}}},
             id="chat-client-namespace",

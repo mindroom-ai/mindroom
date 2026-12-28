@@ -340,6 +340,14 @@ def _card_event(sender: str) -> MagicMock:
         pytest.param("$card", {"content": {"approval_id": "card\x00id"}}, id="nul"),
         pytest.param("$card", {"content": {"approval_id": "card\ud800id"}}, id="surrogate"),
         pytest.param("$card", {"type": "m.room.message"}, id="not-a-card"),
+        pytest.param(
+            "$card",
+            {
+                "type": "m.room.message",
+                "content": {"msgtype": "m.text", TOOL_APPROVAL_CONTENT_KEY: True, "approval_id": "card-1"},
+            },
+            id="marked-text",
+        ),
         *(
             pytest.param(
                 "$card",
@@ -347,7 +355,11 @@ def _card_event(sender: str) -> MagicMock:
                     "type": wire_type,
                     "content": {
                         "approval_id": "card-1",
-                        **({TOOL_APPROVAL_CONTENT_KEY: True} if wire_type == "m.room.message" else {}),
+                        **(
+                            {"msgtype": "m.notice", TOOL_APPROVAL_CONTENT_KEY: True}
+                            if wire_type == "m.room.message"
+                            else {}
+                        ),
                         "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
                     },
                 },

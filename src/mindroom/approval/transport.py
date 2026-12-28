@@ -28,7 +28,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
-from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
+from mindroom.matrix_content_keys import is_tool_approval_event, is_tool_approval_notice
 from mindroom.matrix_identifiers import storable_text
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
@@ -51,7 +51,7 @@ _UNREADABLE = frozenset({"M_FORBIDDEN", "M_NOT_FOUND"})
 
 def _approval_wire_type(claimed: MatrixDelivery) -> str:
     """Pick the wire type from the frozen payload, never from the running version."""
-    if claimed.payload is not None and claimed.payload.get(TOOL_APPROVAL_CONTENT_KEY) is True:
+    if claimed.payload is not None and is_tool_approval_notice(claimed.payload):
         return "m.room.message"
     return claimed.event_type
 
@@ -356,12 +356,10 @@ class ApprovalMatrixTransport:
             content = source.get("content")
             if not isinstance(content, dict):
                 return None
-            event_type = source.get("type")
-            is_card = event_type == TOOL_APPROVAL_CONTENT_KEY or (
-                event_type == "m.room.message" and content.get(TOOL_APPROVAL_CONTENT_KEY) is True
-            )
             relation = content.get("m.relates_to")
-            if not is_card or (isinstance(relation, dict) and relation.get("rel_type") == "m.replace"):
+            if not is_tool_approval_event(source) or (
+                isinstance(relation, dict) and relation.get("rel_type") == "m.replace"
+            ):
                 return None
             approval_id = storable_text(content.get("approval_id"))
             if (

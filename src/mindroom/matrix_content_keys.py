@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
 
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 __all__ = [
     "CALL_CONTENT_KEY",
@@ -76,6 +73,7 @@ __all__ = [
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
+    "is_tool_approval_event",
     "is_tool_approval_notice",
     "without_no_report_lines",
 ]
@@ -223,9 +221,20 @@ TRIGGER_HEALTH_KEY = "io.mindroom.trigger_health"
 
 def is_tool_approval_notice(content: Mapping[str, object]) -> bool:
     """Recognize a marked card or its replacement before treating it as a conversation message."""
-    replacement = content.get("m.new_content")
-    return content.get(TOOL_APPROVAL_CONTENT_KEY) is True or (
-        isinstance(replacement, dict) and replacement.get(TOOL_APPROVAL_CONTENT_KEY) is True
+    return any(
+        isinstance(layer, Mapping)
+        and layer.get("msgtype") == "m.notice"
+        and layer.get(TOOL_APPROVAL_CONTENT_KEY) is True
+        for layer in (content, content.get("m.new_content"))
+    )
+
+
+def is_tool_approval_event(source: Mapping[str, object] | None) -> bool:
+    """Recognize either approval wire format, including their edits."""
+    source = source or {}
+    event_type, content = source.get("type"), source.get("content")
+    return event_type == TOOL_APPROVAL_CONTENT_KEY or (
+        event_type == "m.room.message" and isinstance(content, Mapping) and is_tool_approval_notice(content)
     )
 
 

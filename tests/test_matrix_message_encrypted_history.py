@@ -15,11 +15,11 @@ import pytest_asyncio
 from nio.crypto import InboundGroupSession, OlmAccount, OutboundGroupSession
 from nio.durable import DurableSyncConfig
 
+from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix._owned_session import MatrixCredentials, OwnedMatrixSession, open_owned_matrix_session
 from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
-from mindroom.matrix.message_builder import build_matrix_edit_content
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_edit_content, build_poll_start_content
 from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
@@ -96,10 +96,9 @@ class _RoomHistory:
             },
         }
 
-    async def read(self, thread_id: str = "room", *, limit: int = 5) -> dict[str, Any]:
+    async def read(self, thread_id: str = "room") -> dict[str, Any]:
         with tool_runtime_context(self.context):
-            response = await MatrixMessageTools().matrix_message(action="read", thread_id=thread_id, limit=limit)
-            return json.loads(response)
+            return json.loads(await MatrixMessageTools().matrix_message(action="read", thread_id=thread_id, limit=5))
 
 
 @pytest_asyncio.fixture
@@ -132,12 +131,10 @@ async def history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
         event_filter = json.loads(query.get("filter", ["{}"])[0])
         types = event_filter.get("types")
         # Apply the emitted wire filter before nio parses or decrypts any event.
-        events = [event for event in state.wire if types is None or event["type"] in types]
-        start = int(query.get("from", ["0"])[0])
-        end = start + int(query["limit"][0])
-        chunk = events[start:end]
+        chunk = [event for event in state.wire if types is None or event["type"] in types]
+        chunk = chunk[: int(query["limit"][0])]
         state.delivered.append([event["event_id"] for event in chunk])
-        return _HttpResponse({"start": str(start), "chunk": chunk, **({"end": str(end)} if end < len(events) else {})})
+        return _HttpResponse({"start": "start", "chunk": chunk})
 
     monkeypatch.setattr(nio.AsyncClient, "send", transport)
     MatrixMessageTools._recent_actions.clear()
@@ -157,99 +154,6 @@ def _plaintext() -> dict[str, Any]:
         "origin_server_ts": 1,
         "content": {"msgtype": "m.text", "body": "older plaintext"},
     }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("edit", [False, True], ids=["card", "edit"])
-async def test_plaintext_room_read_backfills_approval_notices(history: _RoomHistory, edit: bool) -> None:
-    """A marked approval notice or edit must not spend the sole visible-history slot."""
-    card = {"msgtype": "m.notice", "body": "Approval required", TOOL_APPROVAL_CONTENT_KEY: True}
-    history.wire = [wire_event("$card", card, event_type="m.room.message", ts=2), _plaintext()]
-    if edit:
-        replacement = wire_event(
-            "$edit",
-            {
-                "msgtype": "m.notice",
-                "body": "* Approved",
-                "m.relates_to": {"rel_type": "m.replace", "event_id": "$card"},
-                "m.new_content": {**card, "body": "Approved"},
-            },
-            event_type="m.room.message",
-            ts=3,
-        )
-        history.wire.insert(0, replacement)
-
-    payload = await history.read(limit=1)
-
-    assert payload["status"] == "ok"
-    assert [message["event_id"] for message in payload["messages"]] == ["$plain"]
-    assert history.delivered == ([["$edit"], ["$card", "$plain"]] if edit else [["$card"], ["$plain"]])
-
-
-@pytest.mark.asyncio
-async def test_room_read_backfills_a_batch_of_approval_cards_and_edits(history: _RoomHistory) -> None:
-    """Five cards and their edits fit in one backfill page, even when the read requests one message."""
-    card = {"msgtype": "m.notice", "body": "Approval required", TOOL_APPROVAL_CONTENT_KEY: True}
-    for index in reversed(range(5)):
-        card_id = f"$card-{index}"
-        history.wire.extend(
-            [
-                wire_event(
-                    f"$edit-{index}",
-                    build_matrix_edit_content(card_id, {**card, "body": "Approved"}),
-                    event_type="m.room.message",
-                    ts=3 + 2 * index,
-                ),
-                wire_event(card_id, card, event_type="m.room.message", ts=2 + 2 * index),
-            ],
-        )
-    history.wire.append(_plaintext())
-
-    payload = await history.read(limit=1)
-
-    assert payload["status"] == "ok"
-    assert [message["event_id"] for message in payload["messages"]] == ["$plain"]
-    assert history.delivered == [["$edit-4"], [event["event_id"] for event in history.wire[1:]]]
-
-
-@pytest.mark.asyncio
-async def test_room_read_trims_backfill_before_folding_edits(history: _RoomHistory) -> None:
-    """An older original outside the requested window must not change the order of edits inside it."""
-    card = {"msgtype": "m.notice", "body": "Approval required", TOOL_APPROVAL_CONTENT_KEY: True}
-    text = {"msgtype": "m.text", "body": "Corrected text"}
-    history.wire = [
-        wire_event("$card", card, event_type="m.room.message", ts=4),
-        wire_event(
-            "$edit",
-            build_matrix_edit_content("$plain", text),
-            event_type="m.room.message",
-            sender="@alice:localhost",
-            ts=3,
-        ),
-        wire_event("$other", {"msgtype": "m.text", "body": "Other text"}, event_type="m.room.message", ts=2),
-        _plaintext(),
-    ]
-
-    payload = await history.read(limit=1)
-
-    assert payload["status"] == "ok"
-    [message] = payload["messages"]
-    assert (message["event_id"], message["body"]) == ("$plain", "Corrected text")
-    assert message["thread_id_unknown"] is True
-
-
-@pytest.mark.asyncio
-async def test_owned_room_read_excludes_encrypted_approval_cards(history: _RoomHistory) -> None:
-    """A readable approval notice must not become a conversation message."""
-    card = {"msgtype": "m.notice", "body": "Approval required", TOOL_APPROVAL_CONTENT_KEY: True}
-    history.wire = [history.encrypted("$card", 2, card), _plaintext()]
-    control = await history.owned.client.room_messages(history.context.room_id, limit=5)
-    assert isinstance(control, nio.RoomMessagesResponse)
-    assert isinstance(control.chunk[0], nio.RoomMessageNotice)
-
-    payload = await history.read()
-
-    assert [message["event_id"] for message in payload["messages"]] == ["$plain"]
 
 
 @pytest.mark.asyncio
@@ -285,6 +189,51 @@ async def test_matrix_message_edit_distinguishes_approval_cards_from_notices(
     else:
         assert payload["status"] == "ok"
         send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["marked", "encrypted", "legacy", "unmarked", "unreadable"])
+@pytest.mark.parametrize("dry_run", [False, True], ids=["send", "dry-run"])
+async def test_matrix_api_edit_cannot_replace_an_approval_card(
+    history: _RoomHistory,
+    target: str,
+    *,
+    dry_run: bool,
+) -> None:
+    """The raw API cannot bypass the card edit guard but keeps its existing unreadable-target policy."""
+    card_content: dict[str, Any] = {"msgtype": "m.notice", "body": "Review the arguments"}
+    if target != "unmarked":
+        card_content[TOOL_APPROVAL_CONTENT_KEY] = True
+    sender = history.context.client.user_id
+    event_type = TOOL_APPROVAL_CONTENT_KEY if target == "legacy" else "m.room.message"
+    history.wire = [
+        history.encrypted("$notice", 2, card_content, sender=sender, with_key=target != "unreadable")
+        if target in {"encrypted", "unreadable"}
+        else wire_event("$notice", card_content, event_type=event_type, sender=sender, ts=2),
+    ]
+    # Even custom event types (which skip the room-message thread check) cannot replace cards.
+    content = {
+        "msgtype": "m.notice",
+        "body": "* Revised",
+        "m.new_content": {"msgtype": "m.notice", "body": "Revised"},
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$notice"},
+    }
+    send = AsyncMock(return_value=nio.RoomSendResponse("$edit", history.context.room_id))
+    with patch("mindroom.custom_tools.matrix_api.send_room_event_result", send), tool_runtime_context(history.context):
+        payload = json.loads(
+            await MatrixApiTools().matrix_api_write(
+                action="send_event",
+                event_type="com.example.event" if target in {"legacy", "unreadable"} else "m.room.message",
+                content=content,
+                dry_run=dry_run,
+            ),
+        )
+
+    allowed = target in {"unmarked", "unreadable"}
+    assert payload["status"] == ("ok" if allowed else "error")
+    if not allowed:
+        assert payload["message"] == "A related event is unavailable."
+    assert send.await_count == int(allowed and not dry_run)
 
 
 @pytest.mark.asyncio

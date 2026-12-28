@@ -82,7 +82,9 @@ def _cards(deployment: Deployment, token: str) -> dict[str, str]:
     found = {}
     for event in deployment.matrix(f"/v3/rooms/{room}/messages?dir=b&limit=100")["chunk"]:
         content = event.get("content", {})
-        is_card = event["type"] == _CARD or (event["type"] == "m.room.message" and content.get(_CARD) is True)
+        is_card = event["type"] == _CARD or (
+            event["type"] == "m.room.message" and content.get("msgtype") == "m.notice" and content.get(_CARD) is True
+        )
         edit = content.get("m.relates_to", {}).get("rel_type") == "m.replace"
         if not is_card or edit or token not in json.dumps(content.get("arguments")):
             continue

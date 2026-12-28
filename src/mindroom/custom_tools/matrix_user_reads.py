@@ -37,7 +37,6 @@ from mindroom.matrix.media import (
 )
 from mindroom.matrix.owner_device_client import OwnerDeviceClient
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
-from mindroom.matrix_content_keys import is_tool_approval_notice
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.tool_system.events import tool_markers_in_text
 
@@ -576,7 +575,6 @@ def _is_message(event: dict[str, Any]) -> bool:
         and isinstance(event.get("event_id"), str)
         # A tuple, as a sender's `rel_type` need not be hashable.
         and _relation(event).get("rel_type") not in (_EDIT, _REACTION)
-        and not is_tool_approval_notice(_content(event))
     )
 
 
@@ -591,7 +589,6 @@ def _replaces(edit: dict[str, Any], message: dict[str, Any]) -> bool:
         and isinstance(edit.get("event_id"), str)
         and isinstance(_content(edit).get("m.new_content"), dict)
         and not redacted(edit)
-        and not is_tool_approval_notice(_content(edit))
     )
 
 

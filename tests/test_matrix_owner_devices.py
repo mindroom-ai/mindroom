@@ -33,7 +33,6 @@ from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.owner_device_client import OwnerDeviceClient
 from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices, get_owner_devices
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
 from mindroom.mcp_gateway import tools as gateway
 from tests.api.conftest import (
     publish_api_payload,
@@ -1091,7 +1090,7 @@ def _armored_entries(*sessions: dict[str, Any]) -> str:
 
 @pytest.mark.asyncio
 async def test_timeline_keeps_context_for_unreadable_events(tmp_path: Path, server: _Server) -> None:
-    """Unreadable events keep their context; an approval decrypted in this room does not appear."""
+    """An authenticated payload from a different room and a malformed event do not spoil history."""
     config, paths = _setup(tmp_path, server)
     devices = OwnerDevices(paths)
     outbound = OutboundGroupSession()
@@ -1110,12 +1109,6 @@ async def test_timeline_keeps_context_for_unreadable_events(tmp_path: Path, serv
         "session_id": key.id,
         "device_id": "other",
     }
-    approval_payload = {
-        "room_id": ROOM,
-        "type": "m.room.message",
-        "content": {"msgtype": "m.notice", "body": "Review the arguments", TOOL_APPROVAL_CONTENT_KEY: True},
-    }
-    approval = outbound.encrypt(json.dumps(approval_payload))
     server.events = {
         "$foreign": room_event(
             "$foreign",
@@ -1125,7 +1118,6 @@ async def test_timeline_keeps_context_for_unreadable_events(tmp_path: Path, serv
             sender=_PEER,
         ),
         "$bad": room_event("$bad", "m.room.encrypted", encrypted | {"sender_key": ""}, sender=_PEER),
-        "$approval": room_event("$approval", "m.room.encrypted", encrypted | {"ciphertext": approval}, sender=_PEER),
         "$react": reaction("$react", "$foreign", "👍"),
         "$text": text_message("$text", "still readable"),
     }
@@ -1145,7 +1137,6 @@ async def test_timeline_keeps_context_for_unreadable_events(tmp_path: Path, serv
         assert any("$bad" in line and "no key" in line for line in result["messages"])
         assert any("still readable" in line for line in result["messages"])
         assert all("must not be shown" not in line for line in result["messages"])
-        assert all("$approval" not in line for line in result["messages"])
     finally:
         await devices.close()
 

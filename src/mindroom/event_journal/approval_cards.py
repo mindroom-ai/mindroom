@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from html import escape
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, TOOL_APPROVAL_CONTENT_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, is_tool_approval_notice
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import ApprovalGrantScope
 
@@ -180,7 +180,7 @@ def decode_object_payload(value: object, *, description: str) -> dict[str, Any]:
 def set_card_body(content: dict[str, Any], body: str) -> None:
     """Replace a card's display text without changing a legacy card's format."""
     content["body"] = body
-    if content.get(TOOL_APPROVAL_CONTENT_KEY) is True:
+    if is_tool_approval_notice(content):
         content["formatted_body"] = escape(body, quote=False)
 
 
@@ -194,7 +194,7 @@ def _terminal_body(
     tool_name = content.get("tool_name")
     label = "Auto-approved" if receipt and status == "approved" else status.title()
     body = f"{label}: {tool_name}" if isinstance(tool_name, str) else f"Approval {status}"
-    if content.get(TOOL_APPROVAL_CONTENT_KEY) is not True:
+    if not is_tool_approval_notice(content):
         return body
     if receipt and content.get("approval_target") == "scheduled_call":
         body = f"Approved for scheduled run: {tool_name}"

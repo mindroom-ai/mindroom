@@ -36,7 +36,6 @@ from mindroom.matrix_content_keys import (
     THREAD_SUMMARY_CONTENT_KEY,
     UNREADABLE_EDIT_NOTICE,
     UNREADABLE_SIDECAR_NOTICE,
-    is_tool_approval_notice,
 )
 from mindroom.tool_system.events import body_without_tool_markers
 
@@ -82,7 +81,6 @@ def is_visible_room_message(event: object) -> TypeGuard[VisibleRoomMessage]:
         isinstance(event, nio.RoomMessage)
         and not isinstance(event, nio.RoomMessageUnknown)
         and is_timeline_event(event.source)
-        and not is_tool_approval_notice(event.source.get("content") or {})
     )
 
 
