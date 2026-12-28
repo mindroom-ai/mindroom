@@ -2862,12 +2862,12 @@
     ]
   },
   "chat_ui": {
-    "instructions": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. Use its guides and copyable links; if nothing fits, say you don't know rather than guessing buttons.",
-    "guidance": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. Use its guides and copyable links; if nothing fits, say you don't know rather than guessing buttons.",
+    "instructions": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. Paste its links when helpful; if nothing fits, say you don't know rather than guessing buttons.",
+    "guidance": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. Paste its links when helpful; if nothing fits, say you don't know rather than guessing buttons.",
     "functions": [
       {
         "name": "find_ui",
-        "description": "Look up how MindRoom Chat works or where something is before answering.\nUse the guides and copyable links. If no guide matches, look for a relevant question in topics and query it verbatim.\nIf nothing fits, say you don't know rather than guessing buttons.",
+        "description": "Look up how MindRoom Chat works, with copyable links to its views and settings. Does not open anything.\nIf no guide matches, look for a relevant question in topics and query it verbatim.",
         "parameters": {
           "type": "object",
           "properties": {

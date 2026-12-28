@@ -38,10 +38,12 @@ _CATALOG_FILE = "ui_destinations_catalog_v1.json"
 # Public paths or camelCase setting IDs should match common natural-language searches.
 _WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^\w]+|_")
 _STOP_WORDS = frozenset(
-    "a about am an and any app are as at be but by can could did do does for from get happen happens has have how "  # noqa: SIM905
-    "i if im in is it just m many me much my need not of on one or please s see so that the them there these they this "
-    "those to want was way were what when where whether which who why will with would you your".split(),
+    "a about am an and any app are as at be but by can change could did do does for from get happen happens has have "  # noqa: SIM905
+    "how i if im in is it just m many me much my need not of off on one open or please s see so someone that the them "
+    "there these they this those to turn want was way were what when where whether which who why will with would you "
+    "your".split(),
 )
+_MIN_GUIDE_COVERAGE = 0.35
 _PLURAL = re.compile(r"(?<=\w{3})(?<![su])s$")
 _VERB_SUFFIX = re.compile(r"(?<=\w{3})(ing|ed)$")
 _PLUGIN_PLACEHOLDER = re.compile(r"\{([A-Za-z][A-Za-z0-9]*)\}")
@@ -425,56 +427,44 @@ def _terms(words: str) -> set[str]:
     return terms
 
 
-def _substring_tier(query: str, title: str, key: str, aliases: tuple[str, ...], primary: str, text: str) -> int:
-    if not query:
+def _matches(words: str, terms: set[str], text: str) -> bool:
+    return all(word in text for word in words.split()) or (bool(terms) and terms <= _terms(text))
+
+
+def _rank(declaration: _Declaration, words: str, terms: set[str]) -> int:
+    if not words:
         return 1
-    if query in (title, key, *aliases):
+    title = _words(declaration.title)
+    key = _words(declaration.id)
+    aliases = declaration.aliases if isinstance(declaration, _DestinationEntry) else ()
+    if words in {title, key} or any(words == _words(alias) for alias in aliases):
         return 5
-    if query in title or query in key:
+    if words in title or words in key:
         return 4
-    words = query.split()
-    if all(word in primary for word in words):
+    synonyms = " ".join((*declaration.keywords, *aliases, declaration.kind))
+    primary = f"{title} {key} {_words(synonyms)}"
+    if _matches(words, terms, primary):
         return 3
-    return 2 if all(word in text for word in words) else 0
+    return 2 if _matches(words, terms, f"{primary} {_words(declaration.description)}") else 0
 
 
-def _rank(
-    entries: tuple[_DestinationEntry | _DestinationPattern | _Guide, ...],
-    query: str,
-) -> list[_DestinationEntry | _DestinationPattern | _Guide]:
-    terms = _terms(query)
-    counts: Counter[str] = Counter()
-    fields = []
-    for entry in entries:
-        if isinstance(entry, _Guide):
-            title, aliases, keywords, body = entry.question, (), entry.keywords, entry.answer
-        else:
-            title, body = entry.title, entry.description
-            aliases = entry.aliases if isinstance(entry, _DestinationEntry) else ()
-            keywords = (*entry.keywords, entry.kind)
-        title, key = _words(title), _words(entry.id)
-        aliases = tuple(map(_words, aliases))
-        primary = f"{title} {key} {_words(' '.join((*keywords, *aliases)))}"
-        text = f"{primary} {_words(body)}"
-        entry_terms = _terms(text)
-        counts.update(entry_terms)
-
-        if isinstance(entry, _Guide):
-            tier = 5 if query in (title, key) else 0
-        else:
-            tier = _substring_tier(query, title, key, aliases, primary, text)
-        fields.append((tier, entry_terms, entry))
-
-    # Unseen words count as rare too: matching only "thread" must not answer an unknown thread question.
-    rarity = {word: 1 / (1 + log(max(1, counts[word]))) for word in terms}
-    minimum = 0.55 * fsum(rarity.values())
+def _rank_guides(guides: tuple[_Guide, ...], words: str, terms: set[str]) -> list[_Guide]:
+    """Rank guides by how much of the question they cover, counting rare words more and answer-only words half."""
+    fields = [
+        (guide, _terms(_words(" ".join((guide.id, guide.question, *guide.keywords)))), _terms(_words(guide.answer)))
+        for guide in guides
+    ]
+    counts = Counter(term for _, primary, answer in fields for term in primary | answer)
+    # An unseen word counts as rare too: matching only "thread" must not answer an unknown thread question.
+    rarity = {term: 1 / (1 + log(max(1, counts[term]))) for term in terms}
+    minimum = _MIN_GUIDE_COVERAGE * fsum(rarity.values())
     ranked = []
-    for tier, entry_terms, entry in fields:
-        score = fsum(rarity[word] for word in terms & entry_terms)
-        if tier or (score and score >= minimum):
-            ranked.append((tier, score, entry))
-    ranked.sort(key=lambda item: (-item[0], -item[1], item[2].id))
-    return [entry for _, _, entry in ranked]
+    for guide, primary, answer in fields:
+        exact = words in {_words(guide.question), _words(guide.id)}
+        score = fsum(rarity[term] * (1 if term in primary else 0.5) for term in terms & (primary | answer))
+        if exact or (terms & primary and score >= minimum):
+            ranked.append((not exact, -score, guide.id, guide))
+    return [guide for *_, guide in sorted(ranked, key=lambda item: item[:3])]
 
 
 def _bind_room(
@@ -524,20 +514,25 @@ def search_ui_destinations(
     """Return how-to guides, copyable destination links, and optional enabled-plugin templates."""
     catalog = _load_catalog()
     words = _words(query)
-    ranked = _rank((*catalog.destinations, *catalog.patterns, *catalog.guides), words)
+    terms = _terms(words)
     guides: list[dict[str, object]] = []
     if kind is None and words:
         bases = {entry.id: entry for entry in catalog.destinations if not entry.fixed_params}
-        for guide in [entry for entry in ranked if isinstance(entry, _Guide)][:3]:
+        for guide in _rank_guides(catalog.guides, words, terms)[:3]:
             links = []
             for link in guide.links:
                 params = _bind_room(bases[link.destination], link.params, room_id, thread_id)
                 links.append(_markdown_link(link.title, _format_url(link.destination, params)))
             guides.append({"question": guide.question, "answer": guide.answer, "links": links})
-    destinations = [entry for entry in ranked if not isinstance(entry, _Guide) and (kind is None or entry.kind == kind)]
+    ranked = [
+        (score, entry)
+        for entry in (*catalog.destinations, *catalog.patterns)
+        if (kind is None or entry.kind == kind) and (score := _rank(entry, words, terms))
+    ]
+    ranked.sort(key=lambda item: (-item[0], item[1].id))
     results: list[dict[str, object]] = []
     patterns: list[dict[str, object]] = []
-    for entry in destinations[: max(1, min(limit, 25))]:
+    for _, entry in ranked[: max(1, min(limit, 25))]:
         metadata = _search_metadata(entry)
         if isinstance(entry, _DestinationPattern):
             metadata.update(url_template=entry.url_template, segments=entry.segments.copy())

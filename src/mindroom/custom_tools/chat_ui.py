@@ -236,7 +236,7 @@ class ChatUITools(Toolkit):
         if "find_ui" in enabled:
             lines.append(
                 "Use find_ui before answering how MindRoom Chat works or where something is. "
-                "Use its guides and copyable links; if nothing fits, say you don't know rather than guessing buttons.",
+                "Paste its links when helpful; if nothing fits, say you don't know rather than guessing buttons.",
             )
         if "show_canvas" in enabled:
             lines.append(_CANVAS_EXAMPLES_HINT)
@@ -438,10 +438,9 @@ class ChatUITools(Toolkit):
 
     @tool(offer_background_after=False, read_only=True)
     async def find_ui(self, query: str = "", kind: str | None = None, limit: int = 10) -> str:
-        """Look up how MindRoom Chat works or where something is before answering.
+        """Look up how MindRoom Chat works, with copyable links to its views and settings. Does not open anything.
 
-        Use the guides and copyable links. If no guide matches, look for a relevant question in topics and query it verbatim.
-        If nothing fits, say you don't know rather than guessing buttons.
+        If no guide matches, look for a relevant question in topics and query it verbatim.
 
         Args:
             query: Question, keywords, or destination ID.

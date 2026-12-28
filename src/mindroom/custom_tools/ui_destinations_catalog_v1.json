@@ -7064,7 +7064,7 @@
       "question": "How do I attach files to a message?"
     },
     {
-      "answer": "Go to Settings → Privacy & security → Encryption Backup to check the server backup; select “Turn on backup” if offered on your verified session. For a password-protected file, use “Export Messages Data” on that same page.",
+      "answer": "Go to Settings → Privacy & security → Encryption Backup to check the server backup; select “Turn on backup” if offered on your verified session. For a password-protected file, open “Advanced” on that same page and use “Export Messages Data”.",
       "id": "back-up-encryption-keys",
       "keywords": [
         "recovery",
@@ -7079,6 +7079,13 @@
             "setting": "keyBackup"
           },
           "title": "Encryption Backup"
+        },
+        {
+          "destination": "settings/privacy",
+          "params": {
+            "setting": "exportKeys"
+          },
+          "title": "Export Messages Data"
         }
       ],
       "question": "How do I back up my encryption keys?"
@@ -7475,7 +7482,8 @@
         "price",
         "spend",
         "usage",
-        "billing"
+        "billing",
+        "answered"
       ],
       "links": [],
       "question": "Where can I see what a reply cost, its model, and its tokens?"
@@ -7517,7 +7525,8 @@
       "keywords": [
         "finish",
         "close",
-        "complete"
+        "complete",
+        "done"
       ],
       "links": [
         {
@@ -7538,7 +7547,8 @@
         "silence",
         "bell",
         "alerts",
-        "push"
+        "push",
+        "disable"
       ],
       "links": [
         {
@@ -7774,6 +7784,8 @@
       "keywords": [
         "abort",
         "cancel",
+        "interrupt",
+        "response",
         "follow-up"
       ],
       "links": [
@@ -7864,7 +7876,7 @@
       "question": "How do thread titles work?"
     },
     {
-      "answer": "Open the request in the thread or in Activity to review the call and choose “Approve” (or “Approve once” if shown) or “Deny”. If “Auto-approve for” is offered, choose a duration; use “Stop auto-approval” on your active approval to end it early.",
+      "answer": "Open the request in the thread or in Activity to review the call and choose “Approve” (some requests say “Approve once” or “Approve this exact call” instead) or “Deny”. If “Auto-approve for” is offered, choose a duration; use “Stop auto-approval” on your active approval to end it early.",
       "id": "tool-approvals",
       "keywords": [
         "permission",
@@ -7881,7 +7893,7 @@
       "question": "How do I approve a tool call, auto-approve for a time, or stop auto-approval?"
     },
     {
-      "answer": "Use the phone icon in the room header when calling is supported: “Start a call” starts a room call. If the header offers agent calls, use its agent call button or “Choose an agent to call” if there are several to choose from.",
+      "answer": "Use the phone icon in the room header when calling is supported: “Start a call” opens the call panel, and “Join” there starts the call. If the header also has an agent call button, pressing it calls the agent, or lets you choose one if several can take calls.",
       "id": "voice-call",
       "keywords": [
         "talk",

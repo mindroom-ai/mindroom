@@ -154,6 +154,37 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         assert "topics" not in found
 
 
+@pytest.mark.parametrize(
+    ("query", "guide_id"),
+    [
+        ("How to stop a reply?", "stop-or-steer-reply"),
+        ("How do I get back a thread I accidentally resolved?", "reopen-thread"),
+        ("bring back a finished thread", "reopen-thread"),
+        ("record voice", "voice-message"),
+        ("Can I hide a thread until tomorrow?", "snooze-thread"),
+        ("mute room", "room-notifications"),
+    ],
+)
+def test_published_guides_answer_common_questions(query: str, guide_id: str) -> None:
+    """A guide about the question outranks published guides that only mention its words in passing."""
+    (expected,) = [guide.question for guide in ui_destinations._load_catalog().guides if guide.id == guide_id]
+    assert search_ui_destinations(query)["guides"][0]["question"] == expected
+
+
+@pytest.mark.parametrize(
+    ("query", "title"),
+    [
+        ("How do I turn on dark mode?", "Theme"),
+        ("change the font size", "Page Zoom"),
+        ("How to stop a reply?", None),
+    ],
+)
+def test_published_destinations_match_every_meaningful_word(query: str, title: str | None) -> None:
+    """Filler words do not hide a setting, and one shared word does not offer an unrelated one."""
+    titles = [result["title"] for result in search_ui_destinations(query)["results"]]
+    assert title in titles if title is not None else titles == []
+
+
 def test_discovery_topics_can_be_reused_as_exact_questions(guide_catalog: dict[str, str]) -> None:
     """Browse all guide questions, then use one verbatim to get that guide first."""
     found = search_ui_destinations(limit=1)
