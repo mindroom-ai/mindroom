@@ -563,7 +563,7 @@ async def test_restore_names_a_room_whose_state_it_cannot_read(tmp_path: Path) -
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome",
-    ["deliver", "release", "leave", "rejoin", "unretained", "new_client", "stop", "exhaust"],
+    ["deliver", "invite", "release", "leave", "rejoin", "unretained", "new_client", "stop", "exhaust"],
 )
 async def test_transient_schedule_discovery_recovers_only_while_join_is_current(  # noqa: C901, PLR0915
     native_bot: AgentBot,
@@ -604,9 +604,29 @@ async def test_transient_schedule_discovery_recovers_only_while_join_is_current(
     client.room_get_state.side_effect = read_state
     monkeypatch.setattr(scheduling_runtime, "_DISCOVERY_RETRY_DELAYS", (0, 0))
     snapshots: list[nio.RoomGetStateResponse] = []
+    lifecycle = bot._room_lifecycle
+    join_lock = lifecycle._lock_for_room(lifecycle._invite_join_locks, ROOM_ID)
+    admission_checked = asyncio.Event()
+    check_retention = bot.is_room_retained
 
-    with patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=_delivered()) as execute:
+    async def retained(room_id: str) -> bool:
+        keep = await check_retention(room_id)
+        if join_lock.locked():
+            assert not keep
+            admission_checked.set()
+        return keep
+
+    with (
+        patch.object(bot, "is_room_retained", side_effect=retained),
+        patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=_delivered()) as execute,
+    ):
+        if outcome == "invite":
+            await join_lock.acquire()  # The accepted-invite path still holds it while its other restore hooks run.
         assert await runtime.restore_room(bot, ROOM_ID, on_full_state=snapshots.append) == 0
+        if outcome == "invite":
+            resume_read.set()
+            await asyncio.wait_for(admission_checked.wait(), timeout=2)
+            join_lock.release()
         await asyncio.wait_for(retry_entered.wait(), timeout=2)
         if outcome == "release":
             await runtime.release({bot.agent_name})
@@ -623,7 +643,7 @@ async def test_transient_schedule_discovery_recovers_only_while_join_is_current(
 
         resume_read.set()
         assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
-        if outcome == "deliver":
+        if outcome in {"deliver", "invite"}:
             if running := runtime._runners.get(_SLOT_ID):
                 await asyncio.wait_for(running[1], timeout=2)
             execute.assert_awaited_once()
@@ -1059,6 +1079,58 @@ async def test_task_saved_without_an_owner_keeps_its_writer_as_owner_through_a_r
 
 def _delivered() -> AsyncMock:
     return AsyncMock(return_value=ScheduledWorkflowOutcome(status="delivered"))
+
+
+@pytest.mark.asyncio
+async def test_discovery_retry_cannot_register_a_legacy_siblings_runner_after_release(
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The restoring bot is still admitted when the already-claimed slot's owner leaves the fleet."""
+    bot = native_bot
+    bot.config.agents["helper"] = AgentConfig(display_name="Helper")
+    ids = entity_ids(bot.config, bot.runtime_paths)
+    owner = ids["helper"].full_id
+    room = _SharedRoom({bot.agent_user.user_id: 100, owner: 100})
+    bot.client = client = room.client(bot.agent_user.user_id)
+    sibling = scheduling_bot(room.client(owner), agent_name="helper")
+    runtime = _runtime(bot.runtime_paths, bot.config, {bot.agent_name: bot, "helper": sibling})
+    await bot._room_lifecycle._remember_invited_room(ROOM_ID)
+    await admit_room_membership(bot.journal_principal(), ROOM_ID, "join")
+    slot = migrated_slot_id(ROOM_ID, TASK_ID)
+    content = {"workflow": _workflow(due=False).model_dump_json(), "status": "pending", "owner": owner, "revision": "r"}
+    room._put(*schedule_address(TASK_ID), content | {"task_id": TASK_ID}, owner)
+    room._put(*schedule_address(slot), content | {"task_id": slot, "legacy_id": TASK_ID}, owner)
+    read = client.room_get_state.side_effect
+    client.room_get_state.side_effect = [
+        nio.RoomGetStateError("outage", "M_UNKNOWN", http_status=503),
+        await read(ROOM_ID),
+    ]
+    monkeypatch.setattr(scheduling_runtime, "_DISCOVERY_RETRY_DELAYS", (0,))
+    sibling_checked, can_admit = asyncio.Event(), asyncio.Event()
+    check_retention = bot.is_room_retained
+
+    async def sibling_retained(_room_id: str) -> bool:
+        sibling_checked.set()
+        return True
+
+    async def retained(room_id: str) -> bool:
+        if sibling_checked.is_set():
+            await can_admit.wait()
+        return await check_retention(room_id)
+
+    sibling.is_room_retained.side_effect = sibling_retained
+    try:
+        with patch.object(bot, "is_room_retained", side_effect=retained):
+            assert await runtime.restore_room(bot, ROOM_ID) == 0
+            await asyncio.wait_for(sibling_checked.wait(), timeout=2)
+            await runtime.release({"helper"})
+            await runtime.fail_removed({"helper"})
+            can_admit.set()
+            assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+            assert not runtime._runners
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

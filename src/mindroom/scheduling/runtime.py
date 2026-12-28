@@ -344,20 +344,8 @@ class ScheduledTaskRuntime:
                     if status in {408, 429} or (status is not None and 500 <= status < 600):
                         return await retry_or_finish()
                     return 0
-                if principal is not None and not await self._current_recovery(
-                    bot,
-                    await principal.ingestion_membership_position(room_id),
-                    epoch,
-                ):
-                    return 0
 
-                async def admits_upgrade() -> bool:
-                    try:
-                        if detached and not await bot.is_room_retained(room_id):
-                            return False
-                    except _RESTORE_IO_ERRORS:
-                        logger.warning("schedule_upgrade_admission_failed", room_id=room_id, exc_info=True)
-                        return False
+                async def still_current() -> bool:
                     position = await principal.ingestion_membership_position(room_id) if principal is not None else None
                     if retrying and (
                         self.bots().get(bot.agent_name) is not bot or (position is None) != (epoch is None)
@@ -365,12 +353,31 @@ class ScheduledTaskRuntime:
                         return False
                     return bot.client is client and await self._current_recovery(bot, position, epoch)
 
-                restored = await self._restore_tasks(bot, client, room_id, response, admits_upgrade, retrying=retrying)
+                async def admitted(check_retention: bool) -> bool:
+                    try:
+                        if detached and (retrying or check_retention) and not await bot.is_room_retained(room_id):
+                            return False
+                    except _RESTORE_IO_ERRORS:
+                        logger.warning("schedule_upgrade_admission_failed", room_id=room_id, exc_info=True)
+                        return False
+                    return await still_current()
+
+                if principal is not None and not await still_current():
+                    return 0
+                if retrying:
+                    room = room_from_state(room_id, client.user_id, response.events)
+                    if client.user_id not in room.users or client.user_id in room.invited_users:
+                        return 0
+                    if not await admitted(True):
+                        # Invite setup keeps the room but blocks retention until its join callbacks return.
+                        return None if await still_current() else 0
+
+                restored = await self._restore_tasks(bot, client, room_id, response, admitted)
                 # The strict reader marks its response; a full-state fallback already includes tags.
                 snapshot = None if getattr(response, "is_strict_filtered_state", False) is True else response
                 if bot.client is client:
                     if detached and not retrying:
-                        self.queue_thread_tag_upgrade(bot, room_id, snapshot=snapshot, admitted=admits_upgrade)
+                        self.queue_thread_tag_upgrade(bot, room_id, snapshot=snapshot, admitted=lambda: admitted(True))
                     elif snapshot is not None and on_full_state is not None:
                         on_full_state(snapshot)
         except Exception:
@@ -386,35 +393,29 @@ class ScheduledTaskRuntime:
         client: nio.AsyncClient,
         room_id: str,
         response: nio.RoomGetStateResponse,
-        admitted: Callable[[], Awaitable[bool]],
-        *,
-        retrying: bool,
+        admitted: Callable[[bool], Awaitable[bool]],
     ) -> int:
         tasks = task_records(room_id, response, self.runtime_paths, include_claimed_sources=True)
         if not tasks:
             return 0
         registry = entity_identity_registry(self.config_provider(), self.runtime_paths)
         room = room_from_state(room_id, client.user_id, response.events)
-        if retrying and (client.user_id not in room.users or client.user_id in room.invited_users):
-            return 0
         restored = 0
         for task in tasks:
             try:
-                restored += await self._restore_task(bot, client, room, task, registry, admitted, retrying=retrying)
+                restored += await self._restore_task(bot, client, room, task, registry, admitted)
             except Exception:
                 logger.warning("schedule_restore_task_failed", room_id=room_id, task_id=task.task_id, exc_info=True)
         return restored
 
-    async def _restore_task(  # noqa: C901, PLR0911
+    async def _restore_task(  # noqa: C901, PLR0911, PLR0912
         self,
         bot: AgentBot,
         client: nio.AsyncClient,
         room: nio.MatrixRoom,
         snapshot: ScheduledTaskRecord,
         registry: EntityIdentityRegistry,
-        admitted: Callable[[], Awaitable[bool]],
-        *,
-        retrying: bool,
+        admitted: Callable[[bool], Awaitable[bool]],
     ) -> bool:
         room_id, task_id = snapshot.room_id, snapshot.task_id
         legacy = schedule_address(task_id)[0] == SCHEDULED_TASK_EVENT_TYPE
@@ -435,7 +436,7 @@ class ScheduledTaskRuntime:
                         if handoff
                         else await self._retained_executor(owner, room, bot)
                     )
-                    if candidate is None or not await admitted():
+                    if candidate is None or not await admitted(True):
                         return None
                     if not self._live_executor(candidate) or candidate in self._fenced:
                         return None
@@ -459,7 +460,7 @@ class ScheduledTaskRuntime:
                         adopt_source=adopt_source,
                         writer=writer,
                         publish=running is None or running[1].done() or running[0].room_id != room_id,
-                        admitted=admitted,
+                        admitted=lambda: admitted(True),
                     )
                 if started or current is None or current.status != "pending":
                     return started
@@ -470,7 +471,7 @@ class ScheduledTaskRuntime:
                         latest = await get_scheduled_task(client, room_id, task_id, self.runtime_paths)
                         if latest is None or latest.status != "pending":
                             return False
-                        if not _same_task_version(task, latest) or not await admitted():
+                        if not _same_task_version(task, latest) or not await admitted(True):
                             return False
                         task = latest
                     await self._fail_ancient(client, room, task)
@@ -486,9 +487,12 @@ class ScheduledTaskRuntime:
             if owner is not None:
                 if legacy and task.task_id == task_id:
                     return False  # Only adopt_source can start an unclaimed legacy task.
-                if (owner != bot.agent_name and (not legacy or await self._retained_executor(owner, room) is None)) or (
-                    retrying and not await admitted()
-                ):
+                sender = (
+                    bot if owner == bot.agent_name else await self._retained_executor(owner, room) if legacy else None
+                )
+                if sender is None or not await admitted(False):
+                    return False
+                if sender is not bot and (not self._live_executor(sender) or sender in self._fenced):
                     return False
                 if (ancient or legacy) and _ancient(task.workflow):
                     await self._fail_ancient(client, room, task)
@@ -500,7 +504,7 @@ class ScheduledTaskRuntime:
             room_id,
             task.task_id,
             owner_id,
-            admitted=admitted if legacy or retrying else None,
+            admitted=lambda: admitted(legacy),
             snapshot=room,
         )
         return False
