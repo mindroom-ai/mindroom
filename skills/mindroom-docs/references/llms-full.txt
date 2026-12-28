@@ -13307,6 +13307,7 @@ Review any executable inputs from a writable workspace, such as `.git/hooks`, be
 ### Local directory-sandboxed subagents
 
 On a non-Kubernetes Linux primary with Bubblewrap, an agent with `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off` can delegate to a shell-only copy using `run_subagent(task="…", title="…", mount_dir="~/repos/worktrees/project")`.
+This mode requires Bubblewrap with `--bind-fd` and `--ro-bind-fd` support.
 Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
 The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.
 Mount one repository rather than a parent directory of several repositories, because only the `.git` entry at the mount root is protected.
@@ -13314,7 +13315,8 @@ Git metadata is read-only and Git configuration is hidden, so the child can insp
 Git's submodule metadata is hidden, so `git status` can fail when a repository has initialized submodules.
 Git LFS files can show as modified because the child does not inherit your Git configuration.
 By default the child reaches the public internet through the HTTP/HTTPS egress proxy without Agent Keys, so anything in the mounted directory can be sent out.
-When unmatched hosts are allowed, HTTPS to those hosts is tunnelled without inspection; configured path limits still apply.
+The requester's host and path rules apply, but private network destinations remain blocked.
+When unmatched hosts are allowed, HTTPS to those hosts is tunnelled without inspection.
 Use `network=false` to disable internet access or when the broker is unavailable.
 A filesystem Unix socket in the mounted directory can still reach its host peer even with `network=false`.
 Give the child only the files it needs and review its changes before executing them on the host.

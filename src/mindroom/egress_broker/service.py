@@ -273,8 +273,6 @@ class _LastGoodConfig:
             return EgressRules.from_config(EgressBrokerConfig())
         operator = config.egress_broker
         effective = effective_config(operator, self._credentials_manager, claims.to_worker_target())
-        if claims.public_only:
-            operator, effective = _public_rules(operator), _public_rules(effective)
         return EgressRules(operator=operator, effective=effective)
 
     def scope_info(self, claims: WorkerClaims) -> ScopeInfo:
@@ -291,15 +289,6 @@ class _LastGoodConfig:
             managers=managers,
             personal_page=self._personal_page,
         )
-
-
-def _public_rules(config: EgressBrokerConfig) -> EgressBrokerConfig:
-    services = {
-        name: service.model_copy(update={"restrict_only": True})
-        for name, service in config.services.items()
-        if service.restrict_only or service.restrict_to_rules
-    }
-    return config.model_copy(update={"private_networks": [], "services": services})
 
 
 def _routed_key(

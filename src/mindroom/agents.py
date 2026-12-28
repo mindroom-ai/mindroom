@@ -2249,11 +2249,11 @@ def _create_sandbox_agent(
         provider = _build_agent_model_provider(config, runtime_paths, model.model_name, execution_identity)
     persona_prompt = persona.system_prompt if persona is not None else None
     agent = config.resolve_agent(agent_name)
-
-    def eligible() -> bool:
-        return local_sandbox_eligible(agent_name, live_delegation_config(config), runtime_paths, execution_identity)
-
     if worker_sandbox.network is not None:
+
+        def eligible() -> bool:
+            return local_sandbox_eligible(agent_name, live_delegation_config(config), runtime_paths, execution_identity)
+
         toolkit = LocalSubagentShell(runtime_paths, worker_sandbox, agent_runtime, eligible)
         internet = "Public internet via the HTTP/HTTPS proxy." if worker_sandbox.network else "Internet is disabled."
         return AgentBuild(

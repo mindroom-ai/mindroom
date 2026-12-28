@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import resource
 import socket
@@ -20,14 +21,16 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths, resolve_session_state_root
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
-from mindroom.shell import _bwrap, _seatbelt
+from mindroom.shell import _bwrap, _seatbelt, runner
 from mindroom.shell.environment import sandbox_command_environment
 from mindroom.shell.local_sandbox import (
     LocalSandboxError,
     LocalSandboxMode,
     LocalSandboxNetwork,
     LocalSandboxPolicy,
+    PreparedLocalSandbox,
     _probe_local_sandbox,
+    prepare_local_sandbox,
 )
 from mindroom.shell.runner import run_foreground
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -838,6 +841,61 @@ for dest in (pathlib.Path('.venv/new'), pathlib.Path('written')):
         refused = await _run(replace(child, workspace=root), "raise AssertionError('must not start')")
         assert refused.failed
         assert "Unsafe local shell sandbox root" in refused.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize("source", ["git", "mount"])
+async def test_directory_subagent_binds_keep_the_prepared_source(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    """Replacing a prepared source cannot change what the child reads, and cleanup closes the pinned sources."""
+    project = policy.workspace / "project"
+    project.mkdir()
+    bind = project / ".git" if source == "git" else project
+    bind.mkdir(exist_ok=True)
+    (bind / "original").touch()
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / "private").write_text("synthetic secret")
+    child = replace(policy, workspace=project, directory_sandbox=policy.workspace)
+    fds: list[int] = []
+
+    def prepare(
+        policy: LocalSandboxPolicy,
+        argv: list[str],
+        env: dict[str, str],
+        cwd: str | None,
+    ) -> PreparedLocalSandbox:
+        plan = prepare_local_sandbox(policy, argv, env, cwd)
+        assert any(os.path.samestat(os.fstat(fd), bind.stat()) for fd in plan.pass_fds)
+        fds.extend(plan.pass_fds)
+        bind.rename(bind.with_name(f"{bind.name}-original"))
+        bind.symlink_to(replacement, target_is_directory=True)
+        return plan
+
+    monkeypatch.setattr(runner, "prepare_local_sandbox", prepare)
+    result = await _run(
+        child,
+        "import pathlib, sys; path = pathlib.Path(sys.argv[1]); "
+        "assert (path / 'original').is_file(); assert not (path / 'private').exists()",
+        str(bind),
+    )
+    if source == "git" and result.failed:
+        # The symlink remains visible at the destination in the already mounted project.
+        assert "bwrap:" in result.message
+        assert str(bind) in result.message
+    else:
+        assert not result.failed, result.message
+    assert fds
+    for fd in fds:
+        with pytest.raises(OSError, match="Bad file descriptor") as exc:
+            os.fstat(fd)
+        assert exc.value.errno == errno.EBADF
 
 
 @pytest.mark.asyncio

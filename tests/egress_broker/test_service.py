@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
-from mindroom.config.egress_broker import EgressService
+from mindroom.config.egress_broker import EgressBrokerConfig, EgressService
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
@@ -2454,10 +2454,14 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
     agent_runtime = cast("ResolvedAgentRuntime", runtime)
     shell = LocalSubagentShell(paths, sandbox, agent_runtime, lambda: True)
     public = "93.184.216.34"
+    allowed_host, private = "api.github.com", "10.0.0.10"
     config = Config(
         egress_broker={
             "private_networks": ["10.0.0.0/8"],
             "services": {
+                "github": {"preset": "github"},
+                "sibling": {"rules": [{"host": public, "path_prefix": "/ok", "auth": {"type": "bearer"}}]},
+                "lan": {"rules": [{"host": private, "auth": {"type": "bearer"}}]},
                 "service": {
                     "rules": [{"host": public, "path_prefix": "/echo", "auth": {"type": "bearer"}}],
                     "placeholder_env": {"PUBLIC_TEST_KEY": "synthetic-placeholder"},
@@ -2467,6 +2471,7 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
         },
     )
     save_secret(manager, target, "service", "synthetic-secret")
+    save_secret(manager, target, "github", "synthetic-github-key")
     save_user_service(
         manager,
         target,
@@ -2474,7 +2479,7 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
         EgressService.model_validate(
             {
                 "restrict_only": True,
-                "rules": [{"host": public, "path_prefix": "/echo"}],
+                "rules": [{"host": public, "path_prefix": path} for path in ("/echo", "/ok")],
             },
         ),
         config_services=config.egress_broker.services,
@@ -2494,7 +2499,7 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
             assert port == 443
             assert ssl_context is None
             return await asyncio.open_connection("127.0.0.1", tunnel.port)
-        assert host == public
+        assert host in {public, allowed_host}
         assert str(address) == public
         assert port in {80, 443}
         upstream = tls_upstream if port == 443 else http_upstream
@@ -2508,7 +2513,7 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
     resolve = socket.getaddrinfo
 
     def getaddrinfo(host: str, port: int, *args: int, **kwargs: int) -> list[tuple]:
-        return resolve(public if host == unmatched else host, port, *args, **kwargs)
+        return resolve(public if host in {unmatched, allowed_host} else host, port, *args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr("mindroom.egress_broker.dial._dial", dial)
@@ -2549,18 +2554,24 @@ except urllib.error.URLError as error:
         assert "200" in await get(f"https://{public}/echo")
         assert tls_upstream.requests[-1].headers.get("authorization") is None
         assert "path_not_allowed" in await get(f"https://{public}/other")
-        config = config.model_copy(update={"egress_broker": config.egress_broker.model_copy(update={"services": {}})})
-        assert "200" in await get(f"https://{public}/echo")
-        assert "path_not_allowed" in await get(f"https://{public}/other")
-        for host in ("10.0.0.10", "127.0.0.1"):
-            assert "destination_blocked" in await get(f"http://{host}/echo")
-            assert "Tunnel connection failed: 403" in await get(f"https://{host}/echo")
+        assert "destination_blocked" in await get("http://127.0.0.1/echo")
+        assert "Tunnel connection failed: 403" in await get("https://127.0.0.1/echo")
         config = config.model_copy(
             update={"egress_broker": config.egress_broker.model_copy(update={"unmatched_hosts": "deny"})},
         )
+        for scheme, upstream in (("http", http_upstream), ("https", tls_upstream)):
+            assert (await get(f"{scheme}://{allowed_host}/echo")).startswith("200 ")
+            assert upstream.requests[-1].headers.get("authorization") is None
+        assert (await get(f"https://{public}/ok")).startswith("200 ")
+        assert "path_not_allowed" in await get(f"https://{public}/other")
+        assert "destination_blocked" in await get(f"http://{private}/echo")
+        assert "destination_blocked" in await get(f"https://{private}/echo")
         assert "host_not_allowed" in await get(f"http://{unmatched}/echo")
         assert "Tunnel connection failed: 403" in await get(f"https://{unmatched}/echo", trust_ca=True)
         assert tunnel.requested == 1
+        config = config.model_copy(update={"egress_broker": EgressBrokerConfig()})
+        assert "200" in await get(f"https://{public}/echo")
+        assert "path_not_allowed" in await get(f"https://{public}/other")
         with monkeypatch.context() as patch:
             patch.setattr(service._active, "runtime", replace(broker, primary_url="http://192.0.2.1:8768"))
             refused = await shell.run_shell_command(["true"])

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import inspect
+import os
 import select
 import shutil
 import socket
 import socketserver
 import stat
 import subprocess
+import sys
 import threading
 from contextlib import suppress
 from functools import cache
@@ -17,6 +19,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
+    from contextlib import ExitStack
 
 __all__ = ["broker_relay", "command", "probe"]
 
@@ -47,13 +50,14 @@ def _inner_proxy() -> str:
         """
 from __future__ import annotations
 import os, select, socket, socketserver, subprocess, sys, threading
+from contextlib import suppress
 from urllib.parse import urlsplit
 """
         + inspect.getsource(_relay)
         + """
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
-        with socket.socket(socket.AF_UNIX) as target:
+        with suppress(OSError), socket.socket(socket.AF_UNIX) as target:
             target.connect(sys.argv[1])
             _relay(self.request, target, lambda: False)
 
@@ -72,6 +76,17 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
     sys.exit(code if code >= 0 else 128 - code)
 """
     )
+
+
+def _pin_bind_source(path: Path, resources: ExitStack) -> int:
+    """Pin a validated source, refusing symlinks in the leaf or its parents."""
+    assert sys.platform == "linux"
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    resources.callback(os.close, fd)
+    if stat.S_ISLNK(os.fstat(fd).st_mode) or Path(f"/proc/self/fd/{fd}").readlink() != path:
+        msg = f"Local sandbox bind source changed: {path}"
+        raise OSError(msg)
+    return fd
 
 
 def _bind(path: Path, *, writable: bool = False, target: Path | None = None) -> list[str]:
@@ -171,7 +186,7 @@ def _system_masks(
     return args
 
 
-def command(
+def command(  # noqa: C901 - bind and mask order is significant.
     launcher: tuple[str, bool],
     argv: list[str],
     *,
@@ -187,16 +202,26 @@ def command(
     interpreter: str,
     loader_env: dict[str, str] | None = None,
     extra_binds: Mapping[Path, Path] | None = None,
-) -> list[str]:
+    pin_sources: ExitStack | None = None,
+) -> tuple[list[str], tuple[int, ...]]:
     """Mask host trees before mounting only the authorized leaves, then mask nested secrets."""
     roots = tuple(root for root in (*_SYSTEM, *_SYSTEM_LINKS) if root != "/opt" or extra_binds is None)
     args = _base(launcher[0], unshare_user=launcher[1], network=network == "full") + _system_mounts(roots)
     args.extend(["--perms", "0700", "--dir", str(temp)])
+    fds: list[int] = []
+
+    def bind_source(path: Path, *, writable: bool = False, target: Path | None = None) -> list[str]:
+        if pin_sources is None or (target is not None and target != path):
+            return _bind(path, writable=writable, target=target)
+        fd = _pin_bind_source(path, pin_sources)
+        fds.append(fd)
+        return ["--bind-fd" if writable else "--ro-bind-fd", str(fd), str(path)]
+
     mounts = tuple(mounts)
     masks = (*hidden, *deny)
     args.extend(_system_masks(masks, mounts, stage, roots))
     for path, writable in mounts:
-        args.extend(_bind(path, writable=writable))
+        args.extend(bind_source(path, writable=writable))
     if network == "full":
         resolver = Path("/etc/resolv.conf").resolve()
         if (
@@ -210,7 +235,7 @@ def command(
     for path in _mask_targets(deny, tuple(path for path, _ in mounts)):
         args.extend(_bind(empty if path.is_dir() else Path("/dev/null"), target=path))
     for target, source in (extra_binds or {}).items():
-        args.extend(_bind(source, target=target))
+        args.extend(bind_source(source, target=target))
     for cert in certs:
         args.extend(_bind(cert))
     if broker_socket is not None:
@@ -218,7 +243,7 @@ def command(
         argv = [interpreter, "-I", "-c", _inner_proxy(), str(broker_socket), *argv]
     for name, value in (loader_env or {}).items():
         args.extend(["--setenv", name, value])
-    return [*args, "--chdir", str(cwd), "--", *argv]
+    return [*args, "--chdir", str(cwd), "--", *argv], tuple(fds)
 
 
 class _ThreadingUnixServer(socketserver.ThreadingUnixStreamServer):

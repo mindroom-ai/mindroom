@@ -250,7 +250,7 @@ def test_bwrap_order_and_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     linked_bin.symlink_to("usr/bin", target_is_directory=True)
     monkeypatch.setattr(_bwrap, "_SYSTEM", (str(usr), str(linked_bin), str(nix_store)))
     monkeypatch.setattr(_bwrap, "_SYSTEM_LINKS", ())
-    command = _bwrap.command(
+    command, fds = _bwrap.command(
         ("/bin/bwrap", True),
         ["echo", "ok"],
         cwd=policy.workspace,
@@ -264,6 +264,7 @@ def test_bwrap_order_and_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         broker_socket=None,
         interpreter="/absolute/python",
     )
+    assert fds == ()
     assert command[command.index("--symlink") + 1 :][:2] == ["usr/bin", str(linked_bin)]
     assert command[command.index(str(nix_store)) - 1 :][:3] == ["--ro-bind", str(nix_store), str(nix_store)]
     assert command.index("--tmpfs") < command.index(str(policy.storage_root)) < command.index(str(policy.workspace))
@@ -361,7 +362,7 @@ async def test_sandbox_wraps_inside_managed_idle_launchers(tmp_path: Path, monke
     monkeypatch.setattr(
         runner,
         "prepare_local_sandbox",
-        lambda *_: local_sandbox.PreparedLocalSandbox(wrapped, {}, None, lambda: cleanup.append(True)),
+        lambda *_: local_sandbox.PreparedLocalSandbox(wrapped, {}, None, lambda: cleanup.append(True), (42,)),
     )
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(process, "_find_program", lambda *_: wrapped[0])
@@ -380,7 +381,8 @@ async def test_sandbox_wraps_inside_managed_idle_launchers(tmp_path: Path, monke
     )
     spawned: list[Sequence[str]] = []
 
-    async def record(*argv: str, **_kwargs: object) -> asyncio.subprocess.Process:
+    async def record(*argv: str, **kwargs: object) -> asyncio.subprocess.Process:
+        assert kwargs["pass_fds"] == (42,)
         spawned.append(argv)
         msg = "sandbox launcher missing"
         raise FileNotFoundError(msg)

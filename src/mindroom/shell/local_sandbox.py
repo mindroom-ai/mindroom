@@ -78,6 +78,7 @@ class PreparedLocalSandbox:
     env: dict[str, str]
     cwd: str | None
     cleanup: Callable[[], None]
+    pass_fds: tuple[int, ...] = ()
 
 
 def _reopenable_roots(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
@@ -263,7 +264,7 @@ def _granted_mounts(
     mounts: dict[Path, bool] = {}
     for root, write in roots:
         path = root.resolve(strict=True)
-        if root in (policy.workspace, policy.workdir_root) and path != root:
+        if path != root and (policy.directory_sandbox is not None or root in (policy.workspace, policy.workdir_root)):
             msg = "An authorized local shell sandbox root changed after toolkit construction."
             raise LocalSandboxError(msg)
         caller = policy.directory_sandbox
@@ -395,7 +396,7 @@ def _stage_certs(policy: LocalSandboxPolicy, stage: Path, env: dict[str, str]) -
     for name in sorted(SANDBOX_CA_FILE_ENV & (policy.broker_env or {}).keys()):
         path = Path(env[name]).resolve(strict=True)
         if path.parent != ca_root or not path.is_file():
-            msg = "Local shell sandbox broker CA must be a public file in egress_broker/primary_ca"
+            msg = f"Local shell sandbox broker CA must be a public file in egress_broker/{ca_dir}"
             raise LocalSandboxError(msg)
         if path not in copied:
             copied[path] = stage / f"ca-{len(copied)}.pem"
@@ -411,6 +412,7 @@ def prepare_local_sandbox(
     cwd: str | None,
 ) -> PreparedLocalSandbox:
     """Prepare the requested launcher and transfer cleanup only when setup succeeds."""
+    fds: tuple[int, ...] = ()
     with ExitStack() as resources:
         try:
             hidden = _canonical_paths(_reopenable_roots(policy))
@@ -450,7 +452,8 @@ def prepare_local_sandbox(
                     broker_socket = stage / "broker.sock"
                     resources.callback(_bwrap.broker_relay(broker_socket, endpoint))
                 loader_env = {name: env.pop(name) for name in SANDBOX_LOADER_ENV if name in env}
-                argv = _bwrap.command(
+                git_binds = _directory_git_binds(policy, stage) if policy.directory_sandbox is not None else None
+                argv, fds = _bwrap.command(
                     launcher,
                     argv,
                     cwd=cwd_path,
@@ -464,7 +467,8 @@ def prepare_local_sandbox(
                     broker_socket=broker_socket,
                     interpreter=str(Path(sys.executable).resolve()),
                     loader_env=loader_env,
-                    extra_binds=_directory_git_binds(policy, stage) if policy.directory_sandbox is not None else None,
+                    extra_binds=git_binds,
+                    pin_sources=resources if git_binds is not None else None,
                 )
             else:
                 temp.mkdir(mode=0o700)
@@ -483,4 +487,4 @@ def prepare_local_sandbox(
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             msg = f"Local shell sandbox: {exc}"
             raise LocalSandboxError(msg) from exc
-        return PreparedLocalSandbox(argv, env, None if linux else str(cwd_path), resources.pop_all().close)
+        return PreparedLocalSandbox(argv, env, None if linux else str(cwd_path), resources.pop_all().close, fds)
