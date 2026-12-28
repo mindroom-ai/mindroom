@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -9473,7 +9473,7 @@ async def _admit_private_turn(child: FakeLiveBridge, share: str, stamp: int) -> 
     assert options is not None
     assert options.on_conversation_turn is not None
     assert options.speech_responder is not None
-    options.on_conversation_turn("user", "Public question", time.time())
+    options.on_conversation_turn("user", "Question while sharing", time.time())
     child.latest = LatestScreenFrame(
         b"\xff\xd8\xffsynthetic\xff\xd9",
         32,
@@ -9562,12 +9562,17 @@ def _screen_event(
 
 
 async def _screen_tools(**kwargs: object) -> CallAgentTooling:
+    async def respond(_prompt: str, on_tools_executed: Callable[[list[str]], None] | None) -> CallAgentResponse:
+        if on_tools_executed is not None:
+            on_tools_executed(["lookup"])
+        return CallAgentResponse("Private screen detail")
+
     return CallAgentTooling(
         tools=(),
         instructions="",
         get_system_prompt=AsyncMock(return_value="Hello"),
         execution_identity=_call_execution_identity_from_tool_kwargs(kwargs),
-        responder=AsyncMock(return_value=CallAgentResponse("Private screen detail")),
+        responder=respond,
         screen_available=lambda: True,
     )
 
@@ -9698,17 +9703,29 @@ async def test_olm_consent_binds_the_full_call_roster_and_pinned_device(  # noqa
             await manager.on_to_device_event(event(active=False, encrypted=not encrypted))
             assert ack["authorize"]()
             await _admit_private_turn(child, nonce, stamp)
+            assert logical.screen_device_id == "ALICEDEV"
             await manager.on_to_device_event(event(active=False))
             await manager.on_to_device_event(event())
             assert bridge.current_screen_share() is None
             assert not ack["authorize"]()
             assert child.options is not None
             assert child.options.on_conversation_turn is not None
-            child.options.on_conversation_turn("assistant", "Private detail after Stop", time.time())
-            await bridge.connect(GRANT)
-            transcript = manager.live_call(ROOM_ID)
-            assert transcript is not None
-            assert [text for _, text, _ in transcript.spoken] == ["Public question"]
+            child.options.on_conversation_turn("assistant", "Screen detail after Stop", time.time())
+            await child.options.respond("Look it up", None)
+            live = manager.live_call(ROOM_ID)
+            assert live is not None
+            assert [text for _, text, _ in live.spoken] == [
+                "Question while sharing",
+                "Private screen detail",
+                "Screen detail after Stop",
+            ]
+            _, transcript = manager._live_transcripts[ROOM_ID]
+            await transcript._flush()
+            markdown = transcript.path.read_text(encoding="utf-8")
+            assert markdown.count("_tools used: lookup_") == 2
+            assert "synthetic" not in markdown
+            assert "image/jpeg" not in markdown
+            assert "/9j/" not in markdown  # A JPEG's first bytes in base64.
             await _until(lambda: send.await_count == 2)
             assert send.await_args.kwargs["content"] == {**ack["content"], "active": False}
             await manager.on_to_device_event(event(share=str(uuid4())))
@@ -9813,6 +9830,13 @@ async def _check_private_reconnect(
     await _reconcile_roster(manager, client, room, remote, second)
     assert rejoins[1].participant_rosters == [{"@alice:example.org:ALICEDEV"}]
     assert _call_state(manager).logical_call is logical
+    options = rejoins[1].agent_options
+    assert options is not None
+    assert options.on_conversation_turn is not None
+    options.on_conversation_turn("user", "After reconnect", time.time())
+    live = manager.live_call(ROOM_ID)
+    assert live is not None
+    assert [text for _, text, _ in live.spoken] == ["After reconnect"]
 
 
 @pytest.mark.asyncio
@@ -10443,7 +10467,7 @@ async def test_limited_sync_fences_screen_before_history_page(  # noqa: C901, PL
 @pytest.mark.usefixtures("deliver_frame_keys")
 @pytest.mark.parametrize("encrypted", [True, False])
 @pytest.mark.parametrize("source", ["screen", "camera"])
-async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noqa: PLR0915 - one consent lifecycle
+async def test_native_share_pins_device_without_interrupting_transcript(  # noqa: PLR0915 - one consent lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     encrypted: bool,
@@ -10451,10 +10475,11 @@ async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noq
 ) -> None:
     """Drive authenticated Matrix Start/Stop through both IPC endpoints without calling the provider."""
     send = AsyncMock()
-    turns = MagicMock()
+    turns, tools = MagicMock(), MagicMock()
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send)
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
-    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.CallTranscript.record", turns)
+    monkeypatch.setattr(CallTranscript, "record", turns)
+    monkeypatch.setattr(CallTranscript, "record_tool_use", tools)
     client, room = _client(), _room(encrypted=encrypted)
     fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("matrix_rtc_visual_share_v2.json").read_text())
     wire = fixture["cases"][f"{source}_{'encrypted' if encrypted else 'plain'}"]
@@ -10518,7 +10543,7 @@ async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noq
             assert send.await_args.kwargs["event_type"] == fixture["event_types"]["ready"]
             assert send.await_args.kwargs["content"] == wire["ready"]
             assert send.await_args.kwargs["authorize"]()
-            assert logical.screen_device_id is None  # READY must not imply exposure or a public-transcript change.
+            assert logical.screen_device_id is None  # READY alone is not exposure.
             stop = consent("stop")
             wrong_source = {k: v for k, v in wire["stop"].items() if k != "source"}
             if source == "screen":
@@ -10533,16 +10558,23 @@ async def test_native_ready_and_first_sample_pin_call_without_delegation(  # noq
             if source == "camera":
                 with pytest.raises(RuntimeError, match="Live desktop transport unavailable"):
                     bridge.bind_desktop(Mock(), identity=identity, share_id=share)
-            child.options.on_conversation_turn("assistant", "A private value", time.time())
+            child.options.on_conversation_turn("assistant", "A shared value", time.time())
+            await child.options.respond("Look it up", None)
             await manager.on_to_device_event(stop)
             child.matched(share, time.monotonic_ns() // 1_000_000)
-            child.options.on_conversation_turn("assistant", "Historical private value", time.time())
+            child.options.on_conversation_turn("assistant", "The same value after Stop", time.time())
+            await bridge.connect(GRANT)  # Flush prior IPC before checking the recorded turns.
             await _until(lambda: send.await_count == 3)
             assert send.await_args.kwargs["content"] == wire["nack"]
             assert bridge.current_screen_share() is None
             assert logical.screen_device_id == "ALICEDEV"
             assert logical.screen_call.is_set()
             assert not child.closed
-            turns.assert_called_once()
+            assert turns.call_args_list == [
+                call("user", "Before screen", ANY),
+                call("assistant", "A shared value", ANY),
+                call("assistant", "The same value after Stop", ANY),
+            ]
+            tools.assert_called_once_with(["lookup"])
         finally:
             await manager.shutdown()

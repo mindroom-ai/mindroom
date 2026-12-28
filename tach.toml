@@ -22507,7 +22507,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.frontend_assets"
-depends_on = ["mindroom.constants"]
+depends_on = ["mindroom.constants", "mindroom.file_locks"]
 
 [[modules]]
 path = "mindroom.headless"
@@ -23602,6 +23602,7 @@ visibility = ["mindroom.api.connections_matrix_account", "mindroom.custom_tools.
 [[modules]]
 path = "mindroom.matrix.account_oauth"
 depends_on = [
+    "mindroom.constants",
     "mindroom.origins",
     "mindroom.tls_trust",
 ]
