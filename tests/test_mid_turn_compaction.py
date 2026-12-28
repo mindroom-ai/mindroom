@@ -27,6 +27,7 @@ from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX
 from mindroom.config.models import CompactionConfig, ModelConfig, ToolConfigEntry
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
@@ -133,6 +134,7 @@ from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_sn
 from tests.agent_loop.helpers import collect, gated, spec
 from tests.agent_loop.helpers import context as loop_context
 from tests.approval_continuation_helpers import RECEIPT_CALLS, RECEIPT_TEXT
+from tests.bot_helpers import _matrix_room
 from tests.fakes.scripted_model import (
     Await,
     ScriptedModel,
@@ -1095,6 +1097,17 @@ async def test_reload_skips_warm_fork_on_pinned_reply_provider(
     )
 
 
+def _model_switch_runtime_context(config: Config, paths: RuntimePaths) -> ToolRuntimeContext:
+    runtime = _hook_runtime_context(
+        config=config,
+        runtime_paths=paths,
+        registry=HookRegistry.empty(),
+        session_id="session-1",
+    )
+    account = entity_identity_registry(config, paths).current_id(runtime.agent_name).full_id
+    return replace(runtime, room=_matrix_room(runtime.room_id, account, user_ids=(account, runtime.requester_id)))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scoped", [True, False], ids=["scope", "run-local"])
 async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replayed_by_history(
@@ -1121,12 +1134,7 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
         return [handoff]
 
     monkeypatch.setattr("mindroom.tool_jobs.notices._unnoticed_notice", unseen_notes)
-    runtime = _hook_runtime_context(
-        config=config,
-        runtime_paths=paths,
-        registry=HookRegistry.empty(),
-        session_id="session-1",
-    )
+    runtime = _model_switch_runtime_context(config, paths)
     recorder = TurnRecorder()
     ctx = replace(
         make_turn_context("test_agent", session_id=runtime.session_id),
@@ -1179,12 +1187,7 @@ async def test_interrupted_switch_attempt_keeps_its_own_compacted_prompt(
 
     alternate = ScriptedModel([calls(tool_call("compact_context", "compact-again")), [Await(stop)]])
     install_model_providers(monkeypatch, {"default": original, "alternate": alternate})
-    runtime = _hook_runtime_context(
-        config=config,
-        runtime_paths=paths,
-        registry=HookRegistry.empty(),
-        session_id="session-1",
-    )
+    runtime = _model_switch_runtime_context(config, paths)
     recorder = TurnRecorder()
     ctx = replace(
         make_turn_context("test_agent", session_id=runtime.session_id),
