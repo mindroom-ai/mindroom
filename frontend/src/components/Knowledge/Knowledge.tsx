@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -89,12 +90,16 @@ interface KnowledgeFilesResponse {
   file_listing_error?: string | null;
 }
 
-interface KnowledgeSnapshot {
+interface KnowledgeScope {
   baseId: string;
-  status: KnowledgeStatus;
-  files: KnowledgeFile[];
-  totalSize: number;
+  generation: number | null;
+  committed: boolean;
 }
+
+type KnowledgeSnapshot = KnowledgeFilesResponse & {
+  scope: KnowledgeScope;
+  status: KnowledgeStatus;
+};
 
 const EMPTY_FILES: KnowledgeFile[] = [];
 const MIN_CHUNK_SIZE = 128;
@@ -320,6 +325,8 @@ type FileColumn = ColumnDef<typeof fileTableFeatures, KnowledgeFile>;
 export function Knowledge() {
   const {
     config,
+    loadedConfig,
+    committedGeneration,
     updateKnowledgeBase,
     updateConfigValue,
     deleteKnowledgeBase,
@@ -332,8 +339,6 @@ export function Knowledge() {
   const [newBase, setNewBase] = useState<NewBaseForm>(EMPTY_NEW_BASE);
   useUnsavedDraft(JSON.stringify(newBase) !== JSON.stringify(EMPTY_NEW_BASE));
   const [snapshot, setSnapshot] = useState<KnowledgeSnapshot | null>(null);
-  const activeSnapshot = snapshot?.baseId === selectedBase ? snapshot : null;
-  const status = activeSnapshot?.status;
   const [gitRepoUrlReplacement, setGitRepoUrlReplacement] = useState("");
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
@@ -341,35 +346,12 @@ export function Knowledge() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [creatingBase, setCreatingBase] = useState(false);
   const [deletingBase, setDeletingBase] = useState(false);
-  const [deletingFiles, setDeletingFiles] = useState<
-    { baseId: string; path: string }[]
-  >([]);
+  const [deletingFile, setDeletingFile] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const loadRequestIdRef = useRef(0);
-  const selectedBaseRef = useRef("");
-
-  const selectBase = useCallback((baseId: string) => {
-    if (selectedBaseRef.current !== baseId) {
-      selectedBaseRef.current = baseId;
-      setSelectedBase(baseId);
-      setGitRepoUrlReplacement("");
-      setError(null);
-    }
-  }, []);
-
-  const reportFailure = useCallback(
-    (baseId: string, title: string, message: string) => {
-      if (selectedBaseRef.current === baseId) {
-        setError(message);
-      }
-      toast({ title, description: message, variant: "destructive" });
-    },
-    [toast],
-  );
-
   const knowledgeBases = useMemo(
     () => config?.knowledge_bases ?? {},
     [config?.knowledge_bases],
@@ -405,34 +387,61 @@ export function Knowledge() {
     [knowledgeBases],
   );
 
-  useEffect(() => {
-    // Wait until a new base commits before auto-selecting it.
-    if (!selectedBase && creatingBase) {
-      return;
+  const committed = Boolean(
+    selectedBaseConfig && loadedConfig?.knowledge_bases?.[selectedBase],
+  );
+  const scope = useMemo<KnowledgeScope>(
+    () => ({
+      baseId: selectedBase,
+      generation: committedGeneration,
+      committed,
+    }),
+    [selectedBase, committedGeneration, committed],
+  );
+  const scopeRef = useRef(scope);
+  const listing = snapshot?.scope === scope ? snapshot : null;
+  const status = listing?.status;
+
+  const selectBase = useCallback((baseId: string) => {
+    if (scopeRef.current.baseId !== baseId) {
+      setSelectedBase(baseId);
+      setGitRepoUrlReplacement("");
+      setError(null);
     }
+  }, []);
+
+  const reportFailure = useCallback(
+    (baseId: string, title: string, message: string) => {
+      if (scopeRef.current.baseId === baseId) {
+        setError(message);
+      }
+      toast({ title, description: message, variant: "destructive" });
+    },
+    [toast],
+  );
+
+  useEffect(() => {
     if (!baseNames.includes(selectedBase)) {
       selectBase(baseNames.length === 1 ? baseNames[0] : "");
     }
-  }, [baseNames, creatingBase, selectBase, selectedBase]);
+  }, [baseNames, selectBase, selectedBase]);
 
   const loadData = useCallback(async (baseId: string) => {
-    if (selectedBaseRef.current !== baseId) {
+    const currentScope = scopeRef.current;
+    if (currentScope.baseId !== baseId) return;
+    if (!currentScope.committed) {
+      setLoading(false);
       return;
     }
     const requestId = ++loadRequestIdRef.current;
     const isCurrentRequest = () =>
-      selectedBaseRef.current === baseId &&
+      scopeRef.current === currentScope &&
       loadRequestIdRef.current === requestId;
 
     setLoading(true);
     setError(null);
 
     try {
-      if (!baseId) {
-        setSnapshot(null);
-        return;
-      }
-
       const [statusData, filesData] = await Promise.all([
         fetchJson<KnowledgeStatus>(API_ENDPOINTS.knowledge.status(baseId)),
         fetchJson<KnowledgeFilesResponse>(
@@ -451,14 +460,13 @@ export function Knowledge() {
       }
 
       setSnapshot({
-        baseId,
+        ...filesData,
+        scope: currentScope,
         status: {
           ...statusData,
           file_listing_degraded: filesData.file_listing_degraded,
           file_listing_error: filesData.file_listing_error ?? null,
         },
-        files: filesData.files,
-        totalSize: filesData.total_size,
       });
     } catch (err) {
       if (!isCurrentRequest()) {
@@ -475,9 +483,10 @@ export function Knowledge() {
     }
   }, []);
 
-  useEffect(() => {
-    void loadData(selectedBase);
-  }, [selectedBase, loadData]);
+  useLayoutEffect(() => {
+    scopeRef.current = scope;
+    void loadData(scope.baseId);
+  }, [scope, loadData]);
 
   const updateSettings = useCallback(
     (updates: Partial<KnowledgeBaseConfig>) => {
@@ -581,8 +590,7 @@ export function Knowledge() {
         reportFailure(selectedBase, "Save failed", saveFailureMessage(result));
         return;
       }
-      await loadData(selectedBase);
-      if (selectedBaseRef.current === selectedBase) {
+      if (scopeRef.current.baseId === selectedBase) {
         setGitRepoUrlReplacement((current) =>
           current === gitRepoUrlReplacement ? "" : current,
         );
@@ -603,7 +611,6 @@ export function Knowledge() {
       setSavingSettings(false);
     }
   }, [
-    loadData,
     reportFailure,
     saveConfig,
     selectedBase,
@@ -659,20 +666,11 @@ export function Knowledge() {
       }
 
       updateKnowledgeBase(baseName, nextBaseConfig);
+      selectBase(baseName);
       const result = await saveConfig();
       if (result.status !== "saved") {
-        reportFailure(
-          selectedBase,
-          "Create failed",
-          saveFailureMessage(result),
-        );
+        reportFailure(baseName, "Create failed", saveFailureMessage(result));
         return;
-      }
-      if (selectedBaseRef.current === selectedBase) {
-        selectBase(baseName);
-      } else if (selectedBaseRef.current === baseName) {
-        // The user selected the new card while its config was still saving.
-        void loadData(baseName);
       }
       setNewBase((current) => (current === newBase ? EMPTY_NEW_BASE : current));
       toast({
@@ -686,7 +684,7 @@ export function Knowledge() {
       });
     } catch (err) {
       reportFailure(
-        selectedBase,
+        baseName,
         "Create failed",
         err instanceof Error ? err.message : "Failed to create knowledge base",
       );
@@ -695,12 +693,10 @@ export function Knowledge() {
     }
   }, [
     baseNames,
-    loadData,
     newBase,
     reportFailure,
     saveConfig,
     selectBase,
-    selectedBase,
     toast,
     updateKnowledgeBase,
   ]);
@@ -802,14 +798,9 @@ export function Knowledge() {
   );
 
   const handleDeleteFile = useCallback(
-    async (baseId: string, path: string) => {
-      if (selectedBaseRef.current !== baseId) {
-        return;
-      }
-      if (settingsSourceType === "git") {
-        setError(gitBackedFileActionError(settingsMode));
-        return;
-      }
+    async (fileScope: KnowledgeScope, path: string) => {
+      if (scopeRef.current !== fileScope) return;
+      const { baseId } = fileScope;
 
       if (
         !window.confirm(`Delete '${path}' from knowledge base '${baseId}'?`)
@@ -817,8 +808,7 @@ export function Knowledge() {
         return;
       }
 
-      const deletion = { baseId, path };
-      setDeletingFiles((pending) => [...pending, deletion]);
+      setDeletingFile(true);
       setError(null);
 
       try {
@@ -836,12 +826,10 @@ export function Knowledge() {
           err instanceof Error ? err.message : "Failed to delete file",
         );
       } finally {
-        setDeletingFiles((pending) =>
-          pending.filter((file) => file !== deletion),
-        );
+        setDeletingFile(false);
       }
     },
-    [loadData, reportFailure, settingsMode, settingsSourceType],
+    [loadData, reportFailure],
   );
 
   const handleReindex = useCallback(async () => {
@@ -914,11 +902,9 @@ export function Knowledge() {
       },
     ];
 
-    if (!activeSnapshot || settingsSourceType === "git") {
+    if (!listing || settingsSourceType === "git") {
       return baseColumns;
     }
-    const { baseId } = activeSnapshot;
-
     return [
       ...baseColumns,
       {
@@ -929,14 +915,8 @@ export function Knowledge() {
             <Button
               variant="ghost"
               size="icon"
-              onClick={() => handleDeleteFile(baseId, row.original.path)}
-              disabled={
-                isDirty ||
-                deletingFiles.some(
-                  (file) =>
-                    file.baseId === baseId && file.path === row.original.path,
-                )
-              }
+              onClick={() => handleDeleteFile(listing.scope, row.original.path)}
+              disabled={isDirty || deletingFile}
               title="Delete file"
               aria-label={`Delete ${row.original.path}`}
             >
@@ -946,17 +926,11 @@ export function Knowledge() {
         ),
       },
     ];
-  }, [
-    activeSnapshot,
-    deletingFiles,
-    handleDeleteFile,
-    isDirty,
-    settingsSourceType,
-  ]);
+  }, [listing, deletingFile, handleDeleteFile, isDirty, settingsSourceType]);
 
   const table = useTable({
     features: fileTableFeatures,
-    data: activeSnapshot?.files ?? EMPTY_FILES,
+    data: listing?.files ?? EMPTY_FILES,
     columns,
   });
 
@@ -1788,7 +1762,7 @@ export function Knowledge() {
                     </Badge>
                   ) : null}
                   <Badge variant="outline">
-                    Total Size: {formatBytes(activeSnapshot?.totalSize ?? 0)}
+                    Total Size: {formatBytes(listing?.total_size ?? 0)}
                   </Badge>
                   {status?.refreshing ||
                   status?.refresh_state === "refreshing" ? (
@@ -2033,9 +2007,11 @@ export function Knowledge() {
                             colSpan={columns.length}
                             className="px-4 py-8 text-center text-muted-foreground"
                           >
-                            {settingsSourceType === "git"
-                              ? "No repository files available yet."
-                              : "No files uploaded yet."}
+                            {!listing
+                              ? "File listing unavailable."
+                              : settingsSourceType === "git"
+                                ? "No repository files available yet."
+                                : "No files uploaded yet."}
                           </td>
                         </tr>
                       ) : (
