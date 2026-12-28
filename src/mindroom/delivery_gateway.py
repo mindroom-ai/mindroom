@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections import ChainMap
+from collections import ChainMap, defaultdict, deque
 from collections.abc import Mapping
 from contextlib import suppress
 from copy import deepcopy
@@ -132,6 +132,7 @@ from mindroom.streaming import ProgressState, send_streaming_response, stream_pr
 from mindroom.tool_system.events import (
     build_tool_trace_content,
     tool_markers_match_trace,
+    tool_trace_identity,
     without_terminal_no_report,
 )
 
@@ -386,45 +387,38 @@ def _capture_silent_run(request: FinalDeliveryRequest) -> _SilentRunSnapshot:
     return trace, {run_metadata_keys.AI_RUN_METADATA_KEY: deepcopy(ai_run)} if isinstance(ai_run, dict) else {}
 
 
+def _audit_call_key(entry: ToolTraceEntry) -> tuple[object, ...]:
+    if entry.tool_call_id is None:
+        return tool_trace_identity(entry)
+    return entry.tool_name, entry.tool_call_id, entry.background_job_id
+
+
 async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, ...]) -> dict[str, object]:
     """Merge journaled executions with the outcomes and extra calls captured in the presentation."""
     prior = render_body(handle.base)[1]
     presented = (*prior, *captured)
-    # Durable handoffs only reconcile pending cards. Prefer the captured or restored slot when available.
-    presented_handoffs = {
-        (entry.tool_name, entry.tool_call_id, entry.background_job_id)
-        for entry in presented
-        if entry.background_job_id is not None and entry.tool_call_id is not None
-    }
-    trace = [
-        entry
-        for entry in await handle.runtime.reply_tool_calls(handle.reply_id)
-        if (entry.tool_name, entry.tool_call_id, entry.background_job_id) not in presented_handoffs
-    ]
-    known = {
-        (entry.tool_name, entry.tool_call_id): i for i, entry in enumerate(trace) if entry.tool_call_id is not None
-    }
-    shown_slots: dict[int, None] = {}
-    # A replay's displayed tools no longer spin, but that doesn't mean its interrupted calls completed.
+    trace = list(await handle.runtime.reply_tool_calls(handle.reply_id))
+    slots: defaultdict[tuple[object, ...], deque[int]] = defaultdict(deque)
+    for index, entry in enumerate(trace):
+        slots[_audit_call_key(entry)].append(index)
+    shown_slots: list[int] = []
     for position, entry in enumerate(presented):
-        if entry.tool_call_id is not None:
-            key = (entry.tool_name, entry.tool_call_id)
-            if (index := known.get(key)) is not None:
-                shown_slots[index] = None
-                if (
-                    position >= len(prior)
-                    and trace[index].type == "tool_call_started"
-                    and entry.type == "tool_call_completed"
-                ):
-                    trace[index] = entry
-                continue
-            known[key] = len(trace)
-        elif entry in trace:
-            shown_slots[trace.index(entry)] = None
-            continue
-        shown_slots[len(trace)] = None
-        trace.append(entry)
-    if presented_handoffs:
+        # A provider ID can recur. Each presented occurrence consumes at most one journal slot.
+        matches = slots[_audit_call_key(entry)]
+        if matches:
+            index = matches.popleft()
+            # Prefer the shown handoff's preview, but don't mistake a stopped replay card for a real completion.
+            if entry.background_job_id is not None or (
+                position >= len(prior)
+                and trace[index].type == "tool_call_started"
+                and entry.type == "tool_call_completed"
+            ):
+                trace[index] = entry
+        else:
+            index = len(trace)
+            trace.append(entry)
+        shown_slots.append(index)
+    if any(entry.background_job_id is not None for entry in presented):
         # Reorder the displayed slots without displacing journal-only executions.
         shown = [trace[index] for index in shown_slots]
         for index, entry in zip(sorted(shown_slots), shown, strict=True):

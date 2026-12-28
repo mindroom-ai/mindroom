@@ -163,7 +163,7 @@ async def test_silent_audit_merges_journal_handoff_at_its_captured_position(jour
                 await span.record_shell_handoffs(
                     (ToolCompleted(ReportedCall("nested", "demo", {}, background_job_id=job_id)),),
                 )
-        captured = (outer, earlier, handoff, later)
+        captured = (outer, earlier, handoff, replace(earlier, result_preview="ran again"), later)
         assert await _silent_run_trace(span, captured) == {
             TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(captured))},
         }

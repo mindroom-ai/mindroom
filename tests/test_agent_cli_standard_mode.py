@@ -28,6 +28,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.delivery_gateway import _silent_run_trace
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import stopped_attempt_account
 from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext
@@ -46,9 +47,10 @@ from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.agent_tool_calls import AgentToolCallStep
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.call_record import record_call
 from mindroom.tool_system.cli_events import emit_cli_tool_event, managed_shell_events, stream_cli_events
 from mindroom.tool_system.context_scope import current_call
-from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content
+from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content, message_tool_trace
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -73,6 +75,7 @@ from tests.minimal_agent_fixtures import (
 from tests.reply_span_helpers import reply_span
 from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.tool_job_helpers import tool_job_runtime
@@ -547,7 +550,18 @@ async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # no
     runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.background_tool_jobs.enabled = True
     arguments = {"args": "outer", "background_after": 60} if release == "timeout" else {"args": "outer"}
-    ScriptedProvider(steps=[[("run_shell_command", arguments)], "done"]).install(monkeypatch)
+    runtime.config.background_tool_jobs.exclude_toolkits = ["calculator"]
+    provider = ScriptedModel(
+        [
+            *(
+                calls(tool_call("calculate", call_id, action="add", a=value, b=0))
+                for call_id, value in (("call_a", 1), ("call_b", 2), ("call_a", 3))
+            ),
+            calls(tool_call("run_shell_command", "provider-1-0", **arguments)),
+            answer("done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": provider})
     started, finish, finished = (asyncio.Event() for _ in range(3))
     early, pending, late = (uuid4() for _ in range(3))
     receipts = []
@@ -595,6 +609,8 @@ async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # no
             thread_id=ctx.thread_id,
             placeholder_event_id="$answer",
         ) as span:
+            finish_audit_only = await record_call("audit_only", {})
+            await finish_audit_only("done")
             with (
                 tool_runtime_context(runtime),
                 background_runtime_scope(runtime.runtime_paths, jobs),
@@ -618,13 +634,19 @@ async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # no
                         job_id = json.loads(str(event.call.result))["job_id"]
                         finish.set()
                         await asyncio.wait_for(finished.wait(), 5)
-        outer, first, handoff = presentation.tool_trace
+        *calculations, outer, first, handoff = presentation.tool_trace
+        assert [entry.tool_call_id for entry in calculations] == ["call_a", "call_b", "call_a"]
         assert outer.background_job_id is first.background_job_id is None
         assert first.result_preview == "early finished"
         assert (handoff.background_job_id, handoff.result_preview) == (job_id, None)
         assert handoff.parent_bash_call_id == outer.tool_call_id == "provider-1-0"
         assert [receipt["outcome"] for receipt in receipts] == ["early finished", "pending finished", "late finished"]
-        stored = map(json.loads, await principal.replies.tool_calls((span.span_id,)))
+        stored = list(map(json.loads, await principal.replies.tool_calls((span.span_id,))))
+        assert [call["tool_call_id"] for call in stored if call["tool_name"] == "calculate"] == [
+            "call_a",
+            "call_b",
+            "call_a",
+        ]
         [record] = [call for call in stored if call.get("tool_call_id") == str(pending)]
         assert (record["type"], record["background_job_id"]) == ("tool_call_started", job_id)
         restarted = replace(span.runtime, generation="restarted")
@@ -638,6 +660,19 @@ async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # no
             guidance, account = stopped_attempt_account(await restarted.interrupted_tool_calls(replay), partial_text="")
             assert job_id in account
             assert "args=pending" not in guidance + account
+            entries = message_tool_trace(await _silent_run_trace(replay, ()))
+            assert entries is not None
+            assert [(entry.tool_name, entry.tool_call_id) for entry in entries] == [
+                ("audit_only", None),
+                ("calculate", "call_a"),
+                ("calculate", "call_b"),
+                ("calculate", "call_a"),
+                (outer.tool_name, outer.tool_call_id),
+                (first.tool_name, first.tool_call_id),
+                (handoff.tool_name, handoff.tool_call_id),
+            ]
+            assert [entry.args_preview for entry in entries[1:4]] == [entry.args_preview for entry in calculations]
+            assert entries[-1].background_job_id == job_id
     finally:
         await jobs.shutdown()
 
