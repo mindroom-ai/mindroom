@@ -13,8 +13,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mindroom.ai_policy import _narrow_ai_policy_scope, allowed_tags
+from mindroom.ai_policy import (
+    AIPolicyScope,
+    _narrow_ai_policy_scope,
+    agent_ai_policy_scope,
+    allowed_tags,
+    current_ai_policy_scope,
+    team_ai_policy_scope,
+)
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
@@ -121,12 +129,18 @@ def _tools(
     )
 
 
-def _child(config: Config, paths: RuntimePaths, **worker: object) -> DelegationChild:
+def _child(
+    config: Config,
+    paths: RuntimePaths,
+    caller: str = "leader",
+    agent: str = "code",
+    **worker: object,
+) -> DelegationChild:
     return prepare_child_turn(
-        "leader",
-        "code",
+        caller,
+        agent,
         "task",
-        owner=_identity(),
+        owner=_identity(caller),
         config=config,
         runtime_paths=paths,
         depth=0,
@@ -387,33 +401,48 @@ async def test_an_attempt_follows_the_live_setting_not_its_responses_snapshot(tm
 
 
 @pytest.mark.asyncio
-async def test_child_execution_uses_live_caller_and_target_zones(tmp_path: Path) -> None:
-    """Even a resumed attempt uses the current caller/target intersection and respects an in-process parent."""
+async def test_child_execution_uses_its_own_live_zone(tmp_path: Path) -> None:
+    """Another agent's child, a grandchild too, runs under its own live zone, in a team too, within the instance policy."""
     paths = _paths(tmp_path, _KUBERNETES)
     snapshot, live = _config(paths), _config(paths)
-    live.agents["leader"].allow_ai_tags = ["local", "private"]
-    live.agents["code"].allow_ai_tags = ["local", "remote"]
+    live.agents["leader"].allow_ai_tags = ["local"]
+    live.agents["code"].allow_ai_tags = ["remote"]
     child = _child(snapshot, paths)
-    await start_child_turn(
-        child,
-        parent_run_id="parent",
-        config=snapshot,
-        runtime_paths=paths,
-        caller_execution_identity=_identity(),
-    )
+    copy = _child(snapshot, paths, agent="leader")
+    grandchild = _child(snapshot, paths, caller="code", agent="leader")
+    for started in (child, copy, grandchild):
+        await start_child_turn(
+            started,
+            parent_run_id="parent",
+            config=snapshot,
+            runtime_paths=paths,
+            caller_execution_identity=_identity(started.caller_agent_name),
+        )
     runtime = replace(
         _delegate_runtime_context(snapshot, paths, execution_identity=_identity()),
         config_provider=lambda: live,
     )
-    with tool_runtime_context(runtime):
+    with tool_runtime_context(runtime), agent_ai_policy_scope(live, "leader"):
         async with child_run_context(child, config=snapshot, runtime_paths=paths):
+            assert allowed_tags(None, "chat") == {"remote"}
+            assert current_ai_policy_scope() == AIPolicyScope(frozenset({"remote"}), "agents.code", ("code",))
+            async with child_run_context(grandchild, config=snapshot, runtime_paths=paths):
+                assert allowed_tags(None, "chat") == {"local"}
+            assert allowed_tags(None, "chat") == {"remote"}
+        async with child_run_context(copy, config=snapshot, runtime_paths=paths):
             assert allowed_tags(None, "chat") == {"local"}
         with _narrow_ai_policy_scope(["remote"], label="outer delegation"):
-            async with child_run_context(child, config=snapshot, runtime_paths=paths):
+            async with child_run_context(copy, config=snapshot, runtime_paths=paths):
                 assert allowed_tags(None, "chat") == set()
-        live.agents["leader"].allow_ai_tags = "any"
+        assert allowed_tags(None, "chat") == {"local"}
+        with team_ai_policy_scope(live, ("leader", "code")):
+            assert allowed_tags(None, "chat") == set()
+            async with child_run_context(child, config=snapshot, runtime_paths=paths):
+                assert allowed_tags(None, "chat") == {"remote"}
+                assert allowed_tags(AIPolicyConfig(default=["local"]), "chat") == set()
+        live.agents["code"].allow_ai_tags = "any"
         async with child_run_context(child, config=snapshot, runtime_paths=paths):
-            assert allowed_tags(None, "chat") == {"local", "remote"}
+            assert allowed_tags(None, "chat") is None
 
 
 def test_child_snapshot_without_worker_fields_runs_on_its_normal_worker(tmp_path: Path) -> None:
