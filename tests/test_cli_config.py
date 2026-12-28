@@ -1684,7 +1684,7 @@ class TestConfigInit:
     ) -> None:
         """A new or replaced .env must not enable encryption on an already used storage override."""
         target = tmp_path / "config.yaml"
-        storage = tmp_path / "override"
+        storage = tmp_path / "storage #2"
         if storage_state != "missing":
             storage.mkdir()
         if storage_state == "used":
@@ -1700,6 +1700,8 @@ class TestConfigInit:
             env={CREDENTIALS_ENCRYPTION_KEY_ENV: None, "MINDROOM_STORAGE_PATH": str(storage)},
         )
         assert result.exit_code == 0, result.output
+        # A truncated path would point the new key at another, possibly used, directory.
+        assert dotenv_values(env_path)["MINDROOM_STORAGE_PATH"] == str(storage.resolve())
         key = dotenv_values(env_path).get(CREDENTIALS_ENCRYPTION_KEY_ENV)
         if storage_state == "used":
             assert key is None

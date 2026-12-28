@@ -1674,7 +1674,7 @@ def _env_template(
     )
     storage_root_block = (
         "# Runtime storage root for canonical agent state, sessions, logs, and credentials\n"
-        f"MINDROOM_STORAGE_PATH={runtime_paths.storage_root.expanduser().resolve()}\n\n"
+        f"{format_env_assignment('MINDROOM_STORAGE_PATH', str(runtime_paths.storage_root.expanduser().resolve()))}\n\n"
     )
 
     key = runtime_paths.env_file_values.get(CREDENTIALS_ENCRYPTION_KEY_ENV, "")
