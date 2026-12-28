@@ -12,7 +12,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "See the agents and tools available from a connected server.",
       "id": "connections/agents",
       "keywords": [
         "agents",
@@ -50,7 +50,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Control access to your agents’ tools from external apps.",
       "id": "connections/apps",
       "keywords": [
         "apps",
@@ -82,7 +82,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Review contact requests and decide what contacts can ask your agents to do.",
       "id": "connections/contacts",
       "keywords": [
         "connections",
@@ -114,7 +114,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Manage your API keys and their restrictions.",
       "id": "connections/keys",
       "keywords": [
         "api",
@@ -153,7 +153,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Manage personal model sign-ins and see their usage.",
       "id": "connections/models",
       "keywords": [
         "connections",
@@ -187,7 +187,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Manage the accounts, keys, contacts, and apps your agents use.",
       "id": "connections/overview",
       "keywords": [
         "connections",
@@ -219,7 +219,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Find rooms, threads, messages, settings, and actions in one place.",
       "id": "dialog/command-palette",
       "keywords": [
         "anything",
@@ -264,7 +264,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Name a new chat room and choose who can join, with encryption options where available.",
       "id": "dialog/create-room",
       "keywords": [
         "create",
@@ -290,7 +290,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Create a space to organize related rooms, with its own name and access rules.",
       "id": "dialog/create-space",
       "keywords": [
         "create",
@@ -318,7 +318,7 @@
           "desktop_access"
         ]
       },
-      "description": "",
+      "description": "Pair a Mac with an eligible agent and manage what the agent can access.",
       "id": "dialog/desktop-access",
       "keywords": [
         "access",
@@ -346,7 +346,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Look up the app’s keyboard shortcuts and see which keys do what.",
       "id": "dialog/shortcuts",
       "keywords": [
         "dialog",
@@ -372,7 +372,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Practice starting, organizing, and finding threads in a sample room, without changing your chats.",
       "id": "dialog/tour",
       "keywords": [
         "dialog",
@@ -442,7 +442,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Open the interface tour, individual walkthroughs, or the keyboard shortcuts.",
       "id": "menu/help",
       "keywords": [
         "guides",
@@ -468,7 +468,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "See mentions, thread replies, finished agent runs, and requests that need your attention.",
       "id": "page/activity",
       "keywords": [
         "activity",
@@ -505,7 +505,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Review and answer pending room invites.",
       "id": "page/activity/invites",
       "keywords": [
         "activity",
@@ -531,7 +531,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Review tool calls and other agent actions across rooms",
       "id": "page/audit",
       "keywords": [
         "actions",
@@ -562,7 +562,7 @@
           "canvases_enabled"
         ]
       },
-      "description": "",
+      "description": "Browse and reopen interactive pages agents made for you.",
       "id": "page/canvases",
       "keywords": [
         "canvases",
@@ -587,7 +587,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Name a new chat room and choose who can join, with encryption options where available.",
       "id": "page/create-room",
       "keywords": [
         "create",
@@ -613,7 +613,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Browse your one-to-one conversations with people and agents.",
       "id": "page/direct",
       "keywords": [
         "direct",
@@ -640,7 +640,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Find someone and open a direct conversation with them.",
       "id": "page/direct-create",
       "keywords": [
         "a",
@@ -669,7 +669,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Browse public rooms and spaces you can join.",
       "id": "page/explore",
       "keywords": [
         "community",
@@ -695,7 +695,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "See the public rooms and spaces featured by your server.",
       "id": "page/explore/featured",
       "keywords": [
         "explore",
@@ -722,7 +722,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Browse joined rooms, direct messages, and agents, and start a conversation.",
       "id": "page/home",
       "keywords": [
         "chats",
@@ -748,7 +748,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Join a room by its address.",
       "id": "page/join-room",
       "keywords": [
         "a",
@@ -775,7 +775,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Search message text across rooms or in one room; encrypted rooms are not searchable.",
       "id": "page/search",
       "keywords": [
         "messages",
@@ -813,7 +813,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Find and open threads from across your rooms.",
       "id": "page/threads",
       "keywords": [
         "page",
@@ -838,7 +838,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "See model token usage and costs when reported.",
       "id": "page/usage",
       "keywords": [
         "page",
@@ -865,7 +865,7 @@
           "invite"
         ]
       },
-      "description": "",
+      "description": "Find and invite people or agents to this room.",
       "id": "room/dialog/invite",
       "keywords": [
         "dialog",
@@ -904,7 +904,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Go to a date and time in this room or thread.",
       "id": "room/dialog/jump-to-time",
       "keywords": [
         "dialog",
@@ -947,7 +947,7 @@
           "new_sub_room"
         ]
       },
-      "description": "",
+      "description": "Create a room linked beneath this room.",
       "id": "room/dialog/new-sub-room",
       "keywords": [
         "dialog",
@@ -989,7 +989,7 @@
           "pinned_messages"
         ]
       },
-      "description": "",
+      "description": "Read the messages pinned in this room and jump to them.",
       "id": "room/dialog/pins",
       "keywords": [
         "dialog",
@@ -1032,7 +1032,7 @@
           "mindroom_room"
         ]
       },
-      "description": "",
+      "description": "See the tasks agents have scheduled for this room and when they run.",
       "id": "room/dialog/schedules",
       "keywords": [
         "dialog",
@@ -1075,7 +1075,7 @@
           "mindroom_room"
         ]
       },
-      "description": "",
+      "description": "See which events launch agent tasks in this room and manage existing triggers.",
       "id": "room/dialog/triggers",
       "keywords": [
         "dialog",
@@ -1122,7 +1122,7 @@
           "conversation_canvas"
         ]
       },
-      "description": "",
+      "description": "View and interact with a canvas from this conversation.",
       "id": "room/panel/canvas",
       "keywords": [
         "canvas",
@@ -1169,7 +1169,7 @@
           "computer_agent"
         ]
       },
-      "description": "",
+      "description": "See the agent’s computer and interact with its screen where available.",
       "id": "room/panel/computer",
       "keywords": [
         "computer",
@@ -1218,7 +1218,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "See who is in the room and invite more members if allowed.",
       "id": "room/panel/members",
       "keywords": [
         "members",
@@ -1264,7 +1264,7 @@
           "active_subagents"
         ]
       },
-      "description": "",
+      "description": "See the sub-agents started in this conversation and follow their work.",
       "id": "room/panel/subagents",
       "keywords": [
         "agents",
@@ -1307,7 +1307,7 @@
           "active_workflow"
         ]
       },
-      "description": "",
+      "description": "See the steps of a workflow and inspect their progress and results.",
       "id": "room/panel/workflow",
       "keywords": [
         "panel",
@@ -1346,7 +1346,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Find this room’s details, members, permissions, and agent settings.",
       "id": "room/settings",
       "keywords": [
         "room",
@@ -1384,7 +1384,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Inspect this room’s Matrix state and events.",
       "id": "room/settings/developer-tools",
       "keywords": [
         "developer",
@@ -1424,7 +1424,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Manage this room’s custom emoji and sticker packs.",
       "id": "room/settings/emojis-stickers",
       "keywords": [
         "and",
@@ -1466,7 +1466,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Change the room’s name, picture, topic, and access rules.",
       "id": "room/settings/general",
       "keywords": [
         "general",
@@ -1505,7 +1505,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "See room members and manage invites or membership if permitted.",
       "id": "room/settings/members",
       "keywords": [
         "members",
@@ -1544,7 +1544,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Set room-wide agent instructions, models, reply behavior, and thread titles.",
       "id": "room/settings/mindroom",
       "keywords": [
         "mindroom",
@@ -1908,7 +1908,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Manage the roles and permissions of people in this room.",
       "id": "room/settings/permissions",
       "keywords": [
         "permissions",
@@ -1947,7 +1947,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Find account, appearance, notifications, privacy, and agent preferences for Chat.",
       "id": "settings",
       "keywords": [
         "settings"
@@ -2074,7 +2074,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "See version, update, support, and license information.",
       "id": "settings/about",
       "keywords": [
         "about",
@@ -2420,7 +2420,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Manage your profile and account details.",
       "id": "settings/account",
       "keywords": [
         "account",
@@ -2630,7 +2630,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Change the theme, colors, and interface appearance.",
       "id": "settings/appearance",
       "keywords": [
         "appearance",
@@ -3068,7 +3068,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Record voice messages into a room and answer your agents from your wrist.",
       "id": "settings/apple-watch",
       "keywords": [
         "apple",
@@ -3155,7 +3155,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Hide rooms from the sidebar without leaving them. Open or restore them here.",
       "id": "settings/archived-rooms",
       "keywords": [
         "archived",
@@ -3232,7 +3232,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Change typing, sending, and media preferences and manage custom emoji and stickers.",
       "id": "settings/chats",
       "keywords": [
         "chats",
@@ -3924,7 +3924,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Turn on developer tools and find diagnostic options.",
       "id": "settings/developer-tools",
       "keywords": [
         "developer",
@@ -4148,7 +4148,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Choose the interface language and time format; message content is not translated.",
       "id": "settings/language",
       "keywords": [
         "language",
@@ -4316,7 +4316,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Set defaults for agent replies and tool calls, and find Connections and computer settings.",
       "id": "settings/mindroom",
       "keywords": [
         "agents",
@@ -4361,7 +4361,7 @@
           "local_mindroom"
         ]
       },
-      "description": "",
+      "description": "Set up and manage MindRoom running on this computer.",
       "id": "settings/mindroom.local-mindroom",
       "keywords": [
         "local",
@@ -4770,7 +4770,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Choose which messages and keywords notify you and how this device alerts you.",
       "id": "settings/notifications",
       "keywords": [
         "notifications",
@@ -5461,7 +5461,7 @@
           "plugins_enabled"
         ]
       },
-      "description": "",
+      "description": "Turn bundled plugins on or off for your account across your devices.",
       "id": "settings/plugins",
       "keywords": [
         "plugins",
@@ -5540,7 +5540,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Manage device verification, encryption key backups, and privacy preferences.",
       "id": "settings/privacy",
       "keywords": [
         "privacy",
@@ -6039,7 +6039,7 @@
           "server_admin"
         ]
       },
-      "description": "",
+      "description": "Manage accounts on a server where you have admin access.",
       "id": "settings/server-accounts",
       "keywords": [
         "accounts",
@@ -6072,7 +6072,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "Choose which navigation buttons appear in your sidebar.",
       "id": "settings/sidebar",
       "keywords": [
         "settings",
@@ -6570,7 +6570,7 @@
         ],
         "requires": []
       },
-      "description": "",
+      "description": "See and manage the data Chat keeps on this device for offline use.",
       "id": "settings/storage",
       "keywords": [
         "offline",
@@ -6776,7 +6776,7 @@
           "desktop_features"
         ]
       },
-      "description": "",
+      "description": "Manage access agents have to this Mac and its browser.",
       "id": "settings/thisMac",
       "keywords": [
         "mac",
@@ -6992,6 +6992,936 @@
       "target_destination": "settings/thisMac",
       "title": "Revoke All Access",
       "url": "mindroom://ui/settings/thisMac?setting=thisMacRevokeAll"
+    }
+  ],
+  "guides": [
+    {
+      "answer": "The bell opens Activity: mentions, replies in your threads and agent runs that finished. Approvals, questions and invites are answered right there.",
+      "id": "activity",
+      "keywords": [
+        "notifications",
+        "updates",
+        "inbox"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "activity"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "What does Activity show?"
+    },
+    {
+      "answer": "Go to Settings → Language & region → App Language. Applies to menus and interface text. Message content is never translated.",
+      "id": "app-language",
+      "keywords": [
+        "locale",
+        "international",
+        "localized"
+      ],
+      "links": [
+        {
+          "destination": "settings/language",
+          "params": {
+            "setting": "language"
+          },
+          "title": "App Language"
+        }
+      ],
+      "question": "How do I change the app language? Does that translate messages?"
+    },
+    {
+      "answer": "Choose “Archive Room” in the room menu (“More Options”, ⋯). Go to Settings → Archived Rooms and choose “Restore Room” beside the room to bring it back.",
+      "id": "archive-room",
+      "keywords": [
+        "unarchive",
+        "remove",
+        "undo"
+      ],
+      "links": [
+        {
+          "destination": "settings/archived-rooms",
+          "params": {},
+          "title": "Archived Rooms"
+        }
+      ],
+      "question": "How do I hide a room without leaving and bring it back?"
+    },
+    {
+      "answer": "Choose “Attach files” from the plus menu (“More actions”) by the composer, or press the plus directly if it is labeled “Attach files”. You can also drop files onto the conversation or paste them into the composer before sending.",
+      "id": "attach-files",
+      "keywords": [
+        "upload",
+        "image",
+        "document",
+        "attachment"
+      ],
+      "links": [],
+      "question": "How do I attach files to a message?"
+    },
+    {
+      "answer": "Go to Settings → Privacy & security → Encryption Backup to check the server backup; select “Turn on backup” if offered on your verified session. For a password-protected file, use “Export Messages Data” on that same page.",
+      "id": "back-up-encryption-keys",
+      "keywords": [
+        "recovery",
+        "restore",
+        "device",
+        "encrypted history"
+      ],
+      "links": [
+        {
+          "destination": "settings/privacy",
+          "params": {
+            "setting": "keyBackup"
+          },
+          "title": "Encryption Backup"
+        }
+      ],
+      "question": "How do I back up my encryption keys?"
+    },
+    {
+      "answer": "Use “Show sub-agents” in the header or room menu (“More Options”, ⋯) when sub-agent runs are present. If you can stop a running job, use its square stop button in the job bar or list (“Stop task”), or “Stop all” in the bar when offered; stopping a reply does not stop its separate jobs.",
+      "id": "background-jobs",
+      "keywords": [
+        "worker",
+        "delegate",
+        "cancel"
+      ],
+      "links": [
+        {
+          "destination": "room/panel/subagents",
+          "params": {},
+          "title": "Show sub-agents"
+        }
+      ],
+      "question": "Where are sub-agents and background jobs, and how do I stop them?"
+    },
+    {
+      "answer": "Press Ctrl+K or ⌘K or select the “Find anything” search field. Type a room or thread name, message text, a setting, or an action.",
+      "id": "command-palette",
+      "keywords": [
+        "launcher",
+        "global",
+        "jump"
+      ],
+      "links": [
+        {
+          "destination": "dialog/command-palette",
+          "params": {},
+          "title": "Command palette"
+        }
+      ],
+      "question": "How do I open the command palette and what can it find?"
+    },
+    {
+      "answer": "Use “Compact view” in the room header or the room menu (“More Options”, ⋯) when offered; it isn’t shown inside an open thread. Compact displays cards you can open, while the other view shows the room’s messages.",
+      "id": "compact-view",
+      "keywords": [
+        "layout",
+        "toggle",
+        "timeline"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "views"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "What does the Compact view switch do?"
+    },
+    {
+      "answer": "In a room with a computer-enabled agent, choose “Show Computer” in the room menu (“More Options”, ⋯), or use the monitor button in the header if it is already there.",
+      "id": "computer-panel",
+      "keywords": [
+        "screen",
+        "desktop",
+        "remote"
+      ],
+      "links": [
+        {
+          "destination": "room/panel/computer",
+          "params": {},
+          "title": "Show Computer"
+        }
+      ],
+      "question": "Where can I watch an agent use its computer?"
+    },
+    {
+      "answer": "Open Connections from the sidebar, or use “Open Connections” in Settings → Agents & servers. On an available server, use the model-account section for sign-ins, the keys section for API keys, or the external-apps section for tool access.",
+      "id": "connect-model-key-app",
+      "keywords": [
+        "provider",
+        "credential",
+        "oauth",
+        "integration"
+      ],
+      "links": [
+        {
+          "destination": "connections/overview",
+          "params": {},
+          "title": "Connections"
+        }
+      ],
+      "question": "How do I connect a model account, an API key, or an external app?"
+    },
+    {
+      "answer": "If you have invite permission, use “Invite” in the room menu (“More Options”, ⋯) to add an existing agent. If you can edit room settings, use that same menu’s “Room Settings” → “MindRoom” to change room-wide agent instructions, the default model, and reply behavior. Create agents and change their underlying configuration in MindRoom itself, not in those room settings.",
+      "id": "create-or-configure-agent",
+      "keywords": [
+        "bot",
+        "persona",
+        "system prompt"
+      ],
+      "links": [
+        {
+          "destination": "room/settings/mindroom",
+          "params": {},
+          "title": "MindRoom"
+        }
+      ],
+      "question": "Can I create or configure an agent in Chat?"
+    },
+    {
+      "answer": "Open the command palette with Ctrl+K or ⌘K or “Find anything”, then choose “Create Room” or “Create Space” if offered. In a room that supports sub-rooms, open its menu (⋯) and choose “New Sub-room” if you have permission.",
+      "id": "create-room-or-space",
+      "keywords": [
+        "new chat",
+        "group",
+        "organization",
+        "nested"
+      ],
+      "links": [
+        {
+          "destination": "dialog/create-room",
+          "params": {},
+          "title": "Create Room"
+        },
+        {
+          "destination": "dialog/create-space",
+          "params": {},
+          "title": "Create Space"
+        },
+        {
+          "destination": "room/dialog/new-sub-room",
+          "params": {},
+          "title": "New Sub-room"
+        }
+      ],
+      "question": "How do I create a room, a sub-room, or a space?"
+    },
+    {
+      "answer": "In “Home”, open the “DMs” tab and choose “New direct message”. Select the person or agent from suggestions in the “User ID” field, or enter their full Matrix ID, then choose “Create”. You can also open or start a chat by selecting an agent from the “Agents” tab in “Home”.",
+      "id": "direct-message",
+      "keywords": [
+        "dm",
+        "private chat",
+        "one to one"
+      ],
+      "links": [
+        {
+          "destination": "page/direct-create",
+          "params": {},
+          "title": "New direct message"
+        }
+      ],
+      "question": "How do I start a direct message with a person or an agent?"
+    },
+    {
+      "answer": "Open the message’s “More Options” (⋯) and choose “Edit Message” on your own editable message. Choose “Delete” when you are allowed to remove the message, and confirm.",
+      "id": "edit-delete-message",
+      "keywords": [
+        "correct",
+        "typo",
+        "redact"
+      ],
+      "links": [],
+      "question": "How do I edit or delete a message?"
+    },
+    {
+      "answer": "If the filter bar is hidden in Compact view, use the filter icon in the room header or look for “Thread filters” or “Thread filters (active)” in the room menu (“More Options”, ⋯). Use “Time” to narrow by recent activity or “Filters” to choose what to show. In the list layout, click the sort button (“Natural” or “Last Reply”) to change the order.",
+      "id": "filter-threads",
+      "keywords": [
+        "narrow",
+        "recent",
+        "older"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "filters"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "How do I filter or sort threads in a room?"
+    },
+    {
+      "answer": "When offered in an open thread, “Fork thread” under “Thread options” (⋯) branches from the latest message. To branch from an earlier sent message, look for “Fork from here” in its “More Options” (⋯) menu. Send the draft’s first message to create a separate thread without changing the original.",
+      "id": "fork-thread",
+      "keywords": [
+        "split",
+        "alternate",
+        "copy",
+        "direction"
+      ],
+      "links": [],
+      "question": "How do I branch a thread from an earlier message?"
+    },
+    {
+      "answer": "With a supported Mac and an eligible agent, use “Give Mac Access” in the room header or room menu (“More Options”, ⋯), or “Mac Access” if access is already active. In the Mac app, choose the agent, then “Choose limits...” to set limits or “Allow Full Access” to allow full access.",
+      "id": "give-mac-access",
+      "keywords": [
+        "pair",
+        "control",
+        "permissions",
+        "local computer"
+      ],
+      "links": [
+        {
+          "destination": "dialog/desktop-access",
+          "params": {},
+          "title": "Give Mac Access"
+        }
+      ],
+      "question": "How do I give an agent access to my Mac?"
+    },
+    {
+      "answer": "Choose “Not for me” in “Thread options” (⋯) to hide the thread from your lists until you are mentioned or reply to it. To bring it back manually, open the thread and choose “Stop ignoring”.",
+      "id": "ignore-thread",
+      "keywords": [
+        "silence",
+        "mute",
+        "follow",
+        "unfollow",
+        "unhide"
+      ],
+      "links": [],
+      "question": "How do I stop following a thread or make it show up again?"
+    },
+    {
+      "answer": "If you have permission to invite, choose “Invite” in the room menu (“More Options”, ⋯). Search by name or Matrix ID, use People or Agents to narrow the list, and choose “Invite” beside the result.",
+      "id": "invite-to-room",
+      "keywords": [
+        "add",
+        "coworker",
+        "bot",
+        "member"
+      ],
+      "links": [
+        {
+          "destination": "room/dialog/invite",
+          "params": {},
+          "title": "Invite"
+        }
+      ],
+      "question": "How do I invite a person or an agent to a room?"
+    },
+    {
+      "answer": "Open the room menu (“More Options”, ⋯), select “Jump to Time”, choose the date and time, and press “Open Timeline”.",
+      "id": "jump-to-date",
+      "keywords": [
+        "calendar",
+        "history",
+        "older"
+      ],
+      "links": [
+        {
+          "destination": "room/dialog/jump-to-time",
+          "params": {},
+          "title": "Jump to Time"
+        }
+      ],
+      "question": "How do I jump to messages on a certain date?"
+    },
+    {
+      "answer": "Choose “Leave Room” in the room menu (“More Options”, ⋯) and confirm with “Leave” (or “Leave and forget” if you turned on forgetting). If you just want to hide the room without leaving it, use “Archive Room” instead.",
+      "id": "leave-room",
+      "keywords": [
+        "quit",
+        "exit",
+        "membership"
+      ],
+      "links": [],
+      "question": "How do I leave a room?"
+    },
+    {
+      "answer": "Open your account menu by clicking your avatar in the sidebar or tapping it in the phone’s top bar. Choose “Log out” and confirm with “Logout”.",
+      "id": "log-out",
+      "keywords": [
+        "sign out",
+        "session",
+        "disconnect"
+      ],
+      "links": [],
+      "question": "How do I log out of Chat?"
+    },
+    {
+      "answer": "For one room and its threads, choose “Mark as Read” in the room menu (“More Options”, ⋯). To mark the rooms listed across Home as read, choose “Mark as Read” in “Home Options” (⋯). Chat also marks an open conversation as read when you are at its latest messages and the app is in focus.",
+      "id": "mark-as-read",
+      "keywords": [
+        "unread",
+        "clear badge",
+        "read receipt"
+      ],
+      "links": [],
+      "question": "How do I mark one room or all rooms as read?"
+    },
+    {
+      "answer": "Choose “Message Search” in the room menu (“More Options”, ⋯), or press Ctrl+Shift+F or ⌘⇧F to search across rooms. Message search skips encrypted rooms.",
+      "id": "message-search",
+      "keywords": [
+        "find",
+        "lookup",
+        "history",
+        "private"
+      ],
+      "links": [
+        {
+          "destination": "page/search",
+          "params": {},
+          "title": "Message Search"
+        }
+      ],
+      "question": "How do I search messages? Does it work in encrypted rooms?"
+    },
+    {
+      "answer": "When canvases are enabled and you have one to view, look for Canvases in the sidebar. In a conversation with a canvas, use “Show Canvas” or the Canvases chooser in the header or the room menu (“More Options”, ⋯).",
+      "id": "open-canvas",
+      "keywords": [
+        "artifact",
+        "interactive",
+        "preview"
+      ],
+      "links": [
+        {
+          "destination": "page/canvases",
+          "params": {},
+          "title": "Canvases"
+        }
+      ],
+      "question": "Where can I find the canvases an agent made?"
+    },
+    {
+      "answer": "When you can pin a thread, choose “Pin thread” in “Thread options” (⋯) to keep it at the top of its list or section. To label a thread you can edit, use “Edit tags” or the tag controls in that menu, then use the tag filter to find labeled threads.",
+      "id": "pin-and-tag-thread",
+      "keywords": [
+        "label",
+        "categorize",
+        "prioritize"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "pinAndTag"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "How do I pin or tag a thread?"
+    },
+    {
+      "answer": "If you have permission, choose “Pin Message” in the message’s “More Options” (⋯) to add it to “Pinned Messages” in the room header or room menu (“More Options”, ⋯). “Pin thread” in “Thread options” (⋯) instead keeps the whole thread at the top of its list or section.",
+      "id": "pin-message",
+      "keywords": [
+        "stick",
+        "bookmark",
+        "highlight"
+      ],
+      "links": [
+        {
+          "destination": "room/dialog/pins",
+          "params": {},
+          "title": "Pinned Messages"
+        }
+      ],
+      "question": "What is the difference between pinning a message and pinning a thread?"
+    },
+    {
+      "answer": "Click “Undo” while the notice is still up. Otherwise, in Compact view, use the filter icon in the room header or room menu (“More Options”, ⋯) if the filter bar is hidden. Go to “Filters” → “Visibility” and set “Status” to “Done” or “All”. On the thread’s card, choose “Thread options” (⋯) → “Reopen thread”.",
+      "id": "reopen-thread",
+      "keywords": [
+        "restore",
+        "disappeared",
+        "bring back"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "filters"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "I resolved a thread by accident. How do I get it back?"
+    },
+    {
+      "answer": "Open “Reply stats” in the reply’s toolbar or its “More Options” (⋯) menu. This appears when the reply has run details; costs and token counts are only shown when available.",
+      "id": "reply-cost",
+      "keywords": [
+        "price",
+        "spend",
+        "usage",
+        "billing"
+      ],
+      "links": [],
+      "question": "Where can I see what a reply cost, its model, and its tokens?"
+    },
+    {
+      "answer": "Open the thread and send your reply from its composer, not from the room composer. In Compact view, use a thread card to open it.",
+      "id": "reply-in-thread",
+      "keywords": [
+        "respond",
+        "continue"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "reply"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "How do I reply in a thread?"
+    },
+    {
+      "answer": "In the message’s “More Options” (⋯), choose “Report a bug” if your server accepts bug reports. Otherwise, when developer tools are on, “Download bug report” saves a local report instead.",
+      "id": "report-a-bug",
+      "keywords": [
+        "broken",
+        "feedback",
+        "error",
+        "diagnostics"
+      ],
+      "links": [],
+      "question": "How do I report a problem with a message or a reply?"
+    },
+    {
+      "answer": "For a thread you can change that isn’t pinned, choose “Resolve” in “Thread options” (⋯). With nothing typed in the composer, use Ctrl+Shift+Enter or ⌘⇧↵ in the open thread when resolving is available. To get it back immediately, use “Undo” on the notice.",
+      "id": "resolve-thread",
+      "keywords": [
+        "finish",
+        "close",
+        "complete"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "resolve"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "How do I resolve a thread, and what is the shortcut?"
+    },
+    {
+      "answer": "Open the room menu (“More Options”, ⋯), choose Notifications, and pick “Mute” or another mode. To get notifications for specific words, go to Settings → Notifications → “Keyword Messages” to add words that should notify you.",
+      "id": "room-notifications",
+      "keywords": [
+        "silence",
+        "bell",
+        "alerts",
+        "push"
+      ],
+      "links": [
+        {
+          "destination": "settings/notifications",
+          "params": {
+            "setting": "notifyKeywords"
+          },
+          "title": "Notifications"
+        }
+      ],
+      "question": "How do I mute a room or change notifications and keywords?"
+    },
+    {
+      "answer": "In a room that has triggers, look for “Triggers” and its count in the room header or room menu (“More Options”, ⋯). Expand a trigger to see what it runs; if you can manage it, use “Disable” or “Enable” when offered.",
+      "id": "room-triggers",
+      "keywords": [
+        "automation",
+        "event",
+        "webhook"
+      ],
+      "links": [
+        {
+          "destination": "room/dialog/triggers",
+          "params": {},
+          "title": "Triggers"
+        }
+      ],
+      "question": "How do I see or switch off triggers for an agent?"
+    },
+    {
+      "answer": "On a sent message, open “More Options” (⋯) and choose “Save for later” or, if reminders are available, “Remind me” and pick a time. Find them in Activity under Saved or Reminders.",
+      "id": "save-or-remind-message",
+      "keywords": [
+        "bookmark",
+        "nudge",
+        "remember"
+      ],
+      "links": [
+        {
+          "destination": "page/activity",
+          "params": {
+            "tab": "saved"
+          },
+          "title": "Saved"
+        },
+        {
+          "destination": "page/activity",
+          "params": {
+            "tab": "reminders"
+          },
+          "title": "Reminders"
+        }
+      ],
+      "question": "How do I save a message for later or set a reminder?"
+    },
+    {
+      "answer": "Chat cannot send your own draft later. Ask an agent to schedule a task for that time instead; an agent runs it, not your Chat composer. In a room with a MindRoom agent, look for “Scheduled tasks” and its count in the room header or room menu (“More Options”, ⋯) to see scheduled tasks.",
+      "id": "scheduled-tasks",
+      "keywords": [
+        "send later",
+        "recurring",
+        "reminder",
+        "delay"
+      ],
+      "links": [
+        {
+          "destination": "room/dialog/schedules",
+          "params": {},
+          "title": "Scheduled tasks"
+        }
+      ],
+      "question": "Can I schedule a message to send automatically tomorrow at 9?"
+    },
+    {
+      "answer": "For a room, choose “Copy Link” in the room menu (“More Options”, ⋯). For a thread, use “Copy thread link” in “Thread options” (⋯); for a sent message, choose “Copy Link” in its “More Options” (⋯) menu. Paste the copied link where you want to share it.",
+      "id": "share-link",
+      "keywords": [
+        "permalink",
+        "clipboard",
+        "url"
+      ],
+      "links": [],
+      "question": "How do I share a link to a room, thread, or message?"
+    },
+    {
+      "answer": "Send message: Enter or ↵; New line: Shift+Enter or ⇧↵; Edit your last message (in an empty composer): ↑; Hold to record a voice message, tap to start or send: Ctrl+Shift+Space or ⌃⇧Space; Dictate to composer: Ctrl+Shift+D or ⌘⇧D; AI edit: Ctrl+Shift+E or ⌘⇧E; Bold: Ctrl+B or ⌘B; Italic: Ctrl+I or ⌘I; Underline: Ctrl+U or ⌘U; Strike Through: Ctrl+Shift+X or ⌘⇧X; Inline code: Ctrl+E or ⌘E; Spoiler: Ctrl+Shift+H or ⌘⇧H. On phones and tablets, or if your Enter setting differs, check the shortcuts dialog for the keys to send or insert a new line.",
+      "id": "shortcuts-composer",
+      "keywords": [
+        "keybind",
+        "hotkey",
+        "keypress"
+      ],
+      "links": [
+        {
+          "destination": "dialog/shortcuts",
+          "params": {},
+          "title": "Keyboard shortcuts"
+        }
+      ],
+      "question": "What are the keyboard shortcuts for Composer?"
+    },
+    {
+      "answer": "Search and commands: Ctrl+K or ⌘K; Search messages: Ctrl+Shift+F or ⌘⇧F; Find in conversation: Ctrl+F or ⌘F; Find next: Ctrl+G or ⌘G; Find previous: Ctrl+Shift+G or ⌘⇧G; Open settings: Ctrl+, or ⌘,; Show keyboard shortcuts: Ctrl+/ or ⌘/; Show or hide the room list: Ctrl+\\ or ⌘\\; Go to the call: Ctrl+Shift+L or ⌘⇧L; Zoom in: Ctrl++ or ⌘+ (native app only); Zoom out: Ctrl+- or ⌘- (native app only); Reset zoom: Ctrl+0 or ⌘0 (native app only).",
+      "id": "shortcuts-general",
+      "keywords": [
+        "keybind",
+        "hotkey",
+        "keypress"
+      ],
+      "links": [
+        {
+          "destination": "dialog/shortcuts",
+          "params": {},
+          "title": "Keyboard shortcuts"
+        }
+      ],
+      "question": "What are the keyboard shortcuts for General?"
+    },
+    {
+      "answer": "Previous room: Alt+↑ or ⌥↑; Next room: Alt+↓ or ⌥↓; Previous unread room: Alt+Shift+↑ or ⌥⇧↑; Next unread room: Alt+Shift+↓ or ⌥⇧↓; Move the focused room or space up: Ctrl+Shift+↑ or ⌘⇧↑; Move the focused room or space down: Ctrl+Shift+↓ or ⌘⇧↓; Focus the previous thread: Ctrl+Alt+↑ or ⌘⌥↑; Focus the next thread: Ctrl+Alt+↓ or ⌘⌥↓; Go to the threads, then open the focused one: Alt+→ or ⌥→; Open the focused thread in a second column: Ctrl+Enter or ⌘↵; Choose the recommended answer: Ctrl+Enter or ⌘↵; Leave the open thread, then the threads: Alt+← or ⌥←; Show or hide members: Ctrl+Shift+M or ⌘⇧M; Mark as read and go to the composer: Esc; Resolve or reopen the open or focused thread: Ctrl+Shift+Enter or ⌘⇧↵; Undo thread resolve: Ctrl+Z or ⌘Z.",
+      "id": "shortcuts-rooms",
+      "keywords": [
+        "keybind",
+        "hotkey",
+        "keypress"
+      ],
+      "links": [
+        {
+          "destination": "dialog/shortcuts",
+          "params": {},
+          "title": "Keyboard shortcuts"
+        }
+      ],
+      "question": "What are the keyboard shortcuts for Rooms and threads?"
+    },
+    {
+      "answer": "Search settings: /.",
+      "id": "shortcuts-settings",
+      "keywords": [
+        "keybind",
+        "hotkey",
+        "keypress"
+      ],
+      "links": [
+        {
+          "destination": "dialog/shortcuts",
+          "params": {},
+          "title": "Keyboard shortcuts"
+        }
+      ],
+      "question": "What are the keyboard shortcuts for Settings?"
+    },
+    {
+      "answer": "In a room with a MindRoom agent, toggle “Show Tool Calls” in the room menu (“More Options”, ⋯) for that room or in the open thread’s “Thread options” (⋯) for just that thread. Set the app-wide default in Settings → Agents & servers → “Show Tool Calls”; a thread choice overrides the room, and a room choice overrides that default.",
+      "id": "show-tool-calls",
+      "keywords": [
+        "logs",
+        "verbose",
+        "activity"
+      ],
+      "links": [
+        {
+          "destination": "settings/mindroom",
+          "params": {
+            "setting": "showToolCalls"
+          },
+          "title": "Show Tool Calls"
+        }
+      ],
+      "question": "How do I show or hide tool calls in one thread, one room, or everywhere?"
+    },
+    {
+      "answer": "Open Settings → Sidebar and toggle the buttons you want to see. On desktop you can also open a sidebar button’s context menu and use the switches under “Show in sidebar”.",
+      "id": "sidebar-buttons",
+      "keywords": [
+        "rail",
+        "customize",
+        "layout",
+        "navigation"
+      ],
+      "links": [
+        {
+          "destination": "settings/sidebar",
+          "params": {},
+          "title": "Sidebar"
+        }
+      ],
+      "question": "How do I choose which buttons show in the sidebar?"
+    },
+    {
+      "answer": "For tomorrow morning, choose “Tomorrow 09:00” under “Thread options” (⋯) → “Snooze”. Pinned or resolved threads cannot be snoozed.",
+      "id": "snooze-thread",
+      "keywords": [
+        "later",
+        "postpone",
+        "wake"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "snooze"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "Can I hide a thread until tomorrow morning?"
+    },
+    {
+      "answer": "If the composer at the bottom of the room says it will start a new thread, write your first message there and send it. In Compact view that opens the new thread right away.",
+      "id": "start-thread",
+      "keywords": [
+        "compose",
+        "create",
+        "topic"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "start"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "How do I start a new thread?"
+    },
+    {
+      "answer": "Press “Stop reply” when it appears on the reply. With a draft ready while an agent is replying in the thread, hold “Send message” to choose “Steer” (interrupt and continue with this message), “Queue” (send after the reply), or “Auto” (let the agent decide). To choose which happens by default when you press “Send message” during a reply, go to Settings → Agents & servers → “When an agent is replying, Send”.",
+      "id": "stop-or-steer-reply",
+      "keywords": [
+        "abort",
+        "cancel",
+        "follow-up"
+      ],
+      "links": [
+        {
+          "destination": "settings/mindroom",
+          "params": {
+            "setting": "midTurnSend"
+          },
+          "title": "When an agent is replying, Send"
+        }
+      ],
+      "question": "How do I stop a reply, and what happens if I send while the agent is replying?"
+    },
+    {
+      "answer": "In an agent thread that offers model selection, open “Choose model”, the provider icon next to the composer, and pick a model there. To change the room default instead, use Room Settings → MindRoom → Model if you can edit room settings.",
+      "id": "thread-model",
+      "keywords": [
+        "switch",
+        "override",
+        "reasoning"
+      ],
+      "links": [
+        {
+          "destination": "room/settings/mindroom",
+          "params": {
+            "setting": "model"
+          },
+          "title": "MindRoom"
+        }
+      ],
+      "question": "How do I use another model in just one thread instead of changing the room default?"
+    },
+    {
+      "answer": "When the list is sorted by “Last Reply” (newest first) and sorting isn’t paused, new activity can move a thread up. Pinned threads stay at the top of the list or their section.",
+      "id": "thread-order",
+      "keywords": [
+        "reorder",
+        "sort"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "order"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "Why did a thread move to the top?"
+    },
+    {
+      "answer": "A moving dot means an agent is replying, and a colored edge and time mark an unread thread. A check marks a resolved thread, and a clock can mark a snoozed thread. What stays visible depends on your filters.",
+      "id": "thread-states",
+      "keywords": [
+        "badge",
+        "indicator"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "states"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "What do the marks on a thread card mean?"
+    },
+    {
+      "answer": "A thread uses the start of its first message as the title until it has a summary. To name it yourself, choose “Edit summary” in “Thread options” (⋯) when offered.",
+      "id": "thread-titles",
+      "keywords": [
+        "rename",
+        "heading"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "title"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "How do thread titles work?"
+    },
+    {
+      "answer": "Open the request in the thread or in Activity to review the call and choose “Approve” (or “Approve once” if shown) or “Deny”. If “Auto-approve for” is offered, choose a duration; use “Stop auto-approval” on your active approval to end it early.",
+      "id": "tool-approvals",
+      "keywords": [
+        "permission",
+        "consent",
+        "revoke"
+      ],
+      "links": [
+        {
+          "destination": "page/activity",
+          "params": {},
+          "title": "Activity"
+        }
+      ],
+      "question": "How do I approve a tool call, auto-approve for a time, or stop auto-approval?"
+    },
+    {
+      "answer": "Use the phone icon in the room header when calling is supported: “Start a call” starts a room call. If the header offers agent calls, use its agent call button or “Choose an agent to call” if there are several to choose from.",
+      "id": "voice-call",
+      "keywords": [
+        "talk",
+        "ring",
+        "meeting"
+      ],
+      "links": [],
+      "question": "How do I start a voice call?"
+    },
+    {
+      "answer": "In a room or thread, use the microphone labeled “Record voice message”, or look for it under the composer’s plus menu (“More actions”). Allow microphone access if prompted, then use “Send message” to send the recording.",
+      "id": "voice-message",
+      "keywords": [
+        "audio",
+        "mic",
+        "clip",
+        "spoken"
+      ],
+      "links": [],
+      "question": "How do I record a voice message?"
+    },
+    {
+      "answer": "A thread is a first message and all its replies, kept together inside a room. In Compact view, each card opens one thread.",
+      "id": "what-is-a-thread",
+      "keywords": [
+        "conversation type",
+        "basics",
+        "organize"
+      ],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "conversation"
+          },
+          "title": "Show how"
+        }
+      ],
+      "question": "What is a thread?"
     }
   ],
   "patterns": [
