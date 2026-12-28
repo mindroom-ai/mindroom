@@ -28,6 +28,7 @@ from mindroom.event_journal.approval_cards import (
     ApprovalCardReservation,
     ApprovalCardView,
     ApprovalDecisionMetadata,
+    visible_card_text,
 )
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
@@ -1370,25 +1371,28 @@ class ApprovalManager:
         display_name: str | None = None,
         scheduled_for_text: str | None = None,
     ) -> dict[str, Any]:
-        agent_label = display_name or agent_name or "An agent"
+        agent_label = visible_card_text(display_name or agent_name or "An agent")
+        tool_label = visible_card_text(tool_name)
         schedule = f" (scheduled for {scheduled_for_text})" if scheduled_for_text else ""
         # This is the redacted preview, never the complete arguments or sidecar contents.
-        preview = json.dumps(arguments, ensure_ascii=False, indent=2)
+        preview = visible_card_text(json.dumps(arguments, ensure_ascii=False, indent=2), multiline=True)
         if len(preview) > 2 * _MAX_ARGUMENTS_PREVIEW_CHARS:
-            # Indenting deeply nested arguments can dwarf the preview itself.
-            preview = json.dumps(arguments, ensure_ascii=False)
+            preview = visible_card_text(json.dumps(arguments, ensure_ascii=False))
+        preview_too_long = len(preview) > 2 * _MAX_ARGUMENTS_PREVIEW_CHARS
+        if preview_too_long:
+            preview = "…"
         instructions = (
             "The full arguments are too long to show here; review them in MindRoom Chat · Reply to this message to deny"
-            if arguments_truncated
+            if arguments_truncated or preview_too_long
             else "React ✅ to approve · Reply to this message to deny"
         )
         content: dict[str, Any] = {
             "msgtype": "m.notice",
             TOOL_APPROVAL_CONTENT_KEY: True,
-            "body": f"🔒 {agent_label} wants to run `{tool_name}`{schedule}\n\n{preview}\n\n{instructions}",
+            "body": f"🔒 {agent_label} wants to run `{tool_label}`{schedule}\n\n{preview}\n\n{instructions}",
             "format": "org.matrix.custom.html",
             "formatted_body": (
-                f"<p><strong>🔒 {escape(agent_label)} wants to run <code>{escape(tool_name)}</code>"
+                f"<p><strong>🔒 {escape(agent_label)} wants to run <code>{escape(tool_label)}</code>"
                 f"{escape(schedule)}</strong></p><pre><code>{escape(preview, quote=False)}</code></pre>"
                 f"<p>{instructions}</p>"
             ),

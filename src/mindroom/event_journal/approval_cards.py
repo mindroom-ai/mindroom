@@ -58,6 +58,7 @@ __all__ = [
     "set_card_body",
     "terminal_content",
     "terminal_resolution",
+    "visible_card_text",
 ]
 
 type _CardKind = Literal["request", "grant_receipt", "scheduled_receipt"]
@@ -177,11 +178,17 @@ def decode_object_payload(value: object, *, description: str) -> dict[str, Any]:
     return decoded
 
 
+def visible_card_text(text: str, *, multiline: bool = False) -> str:
+    """Show invisible controls as escapes, preserving only intentional line breaks."""
+    return "".join(c if c.isprintable() or (multiline and c == "\n") else json.dumps(c)[1:-1] for c in text)
+
+
 def set_card_body(content: dict[str, Any], body: str) -> None:
     """Replace a card's display text without changing a legacy card's format."""
-    content["body"] = body
     if is_tool_approval_notice(content):
+        body = visible_card_text(body)
         content["formatted_body"] = escape(body, quote=False)
+    content["body"] = body
 
 
 def _terminal_body(

@@ -2687,13 +2687,16 @@ class TestAgentBot(AgentBotTestBase):
         assert await restarted._journal_dispatcher.store.pending() == ()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("enforce_turn_authorization")
     async def test_element_checkmark_approves_a_new_card_and_edits_it(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
         """Send a real card and pass Element's reaction through the durable dispatcher to its resolution."""
+        requester_id = "@user:localhost"
         config = self._config_for_storage(tmp_path)
+        config.agents[mock_agent_user.agent_name].access = ResponderAccessConfig(users=[requester_id])
         runtime_paths = runtime_paths_for(config)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
@@ -2721,7 +2724,7 @@ class TestAgentBot(AgentBotTestBase):
             task_id="task-1",
             room_id=room.room_id,
             thread_id="$thread",
-            requester_id="@user:localhost",
+            requester_id=requester_id,
             agent_name=bot.agent_name,
             toolkit_name="calculator",
             tool_name="calculate",
@@ -2744,7 +2747,7 @@ class TestAgentBot(AgentBotTestBase):
                 {**_message_event("$approval").source, "sender": client.user_id, "content": sent["content"]},
             )
 
-            await _dispatch_reaction(bot, room, _reaction_event("✅\ufe0f", "$checkmark"))
+            await _dispatch_reaction(bot, room, _reaction_event("✅\ufe0f", "$checkmark", sender=requester_id))
 
             call = await manager.scheduled_call(binding.task_id)
             assert call is not None
