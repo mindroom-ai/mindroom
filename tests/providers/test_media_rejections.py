@@ -1693,6 +1693,45 @@ async def test_responses_audio_rejection_retries_without_audio_and_replays_with_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "override_key"),
+    [
+        pytest.param({"provider": "openai", "api": "responses", "api_key": "test-key"}, "request_params", id="openai"),
+        pytest.param({"provider": "codex", "extra_kwargs": {"codex_home": "<codex_home>"}}, "extra_body", id="codex"),
+    ],
+)
+async def test_learned_responses_audio_rejection_stays_on_the_model_sent_on_the_wire(
+    tmp_path: Path,
+    config: dict[str, Any],
+    override_key: str,
+) -> None:
+    """An override can teach the rejecting model to omit audio, but not the configured model."""
+    astra, luna = "gpt-6.3-astra", "gpt-6-luna"
+    reply = FAMILIES["openai_responses"].reply
+    wire = Wire(_rejected(_RESPONSES_AUDIO_UNSUPPORTED), reply())
+    extra_kwargs = {**config.get("extra_kwargs", {}), override_key: {"model": luna}}
+    overridden = openai_family_adapter({**config, "id": astra, "extra_kwargs": extra_kwargs}, tmp_path, wire.respond)
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, audio=[_CLIP])])
+
+    assert (await complete(pipeline_provider(overridden), request)).content == "ok"
+    assert overridden.identity.id == astra
+    assert len(wire.requests) == 2
+    assert [wire.body(i)["model"] for i in range(2)] == [luna, luna]
+    assert sends(wire.body(0), b"RIFF clip")
+    assert not sends(wire.body(1), b"RIFF clip")
+
+    for model_id, expects_audio in [(astra, True), (luna, False)]:
+        root = tmp_path / model_id
+        root.mkdir()
+        plain_wire = Wire(reply())
+        plain = openai_family_adapter({**config, "id": model_id}, root, plain_wire.respond)
+        assert (await complete(pipeline_provider(plain), request)).content == "ok"
+        assert len(plain_wire.requests) == 1
+        assert plain_wire.body()["model"] == model_id
+        assert sends(plain_wire.body(), b"RIFF clip") is expects_audio, model_id
+
+
+@pytest.mark.asyncio
 async def test_responses_rejecting_an_extension_leaves_the_continued_response_chained(tmp_path: Path) -> None:
     """Only the files the request sent are named, so the stored response's conversation stays as it was.
 

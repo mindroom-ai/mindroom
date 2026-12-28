@@ -83,7 +83,9 @@ LEARNED_WEBP_UNSUPPORTED: set[MediaRoute] = set()
 def media_route(inner: ModelProvider) -> MediaRoute:
     """Return the process-local route key for ``inner``."""
     identity = inner.identity
-    return MediaRoute(identity.provider.lower(), identity.id, identity.endpoint, inner.capabilities.media_protocol)
+    capabilities = inner.capabilities
+    model_id = identity.id if capabilities.media_model_id is None else capabilities.media_model_id
+    return MediaRoute(identity.provider.lower(), model_id, identity.endpoint, capabilities.media_protocol)
 
 
 def local_image_ids(messages: Sequence[Message]) -> frozenset[str]:

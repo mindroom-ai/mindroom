@@ -773,6 +773,7 @@ def _build_responses(
         # Official hosted video cannot share a request with client-side function tools.
         omitted_media=frozenset({"audio"} if openrouter else {"video"} if inline_audio else {"audio", "video"}),
         media_protocol="responses",
+        media_model_id=sent_model_id if inline_audio else None,
         url_media=frozenset({"file", "image"}),
         live_screen=supports_live_image(identity, settings),
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),
