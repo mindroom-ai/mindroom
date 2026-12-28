@@ -43,7 +43,8 @@ from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.matching import (
     is_human_room_trigger_actor,
     is_reactive_trigger_event_content,
-    matches_room_message,
+    matches_room_message_pattern,
+    matches_room_message_scope,
     observed_room_message_denials,
 )
 from mindroom.reactive_triggers.models import (
@@ -1285,8 +1286,8 @@ class ReactiveTriggerService:
         )
         if decision == "hold":
             return False
-        if decision == "skip":
-            self._unfinished_waits.pop(rule.trigger_id, None)
+        self._unfinished_waits.pop(rule.trigger_id, None)
+        if decision == "skip" or not matches_room_message_pattern(rule.source, msg.body):
             return await asyncio.to_thread(
                 self._store.advance_room_cursor,
                 rule.trigger_id,
@@ -1294,7 +1295,6 @@ class ReactiveTriggerService:
                 expected_rule_uid=rule.rule_uid,
             )
 
-        self._unfinished_waits.pop(rule.trigger_id, None)
         policy = (
             observed_room_message_denials(
                 msg.sender,
@@ -1325,24 +1325,16 @@ class ReactiveTriggerService:
                 "sender": msg.sender,
             },
         )
-        if matches_room_message(rule.source, event, config=config, runtime_paths=self.runtime_paths):
-            enqueued = await asyncio.to_thread(
-                self._store.enqueue_firing,
-                rule.trigger_id,
-                msg.event_id,
-                event,
-                advance_cursor=msg_cursor,
-                expected_rule_uid=rule.rule_uid,
-            )
-            if enqueued:
-                self.notify_work()
-        else:
-            return await asyncio.to_thread(
-                self._store.advance_room_cursor,
-                rule.trigger_id,
-                msg_cursor,
-                expected_rule_uid=rule.rule_uid,
-            )
+        enqueued = await asyncio.to_thread(
+            self._store.enqueue_firing,
+            rule.trigger_id,
+            msg.event_id,
+            event,
+            advance_cursor=msg_cursor,
+            expected_rule_uid=rule.rule_uid,
+        )
+        if enqueued:
+            self.notify_work()
         return True
 
     async def _check_room_message_eligibility(
@@ -1356,7 +1348,7 @@ class ReactiveTriggerService:
         observed_room: nio.MatrixRoom | None,
         poll_failed_rooms: set[str],
     ) -> _MessageDecision:
-        """Check loop guard, bot filter, owner membership, sender authorization, and bounded unfinished wait."""
+        """Check loop guards, authorization, and scope before waiting for a reply to settle."""
         assert isinstance(rule.source, RoomMessageSourceSpec)
         assert bot.client is not None
 
@@ -1386,6 +1378,15 @@ class ReactiveTriggerService:
         )
         if sender_decision != "allow":
             return sender_decision
+        if not matches_room_message_scope(
+            rule.source,
+            room_id=source_room_id,
+            thread_id=msg.thread_id,
+            actor=msg.sender,
+            config=config,
+            runtime_paths=self.runtime_paths,
+        ):
+            return "skip"
         return "hold" if self._should_hold_unfinished_reply(rule.trigger_id, msg) else "allow"
 
     def _check_room_message_sender_authorization(
