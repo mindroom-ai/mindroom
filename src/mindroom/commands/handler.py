@@ -724,6 +724,7 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
             config=context.config,
             runtime_paths=context.runtime_paths,
             room_id=room.room_id,
+            room=room,
             requester_user_id=requester_user_id,
             sender_user_id=_room_admin_sender(context, event, requester_user_id),
             put_state=context.room_state_response,

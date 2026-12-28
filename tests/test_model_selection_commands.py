@@ -772,6 +772,68 @@ async def test_structured_picker_keeps_the_selection_of_entities_the_requester_c
         assert resolved_thread_models(config, paths) == expected, (requester_user_id, operation)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [False, True], ids=["typed", "picker"])
+async def test_model_reset_clears_overrides_for_a_responder_that_left(tmp_path: Path, *, structured: bool) -> None:
+    """Reset must not leave a choice that takes effect when the absent responder rejoins."""
+    config = restricted_config(tmp_path)
+    paths = runtime_paths_for(config)
+    registry = entity_identity_registry(config, paths)
+    helper, restricted = (registry.current_id(name).full_id for name in ("helper", "restricted"))
+    client = picker_client(config, paths, OTHER, helper, restricted)
+    index = AgentReplyMembershipIndex()
+
+    def typed(args: str, requester: str = OTHER) -> str:
+        text, _ = handle_model_command(
+            args,
+            client=client,
+            config=config,
+            runtime_paths=paths,
+            membership_index=index,
+            room_id=ROOM,
+            thread_id="$root",
+            requester_user_id=requester,
+            command_event_id="$command",
+        )
+        return text
+
+    assert typed("expensive").startswith("✅")
+    assert resolved_thread_models(config, paths) == {"helper": "expensive", "restricted": "expensive"}
+    room = client.rooms[ROOM]
+    room.remove_member(restricted)
+    client.joined_members.return_value = joined_response(client.user_id, OTHER, helper)
+
+    if structured:
+        text, result = await handle_structured_model_command(
+            {
+                "io.mindroom.model_selection": {
+                    "version": 1,
+                    "runtime_user_id": client.user_id,
+                    "runtime_device_id": "DEVICE",
+                    "operation": "reset",
+                },
+            },
+            client=client,
+            config=config,
+            runtime_paths=paths,
+            membership_index=index,
+            room_id=ROOM,
+            thread_id="$root",
+            requester_user_id=OTHER,
+            command_event_id="$reset",
+        )
+        assert result is not None
+        assert result["io.mindroom.model_selection_result"]["status"] == "applied"
+    else:
+        assert typed("reset", "@outsider:localhost") == "❌ This thread is unavailable for model selection."
+        assert resolved_thread_models(config, paths) == {"helper": "expensive", "restricted": "expensive"}
+        text = typed("reset")
+    assert text.startswith("✅")
+
+    room.add_member(restricted, None, None)
+    assert resolved_thread_models(config, paths) == {"helper": "default", "restricted": "default"}
+
+
 def test_model_show_does_not_expose_other_responders_overrides(tmp_path: Path) -> None:
     """Showing the thread's overrides must not claim one for an entity it does not apply to."""
     config = restricted_config(tmp_path)

@@ -1945,6 +1945,32 @@ async def test_thread_model_tool_reports_and_resets_only_the_entities_each_overr
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_thread_model_tool_resets_overrides_for_a_responder_that_left(tmp_path: Path) -> None:
+    """Reset also clears the saved choice for an authorized, temporarily absent agent."""
+    context = _restricted_tool_context(tmp_path, OTHER)
+    restricted = entity_identity_registry(context.config, context.runtime_paths).current_id("restricted").full_id
+    room = context.room
+    assert room is not None
+    tool = ThreadModelTools()
+
+    with tool_runtime_context(context):
+        assert json.loads(await tool.thread_model("switch", "expensive"))["status"] == "ok"
+        assert resolved_thread_models(context.config, context.runtime_paths) == {
+            "helper": "expensive",
+            "restricted": "expensive",
+        }
+        room.remove_member(restricted)
+        assert "restricted" not in json.loads(await tool.thread_model("get"))["overrides"]
+        with tool_runtime_context(replace(context, requester_id="@outsider:localhost")):
+            denied = json.loads(await tool.thread_model("reset"))
+        assert denied["status"] == "error"
+        assert json.loads(await tool.thread_model("reset"))["cleared"] is True
+        room.add_member(restricted, None, None)
+        assert json.loads(await tool.thread_model("get"))["overrides"] == {}
+
+
 @pytest.mark.parametrize("display_name", [None, "Default Model"])
 def test_ai_run_metadata_uses_preparation_time_model(tmp_path: Path, display_name: str | None) -> None:
     """Run metadata must describe the model that produced the response, not the next override."""

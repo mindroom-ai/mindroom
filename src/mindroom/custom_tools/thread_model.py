@@ -14,6 +14,7 @@ from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.policy import authorize_child_route
 from mindroom.model_selection_scope import (
     joined_model_picker_entities,
+    model_reset_targets,
     model_selection_targets,
     resolve_selectable_model,
 )
@@ -365,13 +366,22 @@ class ThreadModelTools(Toolkit):
         if isinstance(resolved, str):
             return resolved
         context, thread_id = resolved
-        entity_names = self._storage_targets(context, self._responders(context))
+        config = context.current_config
+        entity_names = model_reset_targets(
+            context.requester_id,
+            context.room_id,
+            config,
+            context.runtime_paths,
+            context.require_agent_reply_memberships(),
+        )
+        if not entity_names:
+            return self._payload("error", action="reset", message="This thread is unavailable for model selection.")
         try:
             cleared = clear_thread_model_override(
                 context.runtime_paths,
                 thread_id,
                 entity_names=entity_names,
-                config=context.current_config,
+                config=config,
             )
         except OSError:
             return self._payload("error", action="reset", message=THREAD_MODEL_STORAGE_ERROR)

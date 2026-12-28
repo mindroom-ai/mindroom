@@ -29,6 +29,7 @@ __all__ = [
     "ModelPickerScope",
     "joined_model_picker_entities",
     "model_picker_thread_root_denial",
+    "model_reset_targets",
     "model_selection_targets",
     "resolve_selectable_model",
     "validate_model_picker_scope",
@@ -140,6 +141,21 @@ def model_selection_targets(
     ):
         return (*responders, ROUTER_AGENT_NAME)
     return responders
+
+
+def model_reset_targets(
+    requester_id: str,
+    room_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> tuple[str, ...]:
+    """Clear saved choices for every authorized responder, even ones temporarily absent from the room."""
+    return tuple(
+        name
+        for name in (*config.agents, *config.teams, ROUTER_AGENT_NAME)
+        if is_sender_allowed_for_responder(requester_id, name, room_id, config, runtime_paths, membership_index)
+    )
 
 
 def resolve_selectable_model(

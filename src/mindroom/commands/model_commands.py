@@ -11,6 +11,7 @@ from mindroom.model_selection import ModelSelectionRequest, model_selection_resu
 from mindroom.model_selection_scope import (
     ModelPickerScope,
     joined_model_picker_entities,
+    model_reset_targets,
     model_selection_targets,
     resolve_selectable_model,
     validate_model_picker_scope,
@@ -54,21 +55,15 @@ def _apply_model_selection(
     budget: TurnBudget,
 ) -> tuple[str, str | None, bool]:
     """Persist one operation; return text, any error, and whether it wrote or removed an override."""
+    assert budget.requester_id is not None
+    if request.operation == "reset":
+        entity_names = model_reset_targets(budget.requester_id, room_id, config, runtime_paths, membership_index)
     if not entity_names:
         error = "This thread is unavailable for model selection."
         return f"❌ {error}", error, False
-    assert budget.requester_id is not None
-    targets = model_selection_targets(
-        entity_names,
-        requester_id=budget.requester_id,
-        room_id=room_id,
-        config=config,
-        runtime_paths=runtime_paths,
-        membership_index=membership_index,
-    )
     try:
         if request.operation == "reset":
-            text, removed = _clear_thread_model(config, runtime_paths, thread_id, targets)
+            text, removed = _clear_thread_model(config, runtime_paths, thread_id, entity_names)
             return text, None, removed
         if request.model not in config.models:
             reason = unsupported_level_message(config.models, request.model) or f"Unknown model `{request.model}`"
@@ -76,6 +71,14 @@ def _apply_model_selection(
             return f"❌ {error}", error, False
         # One override covers every entity the requester may address, so it must suit all of them.
         resolve_selectable_model(config, runtime_paths, request.model, selectable_models(config, entity_names), budget)
+        targets = model_selection_targets(
+            entity_names,
+            requester_id=budget.requester_id,
+            room_id=room_id,
+            config=config,
+            runtime_paths=runtime_paths,
+            membership_index=membership_index,
+        )
         text = _set_thread_model(
             request.model,
             config=config,
@@ -253,6 +256,7 @@ def handle_model_command(
     # Configured model names win over list/reset aliases, so a model named
     # "list", "reset", or "default" stays reachable by its exact name.
     named_model = requested in config.models
+    show = not named_model and (not requested or requested.lower() in _LIST_ARGUMENTS)
     resolved_room = (
         room
         if room is not None
@@ -269,11 +273,11 @@ def handle_model_command(
                 membership_index,
             )
         )
-        if resolved_room is not None
+        if resolved_room is not None and (named_model or show)
         else ()
     )
-    allowed = selectable_models(config, names) if names else frozenset()
-    if not named_model and (not requested or requested.lower() in _LIST_ARGUMENTS):
+    if show:
+        allowed = selectable_models(config, names) if names else frozenset()
         return _show_thread_model(config, runtime_paths, thread_id, names, allowed), None
     if thread_id is None:
         return _THREAD_REQUIRED_MESSAGE, None

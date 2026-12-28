@@ -10536,9 +10536,12 @@ depends_on = [
 [[modules]]
 path = "mindroom.commands.room_model_commands"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.commands.model_commands",
     "mindroom.config.models",
+    "mindroom.entity_resolution",
     "mindroom.matrix.client_room_admin",
+    "mindroom.matrix.room_membership",
     "mindroom.room_settings",
     "mindroom.steward_duties",
 ]
