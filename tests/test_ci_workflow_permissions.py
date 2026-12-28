@@ -38,7 +38,6 @@ _CODE_RUNNING_JOBS = (
     ("release.yml", "build_macos_helper"),
     ("security-scan.yml", "scan"),
     ("smoke-stacks.yml", "smoke"),
-    ("sync-chat-ui-catalog.yml", "sync"),
     ("tach.yml", "check"),
     ("tailnet-gateway.yml", "go-test"),
     ("tailnet-gateway.yml", "headscale-e2e"),
