@@ -985,7 +985,9 @@
           "ios",
           "android"
         ],
-        "requires": []
+        "requires": [
+          "pinned_messages"
+        ]
       },
       "description": "",
       "id": "room/dialog/pins",
