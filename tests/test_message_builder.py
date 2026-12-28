@@ -383,3 +383,24 @@ def test_duplicate_footnote_definitions_fall_back_so_no_source_vanishes() -> Non
     assert (
         '<li id="fn1" class="footnote-item"><p>Detail. <a href="#fnref1" class="footnote-backref">↩︎</a></p>' in single
     )
+
+
+def test_chat_destination_link_survives_matrix_message_rendering() -> None:
+    """A shareable link keeps its original Markdown and formats as an ordinary anchor."""
+    url = "mindroom://ui/settings/notifications?setting=notificationSound"
+    body = f"[Notification sound]({url})"
+    content = build_message_content(body)
+    assert content["body"] == body
+    assert f'<a href="{url}">Notification sound</a>' in content["formatted_body"]
+
+
+def test_chat_destination_scheme_is_not_allowed_for_images_or_auth() -> None:
+    """Allow only well-formed UI anchors; keep login callbacks and media blocked."""
+    html = markdown_to_html(
+        "[Login](mindroom://auth/login?loginToken=example) "
+        "[Wrong authority](mindroom://ui:443/settings) "
+        '<img src="mindroom://ui/settings" alt="Settings">',
+    )
+    assert "<a>Login</a>" in html
+    assert "<a>Wrong authority</a>" in html
+    assert "mindroom:" not in html

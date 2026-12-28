@@ -21,6 +21,7 @@ from pygments.util import ClassNotFound
 
 from mindroom.matrix.event_info import UNQUOTED_REPLY_RELATION_KEY
 from mindroom.matrix.inline_dollar_math import match_inline_dollar
+from mindroom.matrix.ui_destination_links import is_mindroom_ui_href
 from mindroom.matrix_content_keys import (
     EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
@@ -381,6 +382,8 @@ def _image_not_sent_note(attrs: list[tuple[str, str | None]]) -> str | None:
 
 def _sanitize_attribute_value(tag_name: str, attr_name: str, attr_value: str) -> str | None:
     if attr_name in _URL_ATTRIBUTES:
+        if tag_name == "a" and attr_name == "href" and is_mindroom_ui_href(attr_value):
+            return attr_value
         allowed_schemes = _ALLOWED_HREF_SCHEMES if attr_name == "href" else _ALLOWED_URL_SCHEMES
         return _sanitize_url_attribute(attr_value, allowed_schemes)
     if attr_name == "style":

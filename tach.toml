@@ -3984,6 +3984,7 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.external_triggers.store",
     "mindroom.requester_identity",
+    "mindroom.room_agent_access",
 ]
 
 # Keep the nested script check response component name stable in OpenAPI.
@@ -5436,6 +5437,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.chat_ui"
 depends_on = [
+    "mindroom.custom_tools.ui_destinations",
     "mindroom.matrix_content_keys",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.entity_resolution",
@@ -5452,7 +5454,13 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.turn_restrictions",
     "mindroom.tool_system.context_scope",
+    "mindroom.worker_computer.provider",
 ]
+
+[[modules]]
+path = "mindroom.custom_tools.ui_destinations"
+depends_on = ["mindroom.matrix.ui_destination_links"]
+visibility = ["mindroom.custom_tools.chat_ui"]
 
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_authority"
@@ -16194,6 +16202,7 @@ visibility = ["mindroom.config.runtime", "mindroom.worker_computer.provider"]
 path = "mindroom.worker_computer.provider"
 depends_on = ["mindroom.tool_system.computer_provider", "mindroom.worker_computer.sessions"]
 visibility = [
+    "mindroom.custom_tools.chat_ui",
     "mindroom.custom_tools.computer_announcement",
     "mindroom.orchestration.computer_runtime",
     "mindroom.orchestration.server_state",
@@ -21863,12 +21872,18 @@ depends_on = [
     "mindroom.matrix.event_info",
     "mindroom.matrix_identifiers",
     "mindroom.matrix.inline_dollar_math",
+    "mindroom.matrix.ui_destination_links",
 ]
 
 [[modules]]
 path = "mindroom.matrix.inline_dollar_math"
 depends_on = []
 visibility = ["mindroom.matrix.message_builder"]
+
+[[modules]]
+path = "mindroom.matrix.ui_destination_links"
+depends_on = []
+visibility = ["mindroom.custom_tools.ui_destinations", "mindroom.matrix.message_builder"]
 
 [[modules]]
 path = "mindroom.matrix.personal_room_store"

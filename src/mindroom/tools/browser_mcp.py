@@ -27,7 +27,7 @@ __all__ = ["browser_mcp_tools"]
     description=(
         "Native Playwright browser tools in an isolated worker Computer. "
         "If you have chat_ui, your first call in a conversation already shows the user the Computer panel; "
-        "use chat_ui.open_panel(panel='computer') only to show it again."
+        "use chat_ui.open_ui('room/panel/computer') only to show it again."
     ),
     docs_url="https://docs.mindroom.chat/tools/worker-computer/#native-playwright-mcp-provider",
     category=ToolCategory.RESEARCH,

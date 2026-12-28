@@ -1,0 +1,7079 @@
+{
+  "destinations": [
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "connections/agents",
+      "keywords": [
+        "agents",
+        "connections"
+      ],
+      "kind": "connections",
+      "params": [
+        {
+          "description": "Show this agent by its name.",
+          "name": "agent",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "required": false
+        },
+        {
+          "description": "Optional HTTP or HTTPS server origin.",
+          "name": "server",
+          "pattern": "^https?://[^\\s/@?#]+/?$",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "connections/agents",
+      "title": "Agents",
+      "url": "mindroom://ui/connections/agents"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "connections/apps",
+      "keywords": [
+        "apps",
+        "connections"
+      ],
+      "kind": "connections",
+      "params": [
+        {
+          "description": "Optional HTTP or HTTPS server origin.",
+          "name": "server",
+          "pattern": "^https?://[^\\s/@?#]+/?$",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "connections/apps",
+      "title": "Apps",
+      "url": "mindroom://ui/connections/apps"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "connections/contacts",
+      "keywords": [
+        "connections",
+        "contacts"
+      ],
+      "kind": "connections",
+      "params": [
+        {
+          "description": "Optional HTTP or HTTPS server origin.",
+          "name": "server",
+          "pattern": "^https?://[^\\s/@?#]+/?$",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "connections/contacts",
+      "title": "Contacts",
+      "url": "mindroom://ui/connections/contacts"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "connections/keys",
+      "keywords": [
+        "api",
+        "connections",
+        "keys"
+      ],
+      "kind": "connections",
+      "params": [
+        {
+          "description": "Show this agent by its name.",
+          "name": "agent",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "required": false
+        },
+        {
+          "description": "Optional HTTP or HTTPS server origin.",
+          "name": "server",
+          "pattern": "^https?://[^\\s/@?#]+/?$",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "connections/keys",
+      "title": "API keys",
+      "url": "mindroom://ui/connections/keys"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "connections/models",
+      "keywords": [
+        "connections",
+        "models"
+      ],
+      "kind": "connections",
+      "params": [
+        {
+          "description": "Optional HTTP or HTTPS server origin.",
+          "name": "server",
+          "pattern": "^https?://[^\\s/@?#]+/?$",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "connections/models",
+      "title": "Models",
+      "url": "mindroom://ui/connections/models"
+    },
+    {
+      "aliases": [
+        "connections"
+      ],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "connections/overview",
+      "keywords": [
+        "connections",
+        "overview"
+      ],
+      "kind": "connections",
+      "params": [
+        {
+          "description": "Optional HTTP or HTTPS server origin.",
+          "name": "server",
+          "pattern": "^https?://[^\\s/@?#]+/?$",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "connections/overview",
+      "title": "Connections",
+      "url": "mindroom://ui/connections/overview"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "dialog/command-palette",
+      "keywords": [
+        "anything",
+        "command",
+        "dialog",
+        "find",
+        "palette"
+      ],
+      "kind": "dialog",
+      "params": [
+        {
+          "description": "Choose what to find.",
+          "enum": [
+            "all",
+            "rooms",
+            "actions",
+            "messages"
+          ],
+          "name": "mode",
+          "required": false
+        },
+        {
+          "description": "Prefill the search field.",
+          "name": "query",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "dialog/command-palette",
+      "title": "Find anything",
+      "url": "mindroom://ui/dialog/command-palette"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "dialog/create-room",
+      "keywords": [
+        "create",
+        "dialog",
+        "room"
+      ],
+      "kind": "dialog",
+      "params": [],
+      "scope": "global",
+      "target_destination": "dialog/create-room",
+      "title": "Create Room",
+      "url": "mindroom://ui/dialog/create-room"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "dialog/create-space",
+      "keywords": [
+        "create",
+        "dialog",
+        "space"
+      ],
+      "kind": "dialog",
+      "params": [],
+      "scope": "global",
+      "target_destination": "dialog/create-space",
+      "title": "Create Space",
+      "url": "mindroom://ui/dialog/create-space"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "desktop_access"
+        ]
+      },
+      "description": "",
+      "id": "dialog/desktop-access",
+      "keywords": [
+        "access",
+        "desktop",
+        "dialog",
+        "mac",
+        "this"
+      ],
+      "kind": "dialog",
+      "params": [],
+      "scope": "global",
+      "target_destination": "dialog/desktop-access",
+      "title": "This Mac",
+      "url": "mindroom://ui/dialog/desktop-access"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "dialog/shortcuts",
+      "keywords": [
+        "dialog",
+        "keyboard",
+        "shortcuts"
+      ],
+      "kind": "dialog",
+      "params": [],
+      "scope": "global",
+      "target_destination": "dialog/shortcuts",
+      "title": "Keyboard shortcuts",
+      "url": "mindroom://ui/dialog/shortcuts"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "dialog/tour",
+      "keywords": [
+        "dialog",
+        "full",
+        "tour"
+      ],
+      "kind": "dialog",
+      "params": [
+        {
+          "description": "Choose the tour length.",
+          "enum": [
+            "quick",
+            "full"
+          ],
+          "name": "level",
+          "required": false
+        },
+        {
+          "description": "Start at this step.",
+          "enum": [
+            "conversation",
+            "start",
+            "reply",
+            "title",
+            "order",
+            "states",
+            "resolve",
+            "filters",
+            "snooze",
+            "pinAndTag",
+            "views",
+            "activity"
+          ],
+          "enum_by": {
+            "param": "level",
+            "values": {
+              "quick": [
+                "conversation",
+                "start",
+                "reply",
+                "title",
+                "order",
+                "states",
+                "resolve",
+                "filters"
+              ]
+            }
+          },
+          "name": "step",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "dialog/tour",
+      "title": "Full tour",
+      "url": "mindroom://ui/dialog/tour"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "menu/help",
+      "keywords": [
+        "guides",
+        "help",
+        "menu"
+      ],
+      "kind": "menu",
+      "params": [],
+      "scope": "global",
+      "target_destination": "menu/help",
+      "title": "Help & guides",
+      "url": "mindroom://ui/menu/help"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/activity",
+      "keywords": [
+        "activity",
+        "go",
+        "page",
+        "to"
+      ],
+      "kind": "app_page",
+      "params": [
+        {
+          "description": "Show Saved or Reminders.",
+          "enum": [
+            "saved",
+            "reminders"
+          ],
+          "name": "tab",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "page/activity",
+      "title": "Go to Activity",
+      "url": "mindroom://ui/page/activity"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/activity/invites",
+      "keywords": [
+        "activity",
+        "invites",
+        "page"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/activity/invites",
+      "title": "Invites",
+      "url": "mindroom://ui/page/activity/invites"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/audit",
+      "keywords": [
+        "actions",
+        "agent",
+        "audit",
+        "go",
+        "page",
+        "to"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/audit",
+      "title": "Go to agent actions",
+      "url": "mindroom://ui/page/audit"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "canvases_enabled"
+        ]
+      },
+      "description": "",
+      "id": "page/canvases",
+      "keywords": [
+        "canvases",
+        "page"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/canvases",
+      "title": "Canvases",
+      "url": "mindroom://ui/page/canvases"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/create-room",
+      "keywords": [
+        "create",
+        "page",
+        "room"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/create-room",
+      "title": "Create Room",
+      "url": "mindroom://ui/page/create-room"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/direct",
+      "keywords": [
+        "direct",
+        "go",
+        "messages",
+        "page"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/direct",
+      "title": "Go Direct Messages",
+      "url": "mindroom://ui/page/direct"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/direct-create",
+      "keywords": [
+        "a",
+        "conversation",
+        "create",
+        "direct",
+        "page",
+        "start"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/direct-create",
+      "title": "Start a direct conversation",
+      "url": "mindroom://ui/page/direct-create"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/explore",
+      "keywords": [
+        "community",
+        "explore",
+        "page"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/explore",
+      "title": "Explore Community",
+      "url": "mindroom://ui/page/explore"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/explore/featured",
+      "keywords": [
+        "explore",
+        "featured",
+        "page",
+        "rooms"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/explore/featured",
+      "title": "Featured rooms",
+      "url": "mindroom://ui/page/explore/featured"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/home",
+      "keywords": [
+        "chats",
+        "home",
+        "page"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/home",
+      "title": "Chats",
+      "url": "mindroom://ui/page/home"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/join-room",
+      "keywords": [
+        "a",
+        "join",
+        "page",
+        "room"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/join-room",
+      "title": "Join a room",
+      "url": "mindroom://ui/page/join-room"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/search",
+      "keywords": [
+        "messages",
+        "page",
+        "search"
+      ],
+      "kind": "app_page",
+      "params": [
+        {
+          "description": "Search text.",
+          "name": "term",
+          "required": false
+        },
+        {
+          "description": "Filter to this Matrix room ID.",
+          "name": "room",
+          "pattern": "^![^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "page/search",
+      "title": "Search messages",
+      "url": "mindroom://ui/page/search"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/threads",
+      "keywords": [
+        "page",
+        "threads"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/threads",
+      "title": "Threads",
+      "url": "mindroom://ui/page/threads"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "page/usage",
+      "keywords": [
+        "page",
+        "usage"
+      ],
+      "kind": "app_page",
+      "params": [],
+      "scope": "global",
+      "target_destination": "page/usage",
+      "title": "Usage",
+      "url": "mindroom://ui/page/usage"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "invite"
+        ]
+      },
+      "description": "",
+      "id": "room/dialog/invite",
+      "keywords": [
+        "dialog",
+        "invite",
+        "room"
+      ],
+      "kind": "room_dialog",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/dialog/invite",
+      "title": "Invite",
+      "url": "mindroom://ui/room/dialog/invite"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/dialog/jump-to-time",
+      "keywords": [
+        "dialog",
+        "jump",
+        "room",
+        "time",
+        "to"
+      ],
+      "kind": "room_dialog",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/dialog/jump-to-time",
+      "title": "Jump to time",
+      "url": "mindroom://ui/room/dialog/jump-to-time"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "new_sub_room"
+        ]
+      },
+      "description": "",
+      "id": "room/dialog/new-sub-room",
+      "keywords": [
+        "dialog",
+        "new",
+        "room",
+        "sub"
+      ],
+      "kind": "room_dialog",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/dialog/new-sub-room",
+      "title": "New Sub-room",
+      "url": "mindroom://ui/room/dialog/new-sub-room"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/dialog/pins",
+      "keywords": [
+        "dialog",
+        "messages",
+        "pinned",
+        "pins",
+        "room"
+      ],
+      "kind": "room_dialog",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/dialog/pins",
+      "title": "Pinned messages",
+      "url": "mindroom://ui/room/dialog/pins"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "mindroom_room"
+        ]
+      },
+      "description": "",
+      "id": "room/dialog/schedules",
+      "keywords": [
+        "dialog",
+        "room",
+        "scheduled",
+        "schedules",
+        "tasks"
+      ],
+      "kind": "room_dialog",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/dialog/schedules",
+      "title": "Scheduled tasks",
+      "url": "mindroom://ui/room/dialog/schedules"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "mindroom_room"
+        ]
+      },
+      "description": "",
+      "id": "room/dialog/triggers",
+      "keywords": [
+        "dialog",
+        "room",
+        "triggers"
+      ],
+      "kind": "room_dialog",
+      "params": [
+        {
+          "description": "Focus this trigger by its ID.",
+          "name": "triggerId",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/dialog/triggers",
+      "title": "Triggers",
+      "url": "mindroom://ui/room/dialog/triggers"
+    },
+    {
+      "aliases": [],
+      "auto_openable": false,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "canvases_enabled",
+          "conversation_canvas"
+        ]
+      },
+      "description": "",
+      "id": "room/panel/canvas",
+      "keywords": [
+        "canvas",
+        "panel",
+        "room"
+      ],
+      "kind": "room_panel",
+      "params": [
+        {
+          "description": "Open this canvas by its Matrix event ID.",
+          "name": "eventId",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/panel/canvas",
+      "title": "Canvas",
+      "url": "mindroom://ui/room/panel/canvas"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "computer_agent"
+        ]
+      },
+      "description": "",
+      "id": "room/panel/computer",
+      "keywords": [
+        "computer",
+        "panel",
+        "room",
+        "show"
+      ],
+      "kind": "room_panel",
+      "params": [
+        {
+          "description": "A room computer agent name or Matrix user ID.",
+          "name": "agent",
+          "pattern": "^(?:[A-Za-z0-9_-]{1,128}|@[^\\s:]+:[^\\s]+)$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/panel/computer",
+      "title": "Show Computer",
+      "url": "mindroom://ui/room/panel/computer",
+      "wire": {
+        "legacy_action": "show_computer"
+      }
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/panel/members",
+      "keywords": [
+        "members",
+        "panel",
+        "room"
+      ],
+      "kind": "room_panel",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/panel/members",
+      "title": "Members",
+      "url": "mindroom://ui/room/panel/members",
+      "wire": {
+        "legacy_action": "open_panel",
+        "legacy_field": "panel",
+        "legacy_value": "members"
+      }
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "active_subagents"
+        ]
+      },
+      "description": "",
+      "id": "room/panel/subagents",
+      "keywords": [
+        "agents",
+        "panel",
+        "room",
+        "sub",
+        "subagents"
+      ],
+      "kind": "room_panel",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/panel/subagents",
+      "title": "Sub-agents",
+      "url": "mindroom://ui/room/panel/subagents"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "active_workflow"
+        ]
+      },
+      "description": "",
+      "id": "room/panel/workflow",
+      "keywords": [
+        "panel",
+        "room",
+        "workflow"
+      ],
+      "kind": "room_panel",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/panel/workflow",
+      "title": "Workflow",
+      "url": "mindroom://ui/room/panel/workflow"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/settings",
+      "keywords": [
+        "room",
+        "settings"
+      ],
+      "kind": "room_settings_root",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings",
+      "title": "Room settings",
+      "url": "mindroom://ui/room/settings"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/settings/developer-tools",
+      "keywords": [
+        "developer",
+        "room",
+        "settings",
+        "tools"
+      ],
+      "kind": "room_settings_page",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/developer-tools",
+      "title": "Developer Tools",
+      "url": "mindroom://ui/room/settings/developer-tools"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/settings/emojis-stickers",
+      "keywords": [
+        "and",
+        "emoji",
+        "emojis",
+        "room",
+        "settings",
+        "stickers"
+      ],
+      "kind": "room_settings_page",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/emojis-stickers",
+      "title": "Emoji and stickers",
+      "url": "mindroom://ui/room/settings/emojis-stickers"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/settings/general",
+      "keywords": [
+        "general",
+        "room",
+        "settings"
+      ],
+      "kind": "room_settings_page",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/general",
+      "title": "General",
+      "url": "mindroom://ui/room/settings/general"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/settings/members",
+      "keywords": [
+        "members",
+        "room",
+        "settings"
+      ],
+      "kind": "room_settings_page",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/members",
+      "title": "Members",
+      "url": "mindroom://ui/room/settings/members"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/settings/mindroom",
+      "keywords": [
+        "mindroom",
+        "room",
+        "settings"
+      ],
+      "kind": "room_settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "model",
+            "reply_mode",
+            "thread_mode",
+            "agent_instructions",
+            "thread_summary_instructions",
+            "thread_summary_model"
+          ],
+          "name": "setting",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/mindroom",
+      "title": "MindRoom",
+      "url": "mindroom://ui/room/settings/mindroom"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Extra instructions given to every agent answering in this room. Moderators can edit them; they grant agents no extra permissions. Everyone in the room can read them, and room state is not end-to-end encrypted, so do not put secrets here.",
+      "fixed_params": {
+        "setting": "agent_instructions"
+      },
+      "id": "room/settings/mindroom?setting=agent_instructions",
+      "keywords": [
+        "agent",
+        "instructions",
+        "mindroom",
+        "room",
+        "settings"
+      ],
+      "kind": "room_setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "agent_instructions"
+          ],
+          "name": "setting",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/mindroom",
+      "title": "Agent instructions",
+      "url": "mindroom://ui/room/settings/mindroom?setting=agent_instructions"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Default model for every agent, team, and router in this room. Thread overrides still take precedence.",
+      "fixed_params": {
+        "setting": "model"
+      },
+      "id": "room/settings/mindroom?setting=model",
+      "keywords": [
+        "mindroom",
+        "model",
+        "room",
+        "settings"
+      ],
+      "kind": "room_setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "model"
+          ],
+          "name": "setting",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/mindroom",
+      "title": "Model",
+      "url": "mindroom://ui/room/settings/mindroom?setting=model"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Whether a new message must mention an agent or team to get an answer. Default follows MindRoom's configuration for this room. Even with Only when mentioned, agents can answer follow-ups in a thread they already replied in.",
+      "fixed_params": {
+        "setting": "reply_mode"
+      },
+      "id": "room/settings/mindroom?setting=reply_mode",
+      "keywords": [
+        "agents",
+        "answer",
+        "mindroom",
+        "room",
+        "settings"
+      ],
+      "kind": "room_setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "reply_mode"
+          ],
+          "name": "setting",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/mindroom",
+      "title": "Agents answer",
+      "url": "mindroom://ui/room/settings/mindroom?setting=reply_mode"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Whether agents reply in threads or in the main timeline for this room.",
+      "fixed_params": {
+        "setting": "thread_mode"
+      },
+      "id": "room/settings/mindroom?setting=thread_mode",
+      "keywords": [
+        "mindroom",
+        "mode",
+        "room",
+        "settings",
+        "thread"
+      ],
+      "kind": "room_setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "thread_mode"
+          ],
+          "name": "setting",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/mindroom",
+      "title": "Thread mode",
+      "url": "mindroom://ui/room/settings/mindroom?setting=thread_mode"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Extra rules for the titles MindRoom's AI gives this room's threads. They take precedence over the usual title rules.",
+      "fixed_params": {
+        "setting": "thread_summary_instructions"
+      },
+      "id": "room/settings/mindroom?setting=thread_summary_instructions",
+      "keywords": [
+        "mindroom",
+        "room",
+        "rules",
+        "settings",
+        "thread",
+        "title"
+      ],
+      "kind": "room_setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "thread_summary_instructions"
+          ],
+          "name": "setting",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/mindroom",
+      "title": "Thread title rules",
+      "url": "mindroom://ui/room/settings/mindroom?setting=thread_summary_instructions"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Model that writes this room's automatic thread titles.",
+      "fixed_params": {
+        "setting": "thread_summary_model"
+      },
+      "id": "room/settings/mindroom?setting=thread_summary_model",
+      "keywords": [
+        "mindroom",
+        "model",
+        "room",
+        "settings",
+        "title"
+      ],
+      "kind": "room_setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "thread_summary_model"
+          ],
+          "name": "setting",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/mindroom",
+      "title": "Title model",
+      "url": "mindroom://ui/room/settings/mindroom?setting=thread_summary_model"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "room/settings/permissions",
+      "keywords": [
+        "permissions",
+        "room",
+        "settings"
+      ],
+      "kind": "room_settings_page",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "target_destination": "room/settings/permissions",
+      "title": "Permissions",
+      "url": "mindroom://ui/room/settings/permissions"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings",
+      "keywords": [
+        "settings"
+      ],
+      "kind": "settings_root",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "avatar",
+            "displayName",
+            "email",
+            "deactivateAccount",
+            "desktopNotifications",
+            "notificationSound",
+            "pushNotifications",
+            "androidPushNotifications",
+            "emailNotifications",
+            "notifyDirect",
+            "notifyDirectEncrypted",
+            "notifyRooms",
+            "notifyRoomsEncrypted",
+            "notifyUserMention",
+            "notifyDisplayName",
+            "notifyUsername",
+            "notifyRoomMention",
+            "notifyRoomText",
+            "notifyKeywords",
+            "hideActivity",
+            "encUrlPreview",
+            "blockedUsers",
+            "deviceVerification",
+            "recoveryPassword",
+            "keyBackup",
+            "currentSession",
+            "otherSessions",
+            "appleWatch",
+            "exportKeys",
+            "importKeys",
+            "systemTheme",
+            "theme",
+            "lightTheme",
+            "darkTheme",
+            "applyThemeToConversations",
+            "conversationAppearance",
+            "pageZoom",
+            "messageLayout",
+            "messageSpacing",
+            "enterForNewline",
+            "voiceHoldShortcut",
+            "iosMicrophonePriority",
+            "markdown",
+            "mediaCompression",
+            "autoZipLargeFiles",
+            "hideMembershipEvents",
+            "hideNickAvatarEvents",
+            "mediaAutoLoad",
+            "urlPreview",
+            "threadLayout",
+            "personalPack",
+            "favoritePacks",
+            "serverEmoji",
+            "archivedRooms",
+            "sidebarDirect",
+            "sidebarThreads",
+            "sidebarExplore",
+            "sidebarCreateSpace",
+            "sidebarSearch",
+            "sidebarHelp",
+            "sidebarCanvases",
+            "sidebarUsage",
+            "sidebarConnections",
+            "sidebarLocalMindroom",
+            "plugins",
+            "language",
+            "hour24Clock",
+            "dateFormat",
+            "midTurnSend",
+            "showToolCalls",
+            "showUsageDetails",
+            "connectedAccounts",
+            "computerServerInUse",
+            "computerServer",
+            "thisMacAccess",
+            "thisMacRevokeAll",
+            "thisMacBrowserControl",
+            "meetingDetection",
+            "pairLocalMindroom",
+            "linkedInstallations",
+            "recall",
+            "prefetchScope",
+            "cacheBudget",
+            "clearCache",
+            "developerTools",
+            "showHiddenEvents",
+            "accessToken",
+            "accountData",
+            "appUpdates",
+            "macApp",
+            "debugMode",
+            "diagnosticsExport",
+            "deepTrace",
+            "errorReports",
+            "tour"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings",
+      "title": "Settings",
+      "url": "mindroom://ui/settings"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/about",
+      "keywords": [
+        "about",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "appUpdates",
+            "macApp",
+            "debugMode",
+            "diagnosticsExport",
+            "deepTrace",
+            "errorReports",
+            "tour"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/about",
+      "title": "About",
+      "url": "mindroom://ui/settings/about",
+      "wire": {
+        "legacy_action": "open_settings",
+        "legacy_field": "section",
+        "legacy_value": "about"
+      }
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Updates download automatically in the background.",
+      "fixed_params": {
+        "setting": "appUpdates"
+      },
+      "id": "settings/about?setting=appUpdates",
+      "keywords": [
+        "about",
+        "app",
+        "restart",
+        "settings",
+        "update",
+        "updates",
+        "upgrade",
+        "version"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "appUpdates"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/about",
+      "title": "App updates",
+      "url": "mindroom://ui/settings/about?setting=appUpdates"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Adds “Attach app logs” to the composer's + menu, so you can send this device's diagnostics in a message. Turn on deep tracing below to include memory figures and a detailed trace.",
+      "fixed_params": {
+        "setting": "debugMode"
+      },
+      "id": "settings/about?setting=debugMode",
+      "keywords": [
+        "about",
+        "debug",
+        "mode",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "debugMode"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/about",
+      "title": "Debug mode",
+      "url": "mindroom://ui/settings/about?setting=debugMode"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "deepTrace"
+      },
+      "id": "settings/about?setting=deepTrace",
+      "keywords": [
+        "about",
+        "deep",
+        "diagnostic",
+        "settings",
+        "tracing"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "deepTrace"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/about",
+      "title": "Deep diagnostic tracing",
+      "url": "mindroom://ui/settings/about?setting=deepTrace"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "diagnosticsExport"
+      },
+      "id": "settings/about?setting=diagnosticsExport",
+      "keywords": [
+        "about",
+        "device",
+        "diagnostics",
+        "on",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "diagnosticsExport"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/about",
+      "title": "On-device diagnostics",
+      "url": "mindroom://ui/settings/about?setting=diagnosticsExport"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Sends crashes, sync, decryption and send failures, and slow screens to the error tracker this deployment set up. Reports never include message text, names, IDs or file names.",
+      "fixed_params": {
+        "setting": "errorReports"
+      },
+      "id": "settings/about?setting=errorReports",
+      "keywords": [
+        "about",
+        "bug",
+        "crash",
+        "diagnostics",
+        "error",
+        "errors",
+        "privacy",
+        "reports",
+        "send",
+        "settings",
+        "telemetry"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "errorReports"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/about",
+      "title": "Send error reports",
+      "url": "mindroom://ui/settings/about?setting=errorReports"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Quick Capture with ⌃⌥Space, native notifications.",
+      "fixed_params": {
+        "setting": "macApp"
+      },
+      "id": "settings/about?setting=macApp",
+      "keywords": [
+        "about",
+        "app",
+        "brew",
+        "desktop",
+        "dmg",
+        "download",
+        "for",
+        "homebrew",
+        "mac",
+        "macos",
+        "mindroom",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "macApp"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/about",
+      "title": "MindRoom for Mac",
+      "url": "mindroom://ui/settings/about?setting=macApp"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "A short tour of threads: starting one, titles, order and states.",
+      "fixed_params": {
+        "setting": "tour"
+      },
+      "id": "settings/about?setting=tour",
+      "keywords": [
+        "about",
+        "guide",
+        "help",
+        "how",
+        "onboarding",
+        "see",
+        "settings",
+        "threads",
+        "tour",
+        "tutorial",
+        "work"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "tour"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/about",
+      "title": "See how threads work",
+      "url": "mindroom://ui/settings/about?setting=tour"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/account",
+      "keywords": [
+        "account",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "avatar",
+            "displayName",
+            "email",
+            "deactivateAccount"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/account",
+      "title": "Account",
+      "url": "mindroom://ui/settings/account",
+      "wire": {
+        "legacy_action": "open_settings",
+        "legacy_field": "section",
+        "legacy_value": "account"
+      }
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "avatar"
+      },
+      "id": "settings/account?setting=avatar",
+      "keywords": [
+        "account",
+        "avatar",
+        "name",
+        "nickname",
+        "photo",
+        "picture",
+        "profile",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "avatar"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/account",
+      "title": "Avatar",
+      "url": "mindroom://ui/settings/account?setting=avatar"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "deactivateAccount"
+      },
+      "id": "settings/account?setting=deactivateAccount",
+      "keywords": [
+        "account",
+        "close",
+        "deactivate",
+        "delete",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "deactivateAccount"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/account",
+      "title": "Delete / Deactivate Account",
+      "url": "mindroom://ui/settings/account?setting=deactivateAccount"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "displayName"
+      },
+      "id": "settings/account?setting=displayName",
+      "keywords": [
+        "account",
+        "display",
+        "name",
+        "nickname",
+        "photo",
+        "picture",
+        "profile",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "displayName"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/account",
+      "title": "Display Name",
+      "url": "mindroom://ui/settings/account?setting=displayName"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Email address attached to your account.",
+      "fixed_params": {
+        "setting": "email"
+      },
+      "id": "settings/account?setting=email",
+      "keywords": [
+        "account",
+        "address",
+        "email",
+        "mail",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "email"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/account",
+      "title": "Email Address",
+      "url": "mindroom://ui/settings/account?setting=email"
+    },
+    {
+      "aliases": [
+        "settings/general"
+      ],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/appearance",
+      "keywords": [
+        "appearance",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "systemTheme",
+            "theme",
+            "lightTheme",
+            "darkTheme",
+            "applyThemeToConversations",
+            "conversationAppearance",
+            "pageZoom",
+            "messageLayout",
+            "messageSpacing"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "Appearance",
+      "url": "mindroom://ui/settings/appearance",
+      "wire": {
+        "legacy_action": "open_settings",
+        "legacy_field": "section",
+        "legacy_value": "general"
+      }
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Use the workspace palette throughout the app, including conversations.",
+      "fixed_params": {
+        "setting": "applyThemeToConversations"
+      },
+      "id": "settings/appearance?setting=applyThemeToConversations",
+      "keywords": [
+        "appearance",
+        "apply",
+        "colors",
+        "conversations",
+        "dark",
+        "light",
+        "mode",
+        "night",
+        "settings",
+        "theme",
+        "to"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "applyThemeToConversations"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "Apply theme to conversations",
+      "url": "mindroom://ui/settings/appearance?setting=applyThemeToConversations"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "conversationAppearance"
+      },
+      "id": "settings/appearance?setting=conversationAppearance",
+      "keywords": [
+        "appearance",
+        "colors",
+        "conversation",
+        "dark",
+        "light",
+        "mode",
+        "night",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "conversationAppearance"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "Conversation appearance",
+      "url": "mindroom://ui/settings/appearance?setting=conversationAppearance"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "darkTheme"
+      },
+      "id": "settings/appearance?setting=darkTheme",
+      "keywords": [
+        "appearance",
+        "colors",
+        "dark",
+        "light",
+        "mode",
+        "night",
+        "settings",
+        "theme"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "darkTheme"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "Dark Theme:",
+      "url": "mindroom://ui/settings/appearance?setting=darkTheme"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "lightTheme"
+      },
+      "id": "settings/appearance?setting=lightTheme",
+      "keywords": [
+        "appearance",
+        "colors",
+        "dark",
+        "light",
+        "mode",
+        "night",
+        "settings",
+        "theme"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "lightTheme"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "Light Theme:",
+      "url": "mindroom://ui/settings/appearance?setting=lightTheme"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "messageLayout"
+      },
+      "id": "settings/appearance?setting=messageLayout",
+      "keywords": [
+        "appearance",
+        "bubbles",
+        "compact",
+        "density",
+        "layout",
+        "message",
+        "modern",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "messageLayout"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "Message Layout",
+      "url": "mindroom://ui/settings/appearance?setting=messageLayout"
+    },
+    {
+      "advanced": true,
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "messageSpacing"
+      },
+      "id": "settings/appearance?setting=messageSpacing",
+      "keywords": [
+        "appearance",
+        "bubbles",
+        "compact",
+        "density",
+        "message",
+        "modern",
+        "settings",
+        "spacing"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "messageSpacing"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "Message Spacing",
+      "url": "mindroom://ui/settings/appearance?setting=messageSpacing"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "pageZoom"
+      },
+      "id": "settings/appearance?setting=pageZoom",
+      "keywords": [
+        "appearance",
+        "bigger",
+        "font",
+        "page",
+        "scale",
+        "settings",
+        "size",
+        "smaller",
+        "text",
+        "zoom"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "pageZoom"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "Page Zoom",
+      "url": "mindroom://ui/settings/appearance?setting=pageZoom"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Choose between light and dark theme based on system preference.",
+      "fixed_params": {
+        "setting": "systemTheme"
+      },
+      "id": "settings/appearance?setting=systemTheme",
+      "keywords": [
+        "appearance",
+        "colors",
+        "dark",
+        "light",
+        "mode",
+        "night",
+        "settings",
+        "system",
+        "theme"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "systemTheme"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "System Theme",
+      "url": "mindroom://ui/settings/appearance?setting=systemTheme"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Theme to use when system theme is not enabled.",
+      "fixed_params": {
+        "setting": "theme"
+      },
+      "id": "settings/appearance?setting=theme",
+      "keywords": [
+        "appearance",
+        "colors",
+        "dark",
+        "light",
+        "mode",
+        "night",
+        "settings",
+        "theme"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "theme"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/appearance",
+      "title": "Theme",
+      "url": "mindroom://ui/settings/appearance?setting=theme"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "ios"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/apple-watch",
+      "keywords": [
+        "apple",
+        "settings",
+        "watch"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "appleWatch"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/apple-watch",
+      "title": "Apple Watch",
+      "url": "mindroom://ui/settings/apple-watch"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "ios"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "appleWatch"
+      },
+      "id": "settings/apple-watch?setting=appleWatch",
+      "keywords": [
+        "a",
+        "agents",
+        "and",
+        "answer",
+        "apple",
+        "devices",
+        "from",
+        "into",
+        "log",
+        "messages",
+        "out",
+        "record",
+        "room",
+        "sessions",
+        "settings",
+        "sign",
+        "voice",
+        "watch",
+        "wrist",
+        "your"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "appleWatch"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/apple-watch",
+      "title": "Record voice messages into a room and answer your agents from your wrist.",
+      "url": "mindroom://ui/settings/apple-watch?setting=appleWatch"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/archived-rooms",
+      "keywords": [
+        "archived",
+        "rooms",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "archivedRooms"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/archived-rooms",
+      "title": "Archived Rooms",
+      "url": "mindroom://ui/settings/archived-rooms"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "archivedRooms"
+      },
+      "id": "settings/archived-rooms?setting=archivedRooms",
+      "keywords": [
+        "archive",
+        "archived",
+        "hidden",
+        "rooms",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "archivedRooms"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/archived-rooms",
+      "title": "Archived Rooms",
+      "url": "mindroom://ui/settings/archived-rooms?setting=archivedRooms"
+    },
+    {
+      "aliases": [
+        "settings/emojis-stickers"
+      ],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/chats",
+      "keywords": [
+        "chats",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "enterForNewline",
+            "voiceHoldShortcut",
+            "iosMicrophonePriority",
+            "markdown",
+            "mediaCompression",
+            "autoZipLargeFiles",
+            "hideMembershipEvents",
+            "hideNickAvatarEvents",
+            "mediaAutoLoad",
+            "urlPreview",
+            "threadLayout",
+            "personalPack",
+            "favoritePacks",
+            "serverEmoji"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Chats",
+      "url": "mindroom://ui/settings/chats",
+      "wire": {
+        "legacy_action": "open_settings",
+        "legacy_field": "section",
+        "legacy_value": "emojis-stickers"
+      }
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Automatically zip compressible files over 1 MB before uploading. You can still use the original for any attachment.",
+      "fixed_params": {
+        "setting": "autoZipLargeFiles"
+      },
+      "id": "settings/chats?setting=autoZipLargeFiles",
+      "keywords": [
+        "archive",
+        "chats",
+        "compress",
+        "csv",
+        "files",
+        "json",
+        "large",
+        "log",
+        "settings",
+        "size",
+        "upload",
+        "zip"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "autoZipLargeFiles"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Compress large files (.zip)",
+      "url": "mindroom://ui/settings/chats?setting=autoZipLargeFiles"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Use Ctrl/Cmd + ENTER to send message and ENTER for newline.",
+      "fixed_params": {
+        "setting": "enterForNewline"
+      },
+      "id": "settings/chats?setting=enterForNewline",
+      "keywords": [
+        "break",
+        "chats",
+        "enter",
+        "for",
+        "formatting",
+        "keyboard",
+        "line",
+        "newline",
+        "send",
+        "settings",
+        "shortcut"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "enterForNewline"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "ENTER for Newline",
+      "url": "mindroom://ui/settings/chats?setting=enterForNewline"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Pick emojis and stickers pack from rooms to use in all rooms.",
+      "fixed_params": {
+        "setting": "favoritePacks"
+      },
+      "id": "settings/chats?setting=favoritePacks",
+      "keywords": [
+        "chats",
+        "custom",
+        "emoji",
+        "pack",
+        "packs",
+        "select",
+        "settings",
+        "stickers"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "favoritePacks"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Select Pack",
+      "url": "mindroom://ui/settings/chats?setting=favoritePacks"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "hideMembershipEvents"
+      },
+      "id": "settings/chats?setting=hideMembershipEvents",
+      "keywords": [
+        "avatar",
+        "change",
+        "changes",
+        "chats",
+        "hide",
+        "invites",
+        "joins",
+        "leaves",
+        "membership",
+        "name",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "hideMembershipEvents"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Hide Membership Change",
+      "url": "mindroom://ui/settings/chats?setting=hideMembershipEvents"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "hideNickAvatarEvents"
+      },
+      "id": "settings/chats?setting=hideNickAvatarEvents",
+      "keywords": [
+        "avatar",
+        "change",
+        "changes",
+        "chats",
+        "hide",
+        "invites",
+        "joins",
+        "leaves",
+        "name",
+        "profile",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "hideNickAvatarEvents"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Hide Profile Change",
+      "url": "mindroom://ui/settings/chats?setting=hideNickAvatarEvents"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Use this device's mic instead of headphones for dictation and voice messages (not calls).",
+      "fixed_params": {
+        "setting": "iosMicrophonePriority"
+      },
+      "id": "settings/chats?setting=iosMicrophonePriority",
+      "keywords": [
+        "airpods",
+        "audio",
+        "bluetooth",
+        "built",
+        "chats",
+        "dictation",
+        "in",
+        "mic",
+        "microphone",
+        "prefer",
+        "settings",
+        "voice"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "iosMicrophonePriority"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Prefer built-in mic",
+      "url": "mindroom://ui/settings/chats?setting=iosMicrophonePriority"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "markdown"
+      },
+      "id": "settings/chats?setting=markdown",
+      "keywords": [
+        "break",
+        "chats",
+        "formatting",
+        "keyboard",
+        "line",
+        "markdown",
+        "send",
+        "settings",
+        "shortcut"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "markdown"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Markdown Formatting",
+      "url": "mindroom://ui/settings/chats?setting=markdown"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "mediaAutoLoad"
+      },
+      "id": "settings/chats?setting=mediaAutoLoad",
+      "keywords": [
+        "auto",
+        "chats",
+        "data",
+        "disable",
+        "images",
+        "load",
+        "media",
+        "settings",
+        "usage",
+        "videos"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "mediaAutoLoad"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Disable Media Auto Load",
+      "url": "mindroom://ui/settings/chats?setting=mediaAutoLoad"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Compress attached photos, screenshots, and videos before uploading. You can still use the original for any attachment.",
+      "fixed_params": {
+        "setting": "mediaCompression"
+      },
+      "id": "settings/chats?setting=mediaCompression",
+      "keywords": [
+        "chats",
+        "compression",
+        "images",
+        "media",
+        "recordings",
+        "screen",
+        "screenshots",
+        "settings",
+        "size",
+        "upload",
+        "videos"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "mediaCompression"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Media compression",
+      "url": "mindroom://ui/settings/chats?setting=mediaCompression"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "personalPack"
+      },
+      "id": "settings/chats?setting=personalPack",
+      "keywords": [
+        "chats",
+        "custom",
+        "emoji",
+        "pack",
+        "packs",
+        "personal",
+        "settings",
+        "stickers"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "personalPack"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Personal Pack",
+      "url": "mindroom://ui/settings/chats?setting=personalPack"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "serverEmoji"
+      },
+      "id": "settings/chats?setting=serverEmoji",
+      "keywords": [
+        "chats",
+        "custom",
+        "emoji",
+        "packs",
+        "server",
+        "settings",
+        "stickers"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "serverEmoji"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Server Emoji",
+      "url": "mindroom://ui/settings/chats?setting=serverEmoji"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "On wide screens, open threads in a column beside the room instead of filling the page.",
+      "fixed_params": {
+        "setting": "threadLayout"
+      },
+      "id": "settings/chats?setting=threadLayout",
+      "keywords": [
+        "beside",
+        "by",
+        "chats",
+        "column",
+        "full",
+        "layout",
+        "messages",
+        "open",
+        "page",
+        "settings",
+        "side",
+        "split",
+        "thread",
+        "threads",
+        "view"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "threadLayout"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Open threads beside messages",
+      "url": "mindroom://ui/settings/chats?setting=threadLayout"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "urlPreview"
+      },
+      "id": "settings/chats?setting=urlPreview",
+      "keywords": [
+        "chats",
+        "embeds",
+        "links",
+        "preview",
+        "settings",
+        "url"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "urlPreview"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Url Preview",
+      "url": "mindroom://ui/settings/chats?setting=urlPreview"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Tap to start or send, hold to talk and release to send.",
+      "fixed_params": {
+        "setting": "voiceHoldShortcut"
+      },
+      "id": "settings/chats?setting=voiceHoldShortcut",
+      "keywords": [
+        "chats",
+        "control",
+        "ctrl",
+        "keyboard",
+        "message",
+        "messages",
+        "microphone",
+        "push",
+        "record",
+        "records",
+        "settings",
+        "shift",
+        "shortcut",
+        "space",
+        "talk",
+        "to",
+        "voice"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "voiceHoldShortcut"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/chats",
+      "title": "Ctrl+Shift+Space records voice messages",
+      "url": "mindroom://ui/settings/chats?setting=voiceHoldShortcut"
+    },
+    {
+      "aliases": [
+        "settings/developer"
+      ],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/developer-tools",
+      "keywords": [
+        "developer",
+        "settings",
+        "tools"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "developerTools",
+            "showHiddenEvents",
+            "accessToken",
+            "accountData"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/developer-tools",
+      "title": "Developer Tools",
+      "url": "mindroom://ui/settings/developer-tools",
+      "wire": {
+        "legacy_action": "open_settings",
+        "legacy_field": "section",
+        "legacy_value": "developer"
+      }
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Copy access token to clipboard.",
+      "fixed_params": {
+        "setting": "accessToken"
+      },
+      "id": "settings/developer-tools?setting=accessToken",
+      "keywords": [
+        "access",
+        "account",
+        "data",
+        "debug",
+        "developer",
+        "mode",
+        "settings",
+        "token",
+        "tools"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "accessToken"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/developer-tools",
+      "title": "Access Token",
+      "url": "mindroom://ui/settings/developer-tools?setting=accessToken"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Data stored in your global account data.",
+      "fixed_params": {
+        "setting": "accountData"
+      },
+      "id": "settings/developer-tools?setting=accountData",
+      "keywords": [
+        "access",
+        "account",
+        "data",
+        "debug",
+        "developer",
+        "global",
+        "mode",
+        "settings",
+        "token",
+        "tools"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "accountData"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/developer-tools",
+      "title": "Global",
+      "url": "mindroom://ui/settings/developer-tools?setting=accountData"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "developerTools"
+      },
+      "id": "settings/developer-tools?setting=developerTools",
+      "keywords": [
+        "access",
+        "account",
+        "data",
+        "debug",
+        "developer",
+        "enable",
+        "mode",
+        "settings",
+        "token",
+        "tools"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "developerTools"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/developer-tools",
+      "title": "Enable Developer Tools",
+      "url": "mindroom://ui/settings/developer-tools?setting=developerTools"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "showHiddenEvents"
+      },
+      "id": "settings/developer-tools?setting=showHiddenEvents",
+      "keywords": [
+        "access",
+        "account",
+        "data",
+        "debug",
+        "developer",
+        "events",
+        "hidden",
+        "mode",
+        "settings",
+        "show",
+        "token",
+        "tools"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "showHiddenEvents"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/developer-tools",
+      "title": "Show Hidden Events",
+      "url": "mindroom://ui/settings/developer-tools?setting=showHiddenEvents"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/language",
+      "keywords": [
+        "language",
+        "region",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "language",
+            "hour24Clock",
+            "dateFormat"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/language",
+      "title": "Language & region",
+      "url": "mindroom://ui/settings/language"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "dateFormat"
+      },
+      "id": "settings/language?setting=dateFormat",
+      "keywords": [
+        "am",
+        "clock",
+        "date",
+        "format",
+        "language",
+        "pm",
+        "settings",
+        "time"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "dateFormat"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/language",
+      "title": "Date Format",
+      "url": "mindroom://ui/settings/language?setting=dateFormat"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "hour24Clock"
+      },
+      "id": "settings/language?setting=hour24Clock",
+      "keywords": [
+        "24",
+        "am",
+        "clock",
+        "date",
+        "format",
+        "hour",
+        "language",
+        "pm",
+        "settings",
+        "time"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "hour24Clock"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/language",
+      "title": "24-Hour Time Format",
+      "url": "mindroom://ui/settings/language?setting=hour24Clock"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Applies to menus and interface text. Message content is never translated.",
+      "fixed_params": {
+        "setting": "language"
+      },
+      "id": "settings/language?setting=language",
+      "keywords": [
+        "app",
+        "language",
+        "locale",
+        "settings",
+        "translation"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "language"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/language",
+      "title": "App Language",
+      "url": "mindroom://ui/settings/language?setting=language"
+    },
+    {
+      "aliases": [
+        "settings/connections",
+        "settings/computers"
+      ],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/mindroom",
+      "keywords": [
+        "agents",
+        "mindroom",
+        "servers",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "midTurnSend",
+            "showToolCalls",
+            "showUsageDetails",
+            "connectedAccounts",
+            "computerServerInUse",
+            "computerServer"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom",
+      "title": "Agents & servers",
+      "url": "mindroom://ui/settings/mindroom"
+    },
+    {
+      "aliases": [
+        "settings/local-mindroom"
+      ],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "local_mindroom"
+        ]
+      },
+      "description": "",
+      "id": "settings/mindroom.local-mindroom",
+      "keywords": [
+        "local",
+        "mindroom",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "pairLocalMindroom",
+            "linkedInstallations"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom.local-mindroom",
+      "title": "Local MindRoom",
+      "url": "mindroom://ui/settings/mindroom.local-mindroom"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "local_mindroom"
+        ]
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "linkedInstallations"
+      },
+      "id": "settings/mindroom.local-mindroom?setting=linkedInstallations",
+      "keywords": [
+        "code",
+        "desktop",
+        "installations",
+        "linked",
+        "local",
+        "mindroom",
+        "pair",
+        "pairing",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "linkedInstallations"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom.local-mindroom",
+      "title": "Linked Installations",
+      "url": "mindroom://ui/settings/mindroom.local-mindroom?setting=linkedInstallations"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "local_mindroom"
+        ]
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "pairLocalMindroom"
+      },
+      "id": "settings/mindroom.local-mindroom?setting=pairLocalMindroom",
+      "keywords": [
+        "account",
+        "chat",
+        "code",
+        "desktop",
+        "local",
+        "mindroom",
+        "pair",
+        "pairing",
+        "process",
+        "settings",
+        "this",
+        "with",
+        "your"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "pairLocalMindroom"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom.local-mindroom",
+      "title": "Pair this chat account with your local MindRoom process",
+      "url": "mindroom://ui/settings/mindroom.local-mindroom?setting=pairLocalMindroom"
+    },
+    {
+      "advanced": true,
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Choose a trusted MindRoom backend; it receives a short-lived sign-in token. Saved on this device. Leave blank to turn computers off.",
+      "fixed_params": {
+        "setting": "computerServer"
+      },
+      "id": "settings/mindroom?setting=computerServer",
+      "keywords": [
+        "address",
+        "backend",
+        "browser",
+        "computer",
+        "mindroom",
+        "server",
+        "service",
+        "settings",
+        "url"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "computerServer"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom",
+      "title": "Computer service URL",
+      "url": "mindroom://ui/settings/mindroom?setting=computerServer"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "computerServerInUse"
+      },
+      "id": "settings/mindroom?setting=computerServerInUse",
+      "keywords": [
+        "address",
+        "backend",
+        "browser",
+        "in",
+        "mindroom",
+        "server",
+        "settings",
+        "url",
+        "use"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "computerServerInUse"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom",
+      "title": "Server in use",
+      "url": "mindroom://ui/settings/mindroom?setting=computerServerInUse"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Manage the accounts, keys, contacts, and apps your agents use.",
+      "fixed_params": {
+        "setting": "connectedAccounts"
+      },
+      "id": "settings/mindroom?setting=connectedAccounts",
+      "keywords": [
+        "accounts",
+        "connected",
+        "github",
+        "google",
+        "integrations",
+        "mindroom",
+        "notion",
+        "oauth",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "connectedAccounts"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom",
+      "title": "Connected accounts",
+      "url": "mindroom://ui/settings/mindroom?setting=connectedAccounts"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Hold Send to choose for one message.",
+      "fixed_params": {
+        "setting": "midTurnSend"
+      },
+      "id": "settings/mindroom?setting=midTurnSend",
+      "keywords": [
+        "agent",
+        "an",
+        "auto",
+        "interrupt",
+        "is",
+        "mindroom",
+        "queue",
+        "reply",
+        "replying",
+        "send",
+        "settings",
+        "steer",
+        "when"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "midTurnSend"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom",
+      "title": "When an agent is replying, Send",
+      "url": "mindroom://ui/settings/mindroom?setting=midTurnSend"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "The default for every room: agent replies list the tools they ran, or show only a small cog at their top that counts them and shows them when clicked. A room's or a thread's menu changes it there.",
+      "fixed_params": {
+        "setting": "showToolCalls"
+      },
+      "id": "settings/mindroom?setting=showToolCalls",
+      "keywords": [
+        "avatar",
+        "calls",
+        "changes",
+        "invites",
+        "joins",
+        "leaves",
+        "mindroom",
+        "name",
+        "settings",
+        "show",
+        "tool"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "showToolCalls"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom",
+      "title": "Show Tool Calls",
+      "url": "mindroom://ui/settings/mindroom?setting=showToolCalls"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Show tool calls, tokens, cost and what each is doing now on sub-agents and background jobs.",
+      "fixed_params": {
+        "setting": "showUsageDetails"
+      },
+      "id": "settings/mindroom?setting=showUsageDetails",
+      "keywords": [
+        "agents",
+        "background",
+        "calls",
+        "cost",
+        "details",
+        "jobs",
+        "mindroom",
+        "model",
+        "price",
+        "settings",
+        "show",
+        "sub",
+        "tokens",
+        "tool",
+        "usage"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "showUsageDetails"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/mindroom",
+      "title": "Show usage details",
+      "url": "mindroom://ui/settings/mindroom?setting=showUsageDetails"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/notifications",
+      "keywords": [
+        "notifications",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "desktopNotifications",
+            "notificationSound",
+            "pushNotifications",
+            "androidPushNotifications",
+            "emailNotifications",
+            "notifyDirect",
+            "notifyDirectEncrypted",
+            "notifyRooms",
+            "notifyRoomsEncrypted",
+            "notifyUserMention",
+            "notifyDisplayName",
+            "notifyUsername",
+            "notifyRoomMention",
+            "notifyRoomText",
+            "notifyKeywords"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Notifications",
+      "url": "mindroom://ui/settings/notifications",
+      "wire": {
+        "legacy_action": "open_settings",
+        "legacy_field": "section",
+        "legacy_value": "notifications"
+      }
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "androidPushNotifications"
+      },
+      "id": "settings/notifications?setting=androidPushNotifications",
+      "keywords": [
+        "alerts",
+        "android",
+        "badge",
+        "notifications",
+        "push",
+        "settings",
+        "sound"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "androidPushNotifications"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Android Push Notifications",
+      "url": "mindroom://ui/settings/notifications?setting=androidPushNotifications"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Show desktop notifications when message arrive.",
+      "fixed_params": {
+        "setting": "desktopNotifications"
+      },
+      "id": "settings/notifications?setting=desktopNotifications",
+      "keywords": [
+        "alerts",
+        "badge",
+        "desktop",
+        "notifications",
+        "push",
+        "settings",
+        "sound"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "desktopNotifications"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Desktop Notifications",
+      "url": "mindroom://ui/settings/notifications?setting=desktopNotifications"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "emailNotifications"
+      },
+      "id": "settings/notifications?setting=emailNotifications",
+      "keywords": [
+        "email",
+        "mail",
+        "notification",
+        "notifications",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "emailNotifications"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Email Notification",
+      "url": "mindroom://ui/settings/notifications?setting=emailNotifications"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Play sound when new message arrive.",
+      "fixed_params": {
+        "setting": "notificationSound"
+      },
+      "id": "settings/notifications?setting=notificationSound",
+      "keywords": [
+        "alerts",
+        "badge",
+        "notification",
+        "notifications",
+        "push",
+        "settings",
+        "sound"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notificationSound"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Notification Sound",
+      "url": "mindroom://ui/settings/notifications?setting=notificationSound"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "notifyDirect"
+      },
+      "id": "settings/notifications?setting=notifyDirect",
+      "keywords": [
+        "1",
+        "alerts",
+        "badge",
+        "chats",
+        "notifications",
+        "push",
+        "settings",
+        "sound",
+        "to"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyDirect"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "1-to-1 Chats",
+      "url": "mindroom://ui/settings/notifications?setting=notifyDirect"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "notifyDirectEncrypted"
+      },
+      "id": "settings/notifications?setting=notifyDirectEncrypted",
+      "keywords": [
+        "1",
+        "alerts",
+        "badge",
+        "chats",
+        "encrypted",
+        "notifications",
+        "push",
+        "settings",
+        "sound",
+        "to"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyDirectEncrypted"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "1-to-1 Chats (Encrypted)",
+      "url": "mindroom://ui/settings/notifications?setting=notifyDirectEncrypted"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "notifyDisplayName"
+      },
+      "id": "settings/notifications?setting=notifyDisplayName",
+      "keywords": [
+        "contains",
+        "displayname",
+        "highlight",
+        "keyword",
+        "mention",
+        "notifications",
+        "room",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyDisplayName"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Contains Displayname",
+      "url": "mindroom://ui/settings/notifications?setting=notifyDisplayName"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Set a notification preference for message containing given keyword.",
+      "fixed_params": {
+        "setting": "notifyKeywords"
+      },
+      "id": "settings/notifications?setting=notifyKeywords",
+      "keywords": [
+        "highlight",
+        "keyword",
+        "mention",
+        "notifications",
+        "room",
+        "select",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyKeywords"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Select Keyword",
+      "url": "mindroom://ui/settings/notifications?setting=notifyKeywords"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "notifyRoomMention"
+      },
+      "id": "settings/notifications?setting=notifyRoomMention",
+      "keywords": [
+        "highlight",
+        "keyword",
+        "mention",
+        "notifications",
+        "room",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyRoomMention"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Mention @room",
+      "url": "mindroom://ui/settings/notifications?setting=notifyRoomMention"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "notifyRoomText"
+      },
+      "id": "settings/notifications?setting=notifyRoomText",
+      "keywords": [
+        "contains",
+        "highlight",
+        "keyword",
+        "mention",
+        "notifications",
+        "room",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyRoomText"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Contains @room",
+      "url": "mindroom://ui/settings/notifications?setting=notifyRoomText"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "notifyRooms"
+      },
+      "id": "settings/notifications?setting=notifyRooms",
+      "keywords": [
+        "alerts",
+        "badge",
+        "notifications",
+        "push",
+        "rooms",
+        "settings",
+        "sound"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyRooms"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Rooms",
+      "url": "mindroom://ui/settings/notifications?setting=notifyRooms"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "notifyRoomsEncrypted"
+      },
+      "id": "settings/notifications?setting=notifyRoomsEncrypted",
+      "keywords": [
+        "alerts",
+        "badge",
+        "encrypted",
+        "notifications",
+        "push",
+        "rooms",
+        "settings",
+        "sound"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyRoomsEncrypted"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Rooms (Encrypted)",
+      "url": "mindroom://ui/settings/notifications?setting=notifyRoomsEncrypted"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "notifyUserMention"
+      },
+      "id": "settings/notifications?setting=notifyUserMention",
+      "keywords": [
+        "highlight",
+        "id",
+        "keyword",
+        "mention",
+        "notifications",
+        "room",
+        "settings",
+        "user"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyUserMention"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Mention User ID",
+      "url": "mindroom://ui/settings/notifications?setting=notifyUserMention"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "notifyUsername"
+      },
+      "id": "settings/notifications?setting=notifyUsername",
+      "keywords": [
+        "contains",
+        "highlight",
+        "keyword",
+        "mention",
+        "notifications",
+        "room",
+        "settings",
+        "username"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "notifyUsername"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "Contains Username",
+      "url": "mindroom://ui/settings/notifications?setting=notifyUsername"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "pushNotifications"
+      },
+      "id": "settings/notifications?setting=pushNotifications",
+      "keywords": [
+        "alerts",
+        "badge",
+        "ios",
+        "notifications",
+        "push",
+        "settings",
+        "sound"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "pushNotifications"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/notifications",
+      "title": "iOS Push Notifications",
+      "url": "mindroom://ui/settings/notifications?setting=pushNotifications"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "plugins_enabled"
+        ]
+      },
+      "description": "",
+      "id": "settings/plugins",
+      "keywords": [
+        "plugins",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "plugins"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/plugins",
+      "title": "Plugins",
+      "url": "mindroom://ui/settings/plugins"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "plugins_enabled"
+        ]
+      },
+      "description": "Turn bundled plugins on or off for your account across your devices.",
+      "fixed_params": {
+        "setting": "plugins"
+      },
+      "id": "settings/plugins?setting=plugins",
+      "keywords": [
+        "add",
+        "extensions",
+        "integrations",
+        "ons",
+        "plugins",
+        "settings"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "plugins"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/plugins",
+      "title": "Plugins",
+      "url": "mindroom://ui/settings/plugins?setting=plugins"
+    },
+    {
+      "aliases": [
+        "settings/devices"
+      ],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/privacy",
+      "keywords": [
+        "privacy",
+        "security",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "hideActivity",
+            "encUrlPreview",
+            "blockedUsers",
+            "deviceVerification",
+            "recoveryPassword",
+            "keyBackup",
+            "currentSession",
+            "otherSessions",
+            "exportKeys",
+            "importKeys"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Privacy & security",
+      "url": "mindroom://ui/settings/privacy",
+      "wire": {
+        "legacy_action": "open_settings",
+        "legacy_field": "section",
+        "legacy_value": "devices"
+      }
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Prevent receiving messages or invites from user by adding their userId.",
+      "fixed_params": {
+        "setting": "blockedUsers"
+      },
+      "id": "settings/privacy?setting=blockedUsers",
+      "keywords": [
+        "block",
+        "ignore",
+        "mute",
+        "people",
+        "privacy",
+        "select",
+        "settings",
+        "user"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "blockedUsers"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Select User",
+      "url": "mindroom://ui/settings/privacy?setting=blockedUsers"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "currentSession"
+      },
+      "id": "settings/privacy?setting=currentSession",
+      "keywords": [
+        "current",
+        "devices",
+        "log",
+        "out",
+        "privacy",
+        "sessions",
+        "settings",
+        "sign"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "currentSession"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Current",
+      "url": "mindroom://ui/settings/privacy?setting=currentSession"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "deviceVerification"
+      },
+      "id": "settings/privacy?setting=deviceVerification",
+      "keywords": [
+        "cross",
+        "device",
+        "encryption",
+        "key",
+        "privacy",
+        "recovery",
+        "security",
+        "settings",
+        "signing",
+        "verification",
+        "verify"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "deviceVerification"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Device Verification",
+      "url": "mindroom://ui/settings/privacy?setting=deviceVerification"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "encUrlPreview"
+      },
+      "id": "settings/privacy?setting=encUrlPreview",
+      "keywords": [
+        "embeds",
+        "encrypted",
+        "in",
+        "links",
+        "preview",
+        "privacy",
+        "room",
+        "settings",
+        "url"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "encUrlPreview"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Url Preview in Encrypted Room",
+      "url": "mindroom://ui/settings/privacy?setting=encUrlPreview"
+    },
+    {
+      "advanced": true,
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Save password protected copy of encryption data on your device to decrypt messages later.",
+      "fixed_params": {
+        "setting": "exportKeys"
+      },
+      "id": "settings/privacy?setting=exportKeys",
+      "keywords": [
+        "cross",
+        "data",
+        "encryption",
+        "export",
+        "key",
+        "messages",
+        "privacy",
+        "recovery",
+        "security",
+        "settings",
+        "signing",
+        "verify"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "exportKeys"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Export Messages Data",
+      "url": "mindroom://ui/settings/privacy?setting=exportKeys"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Turn off both typing status and read receipts to keep your activity private.",
+      "fixed_params": {
+        "setting": "hideActivity"
+      },
+      "id": "settings/privacy?setting=hideActivity",
+      "keywords": [
+        "hide",
+        "indicator",
+        "privacy",
+        "read",
+        "receipts",
+        "seen",
+        "settings",
+        "typing"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "hideActivity"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Hide Typing & Read Receipts",
+      "url": "mindroom://ui/settings/privacy?setting=hideActivity"
+    },
+    {
+      "advanced": true,
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Load password protected copy of encryption data from device to decrypt your messages.",
+      "fixed_params": {
+        "setting": "importKeys"
+      },
+      "id": "settings/privacy?setting=importKeys",
+      "keywords": [
+        "cross",
+        "data",
+        "encryption",
+        "import",
+        "key",
+        "messages",
+        "privacy",
+        "recovery",
+        "security",
+        "settings",
+        "signing",
+        "verify"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "importKeys"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Import Messages Data",
+      "url": "mindroom://ui/settings/privacy?setting=importKeys"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "keyBackup"
+      },
+      "id": "settings/privacy?setting=keyBackup",
+      "keywords": [
+        "backup",
+        "cross",
+        "encryption",
+        "key",
+        "privacy",
+        "recovery",
+        "security",
+        "settings",
+        "signing",
+        "verify"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "keyBackup"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Encryption Backup",
+      "url": "mindroom://ui/settings/privacy?setting=keyBackup"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "otherSessions"
+      },
+      "id": "settings/privacy?setting=otherSessions",
+      "keywords": [
+        "devices",
+        "log",
+        "others",
+        "out",
+        "privacy",
+        "sessions",
+        "settings",
+        "sign"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "otherSessions"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Others",
+      "url": "mindroom://ui/settings/privacy?setting=otherSessions"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "fixed_params": {
+        "setting": "recoveryPassword"
+      },
+      "id": "settings/privacy?setting=recoveryPassword",
+      "keywords": [
+        "cross",
+        "encryption",
+        "key",
+        "password",
+        "privacy",
+        "recovery",
+        "security",
+        "settings",
+        "signing",
+        "verify"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "recoveryPassword"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/privacy",
+      "title": "Recovery password",
+      "url": "mindroom://ui/settings/privacy?setting=recoveryPassword"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "server_admin"
+        ]
+      },
+      "description": "",
+      "id": "settings/server-accounts",
+      "keywords": [
+        "accounts",
+        "server",
+        "settings"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/server-accounts",
+      "title": "Server accounts",
+      "url": "mindroom://ui/settings/server-accounts"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/sidebar",
+      "keywords": [
+        "settings",
+        "sidebar"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarDirect",
+            "sidebarThreads",
+            "sidebarExplore",
+            "sidebarCreateSpace",
+            "sidebarSearch",
+            "sidebarHelp",
+            "sidebarCanvases",
+            "sidebarUsage",
+            "sidebarConnections",
+            "sidebarLocalMindroom"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Sidebar",
+      "url": "mindroom://ui/settings/sidebar"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Show a Canvases button for the pages your agents made, once you have one. When hidden, open them from the ⋮ menu in Home.",
+      "fixed_params": {
+        "setting": "sidebarCanvases"
+      },
+      "id": "settings/sidebar?setting=sidebarCanvases",
+      "keywords": [
+        "buttons",
+        "canvases",
+        "icons",
+        "in",
+        "navigation",
+        "rail",
+        "settings",
+        "show",
+        "sidebar",
+        "the"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarCanvases"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Canvases in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarCanvases"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "When hidden, Connections is still in the ⋮ menu in Home. Synced across your devices.",
+      "fixed_params": {
+        "setting": "sidebarConnections"
+      },
+      "id": "settings/sidebar?setting=sidebarConnections",
+      "keywords": [
+        "buttons",
+        "connections",
+        "icons",
+        "in",
+        "navigation",
+        "rail",
+        "settings",
+        "show",
+        "sidebar",
+        "the"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarConnections"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Connections in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarConnections"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "When hidden, create a space from the ⋮ menu in Home or the command palette (Ctrl+K or ⌘K).",
+      "fixed_params": {
+        "setting": "sidebarCreateSpace"
+      },
+      "id": "settings/sidebar?setting=sidebarCreateSpace",
+      "keywords": [
+        "buttons",
+        "create",
+        "icons",
+        "in",
+        "navigation",
+        "rail",
+        "settings",
+        "show",
+        "sidebar",
+        "space",
+        "the"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarCreateSpace"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Create Space in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarCreateSpace"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Direct messages in their own rail tab. When hidden, open them from Home or the ⋮ menu in Home.",
+      "fixed_params": {
+        "setting": "sidebarDirect"
+      },
+      "id": "settings/sidebar?setting=sidebarDirect",
+      "keywords": [
+        "buttons",
+        "direct",
+        "icons",
+        "in",
+        "messages",
+        "navigation",
+        "rail",
+        "settings",
+        "show",
+        "sidebar",
+        "the"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarDirect"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Direct Messages in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarDirect"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Public rooms and spaces to join. When hidden, open it from the ⋮ menu in Home.",
+      "fixed_params": {
+        "setting": "sidebarExplore"
+      },
+      "id": "settings/sidebar?setting=sidebarExplore",
+      "keywords": [
+        "buttons",
+        "community",
+        "explore",
+        "icons",
+        "in",
+        "navigation",
+        "rail",
+        "settings",
+        "show",
+        "sidebar",
+        "the"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarExplore"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Explore Community in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarExplore"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Quick guides, the tour, and keyboard shortcuts. When hidden, open the tour from Settings under About or the command palette (Ctrl+K or ⌘K), and shortcuts with Ctrl+/ or ⌘/.",
+      "fixed_params": {
+        "setting": "sidebarHelp"
+      },
+      "id": "settings/sidebar?setting=sidebarHelp",
+      "keywords": [
+        "buttons",
+        "guides",
+        "help",
+        "icons",
+        "in",
+        "navigation",
+        "rail",
+        "settings",
+        "show",
+        "sidebar",
+        "the"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarHelp"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Help & guides in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarHelp"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Pairs MindRoom running on your computer. When hidden, it stays here in Settings under Local MindRoom.",
+      "fixed_params": {
+        "setting": "sidebarLocalMindroom"
+      },
+      "id": "settings/sidebar?setting=sidebarLocalMindroom",
+      "keywords": [
+        "buttons",
+        "icons",
+        "in",
+        "local",
+        "mindroom",
+        "navigation",
+        "rail",
+        "settings",
+        "show",
+        "sidebar",
+        "the"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarLocalMindroom"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Local MindRoom in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarLocalMindroom"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "The button that opens the command palette. When hidden, open it from the Find anything field or with Ctrl+K or ⌘K.",
+      "fixed_params": {
+        "setting": "sidebarSearch"
+      },
+      "id": "settings/sidebar?setting=sidebarSearch",
+      "keywords": [
+        "buttons",
+        "icons",
+        "in",
+        "navigation",
+        "rail",
+        "search",
+        "settings",
+        "show",
+        "sidebar",
+        "the"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarSearch"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Search in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarSearch"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Threads from every room in one list. When hidden, open them from the ⋮ menu in Home.",
+      "fixed_params": {
+        "setting": "sidebarThreads"
+      },
+      "id": "settings/sidebar?setting=sidebarThreads",
+      "keywords": [
+        "buttons",
+        "icons",
+        "in",
+        "navigation",
+        "rail",
+        "settings",
+        "show",
+        "sidebar",
+        "the",
+        "threads"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarThreads"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Threads in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarThreads"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Provider usage limits and 7-day token spend, once a runtime reports them. When hidden, open Usage from the ⋮ menu in Home or the model picker.",
+      "fixed_params": {
+        "setting": "sidebarUsage"
+      },
+      "id": "settings/sidebar?setting=sidebarUsage",
+      "keywords": [
+        "buttons",
+        "icons",
+        "in",
+        "navigation",
+        "rail",
+        "settings",
+        "show",
+        "sidebar",
+        "the",
+        "usage"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "sidebarUsage"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/sidebar",
+      "title": "Show Usage in the sidebar",
+      "url": "mindroom://ui/settings/sidebar?setting=sidebarUsage"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "",
+      "id": "settings/storage",
+      "keywords": [
+        "offline",
+        "settings",
+        "storage"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "recall",
+            "prefetchScope",
+            "cacheBudget",
+            "clearCache"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/storage",
+      "title": "Storage & offline",
+      "url": "mindroom://ui/settings/storage"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Target size per account for cached rooms and media. Recently opened and pinned rooms stay even above this limit.",
+      "fixed_params": {
+        "setting": "cacheBudget"
+      },
+      "id": "settings/storage?setting=cacheBudget",
+      "keywords": [
+        "cache",
+        "limit",
+        "reload",
+        "reset",
+        "settings",
+        "size",
+        "storage"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "cacheBudget"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/storage",
+      "title": "Cache size limit",
+      "url": "mindroom://ui/settings/storage?setting=cacheBudget"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Clears cached data and reloads. You will stay signed in.",
+      "fixed_params": {
+        "setting": "clearCache"
+      },
+      "id": "settings/storage?setting=clearCache",
+      "keywords": [
+        "cache",
+        "clear",
+        "reload",
+        "reset",
+        "settings",
+        "storage"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "clearCache"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/storage",
+      "title": "Clear Cache & Reload",
+      "url": "mindroom://ui/settings/storage?setting=clearCache"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Which rooms are kept ready in the background",
+      "fixed_params": {
+        "setting": "prefetchScope"
+      },
+      "id": "settings/storage?setting=prefetchScope",
+      "keywords": [
+        "background",
+        "cache",
+        "loading",
+        "offline",
+        "prefetch",
+        "scope",
+        "settings",
+        "storage"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "prefetchScope"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/storage",
+      "title": "Prefetch scope",
+      "url": "mindroom://ui/settings/storage?setting=prefetchScope"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": []
+      },
+      "description": "Keywords is on by default. Find old messages and thread titles in Find anything using history on this device.",
+      "fixed_params": {
+        "setting": "recall"
+      },
+      "id": "settings/storage?setting=recall",
+      "keywords": [
+        "downloaded",
+        "history",
+        "search",
+        "settings",
+        "storage"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "recall"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/storage",
+      "title": "Search downloaded history",
+      "url": "mindroom://ui/settings/storage?setting=recall"
+    },
+    {
+      "aliases": [
+        "settings/mac",
+        "settings/shell"
+      ],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "desktop"
+        ],
+        "requires": [
+          "desktop_features"
+        ]
+      },
+      "description": "",
+      "id": "settings/thisMac",
+      "keywords": [
+        "mac",
+        "settings",
+        "this",
+        "thismac"
+      ],
+      "kind": "settings_page",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "thisMacAccess",
+            "thisMacRevokeAll",
+            "thisMacBrowserControl",
+            "meetingDetection"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/thisMac",
+      "title": "This Mac",
+      "url": "mindroom://ui/settings/thisMac"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "desktop"
+        ],
+        "requires": [
+          "desktop_features"
+        ]
+      },
+      "description": "Show a floating prompt when another app starts using the microphone on this Mac. Recording starts only after you choose to transcribe.",
+      "fixed_params": {
+        "setting": "meetingDetection"
+      },
+      "id": "settings/thisMac?setting=meetingDetection",
+      "keywords": [
+        "automatic",
+        "call",
+        "detect",
+        "macos",
+        "meeting",
+        "meetings",
+        "mic",
+        "microphone",
+        "offer",
+        "recording",
+        "settings",
+        "thismac",
+        "to",
+        "transcribe"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "meetingDetection"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/thisMac",
+      "title": "Offer to transcribe meetings",
+      "url": "mindroom://ui/settings/thisMac?setting=meetingDetection"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "desktop"
+        ],
+        "requires": [
+          "desktop_features"
+        ]
+      },
+      "description": "Control which MindRoom agents can see and control this Mac.",
+      "fixed_params": {
+        "setting": "thisMacAccess"
+      },
+      "id": "settings/thisMac?setting=thisMacAccess",
+      "keywords": [
+        "access",
+        "accessibility",
+        "computer",
+        "control",
+        "desktop",
+        "mac",
+        "permissions",
+        "recording",
+        "screen",
+        "settings",
+        "shell",
+        "thismac"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "thisMacAccess"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/thisMac",
+      "title": "Mac Computer Access",
+      "url": "mindroom://ui/settings/thisMac?setting=thisMacAccess"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "desktop"
+        ],
+        "requires": [
+          "desktop_features"
+        ]
+      },
+      "description": "Let paired agents browse and interact with web pages through the desktop helper.",
+      "fixed_params": {
+        "setting": "thisMacBrowserControl"
+      },
+      "id": "settings/thisMac?setting=thisMacBrowserControl",
+      "keywords": [
+        "allow",
+        "browser",
+        "cdp",
+        "control",
+        "dedicated",
+        "desktop",
+        "extension",
+        "localhost",
+        "loopback",
+        "mac",
+        "playwright",
+        "profile",
+        "settings",
+        "thismac"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "thisMacBrowserControl"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/thisMac",
+      "title": "Allow desktop browser control",
+      "url": "mindroom://ui/settings/thisMac?setting=thisMacBrowserControl"
+    },
+    {
+      "aliases": [],
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "desktop"
+        ],
+        "requires": [
+          "desktop_features"
+        ]
+      },
+      "description": "Disconnect all paired agents and immediately stop computer access on this Mac.",
+      "fixed_params": {
+        "setting": "thisMacRevokeAll"
+      },
+      "id": "settings/thisMac?setting=thisMacRevokeAll",
+      "keywords": [
+        "access",
+        "accessibility",
+        "all",
+        "computer",
+        "control",
+        "desktop",
+        "mac",
+        "permissions",
+        "recording",
+        "revoke",
+        "screen",
+        "settings",
+        "shell",
+        "thismac"
+      ],
+      "kind": "setting",
+      "params": [
+        {
+          "description": "Focus a specific setting.",
+          "enum": [
+            "thisMacRevokeAll"
+          ],
+          "name": "setting",
+          "required": false
+        }
+      ],
+      "scope": "global",
+      "target_destination": "settings/thisMac",
+      "title": "Revoke All Access",
+      "url": "mindroom://ui/settings/thisMac?setting=thisMacRevokeAll"
+    }
+  ],
+  "patterns": [
+    {
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "plugin_enabled"
+        ]
+      },
+      "description": "Open a static page contributed by an enabled client plugin.",
+      "id": "page/plugin/{pluginId}",
+      "keywords": [
+        "enabled",
+        "page",
+        "plugin",
+        "pluginid"
+      ],
+      "kind": "plugin_page",
+      "optional_tail_segments": {
+        "max": 3,
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+      },
+      "params": [],
+      "scope": "global",
+      "segments": {
+        "pluginId": "^[a-z0-9][a-z0-9-]{0,63}$"
+      },
+      "title": "Enabled plugin page",
+      "url_template": "mindroom://ui/page/plugin/{pluginId}"
+    },
+    {
+      "auto_openable": true,
+      "availability": {
+        "platforms": [
+          "web",
+          "desktop",
+          "ios",
+          "android"
+        ],
+        "requires": [
+          "plugin_enabled"
+        ]
+      },
+      "description": "Open a side panel contributed by an enabled client plugin in a room.",
+      "id": "room/panel/plugin/{pluginId}/{panelId}",
+      "keywords": [
+        "enabled",
+        "panel",
+        "panelid",
+        "plugin",
+        "pluginid",
+        "room"
+      ],
+      "kind": "plugin_panel",
+      "params": [
+        {
+          "description": "Optional target Matrix room ID or alias.",
+          "name": "room",
+          "pattern": "^[!#][^\\s]{1,254}$",
+          "required": false
+        },
+        {
+          "description": "Optional target Matrix thread root event ID.",
+          "name": "thread",
+          "pattern": "^\\$[^\\s]{1,254}$",
+          "required": false
+        }
+      ],
+      "scope": "room",
+      "segments": {
+        "panelId": "^[a-z0-9][a-z0-9-]{0,63}$",
+        "pluginId": "^[a-z0-9][a-z0-9-]{0,63}$"
+      },
+      "title": "Enabled plugin room panel",
+      "url_template": "mindroom://ui/room/panel/plugin/{pluginId}/{panelId}"
+    }
+  ],
+  "schema_version": 1,
+  "scheme": "mindroom://ui/"
+}
