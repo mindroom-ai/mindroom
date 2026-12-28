@@ -38,6 +38,7 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.scheduling_helpers import SharedScheduleRoom
 from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
@@ -582,6 +583,69 @@ async def test_due_snooze_only_clears_and_announces_the_replacement(
     assert args[:3] == (ROOM, "⏰ Snooze ended: Bob's note", ROOT)
     assert kwargs["mentions"] == [bob]
     assert _tracked(coordinator) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echo_at", ["clear", "send", "retry", "new-write"])
+async def test_only_a_current_replacement_cancels_the_cleared_notice(tmp_path: Path, echo_at: str) -> None:
+    """Only Alice's actual new write, not her late sync echo, can cancel Bob's cleared wake."""
+    bot = _bot(ROOM)
+    room = SharedScheduleRoom({bot.client.user_id: 100}, room_id=ROOM)
+    client = bot.client = room.client(bot.client.user_id)
+    coordinator = _coordinator(_config(tmp_path), {"router": bot})
+    alice = _snooze_source()
+    bob = "@bob:localhost"
+    record = _snooze("Bob's note", bob, set_by=bob).record
+    bob_event = _snooze_source(sender=bob, content=record.model_dump(mode="json"))
+    key = THREAD_TAGS_EVENT_TYPE, f'["{ROOT}","snoozed"]'
+    room.events[key] = bob_event
+    coordinator.observe_state_event(ROOM, bob_event)
+    runtime = coordinator._runtime
+    now = UNTIL
+    runtime._clock = lambda: now
+    new_write = _snooze_source(content=_snooze("Alice's new note").record.model_dump(mode="json"))
+    read = client.room_get_state.side_effect
+
+    async def read_state(room_id: str) -> nio.RoomGetStateResponse:
+        snapshot = await read(room_id)
+        if room.events[key]["content"] == {} and client.room_put_state.await_count == 1:
+            if echo_at == "clear":
+                coordinator.observe_state_event(ROOM, alice)
+            elif echo_at == "new-write":
+                room.events[key] = new_write
+                coordinator.observe_state_event(ROOM, new_write)
+        return snapshot
+
+    async def send(*_args: object, **_kwargs: object) -> str | None:
+        if echo_at != "new-write" and bot.hook_context.send_message.await_count == 1:
+            if echo_at == "send":
+                coordinator.observe_state_event(ROOM, alice)
+            return None
+        return "$wake"
+
+    client.room_get_state.side_effect = read_state
+    bot.hook_context.send_message.side_effect = send
+
+    await runtime._wake_due()
+    if echo_at == "new-write":
+        assert room.events[key] is new_write
+        bot.hook_context.send_message.assert_not_awaited()
+        note, mention, clears, attempts = "Alice's new note", PERSON, 2, 1
+    else:
+        if echo_at == "retry":
+            coordinator.observe_state_event(ROOM, alice)
+        await runtime._wake_due()
+        bot.hook_context.send_message.assert_awaited_once()
+        assert runtime._next_due() == UNTIL + SNOOZE_RETRY_DELAY
+        now += SNOOZE_RETRY_DELAY
+        note, mention, clears, attempts = "Bob's note", bob, 1, 2
+    await runtime._wake_due()
+
+    assert room.events[key]["content"] == {}
+    assert client.room_put_state.await_count == clears
+    notices = [(args[:3], kwargs["mentions"]) for args, kwargs in bot.hook_context.send_message.await_args_list]
+    assert notices == [((ROOM, f"⏰ Snooze ended: {note}", ROOT), [mention])] * attempts
+    assert runtime._next_due() is None
 
 
 @pytest.mark.asyncio
