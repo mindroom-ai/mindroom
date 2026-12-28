@@ -546,7 +546,7 @@ async def test_restart_edits_card_through_its_recorded_sender(
     journal: EventJournalStore,
     wire_type: str,
 ) -> None:
-    """After a restart the terminal edit of a decided card goes out through the account that sent the card."""
+    """A pending card can be answered after restart, using the same sender and wire type for its edit."""
     cards = journal.principal(_BOOKS)
     before = {"other": _bot("other"), "code": _bot("code")}
     after = {"other": _bot("other"), "code": _bot("code")}
@@ -573,9 +573,19 @@ async def test_restart_edits_card_through_its_recorded_sender(
         assert call is not None
         assert (await managers[0].recover_cards_on_startup()).complete
         await managers[0].shutdown()
-        await cards.approvals.resolve_approval_call(call, requested_status="denied", reason="No.")
 
         assert (await managers[1].recover_cards_on_startup()).complete
+        after["code"].client.room_send.assert_not_awaited()
+        result = await handle_card_response_for_test(
+            managers[1],
+            room_id=_ROOM,
+            sender_id=card.approver_user_id,
+            card_event_id="$card",
+            status="denied",
+            reason="No.",
+            authorize_responder=lambda name: name == "code",
+        )
+        assert result.recorded_status == "denied"
 
         initial = before["code"].client.room_send.await_args.kwargs
         edit = after["code"].client.room_send.await_args.kwargs
@@ -588,6 +598,7 @@ async def test_restart_edits_card_through_its_recorded_sender(
             assert replacement["body"] == replacement["formatted_body"] == "❌ Denied: shell — No."
         else:
             assert TOOL_APPROVAL_CONTENT_KEY not in replacement
+            assert all("m.mentions" not in content for content in (initial["content"], edit["content"], replacement))
     finally:
         for manager in managers:
             await manager.shutdown()
@@ -697,7 +708,7 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(  #
     manager = ApprovalManager(paths, _transport({agent: bot}, cards=cards), cards=cards, config_getter=lambda: config)
     monkeypatch.setattr("mindroom.approval.manager._MANAGER", manager)
     target = current_entity_id("mind_bob", paths).full_id if named_target else CAROL
-    args = {"action": "request", "target": target, "reason": "Say <hi> & " + "sk-" + "Ab3Z" * 6}
+    args = {"action": "request", "target": target, "reason": "Say <hi> & " + "sk-" + "Ab3Z" * 6 + " to @room"}
     toolkit = adapt_toolkit(ContactsTools(agent), key="contacts")
     write = next(function for function in toolkit.functions if function.name == "contacts_write")
     tool = write.planned_execution("contact-request", args)
@@ -752,6 +763,8 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(  #
         assert initial["format"] == "org.matrix.custom.html"
         assert "Say <hi> & ⟦secret-1⟧" in initial["body"]
         assert "Say &lt;hi&gt; &amp; ⟦secret-1⟧" in initial["formatted_body"]
+        assert "@room" in initial["body"]
+        assert initial["m.mentions"] == {}
         assert "<pre><code>" in initial["formatted_body"]
         assert "React ✅ to approve" in initial["body"]
         pending = await cards.load_matrix_delivery(delivery_id=initial["approval_id"], stage=DeliveryStage.INITIAL)
@@ -770,10 +783,13 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(  #
         assert settled is not None
         assert settled.calls[0].decision is ApprovalDecision.APPROVED
         assert settled.calls[0].binds_arguments(args)
-        resolved = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
+        edit = bot.client.room_send.await_args.kwargs["content"]
+        assert edit["m.mentions"] == {}
+        resolved = edit["m.new_content"]
+        assert resolved["m.mentions"] == {}
         assert resolved["status"] == "approved"
         for content in (pending.payload, initial, resolved):
-            assert content["arguments"] == {**args, "reason": "Say <hi> & \u27e6secret-1\u27e7"}
+            assert content["arguments"] == {**args, "reason": "Say <hi> & ⟦secret-1⟧ to @room"}
             if named_target:
                 assert content["argument_labels"] == {"target": "Bob's Mind"}
             else:
@@ -1156,14 +1172,44 @@ async def test_timed_card_offloads_complete_arguments_before_receipt_enrichment(
 
 
 @pytest.mark.asyncio
-async def test_card_with_unavailable_argument_evidence_is_not_approvable() -> None:
-    """A local failure offloading arguments leaves a card that cannot be approved."""
-    client = AsyncMock(spec=nio.AsyncClient, olm=None, device_id="DEVICE")
+@pytest.mark.parametrize("size", [70_000, 2_000_001], ids=["upload-failed", "over-full-argument-budget"])
+async def test_card_with_unavailable_argument_evidence_is_not_approvable(
+    tmp_path: Path,
+    journal: EventJournalStore,
+    size: int,
+) -> None:
+    """Only denial is offered when there is no complete argument evidence, including after upload failure."""
+    bots = {"code": _bot("code")}
+    client = bots["code"].client
+    client.rooms[_ROOM] = nio.MatrixRoom(_ROOM, client.user_id)
+    client.olm = None
     client.upload.side_effect = nio.LocalProtocolError("local transport detail")
-    preview = {"arguments": {"input": "sample"}, "arguments_truncated": True}
-    content = {**preview, "full_arguments": {"input": "x" * 70_000}, "approvable": True}
-
-    prepared = await _offload_oversized_full_arguments(client, _ROOM, content)
-
-    assert prepared == {**preview, "approvable": False}
-    client.upload.assert_awaited_once()
+    manager = _manager(tmp_path, bots, journal.principal(_BOOKS))
+    try:
+        card = await manager.prepare_reply_card(
+            approval_id="card-1",
+            continuation_id="paused",
+            continuation_generation=0,
+            entity_name="code",
+            response_event_id="$waiting",
+            tool_call_id="call-1",
+            tool_name="write_file",
+            arguments={"input": "x" * size},
+            room_id=_ROOM,
+            requester_id="@alice:example.org",
+            approver_user_id="@alice:example.org",
+            expires_at_ns=time.time_ns() + 60_000_000_000,
+            agent_name="code",
+            thread_id=None,
+            grant_operation=None,
+        )
+        assert card is not None
+        assert card.approvable is False
+        assert card.payload["approvable"] is False
+        assert "full_arguments" not in card.payload
+        instruction = "Full arguments are unavailable; this call can't be approved · Reply to this message to deny"
+        assert card.payload["body"].endswith(f"\n\n{instruction}")
+        assert card.payload["formatted_body"].endswith(f"<p>{instruction}</p>")
+        assert client.upload.await_count == int(size == 70_000)
+    finally:
+        await manager.shutdown()

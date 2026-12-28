@@ -718,6 +718,9 @@ class ApprovalManager:
             grant_operation = None
             prepared.pop("auto_approve_options", None)
             prepared.pop("approval_scope", None)
+            instructions = "Full arguments are unavailable; this call can't be approved · Reply to this message to deny"
+            prepared["body"] = f"{prepared['body'].rsplit('\n\n', 1)[0]}\n\n{instructions}"
+            prepared["formatted_body"] = f"{prepared['formatted_body'].rsplit('<p>', 1)[0]}<p>{instructions}</p>"
         return ApprovalCardReservation(
             delivery_id=approval_id,
             tool_call_id=tool_call_id,
@@ -1389,6 +1392,7 @@ class ApprovalManager:
         content: dict[str, Any] = {
             "msgtype": "m.notice",
             TOOL_APPROVAL_CONTENT_KEY: True,
+            "m.mentions": {},
             "body": f"🔒 {agent_label} wants to run `{tool_label}`{schedule}\n\n{preview}\n\n{instructions}",
             "format": "org.matrix.custom.html",
             "formatted_body": (

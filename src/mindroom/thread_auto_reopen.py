@@ -42,7 +42,7 @@ def _qualifies_event_kind(event_type: object, content: Mapping[str, object], is_
             return True
         if msgtype == "m.notice":
             if is_tool_approval_notice(content):
-                return content.get("status") == "pending" and is_managed()
+                return is_managed()
             status = content.get(STREAM_STATUS_KEY)
             is_actionable_card = any(
                 isinstance(card := content.get(key), dict) and card.get("status") == expected_status

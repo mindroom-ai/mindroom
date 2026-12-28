@@ -79,6 +79,10 @@ _QUALIFYING = [
         "approval-notice",
         _reply(sender=BOT, content=_msg("m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True}, status="pending")),
     ),
+    (
+        "settled-approval",
+        _reply(sender=BOT, content=_msg("m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True}, status="approved")),
+    ),
     ("human-spoof-resolved", _reply(sender=HUMAN, content=_msg(**{RESOLVED_IN_TURN_KEY: True}))),
     ("human-spoof-snooze", _reply(sender=HUMAN, content=_msg(**{THREAD_SNOOZE_CONTENT_KEY: {"event": "ended"}}))),
     ("human-spoof-voice-echo", _reply(sender=HUMAN, content=_msg(**{VISIBLE_ROUTER_VOICE_ECHO_KEY: True}))),
@@ -97,8 +101,8 @@ _IGNORED = [
     ("managed-voice-echo", _reply(sender=BOT, content=_msg(**{VISIBLE_ROUTER_VOICE_ECHO_KEY: True}))),
     ("managed-plain-notice", _reply(sender=BOT, content=_msg("m.notice"))),
     (
-        "settled-approval",
-        _reply(sender=BOT, content=_msg("m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True}, status="approved")),
+        "approval-notice-edit",
+        _reply(sender=BOT, content=_msg("m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True, "m.relates_to": EDIT_REL})),
     ),
     ("human-approval-notice", _reply(content=_msg("m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True}, status="pending"))),
     ("completed-notice", _reply(sender=BOT, content=_msg("m.notice", **{STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED}))),
