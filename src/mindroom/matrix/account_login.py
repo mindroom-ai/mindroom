@@ -209,7 +209,7 @@ def _load(paths: RuntimePaths, owner: _Owner) -> MatrixGrant | None:
     try:
         row = owner.store(_key(paths)).read_saved_credentials(owner.service)
         grant = MatrixGrant.model_validate(row)
-        grant.validate_endpoints()
+        grant.validate_endpoints(paths)
     except (CredentialsUnreadableError, MatrixAccountError, *_FAILURES):
         raise MatrixLoginReconnectError from None
     if grant.user_id != owner.user_id:
@@ -258,7 +258,7 @@ class _MatrixLoginManager:
         try:
             _key(paths)
             async with account_oauth.http_client(paths) as client:
-                await account_oauth.discover(client, self._home(paths))
+                await account_oauth.discover(client, paths)
         except MatrixAccountUnavailableError as exc:
             reason = str(exc)
         except _FAILURES:
@@ -324,7 +324,7 @@ class _MatrixLoginManager:
         try:
             _key(paths)
             async with account_oauth.http_client(paths) as client:
-                metadata = await account_oauth.discover(client, homeserver)
+                metadata = await account_oauth.discover(client, paths)
                 if login.cancelled.is_set():
                     return
                 pending = await account_oauth.start_device(client, metadata)
@@ -361,19 +361,22 @@ class _MatrixLoginManager:
                 error = f"Sign in as {owner.user_id}; the homeserver returned a different account or device."
             else:
                 async with self._uses.setdefault(owner, asyncio.Lock()):
-                    previous = None
                     if login.cancelled.is_set():
                         return
-                    with suppress(MatrixLoginReconnectError):
+                    unrevoked = False
+                    try:
                         previous = await asyncio.to_thread(_load, paths, owner)
+                    except MatrixLoginReconnectError:
+                        previous = None
+                        unrevoked = True
                     if login.cancelled.is_set():
                         return
                     await run_blocking_until_complete(_save, paths, owner, grant)
                     login.saved = True
-                    if previous is not None and not await account_oauth.revoke(client, previous):
+                    if unrevoked or (previous is not None and not await account_oauth.revoke(client, previous, paths)):
                         self._note(owner, "The new login is connected, but the old Matrix login could not be revoked.")
         finally:
-            if not login.saved and not await account_oauth.revoke(client, grant):
+            if not login.saved and not await account_oauth.revoke(client, grant, paths):
                 warning = "The unused Matrix login could not be revoked. Remove it from your Matrix devices."
                 error = f"{error} {warning}" if error else warning
             if error:
@@ -416,7 +419,7 @@ class _MatrixLoginManager:
         if grant is not None:
             try:
                 async with account_oauth.http_client(paths) as client:
-                    if await account_oauth.revoke(client, grant):
+                    if await account_oauth.revoke(client, grant, paths):
                         return
             except _FAILURES:
                 pass

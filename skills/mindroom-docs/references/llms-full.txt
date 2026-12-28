@@ -1708,6 +1708,7 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `MATRIX_HOMESERVER` | Matrix homeserver URL; use the default URL for hosted pairing or your own URL for self-hosting | `https://mindroom.chat` |
+| `MATRIX_PUBLIC_HOMESERVER` | Browser-facing homeserver URL when the runtime uses an internal address; used for [personal Matrix login](https://docs.mindroom.chat/connections-portal/#matrix-account) and [Desktop pairing](https://docs.mindroom.chat/tools/desktop/) | `MINDROOM_DESKTOP_MATRIX_HOMESERVER` if set, otherwise unset |
 | `MATRIX_SERVER_NAME` | Server name for federation | _(derived from homeserver)_ |
 | `MATRIX_SSL_VERIFY` | Set to `false` for a dev or self-signed homeserver; it covers `MATRIX_HOMESERVER` and its MatrixRTC voice-call requests, never the provisioning service or other homeservers (see [TLS Trust](https://docs.mindroom.chat/matrix/#tls-trust)) | `true` |
 | `MATRIX_REGISTRATION_TOKEN` | Registration token for creating managed agent accounts on a self-hosted homeserver. MindRoom sends a token loaded from `.env` only to the `MATRIX_HOMESERVER` configured there (or its default); to use a different homeserver, export `MATRIX_REGISTRATION_TOKEN` in the process environment or update `.env`. | _(unset)_ |
@@ -6933,7 +6934,7 @@ It works with all three call profiles; with `live`, the voice model skips it whe
 The agent gets the snapshot only when you are a member of the room the call came from, the agent's `access` admits you there, and the agent has joined it.
 Otherwise, or when reading the conversation takes longer than 5 seconds, the call starts without it.
 
-When you hang up, the agent posts the [eligible transcript](#transcripts-and-memory) back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
+When you hang up, the agent posts the [transcript](#transcripts-and-memory) back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
 For a main-timeline call in [thread mode](https://docs.mindroom.chat/configuration/threads/#thread-mode-resolution), MindRoom automatically titles the thread rooted at the transcript message.
 The message reads `📞 Voice call · N min` with the spoken transcript collapsed underneath, each turn prefixed with its time in the call as `[m:ss]`, so later replies in the thread know what was said.
 The event also carries `io.mindroom.call_transcript`, `{"duration_seconds": <int>, "turns": [{"sender": <Matrix user ID>, "text": <spoken text>, "offset_seconds": <int>}]}`, so clients can show each turn with its speaker's avatar and name.
@@ -6971,9 +6972,10 @@ Write `origin` before each call, because the agent reads it when it joins.
 ## Transcripts and memory
 
 Calls write a markdown transcript as they go.
-MindRoom stops adding speech to the live, saved, and posted transcripts at the first admitted native-video frame from a screen or camera, or at the first delegated request with an admitted screen still.
-This lasts for the rest of the call, even after sharing stops or the agent reconnects, and even if native viewing never leads to a delegated request.
-This keeps later spoken references to the shared view out of the original room or thread.
+MindRoom keeps all speech in the live, saved, and posted transcripts during and after screen or camera sharing, including after a reconnect.
+Shared frames and stills are never added to transcripts.
+Spoken references to the shared screen or camera appear in the transcript posted to the room or thread where the call started, where anyone who can read that room can see them.
+A shared agent with file memory or Mem0 can also recall them later in conversations with other people.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
@@ -8696,6 +8698,7 @@ MindRoom requests localparts such as `mindroom_assistant`, or an agent's [`matri
   First register an application service with the homeserver whose exclusive user namespace covers every account MindRoom manages, then supply that registration's `as_token`.
   Provide exactly one of `MATRIX_APPSERVICE_TOKEN` or `MATRIX_APPSERVICE_TOKEN_FILE`; setting either one without `MATRIX_MANAGED_ACCOUNT_AUTH=appservice` stops startup.
   The application-service token is used only to register accounts and log in new devices; the [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) tool uses the owner's active [Encrypted rooms](https://docs.mindroom.chat/tools/matrix-and-attachments/#encrypted-rooms) device on a generated personal agent, then the requester’s saved Matrix login, and the token of a separate application service only if no login is saved.
+  MCP gateway calls skip the owner's device and use the saved login or, if none is saved, the separate application service where supported.
   After switching an existing install to `appservice`, stored passwords are removed from `matrix_state.yaml` once each account logs in.
 
 ### Use an Existing Matrix Account
@@ -12586,7 +12589,7 @@ For a session saved without it, `mindroom desktop run --cloudflare-access` enabl
 
 Two environment variables on the MindRoom server change what `!desktop setup` prints:
 
-- `MINDROOM_DESKTOP_MATRIX_HOMESERVER`: the public Matrix URL local Desktop clients should use when the server reaches Matrix through an internal address; server traffic keeps using `MATRIX_HOMESERVER`.
+- [`MATRIX_PUBLIC_HOMESERVER`](https://docs.mindroom.chat/configuration/#matrix) sets the homeserver URL for Desktop pairing when the runtime uses an internal address; `MINDROOM_DESKTOP_MATRIX_HOMESERVER` still works when the new setting is unset.
 - `MINDROOM_DESKTOP_CLOUDFLARE_ACCESS=true`: add `--cloudflare-access` to the printed setup command.
 
 For unattended proxies that issue machine credentials instead, put the exact request headers the proxy requires in a JSON object of string keys and values:
@@ -16412,9 +16415,8 @@ polls(action="get", event_id="$poll-start")
 
 # Agent Chat UI Actions
 
-The `chat_ui` toolkit lets an agent show parts of MindRoom Chat to the user: the Computer panel (a live view of the agent's own worker browser), the Canvas panel (an interactive web page the agent writes, which the user can answer), the Members panel, or a Settings section.
-Each call posts a notice in the current conversation that MindRoom Chat turns into the requested view.
-Success means the request was sent, not that the user saw it.
+The `chat_ui` toolkit lets an agent find and link to views in MindRoom Chat, request that Chat open a view, or show an interactive canvas.
+Opening a view does not change settings or take actions on the user's behalf.
 
 ## Enable the tool
 
@@ -16435,23 +16437,34 @@ agents:
 The toolkit is opt-in and works only for a configured agent replying in a Matrix conversation; teams and the owner account cannot use it.
 A subagent running as a different agent cannot use it; the replying agent must make the request.
 Canvases need a separate opt-in; see [Turn canvases on](https://docs.mindroom.chat/canvases/#turn-canvases-on).
-The agent cannot choose the recipient, room, thread, or a URL: every request goes to the current conversation and is addressed to the user the agent is answering.
+The agent cannot choose the recipient, room, thread, or an external URL for an open request: every request goes to the current conversation and is addressed to the user the agent is answering.
 
-## Actions
+## Link to a view or open it now
 
-None of the actions touches the user's own computer or browser:
+Use `find_ui(query="message spacing")` to look up a supported destination ID, its parameters, and a ready-to-paste Markdown link.
+`find_ui` sends no notice, and a link in an ordinary reply opens nothing until someone chooses it.
+A link is usually enough, for example when explaining where to find a setting or the **Usage** page to check AI spend.
+Use `open_ui(destination, params=None)` when the user wants the view opened now, passing the ID from `find_ui` rather than its URL.
+For example, `open_ui("settings/appearance", {"setting": "messageSpacing"})` focuses Message Spacing without changing it.
+`open_ui("settings")` opens the default Appearance section (called General in older clients), while a passive Settings link can restore the most recently viewed section.
+Success means Chat was asked to open the view, not that the user saw it.
+Views or focused settings that need a newer Chat client still produce a readable notice on older clients.
 
-| Call | What the user sees | What it works on | What comes back to the agent |
-| --- | --- | --- | --- |
-| `open_panel(panel="computer")` | Computer panel | The agent's own worker browser, the one `browser_read`/`browser_control` drives with `target="host"`; real websites | Nothing; if the user takes control and hands it back, a message mentioning the agent |
-| `show_canvas(title=None, html=None, path=None, canvas_event_id=None, share_state=False, inline=False, raw=False, width=None)` | Canvas panel, or the conversation with `inline=True` | A web page the agent wrote; it cannot open websites | The user's confirmed answer, as their next message |
-| `read_canvas_state(canvas_event_id)` | Nothing | A canvas shown with `share_state=True` | What the page last saved, as the user's Chat last shared it |
-| `open_panel(panel="members")` | Members panel | The people and agents in this room | Nothing |
-| `open_settings(section="general")` | Settings dialog | The user's Chat settings, opened at one section; nothing is changed | Nothing |
+`open_ui` replaces `open_settings` and `open_panel`.
+Configs that name either retired function in `include_tools` or `exclude_tools` fail to load.
+Rewrite approval rules that would treat `open_ui` differently from either retired name or still filter on `panel` or `section` for the old tool; match `open_ui` by `destination`, for example `arguments: {destination: room/panel/computer}`.
+A rule sees the ID exactly as the agent wrote it, and several IDs can open the same Settings page, so match all of Settings with `arguments: {destination: "settings*"}`.
 
-- `open_panel` accepts only `members` (the default) and `computer`.
-- `open_settings` accepts `general` (the default), `account`, `notifications`, `devices`, `emojis-stickers`, `developer`, or `about`.
-- `show_canvas` and `read_canvas_state` exist only when canvases are turned on for the agent; [Interactive Canvases](https://docs.mindroom.chat/canvases/) covers turning them on, answers, shared state, updates, and writing pages.
+## Panels and canvases
+
+| Call | What the user sees | What comes back to the agent |
+| --- | --- | --- |
+| `open_ui("room/panel/computer")` | The agent's worker browser in the Computer panel | A message mentioning the agent if the user takes control and hands it back |
+| `open_ui("room/panel/members")` | The people and agents in the room | Nothing from the user |
+| `show_canvas` | A web page the agent wrote, in the Canvas panel or the conversation with `inline=True` | The user's confirmed answer as their next message |
+| `read_canvas_state(canvas_event_id)` | Nothing | The latest state the user's Chat shared for a canvas shown with `share_state=True` |
+
+`show_canvas` and `read_canvas_state` are available only when canvases are enabled for the agent; see [Interactive Canvases](https://docs.mindroom.chat/canvases/).
 
 The Computer, Canvas, and Members panels share one place on the screen, so opening one replaces whichever is open.
 Requests made in a thread are posted in that thread; requests made at room level stay at room level.
@@ -16462,19 +16475,19 @@ A new inline canvas bound to the current reply also returns a [placement link](h
 
 The [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) toolkit controls the agent's worker browser when routed to that worker.
 The agent's first live worker browser call in a conversation, `browser_control` or a live `browser_read` (`snapshot`/`screenshot`) with `target="host"` or any `browser_mcp` function, already shows the user the Computer panel.
-The agent calls `open_panel(panel="computer")` only to show the panel again in a later reply, for example when the user should log in or after they closed it.
+The agent calls `open_ui("room/panel/computer")` only to show the panel again in a later reply, for example when the user should log in or after they closed it.
 One reply shows the panel once.
 Opening the Computer panel does not navigate or take control:
 
 ```python
 browser_control(action="open", target="host", targetUrl="https://example.org")  # shows the panel
-chat_ui.open_panel(panel="computer")  # shows it again, for example for a login
+chat_ui.open_ui("room/panel/computer")  # shows it again, for example for a login
 ```
 
 To control the user's own local browser instead, use the `browser` tool's `desktop` target through the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/).
 
 The Computer panel needs an enabled [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/), which owns the worker, browser, proxy, and Chat configuration and describes watching, taking control, and handing back.
-If the computer is unavailable, Chat shows an unavailable state in the notice.
+If the agent has no Worker Computer, `open_ui` refuses the request instead of sending a notice.
 An automatic request never replaces a session the user is currently controlling; the user can open it from the notice instead.
 
 ## What the user sees
@@ -18484,12 +18497,13 @@ If the receiver has ended, ask its starter to continue it.
 
 ### Agent Delegation
 
-Set `delegate_to` on the calling agent to the agent names it may run as subagents; the dashboard labels this list **Allowed subagents**.
+Set `delegate_to` on the calling agent to the agent names it may run directly as subagents; the dashboard labels this list **Allowed subagents**.
 MindRoom adds the `delegate` tool automatically when `delegate_to` is non-empty, so you do not list it in `tools:`.
 Every target must be a configured agent, or the config fails to load.
 An agent may run a fresh copy of itself only when its own name is in `delegate_to`.
 For a personal agent template, see [Personal Agents](https://docs.mindroom.chat/personal-agents/#configuration).
 Subagents may delegate further through their own `delegate_to`, up to a maximum depth of 3.
+The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can also run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.
 
 `allowed_models` on the calling agent limits the models its own turns and internal calls may run, which is how an agent whose private history must stay local keeps a cloud model away from it; see [Agent Configuration](https://docs.mindroom.chat/configuration/agents/).
 Mem0 `memory.llm` and embedders are not `models:` aliases and are gated by [`allow_ai_tags`](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
@@ -18549,8 +18563,13 @@ continue_subagent(
 ) -> str
 ```
 
-The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
-Include the relevant facts, constraints, and expected output in `task`, because the child cannot see the caller's conversation.
+Include the relevant facts, constraints, and expected output in `task`, because the caller's conversation history is not included in the child's request.
+The child keeps its tools, workspace, and tool policy; ordinary standard-mode children recall their own and team memories when enabled, but sandboxed children do not.
+When available, [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/) reads as the calling turn's bot (the outermost turn's bot for nested children), limited to history the human requester may see, or every joined human when the requester is not a person.
+The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
+Inbound attachments are never inlined automatically into the model request.
+A child of another agent runs under that agent's own [trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
+The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
 Omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
 Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](https://docs.mindroom.chat/configuration/models/#reasoning-levels), to override the child's model; it takes precedence over thread and room model choices.
@@ -20188,11 +20207,27 @@ Set `agents.<name>.allow_ai_tags` to a list of tags to restrict calls on behalf 
 Omit it, set it to `null`, or use `"any"` to inherit; `[]` denies all governed AI calls in that zone.
 
 A destination must have a tag in the **intersection** of the instance allowlist for that purpose, the agent's zone, and any active outer restriction.
-An unrestricted rule adds no constraint; no nested scope can widen the result.
+An unrestricted rule adds no constraint; no nested scope can widen the result, except that another agent's subagent starts from its own zone.
 For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an embedder even if it carries both tags, because the allowlists have no tag in common.
 
 - **Teams:** Configured and ad hoc teams use the intersection of all participating members' zones, including for coordinator calls, team-mode selection, and summaries.
-- **Delegation and subagents:** The child runs under both the caller's and the child's zones.
+  A member's copy of itself stays inside that intersection, but a member's subagent of another agent leaves it and runs under that agent's own zone.
+- **Subagent zones:** A subagent of another agent uses that agent's zone, even if wider; a self-copy stays in the caller's zone.
+  The zone governs AI destinations, not what the child can read.
+- **What children can read:** Children get the caller's task and messages, not its conversation history.
+  Ordinary standard-mode children recall their own and team memories when enabled; sandboxed children do not.
+  Memory plugins may read room state through the calling turn's bot.
+  When available, `matrix_message` reads as that bot (the outermost turn's bot for nested children), limited to history the human requester may see, or every joined human when the requester is not a person.
+  It can read the starting room, rooms the bot and requester share where the child's agent admits the requester, and, when the requester is the agent's owner and that agent admits them, its contact rooms.
+  `matrix_user` acts as the requester.
+- **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
+  Inbound attachments are never inlined automatically into the model request.
+  The child does not inherit files the caller's turn registered if, under the live instance policy, its zone allows a tag for any purpose that the caller's run does not, even if no destination has that tag.
+  A shared worker or workspace can still expose those files.
+- **Containment:** `delegate_to` limits direct delegation only; children can delegate through their own lists.
+  The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can also run agents whose bots are in the run's room and that may answer the requester there.
+  Check zones along delegation chains and which agents workflows can reach given room membership and requester access.
+  Only the instance `ai_policy` caps governed AI calls for every agent.
 - **Personal agents:** Set the zone on `personal_agents.<template>.agent` for every user's agent, or in `personal_agents.<template>.users.<user_id>` for one user's agent.
   A user's zone is intersected with the template's, so it can only narrow it, and `null` or `"any"` keeps the template's zone.
   Key each `users` override by the exact owner `user_id` recorded in `tracking/personal_agents.json` (normally the canonical Matrix ID, not an alias).
@@ -20241,6 +20276,7 @@ The **Ungoverned egress** section is informational: it lists known network and c
 
 The audit checks `reranker` and `voice.intelligence.model` against the instance policy only, not each agent's zone.
 A mixed setup can pass `--strict` even if MindRoom skips cloud reranking for a restricted agent or uses the raw transcript for inbound voice in its room.
+`--strict` does not list `allowed_subagent_models` for targets a caller can reach only through a workflow.
 
 When policy is active, startup, hot reload, and `mindroom config validate` report non-blocking findings for blocked destinations and unused tags.
 For runtime denials, look for the structured log event `ai_policy_blocked`, which names the site, purpose, destination, its tags, the allowed tags, the consequence, and any restricting scope.
@@ -20851,10 +20887,16 @@ Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUST
 If your own personal agent or a shared agent you can use offers `matrix_user`, select **Connect** under **Agents & tools** and approve the device code as the same Matrix account you are using in Connections.
 This lets the agent use your account in unencrypted rooms; it does not give it your encryption keys.
 Use **Reconnect** if the saved login stops working, or **Disconnect** to remove it and revoke the device on the homeserver.
-If remote revocation fails, remove the device in your Matrix client.
+If Connections warns that it could not revoke the old login, remove the device in your Matrix client.
 If you have no visible agent in Connections, end the login by removing the MindRoom device in your Matrix client.
 Agents you can use only through `access.current_room_members` do not open Connections.
 The operator must configure a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and the homeserver must support OAuth device login and allow MindRoom's native client registration.
+Tuwunel supports this with `well_known.client` set and either `authentication.oidc.native_auth` or an identity provider; Synapse has no built-in device login.
+If `MATRIX_HOMESERVER` is an internal address, set [`MATRIX_PUBLIC_HOMESERVER`](https://docs.mindroom.chat/configuration/#matrix) to the homeserver URL browsers can reach, for example `http://localhost:8008` for a local Compose stack.
+When the OAuth issuer uses that public origin, the browser still opens the public verification link while MindRoom sends credentials to the internal homeserver.
+The issuer and browser verification links must use HTTPS or loopback HTTP.
+An issuer on a separate origin receives its own OAuth requests directly.
+If the public origin changes, reconnect logins routed through the internal homeserver; logins that go directly to their issuer keep working as long as `MATRIX_HOMESERVER` is unchanged and still usable.
 On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
 If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
 
@@ -21330,6 +21372,7 @@ Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, c
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
 Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the canonical local human requester when no saved personal login exists.
 Personal Matrix access and refresh tokens are encrypted at rest in `matrix_account_logins/`, outside worker mounts, and are used only in the primary runtime for the signed-in requester.
+With `MATRIX_PUBLIC_HOMESERVER` or its fallback `MINDROOM_DESKTOP_MATRIX_HOMESERVER` set to a homeserver URL, plain HTTP is allowed to the operator-configured internal `MATRIX_HOMESERVER`, so that network must be trusted because it carries people's Matrix tokens unencrypted.
 Agent access is checked when a turn is admitted, so a turn already running when access is revoked can finish using the requester’s own Matrix login.
 A pending sign-in is bound to the authenticated owner and homeserver when it starts, and the homeserver must confirm the exact account and device before MindRoom saves the grant.
 The orderly process shutdown closer cancels pending attempts, drains them, and tries to revoke any grant they received but did not save.
@@ -21363,7 +21406,7 @@ Without media E2EE the caller trusts the media server not to read or alter speec
 Only window sharing can grant paired control, for which the helper and agent separately authenticate and end-to-end encrypt live commands, images, replies and cancellations; local permissions and confirmation still apply.
 In an encrypted call the active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
 After the first admitted still or native-video frame only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
-Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the view.
+Speech during and after sharing is still transcribed, so the posted transcript, the agent's memory, and ordinary agent text and tool history can describe the view; frames and stills are never added to a transcript.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, personal statuses, shared-directory membership, and contacts live in primary-only `tracking/`.
 Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
@@ -21372,7 +21415,14 @@ The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instance
 The sidecar can create an unreserved root for a configured private agent under an already recorded requester scope, making the instance discoverable even without session state.
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
-Paused subagents' attachment grants, pending handoffs, and delivered parent steering are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment or change which steering must be rechecked before switching models.
+Paused subagents' attachment grants, pending handoffs, and delivered parent steering are stored in primary-only `subagent_sessions/`.
+Worker-writable run metadata cannot grant access to an attachment or change which steering must be rechecked before switching models.
+Another agent's subagent runs under that agent's own trust zone, so operators must check [agents reachable through delegation and workflows](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags), not just `delegate_to`.
+Only the instance `ai_policy` caps governed AI calls for every agent.
+The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but a shared worker still exposes the caller's workspace files.
+The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
+Inbound attachments are never inlined automatically into the model request.
+When available, `matrix_message` reads threads in authorized rooms as the calling turn's bot (the outermost turn's bot for nested children), limited to history the human requester may see, or every joined human when the requester is not a person.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.

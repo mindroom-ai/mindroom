@@ -272,6 +272,7 @@ async def test_summary_counts_answered_hello_and_http_by_route_template(tmp_path
 
 
 @pytest.mark.usefixtures("paths")
+@pytest.mark.usefixtures("fake_plain_member_reads")
 async def test_real_client_api_profile_triggers_plugins_composer_and_dictation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

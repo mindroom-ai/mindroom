@@ -366,7 +366,7 @@ It works with all three call profiles; with `live`, the voice model skips it whe
 The agent gets the snapshot only when you are a member of the room the call came from, the agent's `access` admits you there, and the agent has joined it.
 Otherwise, or when reading the conversation takes longer than 5 seconds, the call starts without it.
 
-When you hang up, the agent posts the [eligible transcript](#transcripts-and-memory) back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
+When you hang up, the agent posts the [transcript](#transcripts-and-memory) back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
 For a main-timeline call in [thread mode](https://docs.mindroom.chat/configuration/threads/#thread-mode-resolution), MindRoom automatically titles the thread rooted at the transcript message.
 The message reads `📞 Voice call · N min` with the spoken transcript collapsed underneath, each turn prefixed with its time in the call as `[m:ss]`, so later replies in the thread know what was said.
 The event also carries `io.mindroom.call_transcript`, `{"duration_seconds": <int>, "turns": [{"sender": <Matrix user ID>, "text": <spoken text>, "offset_seconds": <int>}]}`, so clients can show each turn with its speaker's avatar and name.
@@ -404,9 +404,10 @@ Write `origin` before each call, because the agent reads it when it joins.
 ## Transcripts and memory
 
 Calls write a markdown transcript as they go.
-MindRoom stops adding speech to the live, saved, and posted transcripts at the first admitted native-video frame from a screen or camera, or at the first delegated request with an admitted screen still.
-This lasts for the rest of the call, even after sharing stops or the agent reconnects, and even if native viewing never leads to a delegated request.
-This keeps later spoken references to the shared view out of the original room or thread.
+MindRoom keeps all speech in the live, saved, and posted transcripts during and after screen or camera sharing, including after a reconnect.
+Shared frames and stills are never added to transcripts.
+Spoken references to the shared screen or camera appear in the transcript posted to the room or thread where the call started, where anyone who can read that room can see them.
+A shared agent with file memory or Mem0 can also recall them later in conversations with other people.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |

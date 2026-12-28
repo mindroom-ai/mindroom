@@ -10,7 +10,7 @@ from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Protocol, Self, cast
 
-from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.ai_policy import AI_PURPOSES, AIPolicyConfig
 from mindroom.config.model_policy import ModelPolicyError, member_allowed_models
 from mindroom.config.models import split_model_reference
 from mindroom.config.tool_aliases import canonical_tool_name
@@ -52,6 +52,8 @@ __all__ = [
     "restricted_ai_policy_scope",
     "retained_destination",
     "selectable_models",
+    "subagent_ai_policy_scope",
+    "subagent_widens_ai_policy_scope",
     "team_ai_policy_scope",
     "with_agent_ai_policy_scope",
     "with_ai_policy_scope",
@@ -190,6 +192,42 @@ def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
     if agent_name not in config.agents:
         return rebind_ai_policy_scope(None)
     return _entity_policy_scope(config, (agent_name,), f"agents.{agent_name}")
+
+
+@contextmanager
+def _own_agent_ai_policy_scope(config: Config, agent_name: str) -> Iterator[None]:
+    token = _POLICY_SCOPE.set(None)
+    try:
+        with agent_ai_policy_scope(config, agent_name):
+            yield
+    finally:
+        _POLICY_SCOPE.reset(token)
+
+
+def subagent_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> _Scope:
+    """Bind a subagent's own zone in place of its caller's; a copy of the caller stays within the caller's scope.
+
+    Messaging the target directly would start a turn under only its zone, as no taint follows data across turns, so
+    the caller's zone is no boundary for what it hands over and keeping it would only stop delegation to a wider zone.
+    """
+    # An unknown target keeps the active scope; authorization refuses its turn before it runs.
+    if agent_name == caller_name or agent_name not in config.agents:
+        return agent_ai_policy_scope(config, agent_name)
+    return _own_agent_ai_policy_scope(config, agent_name)
+
+
+def subagent_widens_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> bool:
+    """Return whether the child can use a tag for a purpose its caller's live scope does not allow for that purpose."""
+    if agent_name == caller_name or agent_name not in config.agents:
+        return False
+    with refresh_active_ai_policy_scope(config), agent_ai_policy_scope(config, caller_name):
+        caller_caps = tuple(allowed_tags(config.ai_policy, purpose) for purpose in AI_PURPOSES)
+    with _own_agent_ai_policy_scope(config, agent_name):
+        child_caps = tuple(allowed_tags(config.ai_policy, purpose) for purpose in AI_PURPOSES)
+    return any(
+        caller_cap is not None and (child_cap is None or not child_cap <= caller_cap)
+        for caller_cap, child_cap in zip(caller_caps, child_caps, strict=True)
+    )
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:

@@ -250,7 +250,7 @@ class _Receiver:
         if not authenticated_sender_matches(self.client, event, target):
             raise ToDeviceDroppedError(reason="sender_device_changed")
         timing.enter("encrypted_send")
-        await send_encrypted_to_device(self.client, target, event_type=_RESPONSE_TYPE, content=content)
+        await send_encrypted_to_device(self.client, target, event_type=_RESPONSE_TYPE, content=content, volatile=True)
         return len(entries)
 
     async def on_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:

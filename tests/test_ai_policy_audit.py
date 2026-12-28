@@ -577,6 +577,33 @@ def test_strict_audits_subagent_allowlists_under_target_zones(tmp_path: Path, ca
     assert rows == expected
 
 
+def test_strict_audits_another_agents_subagent_under_its_wider_zone(tmp_path: Path) -> None:
+    """A model the caller's zone refuses stays usable by another agent's subagent whose own zone allows it."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    source["models"]["cloud"]["tags"] = ["cloud"]
+    source["agents"] = {
+        "leader": {
+            "display_name": "Leader",
+            "allow_ai_tags": ["local"],
+            "delegate_to": ["leader", "worker"],
+            "allowed_subagent_models": ["default", "cloud"],
+        },
+        "worker": {"display_name": "Worker"},
+    }
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    rows = {key: row["verdict"] for key, row in primary.items() if ".allowed_subagent_models." in key}
+    assert report["blocked_primary_count"] == 1
+    assert rows == {
+        "agents.leader.allowed_subagent_models.default": "ALLOW",
+        "agents.leader.allowed_subagent_models.cloud": "BLOCK",
+        "agents.leader.delegate_to.worker.allowed_subagent_models.default": "ALLOW",
+        "agents.leader.delegate_to.worker.allowed_subagent_models.cloud": "ALLOW",
+    }
+
+
 def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
     """An unused reranker contributes tag inventory but cannot fail strict mode."""
     source = _audit_source()

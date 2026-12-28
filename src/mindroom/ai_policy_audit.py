@@ -279,24 +279,25 @@ def _subagent_model_sites(
         yield _Site(f"{site}.default_subagent_model", "chat", agent.default_subagent_model, owner=name)
     if not agent.allowed_subagent_models:
         return
+    # Another agent's subagent runs under that agent's zone, not the caller's.
     caller_zone = intersect_allowlists(agent.allow_ai_tags)
-    narrowing = []
+    other_zones = []
     for target in dict.fromkeys(agent.delegate_to):
         if target == self_target or (target_agent := config.agents.get(target)) is None:
             continue
-        if intersect_allowlists(caller_zone, target_agent.allow_ai_tags) == caller_zone:
+        if intersect_allowlists(target_agent.allow_ai_tags) == caller_zone:
             uses_caller_zone = True
         else:
-            narrowing.append(target)
+            other_zones.append(target)
     for model_name in agent.allowed_subagent_models:
         if uses_caller_zone:
             yield _Site(f"{site}.allowed_subagent_models.{model_name}", "chat", model_name, owner=name)
-        for target in narrowing:
+        for target in other_zones:
             yield _Site(
                 f"{site}.delegate_to.{target}.allowed_subagent_models.{model_name}",
                 "chat",
                 model_name,
-                owner=(name, target),
+                owner=target,
             )
 
 

@@ -16,7 +16,7 @@ from mindroom.agent_loop.tools import PreparedTools, toolkit_instructions
 from mindroom.agents import create_agent
 from mindroom.config import resolution
 from mindroom.config.agent import AgentConfig
-from mindroom.config.main import Config
+from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.models import _DEFER_PROHIBITED_CONTROL_TOOLS, EffectiveToolConfig, ToolConfigEntry
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
@@ -1302,7 +1302,8 @@ async def test_tool_search_suggests_code_mode_only_when_eager(tmp_path: Path, co
     [
         ("chat_ui", ("show_canvas", "read_canvas_state")),
         ({"chat_ui": {"enable_show_canvas": True}}, ()),
-        ({"chat_ui": {"enable_show_canvas": True, "exclude_tools": ["open_settings"]}}, ("open_settings",)),
+        ({"chat_ui": {"enable_show_canvas": True, "exclude_tools": ["open_ui"]}}, ("open_ui",)),
+        ({"chat_ui": {"enable_show_canvas": True, "exclude_tools": ["read_canvas_state"]}}, ("read_canvas_state",)),
     ],
 )
 def test_chat_ui_instructions_map_only_the_enabled_functions(
@@ -1325,9 +1326,10 @@ def test_chat_ui_instructions_map_only_the_enabled_functions(
     for name in builtin_tool_registry().entries["chat_ui"].function_names:
         assert f"\n- {name}(" not in prompt
     assert prompt.count(_CANVAS_EXAMPLE_BULLET) == ("show_canvas" not in excluded)
-    # With show_canvas beside open_panel, the agent learns that a real website needs the Computer panel, not a canvas.
-    assert ("a canvas cannot." in prompt) is ("show_canvas" not in excluded)
-    if "show_canvas" not in excluded:
+    assert ("Use read_canvas_state" in prompt) == ("read_canvas_state" not in excluded)
+    has_website_hint = not {"show_canvas", "open_ui"}.intersection(excluded)
+    assert ("first call shows the Computer panel if available" in prompt) is has_website_hint
+    if has_website_hint:
         assert f"{_CANVAS_EXAMPLE_BULLET}\n- To show a real website," in prompt
 
 
@@ -1403,7 +1405,7 @@ def test_chat_ui_names_remote_assets_only_for_an_agent_with_canvases(
 
 @pytest.mark.asyncio
 async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_screenshot(tmp_path: Path) -> None:
-    """tool_search('browser') skips non-browser chat_ui tools and tool_search('screenshot') finds browser_read."""
+    """Tool search ranks browser tools first and does not mistake canvases for websites."""
     raw = _base_config_data()
     raw["agents"]["code"]["tools"] = [  # type: ignore[index]
         {"chat_ui": {"enable_show_canvas": True, "defer": True}},
@@ -1414,7 +1416,7 @@ async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_scre
 
     browser_matches = [m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, "browser"))["matches"])]
     assert set(browser_matches[:2]) == {"browser_read", "browser_control"}
-    assert {"open_settings", "show_canvas", "read_canvas_state"}.isdisjoint(browser_matches)
+    assert {"find_ui", "show_canvas", "read_canvas_state"}.isdisjoint(browser_matches)
 
     screenshot_matches = [
         m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, "screenshot"))["matches"])
@@ -1432,6 +1434,87 @@ async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_scre
     assert (await _search(agent, "show_canvas"))["instructions"]["chat_ui"].count(_CANVAS_EXAMPLE_BULLET) == 1
 
 
+@pytest.mark.parametrize(
+    ("filter_name", "retired"),
+    [("exclude_tools", "open_panel"), ("include_tools", "open_settings")],
+)
+def test_retired_chat_ui_filter_names_require_open_ui(tmp_path: Path, filter_name: str, retired: str) -> None:
+    """Authored filters must name open_ui rather than retired functions."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{"chat_ui": {filter_name: [retired]}}]  # type: ignore[index]
+    with pytest.raises(ConfigRuntimeValidationError, match=rf"{retired}.*open_ui"):
+        _validated_config(tmp_path, raw)
+
+
+def test_retired_chat_ui_approval_requires_equivalent_open_ui_policy(tmp_path: Path) -> None:
+    """A legacy rule must not stop gating the equivalent tool after retirement."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["chat_ui"]  # type: ignore[index]
+    rules = [{"match": "open_settings", "action": "require_approval"}]
+    raw["tool_approval"] = {"rules": rules}
+    with pytest.raises(ConfigRuntimeValidationError, match=r"open_settings.*open_ui"):
+        _validated_config(tmp_path, raw)
+
+    rules.extend({"match": name, "action": "require_approval"} for name in ("open_panel", "open_ui"))
+    config = _validated_config(tmp_path, raw)
+    assert [rule.match for rule in config.tool_approval.rules] == ["open_settings", "open_panel", "open_ui"]
+
+
+@pytest.mark.parametrize(
+    ("match", "argument", "value", "retired", "destination"),
+    [
+        ("open_*", "panel", "computer", "open_panel", "room/panel/computer"),
+        ("open_*", "section", "account", "open_settings", "settings/account"),
+        (["open_panel", "open_ui"], "panel", "computer", "open_panel", "room/panel/computer"),
+    ],
+    ids=["wildcard-panel", "wildcard-section", "list-panel"],
+)
+def test_retired_chat_ui_approval_arguments_require_destination(
+    tmp_path: Path,
+    match: str | list[str],
+    argument: str,
+    value: str,
+    retired: str,
+    destination: str,
+) -> None:
+    """A shared name match does not preserve approval filters on retired arguments."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["chat_ui"]  # type: ignore[index]
+    raw["tool_approval"] = {
+        "rules": [
+            {"match": "find_ui", "action": "auto_approve"},
+            {"match": match, "arguments": {argument: value}, "action": "require_approval"},
+        ],
+    }
+    with pytest.raises(
+        ConfigRuntimeValidationError,
+        match=rf"tool_approval\.rules\[1\].*{retired}.*{argument}.*open_ui.*"
+        + re.escape(f"arguments: {{destination: {destination}}}"),
+    ):
+        _validated_config(tmp_path, raw)
+
+
+@pytest.mark.parametrize("destination", ["room/panel/computer", "settings/account"])
+def test_chat_ui_approval_accepts_destination_and_unrelated_panel_filters(tmp_path: Path, destination: str) -> None:
+    """Destination rules work, and filters that cannot target the old built-ins remain valid."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["chat_ui"]  # type: ignore[index]
+    raw["tool_approval"] = {
+        "rules": [
+            {"match": "open_ui", "arguments": {"destination": destination}, "action": "require_approval"},
+            {"match": ["open_ui", "plugin_panel"], "arguments": {"panel": "computer"}, "action": "require_approval"},
+            {
+                "match": "open_*",
+                "arguments": {"panel": "computer"},
+                "mcp_read_only": True,
+                "action": "require_approval",
+            },
+        ],
+    }
+    rule, *_ = _validated_config(tmp_path, raw).tool_approval.rules
+    assert rule.fixed_arguments_match({"destination": destination}) == "full"
+
+
 def test_excluding_a_disabled_chat_ui_function_keeps_the_toolkit(tmp_path: Path) -> None:
     """An operator may exclude show_canvas defensively; that must not drop the other chat_ui functions."""
     raw = _base_config_data()
@@ -1441,15 +1524,16 @@ def test_excluding_a_disabled_chat_ui_function_keeps_the_toolkit(tmp_path: Path)
     agent = _code_agent(config, tmp_path)
 
     assert sorted(function.name for function in _toolkit(agent, "chat_ui").functions) == [
-        "open_panel",
-        "open_settings",
+        "find_ui",
+        "open_ui",
     ]
 
 
 @pytest.mark.parametrize(
     ("options", "available"),
     [
-        ({"include_tools": ["open_panel"]}, "open_panel"),
+        ({"include_tools": ["find_ui"]}, "find_ui"),
+        ({"include_tools": ["open_ui"]}, "open_ui"),
         ({"enable_show_canvas": True, "include_tools": ["show_canvas"]}, "show_canvas"),
     ],
 )
@@ -1470,8 +1554,8 @@ def test_chat_ui_instructions_never_point_at_a_missing_function(
     assert instructions is not None
     assert description is not None
     for name in set(builtin_tool_registry().entries["chat_ui"].function_names) - {available}:
-        assert f"{name}(" not in instructions
-        assert f"{name}(" not in description
+        assert name not in instructions
+        assert name not in description
     assert "a canvas cannot." not in instructions
     prompt = _build_prompt(agent)
     assert "chat_ui only affects MindRoom Chat" in prompt
@@ -1491,20 +1575,19 @@ def test_chat_ui_instructions_name_only_the_functions_a_narrowed_agent_is_offere
     if narrowed_by == "approval":
         raw["tool_approval"] = {
             "rules": [
-                {"match": "open_panel", "action": "require_approval"},
                 {"match": "show_canvas", "action": "require_approval"},
                 {"match": "read_canvas_state", "action": "require_approval"},
             ],
         }
     config = _validated_config(tmp_path, raw)
     narrowing: dict[str, Any] = {
-        "function_filter": {"tool_function_filter": lambda function: function.name == "open_settings"},
+        "function_filter": {"tool_function_filter": lambda function: function.name == "open_ui"},
         "persona": {
             "persona": SubagentPersona(
                 source_kind="inline",
                 source_name="",
                 system_prompt="You open settings.",
-                tools=("chat_ui.open_settings",),
+                tools=("chat_ui.open_ui",),
             ),
         },
         "approval": {},
@@ -1513,9 +1596,11 @@ def test_chat_ui_instructions_name_only_the_functions_a_narrowed_agent_is_offere
     agent = _code_agent(config, tmp_path, **narrowing)
     chat_ui = _toolkit(agent, "chat_ui")
 
-    assert [function.name for function in chat_ui.functions] == ["open_settings"]
+    expected = ["find_ui", "open_ui"] if narrowed_by == "approval" else ["open_ui"]
+    assert [function.name for function in chat_ui.functions] == expected
     for text in (_build_prompt(agent), chat_ui.guidance or ""):
         assert "chat_ui only affects MindRoom Chat" in text
+        assert ("Use find_ui to include copyable in-app links" in text) == ("find_ui" in expected)
         assert "a canvas cannot." not in text
         assert "https://cdn.jsdelivr.net/npm/" not in text
         assert _CANVAS_EXAMPLE_BULLET not in text
@@ -1664,7 +1749,7 @@ def test_unsupported_models_use_portable_tool_search(
 
 @pytest.mark.asyncio
 async def test_browser_catalog_points_at_the_deferred_chat_ui_panel(tmp_path: Path) -> None:
-    """The deferred catalog exposes both browser and chat_ui Computer/Members panel discovery without coupling."""
+    """The deferred catalog and search expose Chat destinations without coupling them to browser tools."""
     raw = _base_config_data()
     raw["agents"]["code"]["tools"] = [  # type: ignore[index]
         {"browser": {"defer": True}},
@@ -1675,10 +1760,11 @@ async def test_browser_catalog_points_at_the_deferred_chat_ui_panel(tmp_path: Pa
     agent = _code_agent(config, tmp_path)
 
     catalog = next(block for block in agent.prompt.instructions if block.startswith("## Deferred Tools\n"))
-    assert "chat_ui.open_panel" not in catalog
-    assert "Computer/Members panels" in catalog
+    assert "chat_ui.open_ui" not in catalog
+    assert "Computer/Members panels, Settings, Connections" in catalog
     assert (await _search(agent, "browser"))["matches"][0]["toolkit"] == "browser"
-    assert any(match["toolkit"] == "chat_ui" for match in (await _search(agent, "computer"))["matches"])
+    for query in ("computer", "members", "settings", "connections"):
+        assert any(match["toolkit"] == "chat_ui" for match in (await _search(agent, query))["matches"]), query
 
 
 class _CrmTools(Toolkit):

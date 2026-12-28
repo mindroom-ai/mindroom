@@ -197,7 +197,7 @@ async def test_catalog_is_encrypted_to_the_requesting_device_and_tracks_live_rel
     fake_plain_member_reads.assert_awaited_once_with(harness.client, ROOM)
     [call] = harness.client.encrypted_to_device.await_args_list
     [message] = call.args
-    assert call.kwargs == {"recipient_ed25519": "REQUESTER"}
+    assert call.kwargs == {"recipient_ed25519": "REQUESTER", "volatile": True}
     assert (message.type, message.recipient, message.recipient_device) == (
         "io.mindroom.commands.response",
         USER,

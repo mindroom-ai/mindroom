@@ -444,6 +444,10 @@ spec:
             - name: MATRIX_HOMESERVER
               value: {{ .Values.matrix.homeserverUrl | quote }}
             {{- end }}
+            {{- if .Values.matrix.publicHomeserverUrl }}
+            - name: MATRIX_PUBLIC_HOMESERVER
+              value: {{ .Values.matrix.publicHomeserverUrl | quote }}
+            {{- end }}
             {{- if .Values.matrix.serverName }}
             - name: MATRIX_SERVER_NAME
               value: {{ .Values.matrix.serverName | quote }}
