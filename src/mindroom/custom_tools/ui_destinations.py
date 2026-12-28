@@ -38,9 +38,9 @@ _CATALOG_FILE = "ui_destinations_catalog_v1.json"
 # Public paths or camelCase setting IDs should match common natural-language searches.
 _WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^\w]+|_")
 _STOP_WORDS = frozenset(
-    "a about am an and app are as at be but by can could did do does for from happen happens how i in is it me my of "  # noqa: SIM905
-    "on or please s see so that the them there these they this those to was way were what when where which who why "
-    "will with would you your".split(),
+    "a about am an and any app are as at be but by can could did do does for from get happen happens has have how "  # noqa: SIM905
+    "i if im in is it just m many me much my need not of on one or please s see so that the them there these they this "
+    "those to want was way were what when where whether which who why will with would you your".split(),
 )
 _PLURAL = re.compile(r"(?<=\w{3})(?<![su])s$")
 _VERB_SUFFIX = re.compile(r"(?<=\w{3})(ing|ed)$")
@@ -417,7 +417,7 @@ def _terms(words: str) -> set[str]:
     for word in words.split():
         if word in _STOP_WORDS:
             continue
-        singular = _PLURAL.sub("", word)
+        singular = word.removesuffix("ies") + "y" if word.endswith("ies") else _PLURAL.sub("", word)
         stem = _VERB_SUFFIX.sub("", singular)
         if stem != singular and stem.endswith(("gg", "nn", "pp", "tt")):
             stem = stem[:-1]
@@ -456,23 +456,23 @@ def _rank(
         aliases = tuple(map(_words, aliases))
         primary = f"{title} {key} {_words(' '.join((*keywords, *aliases)))}"
         text = f"{primary} {_words(body)}"
-        weights = dict.fromkeys(_terms(text), 1) | dict.fromkeys(_terms(primary), 2) | dict.fromkeys(_terms(title), 3)
-        counts.update(weights.keys())
+        entry_terms = _terms(text)
+        counts.update(entry_terms)
 
         if isinstance(entry, _Guide):
             tier = 5 if query in (title, key) else 0
         else:
             tier = _substring_tier(query, title, key, aliases, primary, text)
-        fields.append((tier, weights, entry))
+        fields.append((tier, entry_terms, entry))
 
     # Unseen words count as rare too: matching only "thread" must not answer an unknown thread question.
     rarity = {word: 1 / (1 + log(max(1, counts[word]))) for word in terms}
     minimum = 0.55 * fsum(rarity.values())
     ranked = []
-    for tier, weights, entry in fields:
-        matched = terms & weights.keys()
-        if tier or (matched and fsum(rarity[word] for word in matched) >= minimum):
-            ranked.append((tier, fsum(rarity[word] * weights[word] for word in matched), entry))
+    for tier, entry_terms, entry in fields:
+        score = fsum(rarity[word] for word in terms & entry_terms)
+        if tier or (score and score >= minimum):
+            ranked.append((tier, score, entry))
     ranked.sort(key=lambda item: (-item[0], -item[1], item[2].id))
     return [entry for _, _, entry in ranked]
 
@@ -556,4 +556,7 @@ def search_ui_destinations(
         if entry.advanced:
             metadata["advanced"] = True
         results.append(metadata)
-    return {"guides": guides, "results": results, "patterns": patterns}
+    response: dict[str, object] = {"guides": guides, "results": results, "patterns": patterns}
+    if kind is None and not guides:
+        response["topics"] = [guide.question for guide in catalog.guides]
+    return response

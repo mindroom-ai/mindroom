@@ -88,6 +88,13 @@ def guide_catalog(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     """Use independent sample guides so the backend tests do not depend on editorial choices in Chat."""
     guides = [
         {
+            "id": "cost",
+            "question": "Where can I see the cost of a reply?",
+            "answer": "Choose Reply stats.",
+            "keywords": [],
+            "links": [],
+        },
+        {
             "id": "find-members",
             "question": "Where are the people in a room?",
             "answer": "Choose Members in the room header.",
@@ -132,16 +139,30 @@ def guide_catalog(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         ("What's snoozing?", "snooze-thread"),
         ("Where in the app can I see about resolving my threads?", "resolve-thread"),
         ("How can I hide this thread until later?", "snooze-thread"),
+        ("How much do my replies cost?", "cost"),
         ("Can I turn on automatic translation for my thread?", None),
     ],
 )
 def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], query: str, guide_id: str | None) -> None:
     """Prefer a matching guide, without treating an incidental word as a match for an unknown feature."""
-    guides = search_ui_destinations(query)["guides"]
+    found = search_ui_destinations(query)
     if guide_id is None:
-        assert guides == []
+        assert found["guides"] == []
+        assert found["topics"] == list(guide_catalog.values())
     else:
-        assert guides[0]["question"] == guide_catalog[guide_id]
+        assert found["guides"][0]["question"] == guide_catalog[guide_id]
+        assert "topics" not in found
+
+
+def test_discovery_topics_can_be_reused_as_exact_questions(guide_catalog: dict[str, str]) -> None:
+    """Browse all guide questions, then use one verbatim to get that guide first."""
+    found = search_ui_destinations(limit=1)
+    assert found["guides"] == []
+    assert found["topics"] == list(guide_catalog.values())
+    for topic in found["topics"]:
+        result = search_ui_destinations(topic)
+        assert result["guides"][0]["question"] == topic
+        assert "topics" not in result
 
 
 def test_discovery_guides_have_copyable_links_and_their_own_limit(guide_catalog: dict[str, str]) -> None:
@@ -157,8 +178,9 @@ def test_discovery_guides_have_copyable_links_and_their_own_limit(guide_catalog:
         },
     ]
     assert len(search_ui_destinations("thread", limit=1)["guides"]) == 3
-    assert search_ui_destinations("thread", kind="room_setting")["guides"] == []
-    assert search_ui_destinations()["guides"] == []
+    filtered = search_ui_destinations("thread", kind="room_setting")
+    assert filtered["guides"] == []
+    assert "topics" not in filtered
 
 
 @pytest.mark.parametrize(

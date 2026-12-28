@@ -1,0 +1,71 @@
+name: Sync Chat UI catalog
+
+on:
+  schedule:
+    - cron: '37 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-chat-ui-catalog
+
+jobs:
+  sync:
+    if: github.repository == 'mindroom-ai/mindroom' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CATALOG: src/mindroom/custom_tools/ui_destinations_catalog_v1.json
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Download the Chat catalog
+        id: catalog
+        run: |
+          curl --fail --silent --show-error --retry 3 --max-time 60 --output "$CATALOG" \
+            https://raw.githubusercontent.com/mindroom-ai/mindroom-chat/main/src/app/destinations/__fixtures__/ui-destinations-catalog-v1.json
+          git diff --quiet -- "$CATALOG" || echo 'changed=true' >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        if: steps.catalog.outputs.changed == 'true'
+        with:
+          enable-cache: false
+      - name: Validate the catalog
+        if: steps.catalog.outputs.changed == 'true'
+        run: uv run pytest tests/test_ui_destinations.py -n 0 --no-cov
+      - name: Mint release bot token
+        id: pr-token
+        if: steps.catalog.outputs.changed == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or update catalog pull request
+        if: steps.catalog.outputs.changed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.pr-token.outputs.token }}
+        run: |
+          branch=chore/sync-chat-ui-catalog
+          ref="refs/heads/$branch"
+          remote=$(git ls-remote origin "$ref" | cut -f1)
+          if [[ -n "$remote" ]]; then
+            git fetch --depth=1 origin "$ref"
+          fi
+          if [[ -z "$remote" ]] || ! git diff --quiet FETCH_HEAD -- "$CATALOG"; then
+            git add -- "$CATALOG"
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Sync Chat UI catalog'
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push --force-with-lease="$ref:$remote" origin "HEAD:$ref"
+          fi
+          pr=$(gh pr list --base main --head "$branch" --state open --json number --jq '.[0].number // ""')
+          if [[ -z "$pr" ]]; then
+            gh pr create --base main --head "$branch" --title 'Sync Chat UI catalog' \
+              --body 'Copy the current public destination and guide export from MindRoom Chat.'
+          fi

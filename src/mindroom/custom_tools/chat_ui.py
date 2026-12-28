@@ -440,7 +440,8 @@ class ChatUITools(Toolkit):
     async def find_ui(self, query: str = "", kind: str | None = None, limit: int = 10) -> str:
         """Look up how MindRoom Chat works or where something is before answering.
 
-        Use the guides and copyable links. If nothing fits, say you don't know rather than guessing buttons.
+        Use the guides and copyable links. If no guide matches, look for a relevant question in topics and query it verbatim.
+        If nothing fits, say you don't know rather than guessing buttons.
 
         Args:
             query: Question, keywords, or destination ID.

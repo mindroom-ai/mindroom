@@ -38,6 +38,7 @@ _CODE_RUNNING_JOBS = (
     ("release.yml", "build_macos_helper"),
     ("security-scan.yml", "scan"),
     ("smoke-stacks.yml", "smoke"),
+    ("sync-chat-ui-catalog.yml", "sync"),
     ("tach.yml", "check"),
     ("tailnet-gateway.yml", "go-test"),
     ("tailnet-gateway.yml", "headscale-e2e"),
@@ -234,6 +235,7 @@ def test_generated_docs_are_checked_rather_than_pushed_from_ci() -> None:
         "platform-backend-tests.yml",
         "publish-helm-charts.yml",
         "release.yml",
+        "sync-chat-ui-catalog.yml",
         "tailnet-gateway.yml",
     ],
 )

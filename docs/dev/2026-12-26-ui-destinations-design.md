@@ -145,6 +145,8 @@ The following surfaces are intentionally excluded from `mindroom://ui/` and enfo
 
 ## Delivery and cross-repo handoff
 
+MindRoom Chat owns the guide text and publishes it in its [destination catalog export](https://github.com/mindroom-ai/mindroom-chat/blob/main/src/app/destinations/__fixtures__/ui-destinations-catalog-v1.json), which `sync-chat-ui-catalog.yml` copies into the backend through a pull request.
+
 1. **Sync the catalog**: Use Chat's `scripts/export-ui-destinations-catalog.mjs --out` to write the backend's `src/mindroom/custom_tools/ui_destinations_catalog_v1.json`, refresh Chat's fixture from the backend's `tests.chat_ui_contract_fixture` exporter, and check both with `sharedFixturesParity.test.ts` and `chatUiBackendContract.test.ts`.
 2. **Verify the backend against Chat main first**: The reusable workflow on Chat main exports the default 30-case legacy fixture, even with a branch override.
    Set `Depends-On: mindroom-ai/mindroom#<number>` on the Chat PR so it can verify the extended 50-case fixture exported with `--include-destinations`.
