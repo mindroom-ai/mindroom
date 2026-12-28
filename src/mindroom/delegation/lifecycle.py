@@ -50,6 +50,7 @@ from mindroom.delegation.parent_updates import ParentChannelState, scoped_parent
 from mindroom.delegation.personas import caller_toolkit_names
 from mindroom.delegation.policy import (
     DelegationGrant,
+    SteeringDispatchSnapshot,
     authorize_child_route,
     delegation_grant,
     delegation_route_destination,
@@ -257,6 +258,7 @@ class ChildRunObservation:
     dispatch_config: Config | None = None
     runtime_paths: RuntimePaths | None = None
     inflight_steering: tuple[SteeringNote, ...] = ()
+    dropped_parent_steering: int = 0
     turn_prompt: str = ""
     turn_operation: DelegationTurnOperation = "start"
     delivered_parent_steering: list[str] = field(default_factory=list)
@@ -413,6 +415,11 @@ def active_delegation_edges(owner: ToolExecutionIdentity) -> tuple[tuple[str, st
     return tuple(reversed(edges))
 
 
+def _pin_steering_snapshot(steering: SteeringChannel | None, config: Config, runtime_paths: RuntimePaths) -> None:
+    if steering is not None and (steering.dispatch_snapshot is None or steering.dispatch_snapshot.config is not config):
+        steering.dispatch_snapshot = SteeringDispatchSnapshot.capture(config, runtime_paths)
+
+
 def child_tool_runtime_context(
     context: ToolRuntimeContext,
     child: DelegationChild,
@@ -464,6 +471,7 @@ def child_tool_runtime_context(
         ),
         runtime_media_attachments=previous.runtime_media_attachments if previous is not None else dict(caller_media),
     )
+    _pin_steering_snapshot(observation.steering, config, context.runtime_paths)
     return observation.tool_context
 
 
@@ -574,14 +582,12 @@ async def settle_child_response(
     decision = _restore_budget_outcome(child, response)
     stopped = "Child stopped at its cost limit." if decision == "stop" else reloaded
     reason = "cost_limit" if child.budget_stopped else "config_reload" if reloaded else response.loop_stop_reason
-    child.runtime_facts = _response_facts(response, reason)
+    child.runtime_facts = _response_facts(child, response, reason, undelivered_steers=undelivered_steers)
     if stopped and response.status != RunStatus.cancelled:
         child.status, child.result = "failed", response.unfinished_handoff(stopped)
     elif response.status == RunStatus.completed:
         child.status = "completed" if content is not None else "failed"
         child.result = content if content is not None else response.unfinished_handoff()
-        if undelivered_steers:
-            child.runtime_facts["undelivered_steers"] = undelivered_steers
     elif response.status == RunStatus.cancelled:
         child.status = "cancelled"
         child.result = response.unfinished_handoff()
@@ -655,7 +661,17 @@ def _saved_budget_facts(response: RunRecord) -> BudgetStatus | None:
     return None
 
 
-def _response_facts(response: RunRecord, reason: str | None) -> dict[str, int | float | str]:
+def _response_facts(
+    child: DelegationChild,
+    response: RunRecord,
+    reason: str | None,
+    *,
+    undelivered_steers: int = 0,
+) -> dict[str, int | float | str]:
+    # An approval pause settles a run, not the turn. Keep unread notes reported by any earlier leg.
+    saved_steers = child.runtime_facts.get("undelivered_steers")
+    if isinstance(saved_steers, int):
+        undelivered_steers += saved_steers
     usage = turn_metrics(response)
     elapsed = usage.duration if usage is not None else None
     peak = reported_context_peak(response)
@@ -664,6 +680,7 @@ def _response_facts(response: RunRecord, reason: str | None) -> dict[str, int | 
         **({"steps": response.model_calls} if response.model_calls is not None else {}),
         **({"ctx_peak_tokens": peak} if peak is not None else {}),
         **({"stop_reason": reason} if reason is not None else {}),
+        **({"undelivered_steers": undelivered_steers} if undelivered_steers else {}),
     }
 
 
@@ -715,7 +732,7 @@ async def finish_child_turn(
         if interrupted_run is not None:
             decision = _restore_budget_outcome(child, interrupted_run)
             stop_reason = "cost_limit" if decision else "restart" if reason == RESTART_INTERRUPTION_REASON else status
-            child.runtime_facts = _response_facts(interrupted_run, stop_reason)
+            child.runtime_facts = _response_facts(child, interrupted_run, stop_reason)
             if reason == RESTART_INTERRUPTION_REASON and decision is not None:
                 child.result = interrupted_run.unfinished_handoff("Restart interrupted the cost-limited child.")
             elif reason != RESTART_INTERRUPTION_REASON:
@@ -991,11 +1008,13 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
         if observation is None or not observation.owns(state.record) or observation.steering is None:
             return SendRequest()
         observation.steering.released.clear()
-        if notes := observation.steering.drain():
-            observation.inflight_steering = notes
-            notes = await recheck_steering_models(observation, notes)
+        if drained := observation.steering.drain():
+            observation.inflight_steering = drained
+            notes = await recheck_steering_models(observation, drained)
+            parent_tasks = tuple(note.message for note in notes if not note.sender_id)
+            observation.dropped_parent_steering += sum(not note.sender_id for note in drained) - len(parent_tasks)
+            observation.inflight_steering = ()
             if notes:
-                parent_tasks = tuple(note.message for note in notes if not note.sender_id)
                 state.messages.append(
                     Message(
                         role="user",
@@ -1012,7 +1031,6 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
                     if observation.approved_routes.get(route) == (destination, previous_count):
                         observation.approved_routes[route] = destination, len(observation.delivered_parent_steering)
                 await record_child_steering(observation.audit, notes)
-            observation.inflight_steering = ()
         return SendRequest()
 
     return inject
@@ -1200,6 +1218,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     having received; an attempt that resumes a stored run adds what that run's row holds (``_execute_child``).
     """
     started = monotonic()
+    _pin_steering_snapshot(steering, config, runtime_paths)
     audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
     parent = _CHILD_RUN.get()
     # The caller's context is current until the child's run rebinds it. A nested child's caller is a child, whose context
@@ -1312,7 +1331,8 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
                         response,
                         config=config,
                         runtime_paths=runtime_paths,
-                        undelivered_steers=sum(not note.sender_id for note in undelivered),
+                        undelivered_steers=observation.dropped_parent_steering
+                        + sum(not note.sender_id for note in undelivered),
                         paused_tools=_paused_child_tools(observation, context)
                         if response.status == RunStatus.paused
                         else None,

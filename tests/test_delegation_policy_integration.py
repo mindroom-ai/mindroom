@@ -46,6 +46,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.runs import RunStatus
 from mindroom.providers import registry
 from mindroom.thread_models import resolve_thread_model_override
+from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import (
     agent_workspace_root_path,
@@ -948,14 +949,29 @@ async def test_child_cannot_dispatch_to_a_repointed_alias(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["while-running", "approval-denied", "approval-allowed"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "api-key-without-hook",
+        "temperature-without-hook",
+        "id-without-hook",
+        "reload-before-steer",
+        "reload-after-steer",
+        "remove-hook-before-steer",
+        "add-hook-before-steer",
+        "approval-denied",
+        "approval-allowed",
+    ],
+)
 async def test_parent_steering_cannot_cross_a_repointed_alias_without_authorization(  # noqa: C901, PLR0915 - exercise the full approval and delivery boundary.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
     """A new parent note cannot reach a stale adapter, and approval cannot replay notes onto an unauthorized one."""
-    running = change == "while-running"
+    running = not change.startswith("approval-")
+    no_hook = change.endswith("-without-hook")
+    refused = change in {"reload-before-steer", "remove-hook-before-steer", "add-hook-before-steer"}
     config = delegating_config(
         child_tools=["report"],
         rules=[ApprovalRuleConfig(match="write_report", action="require_approval")],
@@ -975,7 +991,7 @@ async def test_parent_steering_cannot_cross_a_repointed_alias_without_authorizat
         if ctx.operation == "steer":
             provider = ctx.config.models["child-route"].provider
             seen.append((provider, ctx.task))
-            if provider == "openai" and change != "approval-allowed" and ctx.task == steers[-1]:
+            if provider == "openai" and change == "approval-denied" and ctx.task == steers[-1]:
                 ctx.deny("Keep the backup plan local.")
 
     async def wait_for_parent() -> None:
@@ -984,8 +1000,20 @@ async def test_parent_steering_cannot_cross_a_repointed_alias_without_authorizat
 
     def reload_alias() -> Config:
         updated = config.model_copy(deep=True)
-        updated.models["child-route"] = ModelConfig(provider=new_provider, id="child-after-reload")
-        publish_test_plugins(updated, conversation.paths)
+        edits = {
+            "api-key-without-hook": {"api_key": "replacement-test-key"},
+            "temperature-without-hook": {"extra_kwargs": {"temperature": 0.8}},
+            "id-without-hook": {"id": "child-after-reload"},
+        }
+        updated.models["child-route"] = updated.models["child-route"].model_copy(
+            update=edits.get(change, {"provider": new_provider, "id": "child-after-reload"}),
+        )
+        if change == "add-hook-before-steer":
+            publish_hook_plugin(updated, conversation.paths, "steering-policy", [steering_policy])
+        else:
+            if change == "remove-hook-before-steer":
+                updated.plugins = []
+            publish_test_plugins(updated, conversation.paths)
         return updated
 
     first = ScriptedModel(
@@ -999,7 +1027,11 @@ async def test_parent_steering_cannot_cross_a_repointed_alias_without_authorizat
     with registered_report_tool() as reports:
         await conversation.open()
         install_model_providers(monkeypatch, providers)
-        view = publish_hook_plugin(config, conversation.paths, "steering-policy", [steering_policy])
+        view = (
+            publish_test_plugins(config, conversation.paths)
+            if no_hook or change == "add-hook-before-steer"
+            else publish_hook_plugin(config, conversation.paths, "steering-policy", [steering_policy])
+        )
         context = replace(
             _delegate_runtime_context(
                 config,
@@ -1037,13 +1069,20 @@ async def test_parent_steering_cannot_cross_a_repointed_alias_without_authorizat
                     )
                     handle, _ = json.JSONDecoder().raw_decode(str(answer_of(parent, "start").content))
                     await entered.wait()
-                    if running:
+                    if refused or no_hook:
                         live = reload_alias()
                     for text in steers:
-                        queued = await tools.steer_subagent(subagent_id=handle["subagent_id"], message=text)
-                        assert json.loads(queued)["status"] == "queued"
+                        receipt = await tools.steer_subagent(subagent_id=handle["subagent_id"], message=text)
+                        if refused:
+                            assert receipt.startswith("Cannot steer:")
+                            assert "changed during this delegated turn" in receipt
+                        else:
+                            assert json.loads(receipt)["status"] == "queued"
                     channel = find_steering_channel(conversation.paths.storage_root, handle["subagent_id"])
                     assert channel is not None
+                    assert tuple(note.message for note in channel.peek()) == (() if refused else steers)
+                    if change == "reload-after-steer":
+                        live = reload_alias()
                     assert isinstance(
                         channel.enqueue(peer, sender=replace(channel, subagent_id="b" * 32)),
                         SteeringReceipt,
@@ -1062,6 +1101,11 @@ async def test_parent_steering_cannot_cross_a_repointed_alias_without_authorizat
                         cards.decision.set_result(BackgroundApprovalDecision("approved", None))
                     status = "failed" if change == "approval-denied" else "completed"
                     await wait_for_status(conversation.runtime, handle["job_id"], status)
+                    job = await conversation.job(handle["job_id"])
+                    payload = await read_result_payload(conversation.runtime, job)
+                    assert isinstance(payload.value, str)
+                    facts = json.loads(payload.value)["runtime"]
+                    assert facts.get("undelivered_steers", 0) == (len(steers) if change == "reload-after-steer" else 0)
         finally:
             release.set()
             if not cards.decision.done():
@@ -1070,17 +1114,18 @@ async def test_parent_steering_cannot_cross_a_repointed_alias_without_authorizat
 
     assert len(first.requests) == 2
     assert (reports.written, len(resumed.requests)) == ((["written"], 1) if change == "approval-allowed" else ([], 0))
-    assert seen == [("ollama", task) for task in steers] + ([] if running else [("openai", task) for task in steers])
+    checked_providers = ("openai",) if change == "reload-after-steer" else () if running else ("ollama", "openai")
+    assert seen == [(provider, task) for provider in checked_providers for task in steers]
     for text in steers:
-        assert any(text in str(m.content) for m in first.requests[-1].messages) is not running
-        if resumed.requests:
-            assert any(text in str(m.content) for m in resumed.requests[0].messages)
-    if running:
-        assert any(peer in str(m.content) for m in first.requests[-1].messages)
-        [audit] = list(tmp_path.glob("agents/code/workspace/.mindroom/delegations/*/*/events.jsonl"))
-        events = [json.loads(line) for line in audit.read_text().splitlines()]
-        assert [e["data"]["delivered"] for e in events if e["kind"] == "parent_steering"] == [False, False]
-    else:
+        assert any(text in str(m.content) for m in first.requests[-1].messages) == (not running or no_hook)
+    assert all(any(text in str(m.content) for m in req.messages) for req in resumed.requests for text in steers)
+    assert any(peer in str(m.content) for m in first.requests[-1].messages)
+    [audit] = list(tmp_path.glob("agents/code/workspace/.mindroom/delegations/*/*/events.jsonl"))
+    events = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert [e["data"]["delivered"] for e in events if e["kind"] == "parent_steering"] == (
+        [] if refused else [not running or no_hook] * len(steers)
+    )
+    if not running:
         job = conversation.runtime.retained_job(handle["job_id"])
         assert job is not None
         child_run = await read_child_run(delegation_child(job), live, conversation.paths)

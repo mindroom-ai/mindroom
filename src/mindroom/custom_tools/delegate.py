@@ -454,6 +454,13 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             return "Subagent storage scope changed; cannot steer this subagent."
         if (rejection := channel.rejection()) is not None:
             return _steering_receipt(channel, rejection)
+        snapshot = channel.dispatch_snapshot
+        if (
+            resolved_model is not None
+            and snapshot is not None
+            and snapshot.drifted(auth, resolved_model, self._runtime_paths)
+        ):
+            return f"Cannot steer: model `{resolved_model}` changed during this delegated turn."
         destination = delegation_route_destination(auth, resolved_model) if resolved_model is not None else None
         denial = await check_dispatch_policy(
             caller_name=self._agent_name,

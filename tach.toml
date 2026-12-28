@@ -15679,8 +15679,10 @@ depends_on = [
     "mindroom.delegation.audit",
     "mindroom.delegation.state",
     "mindroom.hooks.context",
+    "mindroom.hooks.types",
     "mindroom.logging_config",
     "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.plugins",
     "mindroom.tool_system.tool_hooks",
 ]
 visibility = [

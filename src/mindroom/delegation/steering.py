@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
     from pathlib import Path
 
+    from mindroom.delegation.policy import SteeringDispatchSnapshot
     from mindroom.llm.messages import Message
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -195,6 +196,7 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     status_provider: Callable[[], _ChildStatus] | None = None
     model_provider: Callable[[], str | None] | None = None
     resolved_model_provider: Callable[[], str | None] | None = None
+    dispatch_snapshot: SteeringDispatchSnapshot | None = field(default=None, repr=False)
     # The child's authoring facts, so a steer dispatch policy sees what the child it steers actually runs under.
     has_persona_override: bool = False
     dedicated_worker: bool = False
@@ -278,6 +280,7 @@ def steering_channel(
     status_provider: Callable[[], _ChildStatus] | None = None,
     model_provider: Callable[[], str | None] | None = None,
     resolved_model_provider: Callable[[], str | None] | None = None,
+    dispatch_snapshot: SteeringDispatchSnapshot | None = None,
     has_persona_override: bool = False,
     dedicated_worker: bool = False,
     has_fork: bool = False,
@@ -301,6 +304,7 @@ def steering_channel(
         status_provider,
         model_provider,
         resolved_model_provider,
+        dispatch_snapshot=dispatch_snapshot,
         has_persona_override=has_persona_override,
         dedicated_worker=dedicated_worker,
         has_fork=has_fork,
