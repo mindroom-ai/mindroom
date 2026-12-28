@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_cli.events import managed_shell_events
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, is_shell_command
+from mindroom.agent_cli.shell_contract import is_shell_command
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.config.worker_backend import scratch_workers_enabled
@@ -79,7 +79,6 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_function import (
-    OUTPUT_PATH_ARGUMENT,
     SERVICE_ARGUMENT,
     SERVICE_REQUIRES_MANAGED_CALL,
     ToolGate,
@@ -87,7 +86,6 @@ from mindroom.tool_system.tool_function import (
     ToolReceiptText,
     ToolValue,
     check_turn_restrictions,
-    normalize_output_path_argument,
     read_service,
     turn_restrictions_refusal,
 )
@@ -1046,17 +1044,8 @@ async def _run_operation(
         check_current_execution_authority()
         async with owned_sync_tool_completion(JOB_CALL_EXECUTOR):
             result = await run_tool_call(function, call.arguments, call.context, middleware=inner)
-        # Shell file receipts (even failed redirects) and explicitly tailed output are not complete shell text.
-        # A named-worker result can also contain placement metadata alongside its text.
-        preview_safe = (
-            function.registered_toolkit == "shell"
-            and function.name == SHELL_FUNCTION
-            and normalize_output_path_argument(call.arguments.get(OUTPUT_PATH_ARGUMENT)) is None
-            and call.arguments.get("tail") is None
-            and _plain_shell_output(result.value)
-        )
         encoding = asyncio.create_task(
-            asyncio.to_thread(_saved_outcome, result, baseline, call.context.session_state, preview_safe=preview_safe),
+            asyncio.to_thread(_saved_outcome, result, baseline, call.context.session_state),
         )
         try:
             return await wait_for_future_until_complete(encoding)
@@ -1065,21 +1054,7 @@ async def _run_operation(
             return encoding.result()
 
 
-def _plain_shell_output(value: object) -> bool:
-    """Recognize native shell text (including nonzero exits), not a file/handle receipt or tool diagnostic."""
-    if isinstance(value, ToolOutcome) and (value.saved_output is not None or value.counts_as_tool_failure):
-        return False
-    text = value.content if isinstance(value, ToolOutcome) else value
-    return isinstance(text, str) and not isinstance(text, ToolReceiptText)
-
-
-def _saved_outcome(
-    result: CallResult,
-    baseline: dict[str, Any],
-    state: dict[str, Any],
-    *,
-    preview_safe: bool,
-) -> BackgroundOutcome:
+def _saved_outcome(result: CallResult, baseline: dict[str, Any], state: dict[str, Any]) -> BackgroundOutcome:
     """Encode a finished call's outcome with the session-state changes it made, off the event loop.
 
     It fails when it raised, or when the policy answered it with a failed outcome, as for a call a plugin hook declined.
@@ -1103,7 +1078,6 @@ def _saved_outcome(
             state_delta=session_state_delta(baseline, state),
             error=failure,
             counts_as_tool_failure=counts_as_tool_failure,
-            inspectable_shell_preview=preview_safe,
         )
         encoded = encode_result_payload(payload)
     except Exception as error:
@@ -1114,11 +1088,10 @@ def _saved_outcome(
             "failed",
             f"The call ran, but its result could not be saved ({reason}). Its effects stand: do not call it again.",
         )
-    return BackgroundOutcome(
-        "completed" if failure is None else "failed",
-        result=failure if failure is not None else value.content if isinstance(value, ToolValue) else str(value),
-        result_payload=encoded,
-    )
+    if failure is not None:
+        return BackgroundOutcome("failed", result=failure, result_payload=encoded)
+    text = value.content if isinstance(value, ToolValue) else str(value)
+    return BackgroundOutcome("completed", result=text, result_payload=encoded)
 
 
 __all__ = [

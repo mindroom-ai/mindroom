@@ -27,8 +27,8 @@ Keep old traces readable and preserve older clients' tool positions by changing 
 ## Inspecting the owning job
 
 Chat shows a static “Continued in background” action and keeps live progress in the jobs bar.
-An expanded call can show the **shell job's** outcome, which need not be the outcome of every command it ran.
-The bar is a partial, live-only list in unencrypted room state, so neither storing results there nor interpreting disappearance as success is safe.
+An expanded call can show the **shell job's** status, which need not be the outcome of any individual nested call.
+The bar is a partial, live-only list in unencrypted room state, and disappearance is not evidence of success.
 The job still owns collection, follow-up delivery, cancellation and expiry.
 
 `GET /api/rooms/{room_id}/background-jobs/{job_id}` accepts the original reply sender's Matrix ID as `sender_id` and its resolved `thread_id` where applicable.
@@ -39,9 +39,10 @@ Check the recipient, session, live grant and visibility, including on cold reads
 Reject silent, inline, private-to-another-user and workflow-node work, and give the same unavailable response for unknown, expired and unauthorized jobs after the room guard.
 A trace is a link, never authority.
 
-Return only `job_id`, `tool`, `status`, `truncated` and an optional bounded, redacted terminal `result_preview` through the no-store client API over HTTPS or Matrix Olm.
-Never return arguments, raw payloads, live output or adapter data.
-Omit previews when redaction cannot be applied safely, in particular when a stored prefix has already lost the surrounding context.
+Return only `job_id`, the literal `tool: "shell"`, and the actual job `status` through the no-store client API over HTTPS or Matrix Olm.
+The status is one of `running`, `awaiting_approval`, `cancel_requested`, `completed`, `failed`, `cancelled`, `denied`, or `interrupted`.
+Never return output, arguments, progress, payloads, or adapter data, even after the job ends.
+The original reply and ordinary job delivery already have their own roles, so inspecting status neither rewrites history nor duplicates the result.
 Do not claim, wait for, consume or change the job.
 Read on demand from the original trusted message context, not from copies, and never persist fetched details in the timeline.
 Older messages without explicit handoffs keep their existing fallback; an unavailable read leaves the historical handoff intact.

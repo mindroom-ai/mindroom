@@ -20,14 +20,11 @@
   "running": {
     "job_id": "0123456789abcdef",
     "tool": "shell",
-    "status": "running",
-    "truncated": false
+    "status": "running"
   },
   "completed": {
     "job_id": "0123456789abcdef",
     "tool": "shell",
-    "status": "completed",
-    "truncated": false,
-    "result_preview": "Example output."
+    "status": "completed"
   }
 }

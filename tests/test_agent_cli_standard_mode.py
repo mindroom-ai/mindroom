@@ -8,7 +8,7 @@ import json
 import weakref
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 import pytest
@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_cli.session import TurnToolRegistry
+    from mindroom.tool_jobs.runtime import _JobWait
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -547,17 +548,20 @@ async def test_a_backgrounded_native_shell_masks_cli_secrets_in_job_handle_and_r
 
 
 @pytest.mark.asyncio
-async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: PLR0915 - one ordered CLI lifecycle
+@pytest.mark.parametrize("release", ["steer", "timeout"])
+async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: C901, PLR0915 - one ordered CLI lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    release: Literal["steer", "timeout"],
 ) -> None:
     """Release the wait with one pending CLI call; later work still executes but cannot change this reply."""
     runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True)
-    provider = ScriptedProvider(steps=[[("run_shell_command", {"args": "outer"})], "done"])
+    arguments = {"args": "outer", "background_after": 60} if release == "timeout" else {"args": "outer"}
+    provider = ScriptedProvider(steps=[[("run_shell_command", arguments)], "done"])
     provider.install(monkeypatch)
-    steer, release_child, shell_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    pending_seen, release_child, shell_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
     failed_id, child_id, late_id = uuid4(), uuid4(), uuid4()
     receipts = []
 
@@ -599,6 +603,16 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: PL
     )
     presentation = CollectedStreamPresentation(show_tool_calls=True)
     jobs = await tool_job_runtime(tmp_path)
+    if release == "timeout":
+        wait = jobs.wait
+
+        async def wait_with_elapsed_budget(job_id: str, *, timeout: float, **kwargs: Any) -> _JobWait:  # noqa: ANN401, ASYNC109
+            # Model the deadline expiring after the nested start, without racing a short wall-clock budget.
+            assert 0 < timeout <= 60
+            await pending_seen.wait()
+            return await wait(job_id, timeout=0, **kwargs)
+
+        monkeypatch.setattr(jobs, "wait", wait_with_elapsed_budget)
     assert ctx.room_id is not None
     sources = ResponseSources(("$source",), ("$source",))
     principal = jobs.journal.principal("helper")
@@ -613,7 +627,7 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: PL
             with (
                 tool_runtime_context(runtime),
                 background_runtime_scope(runtime.runtime_paths, jobs),
-                pending_human_messages_context(steer),
+                pending_human_messages_context(pending_seen if release == "steer" else None),
             ):
                 async for event in ai.stream_agent_response(ctx, runtime.runtime_paths, runtime.config):
                     presentation.apply_chunk(event)
@@ -629,7 +643,7 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: PL
                             await span.runtime.write_ahead(span, Presentation(segments=(pending,)))
                             is ProgressPermission.SEND
                         )
-                        steer.set()
+                        pending_seen.set()
                     if isinstance(event, ToolCompleted) and event.call.tool_call_id == "provider-1-0":
                         job_id = json.loads(str(event.call.result))["job_id"]
                         child = presentation.tool_trace[2]

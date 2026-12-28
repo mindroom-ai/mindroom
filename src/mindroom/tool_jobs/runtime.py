@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -53,7 +53,6 @@ from mindroom.event_journal.tool_jobs import (
 )
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
-from mindroom.redaction import redact_document_text, truncate_review_text
 from mindroom.session_ids import create_session_id
 from mindroom.shell.background_scope import bind_shell_background_scope
 from mindroom.tool_jobs.background_after import validate_wait_seconds
@@ -67,7 +66,6 @@ from mindroom.tool_jobs.control import (
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instance
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.results import SHELL_PREVIEW_HEADER
 from mindroom.tool_jobs.wait_note import work_job_wait_note
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -150,13 +148,11 @@ type _BackgroundStatus = Literal["running", "awaiting_approval", "cancel_request
 
 
 class BackgroundJobInspection(TypedDict):
-    """The requester-visible status and optional bounded summary of an owning shell job."""
+    """The requester-visible status of an owning shell job."""
 
     job_id: str
     tool: Literal["shell"]
     status: _BackgroundStatus
-    truncated: bool
-    result_preview: NotRequired[str]
 
 
 JOB_ID_LENGTH = 16
@@ -599,22 +595,6 @@ def validate_job_list_bounds(limit: int, offset: int) -> None:
     if not 1 <= limit <= 100 or offset < 0:
         msg = "Job listing requires a limit from 1 to 100 and a non-negative offset."
         raise ValueError(msg)
-
-
-def _inspection_view(job: BackgroundJob, safe_text: str | None) -> BackgroundJobInspection:
-    """Project only terminal text whose provenance and complete redaction input are known."""
-    view = BackgroundJobInspection(
-        job_id=job.job_id,
-        tool="shell",
-        status=job.status,
-        truncated=job.is_terminal and job.summary_truncated,
-    )
-    if safe_text:
-        preview, unsafe = redact_document_text(safe_text, max_input_chars=_JOB_SUMMARY_MAX_CHARS)
-        if not unsafe:
-            view["truncated"] = len(preview) > _JOB_SUMMARY_MAX_CHARS
-            view["result_preview"] = truncate_review_text(preview, _JOB_SUMMARY_MAX_CHARS)
-    return view
 
 
 def job_summary(job: BackgroundJob) -> dict[str, Any]:
@@ -1333,15 +1313,6 @@ class ToolJobRuntime:
         if inspection_grant is None or _FULL_JOB_ID.fullmatch(job_id) is None:
             return None
 
-        def can_inspect(job: BackgroundJob) -> bool:
-            config = access_config(job.owner)
-            return (
-                config is not None
-                and self._grant(job) == "allowed"
-                and inspection_grant(job, config) == "allowed"
-                and job_visible_to_current_follow_up(job)
-            )
-
         async with self._lock:
             if self._shutting_down or self._closed:
                 return None
@@ -1365,21 +1336,17 @@ class ToolJobRuntime:
                 or job.depth != 0
                 or job.silent
                 or not is_shell_command(toolkit, job.tool_name)
-                or not can_inspect(job)
             ):
                 return None
-            # A stored prefix can end partway through a credential, before enough context to mask it.
-            if not (
-                job.is_terminal
-                and job.has_result_payload
-                and not job.summary_truncated
-                and isinstance(job.result, str)
-                and job.result
+            config = access_config(owner)
+            if (
+                config is None
+                or self._grant(job) != "allowed"
+                or inspection_grant(job, config) != "allowed"
+                or not job_visible_to_current_follow_up(job)
             ):
-                return _inspection_view(job, None)
-            preview_safe = await self._store.payload_starts_with(job_id, SHELL_PREVIEW_HEADER)
-            # The backing store read can cross a reload, even for a retained job.
-            return _inspection_view(job, job.result if preview_safe else None) if can_inspect(job) else None
+                return None
+            return BackgroundJobInspection(job_id=job.job_id, tool="shell", status=job.status)
 
     async def _conversation_candidates(
         self,

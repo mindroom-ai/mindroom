@@ -20,21 +20,12 @@ from mindroom.tool_system.tool_function import ToolValue
 if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, EncodedResultPayload, ToolJobRuntime
 
-__all__ = [
-    "SHELL_PREVIEW_HEADER",
-    "ToolResultPayload",
-    "encode_result_payload",
-    "encode_tool_result",
-    "read_result_payload",
-]
+__all__ = ["ToolResultPayload", "encode_result_payload", "encode_tool_result", "read_result_payload"]
 
 _MEDIA = {kind.__name__: kind for kind in (Image, Audio, Video, File)}
 # The media of a tool value under the field names saved payloads use.
 _TOOL_VALUE_MEDIA = ("images", "audios", "videos", "files")
 _MAX_ENCODED_RESULT_BYTES = 64 * 1024 * 1024
-_SHELL_PREVIEW_METADATA: dict[str, object] = {"inspection_preview_safe": True}
-# The journal serializes the envelope in insertion order. Inspect the header without loading a full result.
-SHELL_PREVIEW_HEADER = json.dumps(_SHELL_PREVIEW_METADATA)[:-1] + ","
 _SUMMARY_TRUNCATED_NOTICE = "[Truncated: only the start of this runtime message was saved.]"
 
 
@@ -47,7 +38,6 @@ class ToolResultPayload:
     error: str | None = None
     counts_as_tool_failure: bool = True
     project_workflow_budget_stop: bool = True
-    inspectable_shell_preview: bool = field(default=False, compare=False)
 
 
 def _size_error() -> ValueError:
@@ -178,13 +168,9 @@ def _media(kind: type[Image | Audio | Video | File], saved: dict[str, Any]) -> I
 
 def encode_tool_result(value: Any) -> dict[str, Any]:  # noqa: ANN401 - Public SDK value boundary.
     """Encode one supported value in a versioned envelope within the 64 MiB encoded-JSON limit."""
-    return _encode_envelope(value, {})
-
-
-def _encode_envelope(value: Any, metadata: dict[str, object]) -> EncodedResultPayload:  # noqa: ANN401 - Typed result values.
     # Base64 turns every 3 raw artifact bytes into 4 encoded bytes.
     allowance = _FileAllowance(3 * (_MAX_ENCODED_RESULT_BYTES // 4))
-    envelope = {**metadata, "version": 1, "value": _encode(value, allowance, frozenset())}
+    envelope = {"version": 1, "value": _encode(value, allowance, frozenset())}
     # Default JSON escapes every non-ASCII character, so its length is the saved byte count.
     if len(json.dumps(envelope, allow_nan=False)) > _MAX_ENCODED_RESULT_BYTES:
         raise _size_error()
@@ -192,13 +178,11 @@ def _encode_envelope(value: Any, metadata: dict[str, object]) -> EncodedResultPa
 
 
 def encode_result_payload(payload: ToolResultPayload) -> EncodedResultPayload:
-    """Encode a job result, keeping optional shell preview provenance in the outer envelope."""
+    """Encode a whole job result in one envelope, so one limit covers every field."""
     fields = vars(payload).copy()
-    del fields["inspectable_shell_preview"]
     if payload.project_workflow_budget_stop:
         del fields["project_workflow_budget_stop"]  # Preserve the default wire format.
-    # Older readers decode only version and value, and neither the collected result nor admission identity changes.
-    return _encode_envelope(fields, _SHELL_PREVIEW_METADATA if payload.inspectable_shell_preview else {})
+    return encode_tool_result(fields)
 
 
 def _decode_result_payload(envelope: EncodedResultPayload) -> ToolResultPayload:

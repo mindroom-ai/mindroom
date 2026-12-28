@@ -1,4 +1,4 @@
-"""Only a shell job's original requester can read its bounded outcome, without collecting it."""
+"""Only a shell job's original requester can read its status, without collecting it."""
 
 from __future__ import annotations
 
@@ -24,13 +24,10 @@ from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.main import Config
-from mindroom.event_journal.store import ToolJobStore
 from mindroom.llm.events import ToolCompleted
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
-from mindroom.redaction import REDACTED
 from mindroom.response_turn import ResponseTurnContext
-from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
@@ -185,7 +182,7 @@ async def _result(text: str) -> BackgroundOutcome:
     return BackgroundOutcome(
         "completed",
         text,
-        encode_result_payload(ToolResultPayload(text, inspectable_shell_preview=True)),
+        encode_result_payload(ToolResultPayload(text)),
     )
 
 
@@ -201,7 +198,7 @@ async def test_inspection_leaves_collection_and_cold_storage_alone(
         report_tool_progress("Live output is not part of the read.")
         reported.set()
         await finish.wait()
-        return await _result(_FIXTURE["completed"]["result_preview"])
+        return await _result("Example output.")
 
     await start_job(runtime, _JOB_ID, **_spec(coordinator, operation))
     await reported.wait()
@@ -210,6 +207,9 @@ async def test_inspection_leaves_collection_and_cold_storage_alone(
     assert running.status_code == 200, running.text
     assert running.headers["cache-control"] == "no-store"
     assert running.json() == _FIXTURE["running"]
+    await runtime.set_awaiting_approval(_JOB_ID, awaiting=True)
+    assert (await client.get(_path(), params=params)).json() == {**_FIXTURE["running"], "status": "awaiting_approval"}
+    await runtime.set_awaiting_approval(_JOB_ID, awaiting=False)
     finish.set()
     waited = await runtime.wait(_JOB_ID, owner=_OWNER, depth=0)
     assert waited.claim is not None
@@ -225,6 +225,14 @@ async def test_inspection_leaves_collection_and_cold_storage_alone(
     assert runtime.retained_job(_JOB_ID) is None
     assert (await client.get(_path(), params=params)).json() == _FIXTURE["completed"]
     assert runtime.retained_job(_JOB_ID) is None
+    assert (await client.get(_path(), params=params, headers={"x-test-viewer": _BOB})).status_code == 404
+    config = coordinator.config_provider()
+    original = config.agents["helper"].access
+    config.agents["helper"].access = ResponderAccessConfig(users=[_BOB])
+    try:
+        assert (await client.get(_path(), params=params)).status_code == 404
+    finally:
+        config.agents["helper"].access = original
 
     async def source_finished(_job: object) -> bool:
         return True
@@ -278,33 +286,10 @@ async def test_inspection_requires_exact_conversation_and_current_human_grant(
     assert (await client.get(_path(), params=params)).status_code == 404  # Applied denial also wins.
 
 
-async def test_inspection_rechecks_grant_after_reading_preview_provenance(
-    client_and_jobs: tuple[AsyncClient, ToolJobRuntimeCoordinator],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A live access change during the stored result read prevents disclosure."""
-    client, coordinator = client_and_jobs
-    runtime = coordinator.runtime
-    await start_job(runtime, _JOB_ID, **_spec(coordinator, partial(_result, "Example output.")))
-    waited = await runtime.wait(_JOB_ID, owner=_OWNER, depth=0)
-    await runtime.release_wait(_JOB_ID, waited.claim)
-    payload_starts_with = ToolJobStore.payload_starts_with
-
-    async def revoke_access_on_read(store: ToolJobStore, job_id: str, prefix: str) -> bool:
-        result = await payload_starts_with(store, job_id, prefix)
-        coordinator.config_provider().agents["helper"].access = ResponderAccessConfig(users=[_BOB])
-        return result
-
-    monkeypatch.setattr(ToolJobStore, "payload_starts_with", revoke_access_on_read)
-    response = await client.get(_path(), params=_params(coordinator))
-    assert response.status_code == 404
-    assert "Example output." not in response.text
-
-
-async def test_inspection_filters_jobs_and_omits_unsafe_output(
+async def test_inspection_excludes_ineligible_jobs(
     client_and_jobs: tuple[AsyncClient, ToolJobRuntimeCoordinator],
 ) -> None:
-    """Read status but not partial credentials, live output, inline outcomes or unrelated work."""
+    """Even exact IDs do not expose jobs outside the top-level shell contract."""
     client, coordinator = client_and_jobs
     runtime = coordinator.runtime
     params = _params(coordinator)
@@ -323,60 +308,30 @@ async def test_inspection_filters_jobs_and_omits_unsafe_output(
         await runtime.acknowledge_wait(job_id, waited.claim, returned_inline=inline)
         assert (await client.get(_path(job_id), params=params)).status_code == 404
 
-    for index, (text, truncated) in enumerate(
-        [
-            ("password=example-test-value", False),
-            ("password=" + "x" * 600, True),
-        ],
-        start=10,
-    ):
-        job_id = f"{index:016x}"
-        await start_job(runtime, job_id, **_spec(coordinator, partial(_result, text)))
-        waited = await runtime.wait(job_id, owner=_OWNER, depth=0)
-        assert waited.claim is not None
-        response = await client.get(_path(job_id), params=params)
-        assert response.status_code == 200
-        assert response.json()["truncated"] is truncated
-        assert "example-test-value" not in response.text
-        if truncated:
-            assert "result_preview" not in response.json()
-        else:
-            assert REDACTED in response.json()["result_preview"]
-        await runtime.release_wait(job_id, waited.claim)
-
 
 @pytest.mark.parametrize(
-    ("exit_code", "extra_arguments", "preview"),
+    ("command", "kill_after", "status", "output"),
     [
-        (0, {}, "Example output."),
-        (0, {"tail": 1}, None),
-        (0, {"mindroom_output_path": "example.txt"}, None),
-        (7, {"mindroom_output_path": "example.txt"}, None),
+        ("printf 'Example output.'", None, "completed", "Example output."),
+        ("printf 'Example error.' >&2; exit 7", None, "failed", "Example error."),
+        ("printf 'password=example-partial-value'; exec sleep 30", 1, "failed", "password=example-partial-value"),
     ],
-    ids=["plain", "tailed", "redirected", "failed-redirect"],
+    ids=["success", "nonzero", "timeout"],
 )
-async def test_inspection_only_previews_plain_managed_shell_output(
+async def test_inspection_never_returns_managed_shell_output(
     client_and_jobs: tuple[AsyncClient, ToolJobRuntimeCoordinator],
     monkeypatch: pytest.MonkeyPatch,
-    exit_code: int,
-    extra_arguments: dict[str, str | int],
-    preview: str | None,
+    command: str,
+    kill_after: int | None,
+    status: str,
+    output: str,
 ) -> None:
-    """Only complete plain text is previewed; actual redirects stay collectible on either transport."""
+    """Even short shell results and partial timeout output stay with ordinary collection."""
     client, coordinator = client_and_jobs
     config, paths, runtime = coordinator.config_provider(), coordinator.runtime_paths, coordinator.runtime
     provider = ScriptedProvider(
         steps=[
-            [
-                (
-                    SHELL_FUNCTION,
-                    {
-                        "args": f"printf 'Example output.'; exit {exit_code}",
-                        "background_after": 0,
-                        **extra_arguments,
-                    },
-                ),
-            ],
+            [(SHELL_FUNCTION, {"args": command, "background_after": 0, "kill_after": kill_after})],
             "done",
         ],
     )
@@ -385,7 +340,7 @@ async def test_inspection_only_previews_plain_managed_shell_output(
         entity_label="helper",
         session_id=create_session_id(_ROOM, _THREAD),
         run_id=None,
-        prompt="Save the example output.",
+        prompt="Run the example command.",
         correlation_id="inspection-test",
         reply_to_event_id=None,
         matrix_run_metadata=None,
@@ -405,18 +360,14 @@ async def test_inspection_only_previews_plain_managed_shell_output(
     job_id = json.loads(receipt)["job_id"]
     waited = await runtime.wait(job_id, owner=_OWNER, depth=0)
     assert waited.claim is not None
+    assert waited.job.status == status
     assert waited.job.result is not None
-    assert not waited.job.summary_truncated
-    if "mindroom_output_path" in extra_arguments:
-        assert "example.txt" in waited.job.result
-        workspace = resolve_agent_runtime("helper", config, paths, execution_identity=_OWNER).workspace
-        assert workspace is not None
-        assert "Example output." in (workspace.root / "example.txt").read_text()
-    expected = {"job_id": job_id, "tool": "shell", "status": "failed" if exit_code else "completed", "truncated": False}
-    if preview is not None:
-        expected["result_preview"] = preview
+    assert output in waited.job.result
+    if kill_after is not None:
+        assert "Stopped after 1s." in waited.job.result
     try:
-        assert (await client.get(_path(job_id), params=_params(coordinator))).json() == expected
+        response = await client.get(_path(job_id), params=_params(coordinator))
+        assert response.status_code == 200
+        assert response.json() == {"job_id": job_id, "tool": "shell", "status": status}
     finally:
         await runtime.acknowledge_wait(job_id, waited.claim)
-    assert (await client.get(_path(job_id), params=_params(coordinator))).json() == expected

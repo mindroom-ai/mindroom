@@ -41,15 +41,12 @@ async def test_snapshot_and_payload_round_trip(journal_store: EventJournalStore)
     await jobs.take_ownership()
     await jobs.accept("job", '{"status": "running"}')
     assert await jobs.load_payload("job") is None
-    assert not await jobs.payload_starts_with("job", '{"value":')
     await jobs.save("job", '{"status": "completed"}', '{"value": "full result"}', approval_end_reason=JOB_ENDED_REASON)
     await jobs.save("job", '{"status": "completed", "consumed": true}', approval_end_reason=JOB_ENDED_REASON)
     assert [(job.job_id, job.job_json) for job in await jobs.load_all()] == [
         ("job", '{"status": "completed", "consumed": true}'),
     ]
     assert await jobs.load_payload("job") == '{"value": "full result"}'
-    assert await jobs.payload_starts_with("job", '{"value":')
-    assert not await jobs.payload_starts_with("job", '{"other":')
     assert [job.job_id for job in await journal_store.tool_jobs("reader").load_all()] == ["job"]
     await jobs.delete("job")
     assert await jobs.load_all() == ()

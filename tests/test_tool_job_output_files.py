@@ -34,22 +34,12 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs import consumption as consumption_module
-from mindroom.tool_jobs import runtime as runtime_module
 from mindroom.tool_jobs.consumption import session_state_delta, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
-from mindroom.tool_jobs.runtime import (
-    DESKTOP_PAIRING_REF_KEY,
-    JOB_TURN_RESTRICTIONS_KEY,
-    PRE_EXECUTION_APPROVAL_KEY,
-    SOURCE_TURN_KEY,
-    BackgroundJob,
-    BackgroundOutcome,
-    ToolJobRuntime,
-    register_background_runtime,
-)
+from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, ToolJobRuntime, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.output_files import finalize_tool_output_file
@@ -708,60 +698,6 @@ async def test_failed_non_shell_job_wait_skips_explicit_output_path(
             await case.runtime.release_wait(job_id, reclaimed.claim)
         else:
             assert str(result.result) == error
-
-
-def _base_tool_operation(job: BackgroundJob) -> tuple[object, ...]:
-    """Exact tool operation identity before inspection was added (df8daae7ba)."""
-    assert job.kind == "tool"
-    ignored = {
-        JOB_TURN_RESTRICTIONS_KEY,
-        "watch_hook_source",
-        SOURCE_TURN_KEY,
-        PRE_EXECUTION_APPROVAL_KEY,
-        DESKTOP_PAIRING_REF_KEY,
-    }
-    adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
-    return job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter
-
-
-@pytest.mark.parametrize("reader", ["retained", "cold", "rollback"])
-async def test_plain_managed_shell_redelivery_returns_the_saved_result(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    reader: Literal["retained", "cold", "rollback"],
-) -> None:
-    """The terminal snapshot is reusable even by a runtime that predates inspection."""
-    async with _output_agent(tmp_path, monkeypatch, tools=("shell",)) as case:
-        shell = tool_call(
-            "run_shell_command",
-            "shell-call",
-            args="printf x >> executions.txt; printf 'Example output.'",
-        )
-        first, _, _ = await case.owned_turn(calls(shell), answer("done"), run_id="shell-run")
-        assert first.tools
-        assert not first.tools[0].is_error
-        assert first.tools[0].result == "Example output."
-        (job,) = case.runtime.retained_jobs()
-        assert job.consumed
-
-        restored = None
-        try:
-            if reader != "retained":
-                await case.runtime.shutdown()
-                if reader == "rollback":
-                    monkeypatch.setattr(runtime_module, "_admitted_operation", _base_tool_operation)
-                restored = await tool_job_runtime(tmp_path)
-                await restored.recover()
-                assert restored.retained_job(job.job_id) is None
-                register_background_runtime(case.paths, restored)
-            again, _, _ = await case.owned_turn(calls(shell), answer("done"), run_id="shell-run")
-            assert again.tools
-            assert not again.tools[0].is_error, again.tools[0].result
-            assert again.tools[0].result == first.tools[0].result
-            assert (case.workspace / "executions.txt").read_text() == "x"
-        finally:
-            if restored is not None:
-                await restored.shutdown()
 
 
 @pytest.mark.parametrize(("max_bytes", "committed"), [(None, True), (16, False)], ids=["commits", "releases"])
