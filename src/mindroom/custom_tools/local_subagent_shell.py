@@ -71,10 +71,8 @@ class LocalSubagentShell(Toolkit):
             root = self._runtime.workspace.root.resolve()
             policy, env = local_child_launch_settings(self._paths, self._sandbox, root)
             if self._sandbox.network:
-                policy = replace(
-                    policy,
-                    broker_env=execution_env_for_local_child(self._runtime.execution.worker_target),
-                )
+                target = self._runtime.execution.worker_target
+                policy = replace(policy, broker_env=execution_env_for_local_child(target))
             argv = normalize_shell_args(args)
             result = await run_foreground(
                 argv=argv,
