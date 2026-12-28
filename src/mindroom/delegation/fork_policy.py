@@ -73,7 +73,8 @@ def fork_policy(child: DelegationChild, config: Config) -> str:
         scoped.memory_backend,
         scoped.tools.tool_names,
         scoped.tools.injected,
-        caller.allow_ai_tags,
+        # Keep this slot so old pins match only when the caller's zone still applies or was unset.
+        caller.allow_ai_tags if child.caller_agent_name == child.child_agent_name else None,
         config.ai_policy.model_dump(mode="json") if config.ai_policy is not None else None,
         {name: (server.include_tools, server.exclude_tools) for name, server in config.mcp_servers.items()},
         config.defaults.model_dump(mode="json"),
