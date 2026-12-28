@@ -8,7 +8,7 @@ import json
 import os
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
@@ -107,14 +107,17 @@ from tests.turn_model_helpers import turn_model
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterator
 
+    from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.store import EventJournalStore
+    from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workers.models import WorkerStatus
+    from tests.test_workers_run_stream import _Stack
 
 _TURN = "turn-1"
 _CONFIG = Config(agents={"code": AgentConfig(display_name="Code", named_workers=2, worker_scope="user_agent")})
@@ -3355,6 +3358,56 @@ async def test_scheduled_worker_card_does_not_inherit_the_scheduling_reply_worke
         await runtime.shutdown()
 
 
+@asynccontextmanager
+async def _named_worker_cli(
+    catalog: PreparedAgentToolCatalog,
+    output_root: Path,
+) -> AsyncGenerator[tuple[LiveTurnTools, Callable[[], _Stack]]]:
+    """Serve the real CLI routes for one turn, with a stack bound to the active native shell window."""
+    from fastapi import FastAPI  # noqa: PLC0415
+
+    from mindroom.agent_cli.lifetime import response_cli_lifetime  # noqa: PLC0415
+    from mindroom.agent_cli.session import CliTurnOwner, TurnToolRegistry  # noqa: PLC0415
+    from mindroom.agent_cli.shell_contract import AgentCliShellEnv, current_agent_cli_shell_env  # noqa: PLC0415
+    from mindroom.api.agent_cli import bind_agent_cli_registry, router  # noqa: PLC0415
+    from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
+    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
+    from tests.test_workers_run_stream import _serve, _Stack  # noqa: PLC0415
+
+    async def authorize(_key: object, _args: object) -> None:
+        pass
+
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.effective_execution_identity, _TURN, "run"),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=ToolOutputFilePolicy(output_root),
+    )
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry)
+    primary, serving, url = await _serve(app)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    owner.shell_env = AgentCliShellEnv(url, grant.raw_token)
+
+    def cli_stack() -> _Stack:
+        shell_env = current_agent_cli_shell_env()
+        assert shell_env is not None
+        assert shell_env.window is not None
+        return _Stack(url, grant.raw_token, owner, shell_env.window, registry)
+
+    try:
+        with catalog.tool_scope():
+            async with execution_resources(response=True, jobs_enabled=False), response_cli_lifetime():
+                yield owner, cli_stack
+    finally:
+        await owner.close()
+        primary.should_exit = True
+        await serving
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("flags", "lane", "expected_code", "diagnostic"),
@@ -3391,24 +3444,14 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
     diagnostic: bytes,
 ) -> None:
     """A streaming CLI call distinguishes invalid placement from a missing runner exit after dispatch."""
-    from fastapi import FastAPI  # noqa: PLC0415
-
-    from mindroom.agent_cli.lifetime import response_cli_lifetime  # noqa: PLC0415
-    from mindroom.agent_cli.session import CliTurnOwner, TurnToolRegistry  # noqa: PLC0415
-    from mindroom.agent_cli.shell_contract import AgentCliShellEnv, current_agent_cli_shell_env  # noqa: PLC0415
-    from mindroom.api.agent_cli import bind_agent_cli_registry, router  # noqa: PLC0415
     from mindroom.hooks.context import HookBindings, ToolBeforeCallContext, ToolEnvironmentContext  # noqa: PLC0415
     from mindroom.hooks.decorators import hook  # noqa: PLC0415
     from mindroom.hooks.registry import HookRegistry  # noqa: PLC0415
     from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT  # noqa: PLC0415
-    from mindroom.tool_system.invocation import ToolCallContext, run_tool_call  # noqa: PLC0415
-    from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
     from mindroom.tool_system.tool_access import ToolKey  # noqa: PLC0415
     from tests.agent_tool_helpers import detached_policy  # noqa: PLC0415
-    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
     from tests.test_tool_hooks import _plugin  # noqa: PLC0415
-    from tests.test_workers_run_stream import _serve, _Stack  # noqa: PLC0415
 
     paths = runtime_paths
     if lane == "configured":
@@ -3456,76 +3499,49 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
         catalog.middleware = (policy,)
         catalog.authority = replace(catalog.authority, hooks=HookBindings(registry=plugins))
 
-    async def authorize(_key: object, _args: object) -> None:
-        pass
-
-    owner = live_turn_tools_for_test(
-        CliTurnOwner(catalog.effective_execution_identity, _TURN, "run"),
-        catalog=catalog,
-        authorize=authorize,
-        output_file_policy=ToolOutputFilePolicy(tmp_path),
-    )
-    registry = TurnToolRegistry()
-    registry.register(owner)
-    app = FastAPI()
-    app.include_router(router)
-    bind_agent_cli_registry(app, registry)
-    primary, serving, url = await _serve(app)
-    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
-    owner.shell_env = AgentCliShellEnv(url, grant.raw_token)
-
-    async def run_cli() -> None:
-        shell_env = current_agent_cli_shell_env()
-        assert shell_env is not None
-        assert shell_env.window is not None
-        stack = _Stack(url, grant.raw_token, owner, shell_env.window, registry)
-        code, stdout, stderr = await stack.run(*flags, "--", "touch", "never.txt")
-        assert (code, stdout) == (expected_code, b""), stderr
-        assert diagnostic in stderr
-
     def respond(_url: str, request: dict[str, Any]) -> dict[str, object]:
         if request["kwargs"]["args"] == "true":
             return {"ok": True, "result": "seeded"}
         return {"ok": False, "error": "Runner stream failed", "failure_kind": "tool"}
 
     posts = _route_through(monkeypatch, backend, respond)
-    try:
-        with catalog.tool_scope():
-            async with execution_resources(response=True, jobs_enabled=False), response_cli_lifetime():
-                if flags == ("--environment", "other"):
-                    await worker("w", "true", environment="tools")
-                before = (len(backend.specs), len(posts))
-                await owner.run_native_shell(run_cli)
-                if lane == "plugin-veto":
-                    binding = await catalog.bind(ToolKey("shell", "run_worker_command"))
-                    result = await run_tool_call(
-                        binding.function,
-                        {"worker": "native", "args": "true"},
-                        ToolCallContext(run_id="run", session_id="session", call_id="native", user_id=None),
-                        middleware=(policy,),
-                    )
-                    assert not result.succeeded
-                    assert "run_worker_command" in result.failure_text
-                    assert "Shell guard denied this command" in result.failure_text
-                expected_dispatches = int(expected_code == 255 and lane != "plugin-veto")
-                assert (len(backend.specs), len(posts)) == tuple(n + expected_dispatches for n in before)
-                if lane == "plugin-veto":
-                    assert seen == [("before", "w"), ("before", "native")]
-                if lane == "cli-exports":
-                    request = posts[-1][1]
-                    assert request["scratch_exports"] == {"EXAMPLE_CLI_EXPORT": "value-only-in-calling-shell"}
-                    assert request["execution_env"] == {}
-                    assert not request["environment"]["set_names"]
-                    assert "value-only-in-calling-shell" not in repr(request["kwargs"])
-                    assert "value-only-in-calling-shell" not in repr(owner._calls)
-                if lane == "plugin-isolated":
-                    assert seen == [("before", "w"), ("environment", "w")]
-                    assert backend.specs[-1].sandbox is not None
-                    assert posts[-1][1]["execution_env"] == {}
-    finally:
-        await owner.close()
-        primary.should_exit = True
-        await serving
+    async with _named_worker_cli(catalog, tmp_path) as (owner, cli_stack):
+
+        async def run_cli() -> None:
+            code, stdout, stderr = await cli_stack().run(*flags, "--", "touch", "never.txt")
+            assert (code, stdout) == (expected_code, b""), stderr
+            assert diagnostic in stderr
+
+        if flags == ("--environment", "other"):
+            await worker("w", "true", environment="tools")
+        before = (len(backend.specs), len(posts))
+        await owner.run_native_shell(run_cli)
+        if lane == "plugin-veto":
+            binding = await catalog.bind(ToolKey("shell", "run_worker_command"))
+            result = await run_tool_call(
+                binding.function,
+                {"worker": "native", "args": "true"},
+                ToolCallContext(run_id="run", session_id="session", call_id="native", user_id=None),
+                middleware=(policy,),
+            )
+            assert not result.succeeded
+            assert "run_worker_command" in result.failure_text
+            assert "Shell guard denied this command" in result.failure_text
+        expected_dispatches = int(expected_code == 255 and lane != "plugin-veto")
+        assert (len(backend.specs), len(posts)) == tuple(n + expected_dispatches for n in before)
+        if lane == "plugin-veto":
+            assert seen == [("before", "w"), ("before", "native")]
+        if lane == "cli-exports":
+            request = posts[-1][1]
+            assert request["scratch_exports"] == {"EXAMPLE_CLI_EXPORT": "value-only-in-calling-shell"}
+            assert request["execution_env"] == {}
+            assert not request["environment"]["set_names"]
+            assert "value-only-in-calling-shell" not in repr(request["kwargs"])
+            assert "value-only-in-calling-shell" not in repr(owner._calls)
+        if lane == "plugin-isolated":
+            assert seen == [("before", "w"), ("environment", "w")]
+            assert backend.specs[-1].sandbox is not None
+            assert posts[-1][1]["execution_env"] == {}
 
 
 @pytest.mark.asyncio
@@ -3605,7 +3621,7 @@ def _native_file_transfer_config(*, scratch: bool) -> Config:
 
 
 @pytest.mark.asyncio
-async def test_cli_worker_input_refusal_keeps_first_start_header(  # noqa: PLR0915 - one CLI window and worker for the refusal and recovery
+async def test_cli_worker_input_refusal_keeps_first_start_header(
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
     file_transfer_runner: tuple[str, str],
@@ -3613,16 +3629,7 @@ async def test_cli_worker_input_refusal_keeps_first_start_header(  # noqa: PLR09
     tmp_path: Path,
 ) -> None:
     """A definite pre-spawn refusal exits 125 and leaves the next command's first-start header intact."""
-    from fastapi import FastAPI  # noqa: PLC0415
-
-    from mindroom.agent_cli.lifetime import response_cli_lifetime  # noqa: PLC0415
-    from mindroom.agent_cli.session import CliTurnOwner, TurnToolRegistry  # noqa: PLC0415
-    from mindroom.agent_cli.shell_contract import AgentCliShellEnv, current_agent_cli_shell_env  # noqa: PLC0415
-    from mindroom.api.agent_cli import bind_agent_cli_registry, router  # noqa: PLC0415
-    from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
-    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
-    from tests.test_workers_run_stream import _serve, _Stack  # noqa: PLC0415
 
     config = _native_file_transfer_config(scratch=False)
     shell, _ = _worker_shell(runtime_paths, config)
@@ -3647,57 +3654,31 @@ async def test_cli_worker_input_refusal_keeps_first_start_header(  # noqa: PLR09
     monkeypatch.setattr(backend, "ensure_worker", reach)
     monkeypatch.setattr(sandbox_proxy_module, "lease_worker_manager", lambda *_: _static_worker_manager_lease(backend))
 
-    async def authorize(_key: object, _args: object) -> None:
-        pass
+    async with _named_worker_cli(catalog, workspace) as (owner, cli_stack):
 
-    owner = live_turn_tools_for_test(
-        CliTurnOwner(catalog.effective_execution_identity, _TURN, "run"),
-        catalog=catalog,
-        authorize=authorize,
-        output_file_policy=ToolOutputFilePolicy(workspace),
-    )
-    registry = TurnToolRegistry()
-    registry.register(owner)
-    app = FastAPI()
-    app.include_router(router)
-    bind_agent_cli_registry(app, registry)
-    primary, serving, url = await _serve(app)
-    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
-    owner.shell_env = AgentCliShellEnv(url, grant.raw_token)
+        async def run_cli() -> None:
+            stack = cli_stack()
+            code, stdout, stderr = await stack.run("--input", "duplicate", "--", "touch", "sentinel")
+            worker_workspace = worker_root_path(runtime_paths.storage_root, backend.specs[-1].worker_key) / "workspace"
+            assert not (worker_workspace / "sentinel").exists()
+            assert (code, stdout) == (125, b""), stderr
+            assert b"Transfer destination 'duplicate' already exists." in stderr
+            assert b"[worker:" not in stderr
 
-    async def run_cli() -> None:
-        shell_env = current_agent_cli_shell_env()
-        assert shell_env is not None
-        assert shell_env.window is not None
-        stack = _Stack(url, grant.raw_token, owner, shell_env.window, registry)
-        code, stdout, stderr = await stack.run("--input", "duplicate", "--", "touch", "sentinel")
-        worker_workspace = worker_root_path(runtime_paths.storage_root, backend.specs[-1].worker_key) / "workspace"
-        assert not (worker_workspace / "sentinel").exists()
-        assert (code, stdout) == (125, b""), stderr
-        assert b"Transfer destination 'duplicate' already exists." in stderr
-        assert b"[worker:" not in stderr
+            code, stdout, stderr = await stack.run("--input=source", "--output=result", "--", "cp", "source", "result")
+            assert (code, stdout, stderr) == (0, b"", b"mindroom-agent: started worker w\n")
+            assert (workspace / "result").read_bytes() == payload
 
-        code, stdout, stderr = await stack.run("--input=source", "--output=result", "--", "cp", "source", "result")
-        assert (code, stdout, stderr) == (0, b"", b"mindroom-agent: started worker w\n")
-        assert (workspace / "result").read_bytes() == payload
+            code, stdout, stderr = await stack.run("--output", "missing", "--", "touch", "sentinel")
+            assert (code, stdout) == (255, b""), stderr
+            assert b"Command ended, but file transfer failed:" in stderr
+            assert (worker_workspace / "sentinel").is_file()
+            assert not (workspace / "missing").exists()
 
-        code, stdout, stderr = await stack.run("--output", "missing", "--", "touch", "sentinel")
-        assert (code, stdout) == (255, b""), stderr
-        assert b"Command ended, but file transfer failed:" in stderr
-        assert (worker_workspace / "sentinel").is_file()
-        assert not (workspace / "missing").exists()
+            code, stdout, stderr = await stack.run("--output", "missing", "--", "bash", "-c", "exit 7")
+            assert (code, stdout) == (7, b""), stderr
 
-        code, stdout, stderr = await stack.run("--output", "missing", "--", "bash", "-c", "exit 7")
-        assert (code, stdout) == (7, b""), stderr
-
-    try:
-        with catalog.tool_scope():
-            async with execution_resources(response=True, jobs_enabled=False), response_cli_lifetime():
-                await owner.run_native_shell(run_cli)
-    finally:
-        await owner.close()
-        primary.should_exit = True
-        await serving
+        await owner.run_native_shell(run_cli)
 
 
 @pytest.mark.asyncio
