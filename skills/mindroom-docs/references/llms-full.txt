@@ -13334,8 +13334,8 @@ With neither, an allowed local shell runs with MindRoom's host permissions, whic
 | What to sandbox | Local OS sandbox | Worker containers |
 | --- | --- | --- |
 | An agent's own shell | Set [`local_sandbox`](#shell); IP networking is off unless `local_sandbox_network` allows it. | Run `shell` in a [Docker or Kubernetes worker](https://docs.mindroom.chat/deployment/sandbox-proxy/). |
-| One subagent | Linux only: [`run_subagent(mount_dir="…")`](#local-directory-sandboxed-subagents) from an agent whose own `local_sandbox` is off; public internet is on unless `network=false`. | Kubernetes only: a [dedicated worker](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) with `sandbox=true` or `mount_dir`, or just `dedicated_worker=true` in scratch mode. |
-| One command | Not available. | Kubernetes only: [`run_worker_command`](#named-workers) with `sandbox=true` or `mount_dir`, or with neither in scratch mode. |
+| One subagent | Linux only: [`run_subagent(mount_dir="…")`](#local-directory-sandboxed-subagents) from an agent whose own `local_sandbox` is off; public internet is on unless `network=false`. | Kubernetes only: a [dedicated worker](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) with `sandbox=true` or `mount_dir`; in [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), `dedicated_worker=true` alone is enough. |
+| One command | Not available. | Kubernetes only: [`run_worker_command`](#named-workers) with `sandbox=true` or `mount_dir`; scratch workers are always sandboxed and accept neither. |
 
 [`python_sandbox`](#python_sandbox), [`e2b`](https://docs.mindroom.chat/tools/automation-and-platforms/#e2b), and [`daytona`](https://docs.mindroom.chat/tools/automation-and-platforms/#daytona) are separate tools that run code in their own sandboxes and do not change where `shell` runs.
 
