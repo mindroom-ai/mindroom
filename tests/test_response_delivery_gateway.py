@@ -93,8 +93,8 @@ from mindroom.plugin_api import answer_interactive_question, hook
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, note_segment
-from mindroom.reply_scope import current_span, initial_write, terminal_write
+from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, note_segment, with_display_body
+from mindroom.reply_scope import SpanHandle, current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_sources import ResponseSources
@@ -151,8 +151,9 @@ async def test_silent_audit_merges_journal_handoff_at_its_captured_position(jour
         ),
         ToolTraceEntry("tool_call_completed", "demo", tool_call_id="later"),
     )
+    journal_only = ToolTraceEntry("tool_call_completed", "audit_only")
     async with reply_span(owner, source_event_id="$silent", room_id=_ROOM_ID, show_tool_calls=False) as span:
-        for entry in (outer, later):
+        for entry in (outer, journal_only, later):
             await owner.replies.record_tool_call(
                 span_id=span.span_id,
                 call_id=str(entry.tool_call_id),
@@ -164,8 +165,70 @@ async def test_silent_audit_merges_journal_handoff_at_its_captured_position(jour
                     (ToolCompleted(ReportedCall("nested", "demo", {}, background_job_id=job_id)),),
                 )
         captured = (outer, earlier, handoff, replace(earlier, result_preview="ran again"), later)
+        expected = (*captured[:2], journal_only, *captured[2:])
         assert await _silent_run_trace(span, captured) == {
-            TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(captured))},
+            TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(expected))},
+        }
+
+
+@pytest.mark.parametrize(
+    ("current_record", "old_visible"),
+    [("completed", False), ("started", False), (None, False), (None, True)],
+)
+async def test_silent_audit_does_not_complete_an_earlier_attempts_call(
+    journal_store: EventJournalStore,
+    current_record: str | None,
+    *,
+    old_visible: bool,
+) -> None:
+    """A provider reuses an ID after restart, even if the new call is denied before journaling."""
+    owner = journal_store.principal("test")
+    old = ToolTraceEntry("tool_call_started", "demo", args_preview="old", tool_call_id="call_a")
+    new = replace(
+        old,
+        type="tool_call_completed",
+        args_preview="new",
+        result_preview="denied" if current_record is None else "done",
+        is_error=current_record is None,
+    )
+    async with reply_span(
+        owner,
+        source_event_id="$silent",
+        room_id=_ROOM_ID,
+        show_tool_calls=old_visible,
+        placeholder_event_id="$progress" if old_visible else None,
+    ) as span:
+        assert await owner.replies.start_tool_call(
+            span_id=span.span_id,
+            call_id="old-row",
+            entry_json=json.dumps(serialize_tool_trace((old,))[0]),
+            now_ns=time.time_ns(),
+        )
+        if old_visible:
+            shown = with_display_body(span.presentation("old work", (old,)), "formatted old work", (old,))
+            assert await span.runtime.write_ahead(span, shown) is ProgressPermission.SEND
+    restarted = replace(span.runtime, generation="restarted")
+    await restarted.start()
+    async with restarted.span_scope():
+        replay = await restarted.claim(
+            sources=span.span.sources,
+            room_id=_ROOM_ID,
+            thread_id=None,
+            show_tool_calls=old_visible,
+        )
+        assert isinstance(replay, SpanHandle)
+        replay_cards = tuple(entry for segment in replay.base.segments for entry in segment.tool_trace)
+        assert [entry.type for entry in replay_cards] == (["tool_call_completed"] if old_visible else [])
+        if current_record is not None:
+            row = new if current_record == "completed" else replace(new, type="tool_call_started", result_preview=None)
+            await owner.replies.record_tool_call(
+                span_id=replay.span_id,
+                call_id="new-row",
+                entry_json=json.dumps(serialize_tool_trace((row,))[0]),
+                now_ns=time.time_ns(),
+            )
+        assert await _silent_run_trace(replay, (new,)) == {
+            TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace((old, new)))},
         }
 
 

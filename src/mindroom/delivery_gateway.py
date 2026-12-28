@@ -131,8 +131,8 @@ from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import (
     build_tool_trace_content,
+    serialize_tool_trace_entry,
     tool_markers_match_trace,
-    tool_trace_identity,
     without_terminal_no_report,
 )
 
@@ -389,29 +389,28 @@ def _capture_silent_run(request: FinalDeliveryRequest) -> _SilentRunSnapshot:
 
 def _audit_call_key(entry: ToolTraceEntry) -> tuple[object, ...]:
     if entry.tool_call_id is None:
-        return tool_trace_identity(entry)
+        return tuple(serialize_tool_trace_entry(entry, include_internal=True).items())
     return entry.tool_name, entry.tool_call_id, entry.background_job_id
 
 
-async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, ...]) -> dict[str, object]:
-    """Merge journaled executions with the outcomes and extra calls captured in the presentation."""
-    prior = render_body(handle.base)[1]
-    presented = (*prior, *captured)
-    trace = list(await handle.runtime.reply_tool_calls(handle.reply_id))
+def _merge_attempt_trace(
+    trace: list[ToolTraceEntry],
+    presented: Sequence[ToolTraceEntry],
+    *,
+    captured: bool,
+) -> list[ToolTraceEntry]:
     slots: defaultdict[tuple[object, ...], deque[int]] = defaultdict(deque)
     for index, entry in enumerate(trace):
         slots[_audit_call_key(entry)].append(index)
     shown_slots: list[int] = []
-    for position, entry in enumerate(presented):
+    for entry in presented:
         # A provider ID can recur. Each presented occurrence consumes at most one journal slot.
         matches = slots[_audit_call_key(entry)]
         if matches:
             index = matches.popleft()
             # Prefer the shown handoff's preview, but don't mistake a stopped replay card for a real completion.
             if entry.background_job_id is not None or (
-                position >= len(prior)
-                and trace[index].type == "tool_call_started"
-                and entry.type == "tool_call_completed"
+                captured and trace[index].type == "tool_call_started" and entry.type == "tool_call_completed"
             ):
                 trace[index] = entry
         else:
@@ -423,6 +422,24 @@ async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, 
         shown = [trace[index] for index in shown_slots]
         for index, entry in zip(sorted(shown_slots), shown, strict=True):
             trace[index] = entry
+    return trace
+
+
+async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, ...]) -> dict[str, object]:
+    """Merge execution and presentation occurrences within each attempt, never across a replay."""
+    attempts = await handle.runtime.reply_tool_call_attempts(handle.reply_id)
+    owners: dict[str | None, str] = {span_id: group[0] for group in attempts for span_id in group}
+    shown: defaultdict[str | None, list[ToolTraceEntry]] = defaultdict(list)
+    # A captured approval resume replaces the segment it continued, rather than showing it twice.
+    replaced = current_answer(handle.base, handle.span_id) if captured else None
+    for segment in handle.base.segments:
+        if segment is not replaced:
+            for index, entry in enumerate(segment.tool_trace):
+                shown[owners.get(segment.tool_span_id(index))].append(entry)
+    trace = shown[None]  # Older flattened displays without owners cannot consume any journal slots.
+    for group, recorded in attempts.items():
+        current = bool(captured) and handle.span_id in group
+        trace.extend(_merge_attempt_trace(recorded, captured if current else shown[group[0]], captured=current))
     return build_tool_trace_content(trace) or {}
 
 

@@ -278,7 +278,7 @@ def test_restart_after_a_noted_interruption_carries_one_note() -> None:
 _RUNNING = ToolTraceEntry(type="tool_call_started", tool_name="counter", tool_call_id="call-1")
 
 
-def test_codec_round_trips_frozen_card_provenance_only_while_pending() -> None:
+def test_codec_round_trips_frozen_card_provenance() -> None:
     """Freezing display text keeps per-card provenance without claiming the segment belongs to one span."""
     earlier = Segment(kind="answer", text="Earlier work", tool_trace=(_trace("search"),))
     paused = Presentation(segments=(earlier, _answer("🔧 `counter` [1] ⏳", _RUNNING)))
@@ -298,15 +298,14 @@ def test_codec_round_trips_frozen_card_provenance_only_while_pending() -> None:
     assert unrelated.segments[0].tool_trace[-1].is_error
     ended = after_restart(restored, recorded_by_span={"span-1": (completed,)})
     assert ended.segments[0].tool_trace[-1].result_preview == "ok"
-    assert ended.segments[0].trace_span_ids == ()
-    assert "trace_span_ids" not in json.loads(encode_presentation(ended))["segments"][0]
+    assert ended.segments[0].trace_span_ids == (None, "span-1")
+    assert pending_span_ids(ended) == ()
 
-    # A formatted display with only completed cards never needs the field.
+    # A formatted display still needs its owners when used to assemble a replay's audit trace.
     finished = Presentation(segments=(_answer("Done", completed),))
     formatted = with_display_body(finished, "Formatted answer", (completed,))
     encoded = encode_presentation(formatted)
-    assert "trace_span_ids" not in json.loads(encoded)["segments"][0]
-    assert decode_presentation(encoded).segments[0].trace_span_ids == ()
+    assert decode_presentation(encoded).segments[0].trace_span_ids == ("span-1",)
 
 
 def test_a_restart_no_longer_shows_the_stopped_attempts_running_call_as_running() -> None:

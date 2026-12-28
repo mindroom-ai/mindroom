@@ -335,14 +335,7 @@ async def recorded_pending_tool_calls(
     if not span_ids:
         return {}
     reply_spans = tuple(spans) if spans is not None else await store.spans(reply_id)
-    # An approval resume takes over the preceding span's segment, but a replay or edit starts a new one.
-    groups: dict[str, list[str]] = {}
-    group: list[str] = []
-    for span in reply_spans:
-        if span.kind is not rl.SpanKind.APPROVAL_RESUME:
-            group = []
-        group.append(span.span_id)
-        groups[span.span_id] = group
+    groups = _attempt_span_groups(reply_spans)
     pending_groups = {span_id: tuple(groups[span_id]) if span_id in groups else (span_id,) for span_id in span_ids}
     query_span_ids = tuple(dict.fromkeys(member for group_ids in pending_groups.values() for member in group_ids))
     recorded = {
@@ -357,6 +350,18 @@ async def recorded_pending_tool_calls(
         span_id: (*refusals, *(entry for member in group_ids for entry in recorded.get(member, ())))
         for span_id, group_ids in pending_groups.items()
     }
+
+
+def _attempt_span_groups(spans: Sequence[rl.Span]) -> dict[str, list[str]]:
+    """Index each span by its attempt: an approval resume continues it, but a replay or edit starts a new one."""
+    groups: dict[str, list[str]] = {}
+    group: list[str] = []
+    for span in spans:
+        if span.kind is not rl.SpanKind.APPROVAL_RESUME:
+            group = []
+        group.append(span.span_id)
+        groups[span.span_id] = group
+    return groups
 
 
 @dataclass(frozen=True)
@@ -497,6 +502,16 @@ class ReplyRuntime:
         """Read the reply's call records, including earlier attempts and presentation-only handoffs."""
         spans = await self.store.replies.spans(reply_id)
         return await self._span_tool_calls(tuple(span.span_id for span in spans))
+
+    async def reply_tool_call_attempts(self, reply_id: str) -> dict[tuple[str, ...], list[ToolTraceEntry]]:
+        """Read each attempt's call records, including the spans of any approval continuations."""
+        store = self.store.replies
+        groups = _attempt_span_groups(await store.spans(reply_id))
+        recorded = await store.tool_calls_by_span(tuple(groups))
+        attempts: dict[tuple[str, ...], list[ToolTraceEntry]] = {}
+        for span_id, group in groups.items():
+            attempts.setdefault(tuple(group), []).extend(_deserialize_recorded_calls(recorded.get(span_id, ())))
+        return attempts
 
     async def _interrupted(self, handle: SpanHandle) -> list[rl.Span]:
         """Return the attempts this span takes over, oldest first: the latest spans that left its turn unanswered.
