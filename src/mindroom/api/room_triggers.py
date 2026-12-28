@@ -10,7 +10,7 @@ from functools import partial
 from itertools import batched
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from mindroom.api.app_state import app_state, notify_reactive_event_loop
@@ -47,6 +47,7 @@ from mindroom.reactive_triggers.store import (
     ReactiveTriggerStoreError,
 )
 from mindroom.requester_identity import equivalent_requester_ids
+from mindroom.room_agent_access import joined_room_members
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterator
@@ -138,8 +139,16 @@ class UpdateRoomTriggerRequest(BaseModel):
     enabled: StrictBool
 
 
+async def _require_listing_member(request: Request, user: _Client, room_id: Annotated[str, Path()]) -> ClientUser:
+    await joined_room_members(request, user.user_id, room_id, for_listing=True)
+    return user
+
+
+_ListingMember = Annotated[ClientUser, Depends(_require_listing_member)]
+
+
 @router.get("/triggers")
-async def list_room_triggers(request: Request, member: _Member, room_id: str) -> dict[str, list[TriggerRow]]:
+async def list_room_triggers(request: Request, member: _ListingMember, room_id: str) -> dict[str, list[TriggerRow]]:
     """Return triggers targeting or watching ``room_id`` with cross-room watch redaction."""
     rooms = await _list_trigger_rows(request, member.user_id, room_id=room_id)
     return {"triggers": rooms.get(room_id, [])}
