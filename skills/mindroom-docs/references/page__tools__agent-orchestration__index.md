@@ -106,9 +106,10 @@ continue_subagent(
 ```
 
 Include the relevant facts, constraints, and expected output in `task`, because the caller's conversation history is not included in the child's request.
-The child keeps its tools, workspace, and tool policy, and in standard mode recalls its own and its teams' memories when recall is enabled.
+The child keeps its tools, workspace, and tool policy; ordinary standard-mode children recall their own and team memories when enabled, but sandboxed children do not.
 When available, [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/) reads threads visible under Matrix history rules to the calling turn's bot, which is the outermost turn's bot for nested children.
-Inbound attachments are available to tools, not inlined into the child's model request.
+The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
+Inbound attachments are never inlined automatically into the model request.
 A child of another agent runs under that agent's own [trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
 The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.

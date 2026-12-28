@@ -249,19 +249,22 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 
 - **Teams:** Configured and ad hoc teams use the intersection of all participating members' zones, including for coordinator calls, team-mode selection, and summaries.
   A member's copy of itself stays inside that intersection, but a member's subagent of another agent leaves it and runs under that agent's own zone.
-- **Delegation and subagents:** A subagent of another agent runs under that agent's own zone, so an agent can delegate to one with a wider zone; a copy of the caller stays in the caller's zone.
-  The zone governs where the subagent's AI calls go, not what it can read.
-  The child gets the caller's task and messages, not its conversation history, and in standard mode recalls its own and its teams' memories when recall is enabled.
-  A memory plugin may read room state through the bot running the calling turn.
-  When available, `matrix_message` reads through the calling turn's bot, which is the outermost turn's bot for nested children.
-  It reads only threads visible to that bot under Matrix history rules, in the starting room, in other rooms the bot and requester share and where the child's agent admits the requester, or in a contact room its owner is invited to.
-  The child can use inbound attachments through tools, but they are not inlined into its model request, and `matrix_user` acts as the requester's own account.
-  The child does not inherit files the caller's turn registered if, under the live instance policy, the child's zone allows a tag for a purpose that the caller's run does not, even if no configured destination has that tag.
-  Withholding those files is not a filesystem boundary: a subagent that shares a worker or workspace with its caller can still reach the files there.
-  `delegate_to` limits direct delegation only; a child can delegate again through its own list.
-  The [`workflow` tool](tools/workflows.md) can run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.
-  Check the zones along every delegation chain and which agents workflows can reach given room membership and requester access.
-  Only the instance `ai_policy` sets a ceiling on governed AI calls for every agent.
+- **Subagent zones:** A subagent of another agent uses that agent's zone, even if wider; a self-copy stays in the caller's zone.
+  The zone governs AI destinations, not what the child can read.
+- **What children can read:** Children get the caller's task and messages, not its conversation history.
+  Ordinary standard-mode children recall their own and team memories when enabled; sandboxed children do not.
+  Memory plugins may read room state through the calling turn's bot.
+  When available, `matrix_message` reads as that bot (the outermost turn's bot for nested children) and sees only threads visible under Matrix history rules.
+  It can read the starting room, rooms the bot and requester share where the child's agent admits the requester, and contact rooms the agent's owner is invited to.
+  `matrix_user` acts as the requester.
+- **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
+  Inbound attachments are never inlined automatically into the model request.
+  Under the live instance policy, an extra allowed tag for any purpose blocks inheritance of caller-registered files, even if no destination has that tag.
+  A shared worker or workspace can still expose those files.
+- **Containment:** `delegate_to` limits direct delegation only; children can delegate through their own lists.
+  The [`workflow` tool](tools/workflows.md) can also run agents whose bots are in the run's room and that may answer the requester there.
+  Check zones along delegation chains and which agents workflows can reach given room membership and requester access.
+  Only the instance `ai_policy` caps governed AI calls for every agent.
 - **Personal agents:** Set the zone on `personal_agents.<template>.agent` for every user's agent, or in `personal_agents.<template>.users.<user_id>` for one user's agent.
   A user's zone is intersected with the template's, so it can only narrow it, and `null` or `"any"` keeps the template's zone.
   Key each `users` override by the exact owner `user_id` recorded in `tracking/personal_agents.json` (normally the canonical Matrix ID, not an alias).

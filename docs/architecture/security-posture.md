@@ -160,7 +160,8 @@ Paused subagents' attachment grants and pending handoffs are stored in primary-o
 Another agent's subagent runs under that agent's own trust zone, so operators must check [agents reachable through delegation and workflows](../ai-policy.md#agent-trust-zones-allow_ai_tags), not just `delegate_to`.
 Only the instance `ai_policy` caps governed AI calls for every agent.
 The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but a shared worker still exposes the caller's workspace files.
-Inbound attachments are available to the child's tools, not inlined into its model request.
+The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
+Inbound attachments are never inlined automatically into the model request.
 When available, `matrix_message` reads threads in authorized rooms subject to Matrix history visibility for the calling turn's bot, which is the outermost turn's bot for nested children.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.

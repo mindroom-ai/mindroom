@@ -447,10 +447,16 @@ def _paused_child_tools(observation: ChildRunObservation, caller: ToolRuntimeCon
     context = observation.tool_context
     ids = observation.retained_attachment_ids
     if context is not None:
+        # If this attempt inherited no caller files, sharing an ID back does not make it a caller grant.
         ids = tuple(
             aid
             for aid in context.runtime_attachment_ids
-            if (aid in ids or caller is None or not attachment_id_available_in_tool_runtime_context(caller, aid))
+            if (
+                observation.withholds_caller_files
+                or aid in ids
+                or caller is None
+                or not attachment_id_available_in_tool_runtime_context(caller, aid)
+            )
             and aid not in context.runtime_media_attachments
             and scoped_parent_attachment(context, aid) is not None
         )
