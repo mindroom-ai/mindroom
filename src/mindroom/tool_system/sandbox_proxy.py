@@ -1281,8 +1281,9 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
             and isinstance(result, ToolOutcome)
             and result.is_error
         ):
-            # Refuse before formatting consumes the worker's first-start header.
-            raise NamedWorkerError(str(result.content))
+            # Keep the result on the policy path without consuming the worker's first-start header.
+            note_call_refusal()
+            return result
         if (
             stream is not None
             and pending_exit is not None

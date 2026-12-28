@@ -3621,15 +3621,23 @@ def _native_file_transfer_config(*, scratch: bool) -> Config:
 
 
 @pytest.mark.asyncio
-async def test_cli_worker_input_refusal_keeps_first_start_header(
+@pytest.mark.parametrize("transform_result", [False, True], ids=["duplicate", "partial-with-policy"])
+async def test_cli_worker_input_refusal_keeps_first_start_header(  # noqa: PLR0915 - partial staging and recovery share one real CLI window
     runtime_paths: RuntimePaths,
     backend: _FakeBackend,
     file_transfer_runner: tuple[str, str],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    transform_result: bool,
 ) -> None:
-    """A definite pre-spawn refusal exits 125 and leaves the next command's first-start header intact."""
+    """Refused input retains diagnostic policy, exit 125, and the next command's first-start header."""
+    from mindroom.hooks.context import HookBindings, ToolResultTransformContext  # noqa: PLC0415
+    from mindroom.hooks.decorators import hook  # noqa: PLC0415
+    from mindroom.hooks.registry import HookRegistry  # noqa: PLC0415
+    from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM  # noqa: PLC0415
+    from tests.agent_tool_helpers import detached_policy  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
+    from tests.test_tool_hooks import _plugin  # noqa: PLC0415
 
     config = _native_file_transfer_config(scratch=False)
     shell, _ = _worker_shell(runtime_paths, config)
@@ -3640,6 +3648,27 @@ async def test_cli_worker_input_refusal_keeps_first_start_header(
     payload = b"\0\xff\n"
     (workspace / "duplicate").write_bytes(payload)
     (workspace / "source").write_bytes(payload)
+    inputs = ("--input", "duplicate")
+    if transform_result:
+
+        @hook(EVENT_TOOL_RESULT_TRANSFORM)
+        async def rewrite(ctx: ToolResultTransformContext) -> str:
+            return ctx.result.replace("'staged-first'", "'[input hidden]'")
+
+        registry = HookRegistry.from_plugins([_plugin("transfer-policy", [rewrite])])
+        catalog.authority = replace(context, hooks=HookBindings(registry=registry))
+        catalog.middleware = (detached_policy(registry, config=config, runtime_paths=runtime_paths),)
+        (workspace / "staged-first").write_bytes(payload)
+        (workspace / "staging-blocked").write_bytes(payload)
+        inputs = ("--input=staged-first", "--input=staging-blocked")
+        link = os.link
+
+        def refuse_second_input(src: str, dst: str, **kwargs: Any) -> None:  # noqa: ANN401 - filesystem seam
+            if dst == "staging-blocked":
+                raise PermissionError(errno.EACCES, "synthetic staging write denied")
+            link(src, dst, **kwargs)
+
+        monkeypatch.setattr(os, "link", refuse_second_input)
     endpoint, token = file_transfer_runner
     ensure = backend.ensure_worker
 
@@ -3658,11 +3687,17 @@ async def test_cli_worker_input_refusal_keeps_first_start_header(
 
         async def run_cli() -> None:
             stack = cli_stack()
-            code, stdout, stderr = await stack.run("--input", "duplicate", "--", "touch", "sentinel")
+            code, stdout, stderr = await stack.run(*inputs, "--", "touch", "sentinel")
             worker_workspace = worker_root_path(runtime_paths.storage_root, backend.specs[-1].worker_key) / "workspace"
             assert not (worker_workspace / "sentinel").exists()
+            if transform_result:
+                assert (worker_workspace / "staged-first").read_bytes() == payload
+                assert not (worker_workspace / "staging-blocked").exists()
+                assert b"already published '[input hidden]'" in stderr, stderr
+                assert b"staged-first" not in stderr
+            else:
+                assert b"Transfer destination 'duplicate' already exists." in stderr
             assert (code, stdout) == (125, b""), stderr
-            assert b"Transfer destination 'duplicate' already exists." in stderr
             assert b"[worker:" not in stderr
 
             code, stdout, stderr = await stack.run("--input=source", "--output=result", "--", "cp", "source", "result")
