@@ -640,9 +640,10 @@ class LiveTurnTools(TurnToolBridge):
     async def write_stdin(self, call_id: str, seq: int, data: str, *, eof: bool, window: str | None) -> bool:
         """Write one numbered chunk to the stdin of a streamed call's command; False once it takes no more."""
         call, stream = self._streamed_call(call_id, window)
-        if stream.write_stdin is None or call.receipt.status in _TERMINAL_STATUSES:
+        write = stream.write_stdin
+        if write is None or call.receipt.status in _TERMINAL_STATUSES:
             return False
-        return await stream.write_stdin(seq, data, eof)
+        return await write(seq, data, eof)
 
     @staticmethod
     def _show_progress(call: _Call, text: str) -> None:
