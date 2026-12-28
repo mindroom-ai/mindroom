@@ -111,7 +111,7 @@ continue_subagent(
 
 Include the relevant facts, constraints, and expected output in `task`, because the caller's conversation history is not included in the child's request.
 The child keeps its tools, workspace, and tool policy; ordinary standard-mode children recall their own and team memories when enabled, but sandboxed children do not.
-When available, [`matrix_message`](matrix-message.md) reads threads visible under Matrix history rules to the calling turn's bot, which is the outermost turn's bot for nested children.
+When available, [`matrix_message`](matrix-message.md) reads as the calling turn's bot (the outermost turn's bot for nested children), limited to what the requester may see under Matrix history rules.
 The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
 Inbound attachments are never inlined automatically into the model request.
 A child of another agent runs under that agent's own [trust zone](../ai-policy.md#agent-trust-zones-allow_ai_tags).

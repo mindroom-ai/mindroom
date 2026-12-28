@@ -236,13 +236,13 @@ Two subtle call sites handled explicitly:
 A destination needs at least one tag in the intersection of the instance's allowlist for that purpose, the executing agent's allowlist, and any active in-process restriction.
 For a configured or ad hoc team, use the intersection of all participating members' allowlists for every member, the coordinator, mode selection, and team summaries.
 A subagent of another agent uses that agent's live allowlist under the instance policy, replacing the caller's and any active parent or team scope.
-A retained workflow branch of another agent pinned under a caller with a zone is refused after this change and must be started afresh because the old pin recorded the caller's zone.
+A retained workflow branch of another agent pinned under a caller with `allow_ai_tags` set (even to `"any"`) is refused after this change and must be started afresh because the old pin recorded the caller's value.
 No taint follows data across turns, so the caller's allowlist was no boundary for what it hands over in the task, and intersecting with it only blocked delegation to a wider zone.
 A copy of the caller (or an unknown target) keeps the active scope intersected with the caller's allowlist.
 The model request omits the caller's conversation history; ordinary standard-mode children recall their own and team memories when enabled, but sandboxed children do not.
 The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
 Inbound attachments are never inlined automatically into the model request.
-When available, `matrix_message` reads threads in authorized rooms subject to Matrix history visibility for the calling turn's bot, which is the outermost turn's bot for nested children.
+When available, `matrix_message` reads threads in authorized rooms as the calling turn's bot (the outermost turn's bot for nested children), limited to what the requester may see under Matrix history rules.
 The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but this does not limit filesystem access on a shared worker.
 `null` and `"any"` inherit; `[]` denies all AI destinations, even without a global `ai_policy`.
 Only the instance policy caps governed AI calls for every agent.

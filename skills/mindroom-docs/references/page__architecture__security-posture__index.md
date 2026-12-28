@@ -158,7 +158,7 @@ Only the instance `ai_policy` caps governed AI calls for every agent.
 The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but a shared worker still exposes the caller's workspace files.
 The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
 Inbound attachments are never inlined automatically into the model request.
-When available, `matrix_message` reads threads in authorized rooms subject to Matrix history visibility for the calling turn's bot, which is the outermost turn's bot for nested children.
+When available, `matrix_message` reads threads in authorized rooms as the calling turn's bot (the outermost turn's bot for nested children), limited to what the requester may see under Matrix history rules.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.

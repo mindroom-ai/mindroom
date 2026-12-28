@@ -18538,7 +18538,7 @@ continue_subagent(
 
 Include the relevant facts, constraints, and expected output in `task`, because the caller's conversation history is not included in the child's request.
 The child keeps its tools, workspace, and tool policy; ordinary standard-mode children recall their own and team memories when enabled, but sandboxed children do not.
-When available, [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/) reads threads visible under Matrix history rules to the calling turn's bot, which is the outermost turn's bot for nested children.
+When available, [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/) reads as the calling turn's bot (the outermost turn's bot for nested children), limited to what the requester may see under Matrix history rules.
 The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
 Inbound attachments are never inlined automatically into the model request.
 A child of another agent runs under that agent's own [trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
@@ -20190,7 +20190,7 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 - **What children can read:** Children get the caller's task and messages, not its conversation history.
   Ordinary standard-mode children recall their own and team memories when enabled; sandboxed children do not.
   Memory plugins may read room state through the calling turn's bot.
-  When available, `matrix_message` reads as that bot (the outermost turn's bot for nested children) and sees only threads visible under Matrix history rules.
+  When available, `matrix_message` reads as that bot (the outermost turn's bot for nested children), limited to what the requester may see under Matrix history rules.
   It can read the starting room, rooms the bot and requester share where the child's agent admits the requester, and, when the requester is the agent's owner and that agent admits them, its contact rooms.
   `matrix_user` acts as the requester.
 - **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
@@ -21387,7 +21387,7 @@ Only the instance `ai_policy` caps governed AI calls for every agent.
 The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but a shared worker still exposes the caller's workspace files.
 The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
 Inbound attachments are never inlined automatically into the model request.
-When available, `matrix_message` reads threads in authorized rooms subject to Matrix history visibility for the calling turn's bot, which is the outermost turn's bot for nested children.
+When available, `matrix_message` reads threads in authorized rooms as the calling turn's bot (the outermost turn's bot for nested children), limited to what the requester may see under Matrix history rules.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.

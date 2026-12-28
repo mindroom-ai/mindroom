@@ -250,7 +250,7 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 - **What children can read:** Children get the caller's task and messages, not its conversation history.
   Ordinary standard-mode children recall their own and team memories when enabled; sandboxed children do not.
   Memory plugins may read room state through the calling turn's bot.
-  When available, `matrix_message` reads as that bot (the outermost turn's bot for nested children) and sees only threads visible under Matrix history rules.
+  When available, `matrix_message` reads as that bot (the outermost turn's bot for nested children), limited to what the requester may see under Matrix history rules.
   It can read the starting room, rooms the bot and requester share where the child's agent admits the requester, and, when the requester is the agent's owner and that agent admits them, its contact rooms.
   `matrix_user` acts as the requester.
 - **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
