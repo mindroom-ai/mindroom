@@ -1685,7 +1685,12 @@ def _env_template(
             key = secrets.token_urlsafe(32)
         except OSError:
             pass  # An unreadable storage root is not known to be fresh.
-    key_block = f"{format_env_assignment(CREDENTIALS_ENCRYPTION_KEY_ENV, key)}\n\n" if key.strip() else ""
+    key_block = (
+        "# Encrypts saved logins and credentials; without this exact key they cannot be read\n"
+        f"{format_env_assignment(CREDENTIALS_ENCRYPTION_KEY_ENV, key)}\n\n"
+        if key.strip()
+        else ""
+    )
 
     return f"""\
 {matrix_block}
