@@ -28,7 +28,6 @@ from mindroom.agent_activity.recorder import (
     record_activity,
     tool_activity_scope,
 )
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, is_shell_command
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
     refresh_active_ai_policy_scope,
@@ -59,6 +58,7 @@ from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.redaction import REDACTED, redact_issued_tokens
 from mindroom.secret_requests import secret_holder, temporary_secrets
+from mindroom.shell_commands import SHELL_FUNCTION, is_shell_command
 from mindroom.timing import elapsed_ms_since, emit_timing_event
 from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority

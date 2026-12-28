@@ -15,7 +15,6 @@ from uuid import uuid4
 
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.checkpoint import BatchCheckpoint
-from mindroom.agent_cli.events import emit_cli_tool_event
 from mindroom.agent_cli.json_io import (
     MAX_ENVELOPE_BYTES,
     MAX_LONG_POLL_SECONDS,
@@ -49,13 +48,14 @@ from mindroom.agent_cli.session import (
     CliShuttingDownError,
     TurnToolBridge,
 )
-from mindroom.agent_cli.shell_contract import WORKER_SHELL_FUNCTION, bound_agent_cli_shell_env, is_shell_command
+from mindroom.agent_cli.shell_contract import bound_agent_cli_shell_env
 from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.llm.events import ReportedCall, ToolCallOrigin
 from mindroom.response_turn import PausedAttempt
+from mindroom.shell_commands import WORKER_SHELL_FUNCTION, is_shell_command
 from mindroom.tool_jobs.resources import defer_execution_cleanup
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallEvent,
@@ -67,6 +67,7 @@ from mindroom.tool_system.agent_tool_calls import (
     execute_agent_shell_call,
     execute_agent_tool_call,
 )
+from mindroom.tool_system.cli_events import emit_cli_tool_event
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.invocation import client_tool_result

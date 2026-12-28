@@ -7,7 +7,6 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import response_cli_lifetime
 from mindroom.agent_cli.minimal_agent import bind_minimal_owner, minimal_context_documents, prepare_minimal_catalog
 from mindroom.agent_cli.projection import register_cli_media
@@ -40,6 +39,7 @@ from mindroom.response_turn import (
 )
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolCallStep, execute_agent_tool_call
+from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey

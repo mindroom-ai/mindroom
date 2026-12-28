@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any
 from mindroom.agent_cli.context import PYTHON_CLI_NOTE
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.shell_access import minimal_shell_problems
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, is_shell_command
 from mindroom.nested_callability import inline_nested_callable
+from mindroom.shell_commands import SHELL_FUNCTION, is_shell_command
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.tool_function import CONFIRMATION_GATES
 

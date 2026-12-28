@@ -27,10 +27,11 @@ from typing import TYPE_CHECKING, Literal
 import aiohttp
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, unbound_agent_cli_shell_env
+from mindroom.agent_cli.shell_contract import unbound_agent_cli_shell_env
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.http_error_detail import validation_error_detail
 from mindroom.logging_config import get_logger
+from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.terminal.lines import PromptMarks, TerminalLine, forget_line, terminal_line
 from mindroom.terminal.session import TerminalError, TerminalEvent, TerminalInfo
 from mindroom.tool_system.sandbox_proxy import worker_call

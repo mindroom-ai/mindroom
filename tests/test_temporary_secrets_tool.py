@@ -15,7 +15,6 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import secret_request_cards
-from mindroom.agent_cli.events import managed_shell_events
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
@@ -32,6 +31,7 @@ from mindroom.secret_requests import (
 )
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.runtime import ToolJobRuntime
+from mindroom.tool_system.cli_events import managed_shell_events
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins

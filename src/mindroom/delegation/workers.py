@@ -6,7 +6,6 @@ import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, TypeIs
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.background_tasks import create_background_task
 from mindroom.config.worker_backend import (
@@ -19,6 +18,7 @@ from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.state import child_execution_identity
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.tool_system.agent_tools import AgentTools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.runtime_context import live_plugins

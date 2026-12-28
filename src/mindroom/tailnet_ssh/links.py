@@ -12,12 +12,12 @@ import aiohttp
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, NonNegativeInt
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.config.worker_backend import WorkerBackendError, worker_backend_kind
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.tailnet_ssh.projection import write_projection
 from mindroom.tailnet_ssh.store import read_links, update_links
 from mindroom.terminal.resolution import agent_terminals

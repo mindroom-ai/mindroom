@@ -140,10 +140,11 @@ class SpanHandle:
 
     async def record_shell_handoffs(self, handoffs: Sequence[ToolCompleted]) -> None:
         """Save presentation-only closures before a shell's foreground call returns its handle."""
-        # The pending snapshot already owns the arguments and position; only save the reconciliation identity.
+        # The pending snapshot owns the arguments and position. Older readers must see an interrupted call,
+        # not a successful execution, so only this journal record carries the handoff on a started entry.
         entries = tuple(
             ToolTraceEntry(
-                "tool_call_completed",
+                "tool_call_started",
                 event.call.tool_name,
                 tool_call_id=event.call.tool_call_id,
                 background_job_id=event.call.background_job_id,
@@ -312,6 +313,15 @@ def _entry_json(entry: ToolTraceEntry) -> str:
     return json.dumps(encoded)
 
 
+def _deserialize_recorded_calls(entries: Sequence[str]) -> list[ToolTraceEntry]:
+    """Restore journal-only handoffs as neutral closures without relaxing the public trace format."""
+    events = [json.loads(entry) for entry in entries]
+    for event in events:
+        if event.get("type") == "tool_call_started" and event.get("background_job_id") is not None:
+            event["type"] = "tool_call_completed"
+    return deserialize_tool_trace(events)
+
+
 async def recorded_pending_tool_calls(
     store: ReplyStore,
     reply_id: str,
@@ -336,7 +346,7 @@ async def recorded_pending_tool_calls(
     pending_groups = {span_id: tuple(groups[span_id]) if span_id in groups else (span_id,) for span_id in span_ids}
     query_span_ids = tuple(dict.fromkeys(member for group_ids in pending_groups.values() for member in group_ids))
     recorded = {
-        span_id: deserialize_tool_trace([json.loads(entry) for entry in entries])
+        span_id: _deserialize_recorded_calls(entries)
         for span_id, entries in (await store.tool_calls_by_span(query_span_ids)).items()
     }
     refusals = tuple(
@@ -481,7 +491,7 @@ class ReplyRuntime:
     async def _span_tool_calls(self, span_ids: tuple[str, ...]) -> tuple[ToolTraceEntry, ...]:
         """Return the tool calls these spans recorded, in the order they started."""
         stored = await self.store.replies.tool_calls(span_ids)
-        return tuple(deserialize_tool_trace([json.loads(entry) for entry in stored]))
+        return tuple(_deserialize_recorded_calls(stored))
 
     async def reply_tool_calls(self, reply_id: str) -> tuple[ToolTraceEntry, ...]:
         """Read the reply's call records, including earlier attempts and presentation-only handoffs."""

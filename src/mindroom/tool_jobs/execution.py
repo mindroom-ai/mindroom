@@ -18,8 +18,6 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.active_runs import pause_current_active_run
-from mindroom.agent_cli.events import managed_shell_events
-from mindroom.agent_cli.shell_contract import is_shell_command
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.config.worker_backend import scratch_workers_enabled
@@ -38,6 +36,7 @@ from mindroom.logging_config import get_logger
 from mindroom.reply_scope import current_reply_event_id, current_span
 from mindroom.session_storage.types import session_state_snapshot
 from mindroom.shell.policy import shell_job_wait_seconds
+from mindroom.shell_commands import is_shell_command
 from mindroom.tool_jobs.approvals import ask_tool_call_approval
 from mindroom.tool_jobs.authorization import toolkit_authority
 from mindroom.tool_jobs.background_after import (
@@ -67,6 +66,7 @@ from mindroom.tool_jobs.runtime import JOB_ID_LENGTH, BackgroundOutcome, JobSpec
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.call_record import record_call
+from mindroom.tool_system.cli_events import managed_shell_events
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR

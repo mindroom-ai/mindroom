@@ -11,12 +11,12 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.config.tool_aliases import canonical_tool_names
 from mindroom.delegation.state import SubagentPersona
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge.utils import semantic_agent_knowledge_base_ids
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
+from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import ToolAuthoredOverrideValidator
 from mindroom.tool_system.runtime_context import live_plugins

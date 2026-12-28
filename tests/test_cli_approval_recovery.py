@@ -23,7 +23,6 @@ from mindroom.agent_cli import cli_approval_recovery, response_owner
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.checkpoint import BatchCheckpoint
-from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
 from mindroom.agent_cli.minimal_agent import bind_minimal_owner, prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
@@ -91,6 +90,7 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.cli_events import emit_cli_suspension
 from mindroom.tool_system.context_scope import current_call, current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.plugins import config_plugins

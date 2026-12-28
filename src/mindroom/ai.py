@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
-from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import cli_control_calls, current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_context_documents, minimal_turn, presented_build
 from mindroom.agent_cli.session import reload_stop_text
@@ -138,6 +137,7 @@ from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
+from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.context_scope import get_tool_runtime_context, turn_disallows_tools
 from mindroom.tool_system.events import (

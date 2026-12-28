@@ -10,7 +10,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.active_runs import pause_current_active_run
-from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.approval.continuation_rules import CliExit
 from mindroom.approval.failure import cancelled_failure
@@ -27,6 +26,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.reply_scope import current_span
 from mindroom.response_turn import ResponsePausedForApproval, apply_exact_approval_decisions
+from mindroom.tool_system.cli_events import emit_cli_suspension
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable

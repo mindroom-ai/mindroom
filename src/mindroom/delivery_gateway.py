@@ -404,11 +404,13 @@ async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, 
     known = {
         (entry.tool_name, entry.tool_call_id): i for i, entry in enumerate(trace) if entry.tool_call_id is not None
     }
+    shown_slots: dict[int, None] = {}
     # A replay's displayed tools no longer spin, but that doesn't mean its interrupted calls completed.
     for position, entry in enumerate(presented):
         if entry.tool_call_id is not None:
             key = (entry.tool_name, entry.tool_call_id)
             if (index := known.get(key)) is not None:
+                shown_slots[index] = None
                 if (
                     position >= len(prior)
                     and trace[index].type == "tool_call_started"
@@ -418,8 +420,15 @@ async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, 
                 continue
             known[key] = len(trace)
         elif entry in trace:
+            shown_slots[trace.index(entry)] = None
             continue
+        shown_slots[len(trace)] = None
         trace.append(entry)
+    if presented_handoffs:
+        # Reorder the displayed slots without displacing journal-only executions.
+        shown = [trace[index] for index in shown_slots]
+        for index, entry in zip(sorted(shown_slots), shown, strict=True):
+            trace[index] = entry
     return build_tool_trace_content(trace) or {}
 
 

@@ -9,9 +9,9 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.path_confinement import MAX_READ_BYTES
 from mindroom.shell.output import ShellOutputBuffer, SpoolCapture, format_shell_output
+from mindroom.shell_commands import SHELL_FUNCTION
 
 if TYPE_CHECKING:
     from collections.abc import Callable

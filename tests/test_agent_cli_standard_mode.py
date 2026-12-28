@@ -16,7 +16,6 @@ from structlog.testing import capture_logs
 
 from mindroom import agents, ai
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, cli_callable
-from mindroom.agent_cli.events import emit_cli_tool_event, managed_shell_events, stream_cli_events
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.build import prompt_for_turn
@@ -47,6 +46,7 @@ from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.agent_tool_calls import AgentToolCallStep
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.cli_events import emit_cli_tool_event, managed_shell_events, stream_cli_events
 from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -628,6 +628,11 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: C9
                         assert child.background_job_id == job_id
                         release_child.set()
                         await shell_finished.wait()
+        # A rolled-back reader classifies this row by type alone and must not see a successful execution.
+        stored_calls = map(json.loads, await principal.replies.tool_calls((span.span_id,)))
+        [stored_child] = [call for call in stored_calls if call.get("tool_call_id") == str(child_id)]
+        assert stored_child["type"] == "tool_call_started"
+        assert stored_child["background_job_id"] == job_id
         restarted = replace(span.runtime, generation="restarted")
         await restarted.start()
         async with restarted.span_scope():

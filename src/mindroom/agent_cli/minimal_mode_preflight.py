@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_access import minimal_shell_problems
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.runtime_context import live_plugins

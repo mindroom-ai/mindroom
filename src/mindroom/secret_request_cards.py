@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from mindroom.active_runs import pause_current_active_run
-from mindroom.agent_cli.events import cli_call_excluded_from_reply
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
 from mindroom.matrix.authenticated_user import MatrixDeviceAddress
@@ -37,6 +36,7 @@ from mindroom.secret_requests import (
 )
 from mindroom.tool_jobs.control import current_job_control, current_job_id, job_checkpoint
 from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_system.cli_events import cli_call_excluded_from_reply
 from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:

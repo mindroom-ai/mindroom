@@ -1431,10 +1431,12 @@ async def test_silent_schedule_audits_exactly_one_terminal_event(
     assert "42" in call["result_preview"]
 
 
+@pytest.mark.parametrize("unjournaled", [False, True], ids=["handoff", "unjournaled-sibling"])
 async def test_silent_schedule_audit_keeps_nested_cli_handoff_in_presentation_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    unjournaled: bool,
 ) -> None:
     """A handoff's journal row must not displace the safe preview and position from the silent trace."""
     turn = await _turn(
@@ -1442,8 +1444,14 @@ async def test_silent_schedule_audit_keeps_nested_cli_handoff_in_presentation_or
         monkeypatch,
         streaming=True,
         show_tool_calls=False,
-        tools=["shell"],
-        scripts={"default": [calls(tool_call("run_shell_command", "outer", args="check")), answer("NO_REPLY")]},
+        tools=["shell", "calculator"],
+        scripts={
+            "default": [
+                calls(tool_call("run_shell_command", "outer", args="check")),
+                calls(tool_call("calculate", "later", action="multiply", a=6, b=7)),
+                answer("NO_REPLY"),
+            ],
+        },
     )
     turn.bot.config.background_tool_jobs.enabled = True
     turn.bot.orchestrator.agent_cli_registry = running_api
@@ -1460,8 +1468,9 @@ async def test_silent_schedule_audit_keeps_nested_cli_handoff_in_presentation_or
         assert shell_env is not None
         assert shell_env.window is not None
         owner = shell_cli_owner(running_api)
-        for call_id, command in ((first, "first"), (second, "second")):
-            await settled_shell_call(owner, shell_env.window, call_id, command)
+        if unjournaled:
+            await settled_shell_call(owner, shell_env.window, first, "first")
+        await settled_shell_call(owner, shell_env.window, second, "second")
         return "Check finished."
 
     install_scripted_shell(monkeypatch, run_shell_command)
@@ -1476,9 +1485,16 @@ async def test_silent_schedule_audit_keeps_nested_cli_handoff_in_presentation_or
 
     [audit] = turn.homeserver.audits.values()
     assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
-    outer, completed, handed_off = _trace_events(audit)
-    assert [event["tool_call_id"] for event in (outer, completed, handed_off)] == ["outer", str(first), str(second)]
-    assert completed["result_preview"] == "Read finished."
+    outer, *siblings, handed_off, later = _trace_events(audit)
+    expected_children = [str(first), str(second)] if unjournaled else [str(second)]
+    assert [event["tool_call_id"] for event in (outer, *siblings, handed_off, later)] == [
+        "outer",
+        *expected_children,
+        "later",
+    ]
+    if unjournaled:
+        assert siblings[0]["result_preview"] == "Read finished."
+    assert "42" in later["result_preview"]
     assert handed_off["type"] == "tool_call_completed"
     assert handed_off["args_preview"] == "args=second"
     assert handed_off["background_job_id"] == json.loads(outer["result_preview"])["job_id"]

@@ -18,7 +18,6 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from mindroom.active_runs import without_active_run
-from mindroom.agent_cli.shell_contract import is_shell_command
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.receipt_readers import without_approval_receipt
 from mindroom.background_tasks import (
@@ -55,6 +54,7 @@ from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.session_ids import create_session_id
 from mindroom.shell.background_scope import bind_shell_background_scope
+from mindroom.shell_commands import is_shell_command
 from mindroom.tool_jobs.background_after import validate_wait_seconds
 from mindroom.tool_jobs.control import (
     JobControl,
@@ -1038,6 +1038,7 @@ class ToolJobRuntime:
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
         self._cold_ended_rooms: frozenset[tuple[str, str]] = frozenset()
         self._cold_legacy_ids: set[str] = set()
+        self._expiry_revision = 0
         self._child_start_slots = asyncio.Semaphore(_SUBAGENT_START_SLOTS)
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -1306,6 +1307,7 @@ class ToolJobRuntime:
         *,
         room_id: str,
         thread_id: str | None,
+        check_membership: Callable[[], Awaitable[bool]],
         access_config: Callable[[ToolExecutionIdentity], Config | None],
     ) -> BackgroundJobInspection | None:
         """Read one visible shell job in place, checking current authority after any cold storage wait."""
@@ -1314,13 +1316,25 @@ class ToolJobRuntime:
             return None
 
         async with self._lock:
-            if self._shutting_down or self._closed:
-                return None
             entry = None
-            with suppress(ValueError):  # Invalid saved snapshot.
-                entry = await self._find_exact_entry(job_id)
-            if entry is None or _returned_inline(entry):
+            if not (self._shutting_down or self._closed):
+                with suppress(ValueError):  # Invalid saved snapshot.
+                    entry = await self._find_exact_entry(job_id)
+            expiry_revision = self._expiry_revision
+
+        if self._shutting_down or self._closed or not await check_membership() or entry is None:
+            return None
+
+        async with self._lock:
+            current = self._entries.get(job_id)
+            # A cold row may have expired during the Matrix read. Hot entries still in the index stay current.
+            if (
+                self._shutting_down
+                or self._closed
+                or (current is not entry and self._expiry_revision != expiry_revision)
+            ):
                 return None
+            entry = current or entry
             job = entry.job
             owner = job.owner
             # The job stores the authored entry (possibly a preset); its construction names the real toolkit.
@@ -1328,7 +1342,8 @@ class ToolJobRuntime:
             construction = authority.get("construction") if isinstance(authority, dict) else None
             toolkit = construction.get("name") if isinstance(construction, dict) else None
             if (
-                owner.channel != "matrix"
+                _returned_inline(entry)
+                or owner.channel != "matrix"
                 or owner.room_id != room_id
                 or owner.resolved_thread_id != thread_id
                 or owner.session_id != create_session_id(room_id, thread_id)
@@ -2838,6 +2853,7 @@ class ToolJobRuntime:
 
                     async def delete_job(job_id: str = job.job_id) -> None:
                         await self._store.delete(job_id)
+                        self._expiry_revision += 1
                         self._cold_legacy_ids.discard(job_id)
                         if job_id in self._entries:
                             self._remove_entry(job_id)

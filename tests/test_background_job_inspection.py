@@ -8,7 +8,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 import pytest_asyncio
@@ -17,21 +17,22 @@ from httpx import ASGITransport, AsyncClient
 from starlette.datastructures import State
 
 from mindroom import ai
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import main
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.main import Config
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.llm.events import ToolCompleted
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_turn import ResponseTurnContext
 from mindroom.session_ids import create_session_id
+from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
-from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
+from mindroom.tool_jobs.runtime import BackgroundOutcome, ToolJobRuntime, register_background_runtime
 from mindroom.tool_system.construction import tool_config_signature
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import report_tool_progress
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
 
     from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.tool_jobs import SavedToolJob
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
 
@@ -183,6 +185,16 @@ async def _result(text: str) -> BackgroundOutcome:
     )
 
 
+async def _restart_jobs(coordinator: ToolJobRuntimeCoordinator) -> ToolJobRuntime:
+    await coordinator.stop()
+    await coordinator.initialize()
+    runtime = coordinator.runtime
+    await runtime.recover()
+    register_background_runtime(coordinator.runtime_paths, runtime)
+    assert runtime.retained_job(_JOB_ID) is None
+    return runtime
+
+
 async def test_inspection_leaves_collection_and_cold_storage_alone(
     client_and_jobs: tuple[AsyncClient, ToolJobRuntimeCoordinator],
 ) -> None:
@@ -214,12 +226,7 @@ async def test_inspection_leaves_collection_and_cold_storage_alone(
     await runtime.acknowledge_wait(_JOB_ID, waited.claim)
     assert (await client.get(_path(), params=params)).json() == _FIXTURE["completed"]
 
-    await coordinator.stop()
-    await coordinator.initialize()
-    runtime = coordinator.runtime
-    await runtime.recover()
-    register_background_runtime(coordinator.runtime_paths, runtime)
-    assert runtime.retained_job(_JOB_ID) is None
+    runtime = await _restart_jobs(coordinator)
     assert (await client.get(_path(), params=params)).json() == _FIXTURE["completed"]
     assert runtime.retained_job(_JOB_ID) is None
     assert (await client.get(_path(), params=params, headers={"x-test-viewer": _BOB})).status_code == 404
@@ -236,6 +243,59 @@ async def test_inspection_leaves_collection_and_cold_storage_alone(
 
     await runtime.expire_ended(now=datetime.now(UTC) + timedelta(days=31), source_finished=source_finished)
     assert (await client.get(_path(), params=params)).status_code == 404
+
+
+@pytest.mark.parametrize("change", ["requester", "sender", "expired", "revoked"])
+async def test_inspection_checks_live_membership_after_cold_lookup(
+    client_and_jobs: tuple[AsyncClient, ToolJobRuntimeCoordinator],
+    monkeypatch: pytest.MonkeyPatch,
+    change: Literal["requester", "sender", "expired", "revoked"],
+) -> None:
+    """Recheck the joined roster and disclose only a job that is still present and allowed."""
+    client, coordinator = client_and_jobs
+    runtime = coordinator.runtime
+    await start_job(runtime, _JOB_ID, **_spec(coordinator, partial(_result, "Example output.")))
+    waited = await runtime.wait(_JOB_ID, owner=_OWNER, depth=0)
+    await runtime.acknowledge_wait(_JOB_ID, waited.claim)
+    runtime = await _restart_jobs(coordinator)
+
+    params = _params(coordinator)
+    cold_read = False
+    load_by_id = ToolJobStore.load_by_id
+
+    async def depart_during_read(store: ToolJobStore, job_id: str, *, cold_only: bool = False) -> SavedToolJob | None:
+        nonlocal cold_read
+        saved = await load_by_id(store, job_id, cold_only=cold_only)
+        assert cold_only
+        assert saved is not None
+        cold_read = True
+        return saved
+
+    async def source_finished(_job: object) -> bool:
+        return True
+
+    async def members(_room: str) -> dict[str, str]:
+        assert not runtime._lock.locked()  # The live Matrix lookup must not stall other jobs.
+        joined = dict.fromkeys((_ALICE, params["sender_id"]), "")
+        if cold_read:
+            if change == "requester":
+                del joined[_ALICE]
+            elif change == "sender":
+                del joined[params["sender_id"]]
+            elif change == "expired":
+                assert await runtime.expire_ended(
+                    now=datetime.now(UTC) + timedelta(days=31),
+                    source_finished=source_finished,
+                )
+            else:
+                coordinator.config_provider().agents["helper"].access = ResponderAccessConfig(users=[_BOB])
+        return joined
+
+    monkeypatch.setattr(ToolJobStore, "load_by_id", depart_during_read)
+    monkeypatch.setattr(ensure_app_state(main.app), "room_members", members)
+    response = await client.get(_path(), params=params)
+    assert cold_read
+    assert response.status_code == (403 if change == "requester" else 404), response.text
 
 
 async def test_inspection_requires_exact_conversation_and_current_human_grant(
