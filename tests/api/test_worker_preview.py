@@ -12,7 +12,7 @@ import socket
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from subprocess import DEVNULL, PIPE
 from typing import TYPE_CHECKING
@@ -22,6 +22,7 @@ import aiohttp
 import pytest
 import uvicorn
 from aiohttp import web
+from starlette.requests import Request
 from yarl import URL
 
 from mindroom.api import sandbox_runner_app, worker_preview
@@ -34,6 +35,9 @@ from mindroom.previews.relay import no_redirects
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
+
+    from pytest_mock import MockerFixture
+    from starlette.types import Message
 
 pytestmark = [
     pytest.mark.skipif(sys.platform != "linux", reason="The relay reads sockets and their holders from Linux."),
@@ -261,19 +265,41 @@ async def test_relay_passes_a_chunked_upload(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_relay_streams_an_answer_as_the_app_writes_it(tmp_path: Path) -> None:
-    """The first part of an answer arrives before the app has written the rest."""
+@pytest.mark.parametrize("cancel", [False, True], ids=["complete", "cancel"])
+async def test_relay_closes_the_upstream_once_when_streaming_ends(mocker: MockerFixture, cancel: bool) -> None:
+    """Both upstream resources stay open through streaming and close once when it ends."""
+    close_session = mocker.spy(aiohttp.ClientSession, "close")
+    close_response = mocker.spy(aiohttp.ClientResponse, "close")
     released = asyncio.Event()
-    async with (
-        _app(released=released) as port,
-        _runner(tmp_path) as runner,
-        aiohttp.ClientSession() as client,
-        client.get(f"{runner.root}/{port}/stream", headers=_AUTH) as response,
-    ):
-        async with asyncio.timeout(5):
-            assert await response.content.readexactly(6) == b"first;"
-        released.set()
-        assert await response.content.read() == b"second"
+    chunks = bytearray()
+
+    async def send(message: Message) -> None:
+        if not (body := message.get("body", b"")):
+            return
+        close_session.assert_not_called()
+        close_response.assert_not_called()
+        chunks.extend(body)
+        if chunks == b"first;":
+            if cancel:
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+            else:
+                released.set()
+
+    async with _app(released=released) as port, asyncio.timeout(5):
+        scope = {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}}
+        request = Request(scope)
+        response = await worker_preview._relay(request, URL(f"http://127.0.0.1:{port}/stream"), None, nullcontext())
+        streaming = asyncio.create_task(response(scope, request.receive, send))
+        try:
+            with pytest.raises(asyncio.CancelledError) if cancel else nullcontext():
+                await streaming
+            assert chunks == (b"first;" if cancel else b"first;second")
+            close_response.assert_called_once()
+            close_session.assert_awaited_once()
+        finally:
+            released.set()
 
 
 @pytest.mark.asyncio
@@ -676,13 +702,26 @@ async def test_relay_reads_a_ports_holders_again_only_once_another_socket_listen
 
 
 @pytest.mark.asyncio
-async def test_relay_refuses_when_the_app_drops_the_request(tmp_path: Path) -> None:
-    """An app that closes the connection without answering is a marked refusal."""
+@pytest.mark.parametrize("times_out", [False, True], ids=["hang-up", "timeout"])
+async def test_relay_refuses_when_the_app_does_not_answer(
+    tmp_path: Path,
+    mocker: MockerFixture,
+    times_out: bool,
+) -> None:
+    """An app that closes or times out before answering is a marked refusal."""
+    if times_out:
+        mocker.patch.object(worker_preview, "_TIMEOUT", aiohttp.ClientTimeout(sock_read=0.1))
+    close_session = mocker.spy(aiohttp.ClientSession, "close")
 
-    async def hang_up(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        writer.close()
+    async def no_answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            if times_out:
+                await reader.read()
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
-    server = await asyncio.start_server(hang_up, "127.0.0.1", 0)
+    server = await asyncio.start_server(no_answer, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     async with (
         server,
@@ -693,6 +732,7 @@ async def test_relay_refuses_when_the_app_drops_the_request(tmp_path: Path) -> N
         assert response.status == 502
         assert response.headers[_REFUSED] == "1"
         assert await response.json() == {"detail": f"The app on port {port} did not answer."}
+        close_session.assert_awaited_once()
 
 
 @pytest.mark.asyncio
