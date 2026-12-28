@@ -1,4 +1,10 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { Knowledge } from "./Knowledge";
 import { API_ENDPOINTS } from "@/lib/api";
@@ -76,15 +82,19 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
-function deferredJsonResponse(payload: unknown): {
-  promise: Promise<Response>;
+function deferredValue<T>(value: T): {
+  promise: Promise<T>;
   resolve: () => void;
 } {
   let resolve!: () => void;
-  const promise = new Promise<Response>((resolvePromise) => {
-    resolve = () => resolvePromise(jsonResponse(payload));
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = () => resolvePromise(value);
   });
   return { promise, resolve };
+}
+
+function deferredJsonResponse(payload: unknown, status = 200) {
+  return deferredValue(jsonResponse(payload, status));
 }
 
 function setKnowledgeApiMock(
@@ -151,6 +161,25 @@ function emptyKnowledgePayloads(
     },
     files: { base_id: baseId, files: [], total_size: 0, file_count: 0 },
   };
+}
+
+function sharedFilePayloads(
+  baseId: string,
+  size: number,
+): KnowledgeApiPayloads {
+  const payloads = emptyKnowledgePayloads(baseId, { file_count: 1 });
+  payloads.files.files = [
+    {
+      name: "shared.md",
+      path: "shared.md",
+      size,
+      modified: "2026-02-09T00:00:00.000Z",
+      type: "md",
+    },
+  ];
+  payloads.files.total_size = size;
+  payloads.files.file_count = 1;
+  return payloads;
 }
 
 function mockStore(
@@ -506,6 +535,224 @@ describe("Knowledge", () => {
       expect(screen.getAllByText("beta.md")).not.toHaveLength(0);
       expect(screen.queryByText("alpha.md")).not.toBeInTheDocument();
     });
+  });
+
+  it("offers no file deletion when the newly selected base fails to load", async () => {
+    mockStore({
+      alpha: { path: "./knowledge_docs/alpha", watch: true },
+      beta: { path: "./knowledge_docs/beta", watch: false },
+    });
+    const payloads = { alpha: sharedFilePayloads("alpha", 17) };
+    setKnowledgeApiMock(payloads);
+    render(<Knowledge />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+    await screen.findByRole("button", { name: "Delete shared.md" });
+    expect(screen.getByText("Total Size: 17 B")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+    await screen.findByText("Not found");
+    expect(screen.getByText("Active: beta")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Delete shared.md" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("./knowledge_docs/alpha", { selector: "code" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Total Size: 17 B")).not.toBeInTheDocument();
+
+    setKnowledgeApiMock({ ...payloads, beta: sharedFilePayloads("beta", 29) });
+    fireEvent.click(screen.getByRole("button", { name: /^alpha /i }));
+    await screen.findByText("Total Size: 17 B");
+    fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+    await screen.findByText("Total Size: 29 B");
+    expect(
+      screen.getByRole("button", { name: "Delete shared.md" }),
+    ).toBeEnabled();
+  });
+
+  it("keeps beta's file, status and delete action when alpha's deletion finishes late", async () => {
+    mockStore({
+      alpha: { path: "./knowledge_docs/alpha", watch: true },
+      beta: { path: "./knowledge_docs/beta", watch: false },
+    });
+    const payloads = {
+      alpha: sharedFilePayloads("alpha", 17),
+      beta: sharedFilePayloads("beta", 29),
+    };
+    setKnowledgeApiMock(payloads);
+    const fetchMock = vi.mocked(global.fetch);
+    const listResponses = fetchMock.getMockImplementation()!;
+    const deletion = deferredJsonResponse({ success: true });
+    const deleteAlpha = API_ENDPOINTS.knowledge.deleteFile(
+      "alpha",
+      "shared.md",
+    );
+    fetchMock.mockImplementation((url, init) =>
+      url === deleteAlpha && init?.method === "DELETE"
+        ? deletion.promise
+        : listResponses(url, init),
+    );
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<Knowledge />);
+      fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Delete shared.md" }),
+      );
+      expect(fetchMock).toHaveBeenCalledWith(deleteAlpha, { method: "DELETE" });
+
+      fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+      await screen.findByText("Total Size: 29 B");
+      expect
+        .soft(screen.getByRole("button", { name: "Delete shared.md" }))
+        .toBeEnabled();
+
+      payloads.alpha = emptyKnowledgePayloads("alpha");
+      await act(async () => deletion.resolve());
+      expect(screen.getByText("Active: beta")).toBeInTheDocument();
+      expect(screen.getByText("Total Size: 29 B")).toBeInTheDocument();
+      expect(
+        screen.getByText("./knowledge_docs/beta", { selector: "code" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Delete shared.md" }),
+      ).toBeEnabled();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("preserves beta's load error when alpha's reindex fails later", async () => {
+    mockStore({
+      alpha: { path: "./knowledge_docs/alpha", watch: true },
+      beta: { path: "./knowledge_docs/beta", watch: false },
+    });
+    setKnowledgeApiMock({ alpha: emptyKnowledgePayloads("alpha") });
+    const fetchMock = vi.mocked(global.fetch);
+    const listResponses = fetchMock.getMockImplementation()!;
+    const reindex = deferredJsonResponse(
+      { detail: "Alpha index unavailable" },
+      503,
+    );
+    const reindexAlpha = API_ENDPOINTS.knowledge.reindex("alpha");
+    fetchMock.mockImplementation((url, init) =>
+      url === reindexAlpha && init?.method === "POST"
+        ? reindex.promise
+        : listResponses(url, init),
+    );
+    render(<Knowledge />);
+    fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Reindex" }));
+    expect(fetchMock).toHaveBeenCalledWith(reindexAlpha, { method: "POST" });
+    fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+    await screen.findByText("Not found");
+
+    await act(async () => reindex.resolve());
+    expect(mockToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Reindex failed" }),
+    );
+    expect(screen.getByText("Active: beta")).toBeInTheDocument();
+    expect(screen.getByText("Not found")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Alpha index unavailable"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("preserves beta's replacement URL draft when alpha's save finishes", async () => {
+    const gitBase = {
+      path: "./knowledge_docs/alpha",
+      watch: false,
+      git: { repo_url: "https://example.com/alpha.git" },
+    };
+    await mockStatefulStore({
+      alpha: gitBase,
+      beta: { ...gitBase, path: "./knowledge_docs/beta" },
+    });
+    setKnowledgeApiMock({
+      alpha: emptyKnowledgePayloads("alpha"),
+      beta: emptyKnowledgePayloads("beta"),
+    });
+    const save = deferredValue<SaveConfigResult>({ status: "saved" });
+    mockSaveConfig.mockReturnValueOnce(save.promise);
+    render(<Knowledge />);
+    fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+    const replacement = "Replacement Repository URL";
+    fireEvent.change(await screen.findByLabelText(replacement), {
+      target: { value: "https://example.com/alpha-next.git" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Settings" }));
+    expect(mockSaveConfig).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+    await screen.findByText("Active: beta");
+    const betaDraft = "https://example.com/beta-next.git";
+    expect(screen.getByLabelText(replacement)).toHaveValue("");
+    fireEvent.change(screen.getByLabelText(replacement), {
+      target: { value: betaDraft },
+    });
+
+    await act(async () => save.resolve());
+    expect(screen.getByText("Active: beta")).toBeInTheDocument();
+    expect(screen.getByLabelText(replacement)).toHaveValue(betaDraft);
+  });
+
+  it("selects and loads the newly committed base once", async () => {
+    await mockStatefulStore({});
+    setKnowledgeApiMock({ alpha: sharedFilePayloads("alpha", 17) });
+    const save = deferredValue<SaveConfigResult>({ status: "saved" });
+    mockSaveConfig.mockReturnValueOnce(save.promise);
+    render(<Knowledge />);
+    fireEvent.change(await screen.findByLabelText("Base Name"), {
+      target: { value: "alpha" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add Base" }));
+    expect(mockSaveConfig).toHaveBeenCalledOnce();
+    expect(global.fetch).not.toHaveBeenCalled();
+
+    await act(async () => save.resolve());
+    expect(screen.getByText("Active: alpha")).toBeInTheDocument();
+    expect(screen.getByText("Total Size: 17 B")).toBeInTheDocument();
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText("Base Name")).toHaveValue("");
+  });
+
+  it("keeps a surviving selection when another base deletion finishes", async () => {
+    await mockStatefulStore({
+      alpha: { path: "./knowledge_docs/alpha", watch: true },
+      beta: { path: "./knowledge_docs/beta", watch: false },
+      gamma: { path: "./knowledge_docs/gamma", watch: false },
+    });
+    setKnowledgeApiMock({
+      alpha: emptyKnowledgePayloads("alpha"),
+      beta: sharedFilePayloads("beta", 29),
+      gamma: sharedFilePayloads("gamma", 43),
+    });
+    const save = deferredValue<SaveConfigResult>({ status: "saved" });
+    mockSaveConfig.mockReturnValueOnce(save.promise);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<Knowledge />);
+      fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Delete Active Base" }),
+      );
+      expect(mockSaveConfig).toHaveBeenCalledOnce();
+      expect(
+        screen.queryByRole("button", { name: /^alpha /i }),
+      ).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /^gamma /i }));
+      await screen.findByText("Total Size: 43 B");
+
+      await act(async () => save.resolve());
+      expect(screen.getByText("Active: gamma")).toBeInTheDocument();
+      expect(screen.getByText("Total Size: 43 B")).toBeInTheDocument();
+      expect(global.fetch).not.toHaveBeenCalledWith(
+        API_ENDPOINTS.knowledge.files("beta"),
+        undefined,
+      );
+    } finally {
+      confirm.mockRestore();
+    }
   });
 
   async function renderCreateForm() {
