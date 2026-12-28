@@ -1037,8 +1037,6 @@ async def _new_call_error(  # noqa: C901, PLR0911, PLR0912 - pre-dispatch refusa
     if grant is not None and grant.toolkit_name == "delegate":
         if grant.function_name != RUN_SUBAGENT:
             return {"kind": "refused", "message": _NO_SESSIONS.format(function=grant.function_name)}
-        if local_sandbox_request(arguments, engine.runtime_paths):
-            return {"kind": "refused", "message": "Cannot run a local directory sandbox in a workflow."}
         if "fork_of" in arguments or "at_turn" in arguments:
             return {"kind": "refused", "message": "Workflow scripts fork sessions with Session.fork()."}
     if (
@@ -1047,6 +1045,8 @@ async def _new_call_error(  # noqa: C901, PLR0911, PLR0912 - pre-dispatch refusa
         and any(other.key != node.key and other.state in LIVE_NODE_STATES for other in turn_ctx.in_attempt)
     ):
         return {"kind": "failed", "message": _SESSION_BUSY.format(name=node.name or turn_ctx.session.key)}
+    if node.kind in ("agent", "session") and local_sandbox_request(node.request, engine.runtime_paths):
+        return {"kind": "refused", "message": "Cannot run a local directory sandbox in a workflow."}
     # A contradictory spawn must not advertise a peer-capable session before its first turn.
     if (
         node.kind == "session"

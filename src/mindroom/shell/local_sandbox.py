@@ -13,9 +13,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
-from cryptography import x509
-from cryptography.hazmat.primitives.serialization import Encoding
-
 from mindroom.constants import runtime_env_path, secret_path_env_names
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV, shell_path_prepend_entries
@@ -71,7 +68,6 @@ class LocalSandboxPolicy:
     deny_paths: tuple[Path, ...] = ()
     broker_env: Mapping[str, str] | None = None
     directory_sandbox: Path | None = None  # Caller's workspace, for the hidden-tree exception and private HOME.
-    broker_listener: tuple[str, int] | None = None  # Set only from the running broker for a directory child.
 
 
 @dataclass(frozen=True)
@@ -272,7 +268,7 @@ def _granted_mounts(
             raise LocalSandboxError(msg)
         caller = policy.directory_sandbox
         parts = path.relative_to(caller).parts if caller is not None and path.is_relative_to(caller) else ()
-        blocked_hidden = caller is not None and (not parts or any(p.startswith(".") for p in parts))
+        blocked_hidden = caller is not None and (not parts or any(p.startswith(".") and p != ".git" for p in parts))
         if (
             not path.is_dir()
             or any(_path_is_within(p, path) for p in protected)
@@ -393,20 +389,17 @@ def _broker_endpoint(env: Mapping[str, str]) -> tuple[str, int]:
 
 
 def _stage_certs(policy: LocalSandboxPolicy, stage: Path, env: dict[str, str]) -> tuple[Path, ...]:
-    primary_ca = policy.storage_root.resolve() / "egress_broker" / "primary_ca"
+    ca_dir = "primary_ca" if policy.directory_sandbox is None else "local_child_ca"
+    ca_root = policy.storage_root.resolve() / "egress_broker" / ca_dir
     copied: dict[Path, Path] = {}
     for name in sorted(SANDBOX_CA_FILE_ENV & (policy.broker_env or {}).keys()):
         path = Path(env[name]).resolve(strict=True)
-        if path.parent != primary_ca or not path.is_file():
+        if path.parent != ca_root or not path.is_file():
             msg = "Local shell sandbox broker CA must be a public file in egress_broker/primary_ca"
             raise LocalSandboxError(msg)
         if path not in copied:
             copied[path] = stage / f"ca-{len(copied)}.pem"
-            if policy.directory_sandbox is None:
-                shutil.copyfile(path, copied[path])
-            else:
-                certs = x509.load_pem_x509_certificates(path.read_bytes())
-                copied[path].write_bytes(b"".join(cert.public_bytes(Encoding.PEM) for cert in certs))
+            shutil.copyfile(path, copied[path])
         env[name] = str(copied[path])
     return tuple(copied.values())
 
@@ -450,13 +443,7 @@ def prepare_local_sandbox(
             if policy.network != "off" and policy.broker_env:
                 env.update(sandbox_broker_environment(policy.broker_env))
                 certs = _stage_certs(policy, stage, env)
-            endpoint = None
-            if policy.network == "broker_only":
-                if policy.directory_sandbox is None:
-                    endpoint = _broker_endpoint(env if policy.broker_env else {})
-                elif (endpoint := policy.broker_listener) is None or not policy.broker_env:
-                    msg = "Local sandbox internet needs a running egress broker; use network=false."
-                    raise LocalSandboxError(msg)  # noqa: TRY301 - ExitStack cleans the stage.
+            endpoint = _broker_endpoint(env if policy.broker_env else {}) if policy.network == "broker_only" else None
             if linux:
                 broker_socket = None
                 if endpoint is not None:

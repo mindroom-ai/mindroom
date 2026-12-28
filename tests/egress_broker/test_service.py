@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import WorkerScope
 
     from .conftest import RawResponse, Upstream, UpstreamCA
+    from .raw_http import UpstreamFactory
 
 type GetThrough = Callable[[dict[str, str]], Awaitable[httpx.Response]]
 
@@ -2409,17 +2410,16 @@ async def test_a_service_limited_to_some_agents_refuses_the_others(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
-@pytest.mark.parametrize("broker_host", ["127.0.0.1", "127.0.0.2"])
 async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker lifecycle covers the related policies
     tmp_runtime_paths: Callable[..., RuntimePaths],
     manager: CredentialsManager,
     http_upstream: Upstream,
     tls_upstream: Upstream,
+    upstreams: UpstreamFactory,
     trust_upstream: None,  # noqa: ARG001 - trust the fake upstream CA
     upstream_ca: UpstreamCA,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    broker_host: str,
 ) -> None:
     """Use the running broker from a real shell namespace, substituting only the public upstream's final dial."""
     try:
@@ -2433,6 +2433,8 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
     workspace = tmp_path / "workspace"
     root = workspace / "project"
     root.mkdir(parents=True)
+    unmatched = "unmatched.example.org"
+    tunnel = await upstreams(tls=True, ssl_context=upstream_ca.server_context(tmp_path, name=unmatched))
     combined_pem = tmp_path / "combined.pem"
     combined_pem.write_bytes(
         upstream_ca.pem.encode()
@@ -2442,14 +2444,7 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
             serialization.NoEncryption(),
         ),
     )
-    paths = tmp_runtime_paths(
-        **_broker_env(
-            free_port(),
-            MINDROOM_EGRESS_BROKER_HOST=broker_host,
-            REQUESTS_CA_BUNDLE=str(combined_pem),
-            NODE_EXTRA_CA_CERTS=str(combined_pem),
-        ),
-    )
+    paths = tmp_runtime_paths(**_broker_env(free_port(), REQUESTS_CA_BUNDLE=str(combined_pem)))
     target = _routable_target()
     runtime = SimpleNamespace(
         execution=SimpleNamespace(worker_target=target),
@@ -2494,6 +2489,11 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
         ssl_context: ssl.SSLContext | None,
         **_kwargs: object,
     ) -> object:
+        if host == unmatched:
+            assert str(address) == public
+            assert port == 443
+            assert ssl_context is None
+            return await asyncio.open_connection("127.0.0.1", tunnel.port)
         assert host == public
         assert str(address) == public
         assert port in {80, 443}
@@ -2505,36 +2505,45 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
             server_hostname="localhost" if ssl_context else None,
         )
 
+    resolve = socket.getaddrinfo
+
+    def getaddrinfo(host: str, port: int, *args: int, **kwargs: int) -> list[tuple]:
+        return resolve(public if host == unmatched else host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr("mindroom.egress_broker.dial._dial", dial)
     script = """
 import os, pathlib, ssl, sys, urllib.error, urllib.request
 assert 'PUBLIC_TEST_KEY' not in os.environ
 if 'HTTPS_PROXY' in os.environ:
-    for name in ('REQUESTS_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS'):
-        bundle = pathlib.Path(os.environ[name]).read_text()
-        assert 'PRIVATE KEY' not in bundle
-        assert bundle.count('-----BEGIN CERTIFICATE-----') >= 2
+    assert 'PRIVATE KEY' not in pathlib.Path(os.environ['REQUESTS_CA_BUNDLE']).read_text()
 os.environ.pop('NO_PROXY', None)
 os.environ.pop('no_proxy', None)
+context = ssl.create_default_context()
+if len(sys.argv) > 2:
+    context.load_verify_locations(cadata=sys.argv[2])
 try:
-    with urllib.request.urlopen(sys.argv[1], timeout=5, context=ssl.create_default_context()) as response:
+    with urllib.request.urlopen(sys.argv[1], timeout=5, context=context) as response:
         print(response.status, response.read().decode())
 except urllib.error.HTTPError as response:
     print(response.code, response.read().decode())
-except urllib.error.URLError:
-    print('unreachable')
+except urllib.error.URLError as error:
+    print('unreachable:', error.reason)
 """
 
-    async def get(url: str, toolkit: LocalSubagentShell = shell) -> str:
-        result = await toolkit.run_shell_command([sys.executable, "-I", "-c", script, url])
-        assert isinstance(result, str), result
+    async def get(url: str, toolkit: LocalSubagentShell = shell, *, trust_ca: bool = False) -> str:
+        result = await toolkit.run_shell_command(
+            [sys.executable, "-I", "-c", script, url, *([upstream_ca.pem] if trust_ca else [])],
+        )
+        assert isinstance(result, str), result.content if isinstance(result, ToolOutcome) else result
         return result
 
     async with serve_egress_broker(paths, config_provider=lambda: config, credentials_manager=manager):
         broker = service._active.runtime
         assert broker is not None
-        for name in ("REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
-            assert b"PRIVATE KEY" in Path(broker.primary_ca_env[name]).read_bytes()
+        assert b"PRIVATE KEY" in Path(broker.primary_ca_env["REQUESTS_CA_BUNDLE"]).read_bytes()
+        assert "200" in await get(f"https://{unmatched}/echo", trust_ca=True)
+        assert tunnel.requested == 1
         assert "200" in await get(f"http://{public}/echo")
         assert http_upstream.requests[-1].headers.get("authorization") is None
         assert "200" in await get(f"https://{public}/echo")
@@ -2545,10 +2554,19 @@ except urllib.error.URLError:
         assert "path_not_allowed" in await get(f"https://{public}/other")
         for host in ("10.0.0.10", "127.0.0.1"):
             assert "destination_blocked" in await get(f"http://{host}/echo")
+            assert "Tunnel connection failed: 403" in await get(f"https://{host}/echo")
         config = config.model_copy(
             update={"egress_broker": config.egress_broker.model_copy(update={"unmatched_hosts": "deny"})},
         )
-        assert "host_not_allowed" in await get("http://1.1.1.1/echo")
+        assert "host_not_allowed" in await get(f"http://{unmatched}/echo")
+        assert "Tunnel connection failed: 403" in await get(f"https://{unmatched}/echo", trust_ca=True)
+        assert tunnel.requested == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(service._active, "runtime", replace(broker, primary_url="http://192.0.2.1:8768"))
+            refused = await shell.run_shell_command(["true"])
+            assert isinstance(refused, ToolOutcome)
+            assert refused.is_error
+            assert "running loopback egress broker" in refused.content
         offline = LocalSubagentShell(paths, replace(sandbox, network=False), agent_runtime, lambda: True)
         assert "unreachable" in await get(f"http://127.0.0.1:{http_upstream.port}/echo", offline)
     unavailable = await shell.run_shell_command(["true"])

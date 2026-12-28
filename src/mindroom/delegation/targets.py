@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.forking import verify_subagent_fork_history
-from mindroom.delegation.lifecycle import live_delegation_config, running_child_run
+from mindroom.delegation.lifecycle import live_delegation_config
 from mindroom.delegation.personas import (
     caller_knowledge_names,
     caller_skill_names,
@@ -145,7 +145,7 @@ async def lookup_follow_up_target(
         previous_child = await _load_settled_target(subagent_id, owner, live_config, runtime_paths, depth)
     except SubagentSessionError as error:
         return _FollowUpLookup(refusal=str(error), unavailable=error.unavailable)
-    if _local_child(previous_child) and (workflow_run_id is not None or _inside_workflow()):
+    if _local_child(previous_child) and workflow_run_id is not None:
         return _FollowUpLookup(refusal="Cannot continue a local directory sandbox in a workflow.")
     if refusal := previous_child.fork_follow_up_refusal(workflow_run_id):
         return _FollowUpLookup(refusal=refusal)
@@ -180,10 +180,6 @@ async def lookup_follow_up_target(
 
 def _local_child(child: DelegationChild) -> bool:
     return child.worker_sandbox is not None and child.worker_sandbox.network is not None
-
-
-def _inside_workflow() -> bool:
-    return (run := running_child_run()) is not None and run.child.workflow_run_id is not None
 
 
 async def resolve_run_subagent_target(  # noqa: C901, PLR0911, PLR0912
@@ -275,14 +271,14 @@ def resolve_fresh_target(
     if (refusal := _option_refusal(minimal, title)) or not isinstance(child_name, str) or not isinstance(task, str):
         return refusal or "Cannot delegate: task must be a string and agent_name must be a string or null."
     local = local_sandbox_request(args, runtime_paths)
-    parsed = (
-        _local_sandbox_options(args, owner) if local else parse_delegation_sandbox(args, runtime_paths=runtime_paths)
-    )
+    parsed = _local_sandbox_options(args) if local else parse_delegation_sandbox(args, runtime_paths=runtime_paths)
     if isinstance(parsed, str):
         return parsed
     dedicated_worker, resource_profile, sandbox = parsed
     if local and (
-        child_name != caller_name or not local_sandbox_eligible(caller_name, config, runtime_paths, owner, cap)
+        owner is None
+        or child_name != caller_name
+        or not local_sandbox_eligible(caller_name, config, runtime_paths, owner, cap)
     ):
         return "Local directory sandbox requires unrestricted self-copy shell access in the Linux primary."
     if dedicated_worker and (
@@ -353,12 +349,7 @@ def resolve_fresh_target(
     )
 
 
-def _local_sandbox_options(  # noqa: PLR0911 - incompatible option refusals
-    args: Mapping[str, object],
-    owner: ToolExecutionIdentity | None,
-) -> tuple[bool, None, WorkerSandboxConfig] | str:
-    if owner is None or _inside_workflow():
-        return "Cannot run a local directory sandbox in a workflow or without a requester identity."
+def _local_sandbox_options(args: Mapping[str, object]) -> tuple[bool, None, WorkerSandboxConfig] | str:
     if args.get("fork_of") is not None:
         return "Cannot fork into a local directory sandbox."
     if args.get("resource_profile") is not None or any(

@@ -134,7 +134,7 @@ def local_sandbox_eligible(
 def local_sandbox_request(args: Mapping[str, object], paths: RuntimePaths) -> bool:
     """Recognize local-only options without changing existing dedicated-worker requests."""
     return args.get("network") is not None or (
-        any(args.get(key) is not None for key in ("mount_dir", "mount_read_only"))
+        (args.get("mount_dir") is not None or args.get("mount_read_only") is True)
         and worker_backend_kind(paths) is not WorkerBackendKind.KUBERNETES
     )
 

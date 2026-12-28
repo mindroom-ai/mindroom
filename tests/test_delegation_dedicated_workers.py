@@ -559,7 +559,12 @@ async def test_local_directory_mount_names_are_literal(
     for name in ("none", "null"):
         (workspace / name).mkdir(parents=True)
     parent = ScriptedModel(
-        [calls(tool_call("run_subagent", "delegate", task="Check status", mount_dir=mount_dir)), answer("Done")],
+        [
+            calls(
+                tool_call("run_subagent", "delegate", task="Check", mount_dir=mount_dir, mount_read_only=False),
+            ),
+            answer("Done"),
+        ],
     )
     child = ScriptedModel([answer("Child finished")])
     identity = _identity()
@@ -607,7 +612,8 @@ async def test_local_directory_subagent_rechecks_live_policy_before_each_command
     ScriptedAgents({"leader": model, "default": model}).install(monkeypatch)
     context = _delegate_runtime_context(config, paths, execution_identity=_identity())
     with tool_runtime_context(replace(context, config_provider=lambda: live)):
-        await _tools(config, paths).run_subagent("Write a marker", mount_dir=str(project), network=False)
+        result = await _tools(config, paths).run_subagent("Write a marker", mount_dir=str(project), network=False)
+        subagent_id_from_result(result)
     assert not (project / "started").exists()
     [refusal] = [message for message in model.requests[1].messages if message.tool_call_id == "write"]
     assert refusal.content == "Local directory sandbox shell access was revoked."
@@ -703,7 +709,7 @@ async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - 
         refused = await tools.run_subagent("No longer eligible", mount_dir="missing-dir", network=False)
         assert "requires unrestricted self-copy shell access" in direct_failure_text(refused)
         config.agents["leader"].file_access = "unrestricted"
-        missing = await tools.run_subagent("No mount", mount_read_only=False)
+        missing = await tools.run_subagent("No mount", mount_read_only=True)
         assert "require mount_dir" in direct_failure_text(missing)
         project.rename(tmp_path / "moved")
         assert "local directory sandbox" in direct_failure_text(await tools.continue_subagent(subagent_id, "Again"))
@@ -711,6 +717,6 @@ async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - 
     assert offered_tools(model)[-1] == ["run_shell_command"]
     assert "Keep it short." in system_prompts(model)[0]
     assert "Internet is disabled" in system_prompts(model)[0]
-    assert "Public HTTP/HTTPS only" in system_prompts(model)[-1]
+    assert "Public internet via the HTTP/HTTPS proxy" in system_prompts(model)[-1]
     assert "run_shell_command" not in seen_tools
     assert seen_requests == [(ordinary_session, _REQUESTER)]

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 import threading
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import replace
@@ -68,6 +69,7 @@ from mindroom.run_storage import RunStorage
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import WORKER_CONFIGURATION_CHANGED
 from mindroom.session_storage.types import ConversationSession
+from mindroom.shell.local_sandbox import LocalSandboxError, _probe_local_sandbox
 from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions, wait_mode
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
@@ -122,6 +124,7 @@ from tests.delegation_helpers import (
     approval_executor,
     default_delegation_executor,
     direct_failure_text,
+    offered_tools,
     respond,
     resume,
     stored_run,
@@ -2859,5 +2862,58 @@ async def test_workflow_never_starts_local_directory_sandbox(tmp_path: Path, opt
             with pytest.raises(NodeFailed, match="Cannot run a local directory sandbox in a workflow"):
                 await stack.result("@0", "agent", {"prompt": "Check files", **options})
             assert not stack.jobs.retained_jobs()
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+async def test_workflow_agent_can_delegate_an_ordinary_directory_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow agent's own tool call starts an ordinary local child, not another workflow node."""
+    try:
+        _probe_local_sandbox()
+    except LocalSandboxError as exc:
+        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow", "delegate"),
+        delegate_to=("watcher",),
+        require_approval=(),
+        process_env={"MINDROOM_WORKER_BACKEND": "docker"},
+    ) as stack:
+        watcher = stack.context.config.agents["watcher"]
+        watcher.file_access, watcher.worker_tools = "unrestricted", []
+        project = agent_workspace_root_path(stack.context.storage_path, "watcher") / "project"
+        project.mkdir(parents=True)
+        model = ScriptedModel(
+            [
+                calls(tool_call("run_subagent", "delegate", task="Write marker", mount_dir="project", network=False)),
+                calls(
+                    tool_call(
+                        "run_shell_command",
+                        "write",
+                        args=[sys.executable, "-c", "from pathlib import Path; Path('marker').write_text('done')"],
+                    ),
+                ),
+                answer("Local child done"),
+                answer("Workflow agent done"),
+            ],
+        )
+        ScriptedAgents({"watcher": model, "default": model}).install(monkeypatch)
+        entity_ids(stack.context.config, stack.context.runtime_paths)
+        await stack.open_jobs()
+        try:
+            await stack.start()
+            assert await stack.result("@0", "agent", {"prompt": "Delegate the write"}) == "Workflow agent done"
+            assert offered_tools(model)[1] == ["run_shell_command"]
+            [result] = [message for message in model.requests[2].messages if message.tool_call_id == "write"]
+            marker = project / "marker"
+            assert marker.is_file(), result.content
+            assert marker.read_text() == "done"
         finally:
             await stack.close()

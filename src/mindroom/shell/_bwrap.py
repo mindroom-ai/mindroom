@@ -22,18 +22,6 @@ __all__ = ["broker_relay", "command", "probe"]
 
 _SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/nix/store")
 _SYSTEM_LINKS = ("/run/current-system", "/run/booted-system", "/run/opengl-driver")
-_EXEC_DIRS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32")
-_ETC_RUNTIME = ("alternatives", "group", "hosts", "ld.so.cache", "nsswitch.conf", "passwd", "ssl/certs")
-_DIRECTORY_RUNTIME = (
-    *_EXEC_DIRS,
-    *("/usr" + path for path in (*_EXEC_DIRS, "/include", "/share")),
-    *("/etc/" + name for name in _ETC_RUNTIME),
-    *("/etc/static/" + name for name in ("hosts", "nsswitch.conf", "ssl/certs")),
-    "/nix/store",
-    "/run/current-system",
-    "/etc/pki/tls/certs",
-    "/etc/pki/ca-trust/extracted",
-)
 
 
 # A half-close must not lose the response to a finished request.
@@ -59,14 +47,13 @@ def _inner_proxy() -> str:
         """
 from __future__ import annotations
 import os, select, socket, socketserver, subprocess, sys, threading
-from contextlib import suppress
 from urllib.parse import urlsplit
 """
         + inspect.getsource(_relay)
         + """
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
-        with suppress(OSError), socket.socket(socket.AF_UNIX) as target:
+        with socket.socket(socket.AF_UNIX) as target:
             target.connect(sys.argv[1])
             _relay(self.request, target, lambda: False)
 
@@ -202,8 +189,7 @@ def command(
     extra_binds: Mapping[Path, Path] | None = None,
 ) -> list[str]:
     """Mask host trees before mounting only the authorized leaves, then mask nested secrets."""
-    # Only directory children pass extra binds, even when the project has no Git metadata.
-    roots = (*_SYSTEM, *_SYSTEM_LINKS) if extra_binds is None else _DIRECTORY_RUNTIME
+    roots = tuple(root for root in (*_SYSTEM, *_SYSTEM_LINKS) if root != "/opt" or extra_binds is None)
     args = _base(launcher[0], unshare_user=launcher[1], network=network == "full") + _system_mounts(roots)
     args.extend(["--perms", "0700", "--dir", str(temp)])
     mounts = tuple(mounts)

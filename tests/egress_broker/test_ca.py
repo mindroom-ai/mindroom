@@ -170,17 +170,6 @@ def test_server_context_is_cached(ca: BrokerCA) -> None:
     assert ca.server_context("a.test") is ca.server_context("a.test")
 
 
-def test_leaf_verifies_for_a_dns_name_longer_than_the_common_name_limit(ca: BrokerCA) -> None:
-    """The full DNS identity is verified through the SAN, even when it cannot fit the common name."""
-    host = f"{'a' * 63}.storage.example.com"
-    client = _client_context(ca, strict=True)
-    client.check_hostname = True
-    _, leaf = _handshake(ca.server_context(host), client, server_hostname=host)
-    assert leaf is not None
-    san = x509.load_der_x509_certificate(leaf).extensions.get_extension_for_class(x509.SubjectAlternativeName)
-    assert san.value.get_values_for_type(x509.DNSName) == [host]
-
-
 def test_alpn_is_http11_only(ca: BrokerCA) -> None:
     """Server context negotiates http/1.1 only, even when the client offers h2 first."""
     selected_protocol, _leaf = _handshake(

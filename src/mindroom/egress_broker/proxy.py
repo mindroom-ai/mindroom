@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import socket
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -147,17 +146,10 @@ class EgressBroker:
     @property
     def port(self) -> int:
         """Return the bound port, so callers may start on port 0."""
-        return self.listener_address[1]
-
-    @property
-    def listener_address(self) -> tuple[str, int]:
-        """Return a numeric bound address without resolving the configured host again."""
         if self._server is None:
             msg = "Egress broker is not listening."
             raise RuntimeError(msg)
-        address = self._server.sockets[0].getsockname()
-        host, port = socket.getnameinfo(address, socket.NI_NUMERICHOST | socket.NI_NUMERICSERV)
-        return host, int(port)
+        return self._server.sockets[0].getsockname()[1]
 
     async def start(self, host: str, port: int) -> None:
         """Start listening; raises the bind error when the address is unavailable."""
@@ -225,7 +217,7 @@ class EgressBroker:
         rules = await self._relay.read_rules(client, entry)
         if rules is None:
             return
-        if rules.intercepts(host, port) or (claims.public_only and rules.unmatched_hosts != "deny"):
+        if rules.intercepts(host, port):
             await self._interceptor.intercept(client, token, claims, host, port)
             return
         if rules.unmatched_hosts == "deny":

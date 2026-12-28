@@ -175,7 +175,6 @@ _OPTIONS = frozenset(_RENAMED) | {
     "sandbox",
     "mount_dir",
     "mount_read_only",
-    "network",
     "max_cost_usd",
 }
 _NARROWING = frozenset({"tools", "skills", "knowledge"})

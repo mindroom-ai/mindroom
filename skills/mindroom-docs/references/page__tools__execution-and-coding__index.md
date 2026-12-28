@@ -211,12 +211,17 @@ Review any executable inputs from a writable workspace, such as `.git/hooks`, be
 On a non-Kubernetes Linux primary with Bubblewrap, an agent with `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off` can delegate to a shell-only copy using `run_subagent(task="…", title="…", mount_dir="~/repos/worktrees/project")`.
 Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
 The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.
+Mount one repository rather than a parent directory of several repositories, because only the `.git` entry at the mount root is protected.
 Git metadata is read-only and Git configuration is hidden, so the child can inspect changes but should leave commits to the parent; SSH Git is unsupported.
-By default the child can reach public HTTP/HTTPS through the running egress broker without Agent Keys, so anything in the mounted directory can be sent out.
+Git's submodule metadata is hidden, so `git status` can fail when a repository has initialized submodules.
+Git LFS files can show as modified because the child does not inherit your Git configuration.
+By default the child reaches the public internet through the HTTP/HTTPS egress proxy without Agent Keys, so anything in the mounted directory can be sent out.
+When unmatched hosts are allowed, HTTPS to those hosts is tunnelled without inspection; configured path limits still apply.
 Use `network=false` to disable internet access or when the broker is unavailable.
 A filesystem Unix socket in the mounted directory can still reach its host peer even with `network=false`.
 Give the child only the files it needs and review its changes before executing them on the host.
-Follow-ups reuse the mount and recheck the caller's permissions; forks and workflows cannot use this mode.
+Follow-ups reuse the mount and recheck the caller's permissions.
+Forks, workflow script calls, and workflow follow-ups cannot use this mode, but an agent running in a workflow can start an ordinary directory-sandboxed child.
 
 ### Workers vs. Local OS Sandbox
 

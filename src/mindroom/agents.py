@@ -2255,7 +2255,7 @@ def _create_sandbox_agent(
 
     if worker_sandbox.network is not None:
         toolkit = LocalSubagentShell(runtime_paths, worker_sandbox, agent_runtime, eligible)
-        internet = "Public HTTP/HTTPS only via the broker." if worker_sandbox.network else "Internet is disabled."
+        internet = "Public internet via the HTTP/HTTPS proxy." if worker_sandbox.network else "Internet is disabled."
         return AgentBuild(
             spec=AgentSpec(
                 id=agent_name,
@@ -2344,6 +2344,13 @@ def _create_sandbox_agent(
         identity=persona_prompt,
         subagent_context=subagent_context,
         worker_sandbox=worker_sandbox,
+    )
+    logger.info(
+        "Created sandboxed agent",
+        agent=agent_name,
+        model_provider=provider.identity.provider,
+        model_id=provider.identity.id,
+        tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
     # Sandboxed children omit JobTools, so their calls stay inline while retaining per-call authorization checks.
     tools = assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name), sandboxed=True)
