@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
+from mindroom.matrix import message_builder
 from mindroom.matrix.message_builder import (
     build_matrix_edit_content,
     build_message_content,
@@ -404,3 +407,27 @@ def test_chat_destination_scheme_is_not_allowed_for_images_or_auth() -> None:
     assert "<a>Login</a>" in html
     assert "<a>Wrong authority</a>" in html
     assert "mindroom:" not in html
+
+
+@pytest.mark.parametrize(("prefix", "scans"), [("First\r\nline", 0), ("<div>First</div>\r\n**line**", 1)])
+def test_html_preprocessing_scans_for_fences_at_most_once(prefix: str, scans: int) -> None:
+    """Escaping and block boundaries share one view of code, including an unfinished final fence."""
+    source = f"{prefix}\r\n~~~\r\n**literal**"
+    with patch.object(
+        message_builder,
+        "markdown_fenced_code_ranges",
+        wraps=message_builder.markdown_fenced_code_ranges,
+    ) as find:
+        html = markdown_to_html(source)
+    assert html.endswith("<pre><code>**literal**</code></pre>\n")
+    assert find.call_count == scans
+
+
+def test_html_boundaries_and_escaping_apply_only_outside_fences() -> None:
+    """A raw block needs a boundary before a fence, and an unknown tag must not swallow later Markdown."""
+    html = markdown_to_html("<div>First</div>\r~~~\r<unknown>\r<hr>\rtext\r~~~\r<unknown>\r**last**")
+    assert html == (
+        "<div>First</div>\n"
+        "<pre><code>&lt;unknown&gt;\n&lt;hr&gt;\ntext\n</code></pre>\n"
+        "<p>&lt;unknown&gt;<br>\n<strong>last</strong></p>\n"
+    )
