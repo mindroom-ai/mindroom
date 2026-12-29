@@ -32,9 +32,12 @@ from mindroom.execution_preparation import PreparedExecutionContext
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, FinalDeliveryOutcome, Owed, TurnEnding
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_MESSAGE_BEFORE_RESPONSE
 from mindroom.llm.errors import QUOTA_EXHAUSTED, CodexIncludedUsageExhausted, ProviderError
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.provider import ModelRequest, TextDelta, TurnCompleted, complete
 from mindroom.llm.usage import ProviderCall
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
@@ -46,9 +49,10 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_wor
 from mindroom.turn_model import TeamTurnModelSelection
 from tests.api.conftest import publish_api_config
 from tests.approval_continuation_helpers import approval_continuation
+from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.delegation_helpers import default_delegation_executor
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
@@ -65,6 +69,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import BeforeResponseContext
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.teams.members import BuiltTeam
@@ -366,6 +371,91 @@ async def test_saved_matrix_turn_replaces_its_old_rate_before_recount(
     immediate = monitor._spend_usd("@user:localhost")
     await monitor._scan(requested=True)
     assert monitor._spend_usd("@user:localhost") == pytest.approx(immediate)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("incomplete", [False, True], ids=["known-unpriced-member", "missing-priced-member-usage"])
+async def test_suppressed_team_reply_settles_completed_generation_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    incomplete: bool,
+) -> None:
+    """Withholding delivery must not turn a completed unpriced member into unknown spend."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    config = runner.deps.runtime.config
+    _budget(config, monthly_limit_usd=0.01)
+    config.models["member"] = ModelConfig(
+        provider="openai",
+        id="member-model",
+        pricing=ModelPricing(input=5, output=30) if incomplete else None,
+    )
+    config.agents["reviewer"] = AgentConfig(display_name="Reviewer", model="member", rooms=["!room:localhost"])
+    persist_entity_accounts(config, runner.deps.runtime_paths)
+    config.defaults.show_stop_button = False
+    config.defaults.show_tool_calls = False
+    monitor = BudgetMonitor(runtime_paths=runner.deps.runtime_paths, config_provider=lambda: config)
+    monkeypatch.setattr(bot.orchestrator, "_budgets", monitor)
+    assert bot.client is not None
+    unique_room_send_responses(bot.client)
+    primary = ScriptedModel(
+        [
+            calls(
+                tool_call("delegate_task_to_member", "member", member_id="reviewer", task="Review"),
+                metrics=usage(1000, 100),
+            ),
+            answer("Team result.", usage(1000, 100)),
+            answer("Primary.", usage(0, 0)),
+        ],
+        identity=model_identity(config.models["default"]),
+    )
+    member_turn = (
+        [
+            TextDelta("Member result."),
+            TurnCompleted(message=Message(role="assistant", content="Member result."), stop_reason="end"),
+        ]
+        if incomplete
+        else answer("Member result.", usage(100, 10))
+    )
+    member = ScriptedModel([member_turn], identity=model_identity(config.models["member"]))
+    fallback = ScriptedModel([answer("Fallback.", usage(0, 0))], identity=model_identity(config.models["luna"]))
+    install_model_providers(
+        monkeypatch,
+        {
+            name: pipeline_provider(model)
+            for name, model in {"default": primary, "member": member, "luna": fallback}.items()
+        },
+    )
+    suppressed: list[str] = []
+
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    async def suppress_team(ctx: BeforeResponseContext) -> None:
+        if ctx.draft.response_kind == "team":
+            suppressed.append(ctx.draft.response_text)
+            ctx.draft.suppress = True
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("budget", [suppress_team])])
+    await monitor._scan(requested=True)
+    with patch_response_runner_module(
+        typing_indicator=_noop_typing,
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        await runner.generate_team_response_helper(
+            _plain_request(_target()),
+            member_names=["reviewer"],
+            team_mode="coordinate",
+        )
+        assert len(member.requests) == 1
+        assert len(suppressed) == 1
+        assert "Team result." in suppressed[0]
+        immediate_spend = monitor._spend_usd("@user:localhost")
+        recount = monitor._wake.is_set()
+        await runner.generate_response(_plain_request(_target(reply_to_event_id="$next"), source_event_id="$next"))
+        assert (len(primary.requests), len(fallback.requests)) == ((3, 0) if incomplete else (2, 1))
+        assert recount is incomplete
+        assert immediate_spend == pytest.approx(0 if incomplete else 0.016)
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd("@user:localhost") == pytest.approx(0.016)
 
 
 def _budgets_with_spend(

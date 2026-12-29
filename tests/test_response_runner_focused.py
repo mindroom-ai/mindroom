@@ -7352,6 +7352,24 @@ async def test_landed_terminal_interruption_settles_the_turn(
 
 
 @pytest.mark.asyncio
+async def test_terminal_note_preserves_the_returned_budget_quote(tmp_path: Path) -> None:
+    """The note supplies the authoritative ending and presentation, not a new usage quote."""
+    coordinator = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    request = _plain_request(_target(thread_id="$thread"))
+    progress = TurnProgress()
+    progress.note_delivery_started("$thinking")
+    cancelled = FinalDeliveryOutcome(ending=Cancelled("interrupted"), response_cost_usd=0.125)
+
+    async with _in_reply_span(coordinator, request):
+        with patch.object(LockedTurns, "_run_cancellable_response", new=AsyncMock(return_value=cancelled)):
+            outcome = await _settle(coordinator, request, progress)
+
+    assert outcome.ending == cancelled.ending
+    assert outcome.final_visible_body == INTERRUPTED_RESPONSE_NOTE
+    assert outcome.response_cost_usd == 0.125
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "delivery_outcome",
     [

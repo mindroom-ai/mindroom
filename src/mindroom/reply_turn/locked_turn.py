@@ -810,7 +810,7 @@ class LockedTurns:
                     delivery_started=delivery_started,
                     contact_turn=contact_turn,
                 )
-                return outcome if noted is None else noted
+                return outcome if noted is None else replace(noted, response_cost_usd=outcome.response_cost_usd)
 
     def build_lifecycle(
         self,

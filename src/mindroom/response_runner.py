@@ -2770,7 +2770,7 @@ class ResponseRunner:
             response_cost_usd=turn_budget_quote(
                 attempt.record,
                 recorder.telemetry.config if recorder.telemetry is not None else self.deps.runtime.config,
-                completed=outcome.completed,
+                completed=isinstance(attempt, CompletedAttempt),
             ),
             login_fallback=(attempt.login_fallback if isinstance(attempt, CompletedAttempt) else None)
             or outcome.login_fallback,
