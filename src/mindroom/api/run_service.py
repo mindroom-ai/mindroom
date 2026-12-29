@@ -203,6 +203,7 @@ class _Recovered(NamedTuple):
     cost: float | None
     answer: tuple[str, int, bool] | None
     record: RunRecord
+    zero_dispatch_roots: frozenset[str]
 
     @property
     def paused(self) -> RunRecord | None:
@@ -216,6 +217,7 @@ class _Resumed(NamedTuple):
     model_calls: int = 0
     paused: RunRecord | None = None
     prior_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
+    zero_dispatch_roots: frozenset[str] = frozenset()
 
 
 def _ending(result: TurnResult, attempt: _Resumed, config: Config) -> _Ending:
@@ -230,6 +232,7 @@ def _ending(result: TurnResult, attempt: _Resumed, config: Config) -> _Ending:
         config,
         completed=completed is not None or (paused_failure and failed_record is attempt.paused),
         require_dated=True,
+        zero_dispatch_roots=attempt.zero_dispatch_roots,
     )
     wire = result.run_metadata.get(keys.AI_RUN_METADATA_KEY, {})
     usd = wire.get("cost", {}).get("usd")
@@ -249,24 +252,43 @@ def _ending(result: TurnResult, attempt: _Resumed, config: Config) -> _Ending:
     return _Ending("failed", error, cost, budget)
 
 
+def _zero_dispatch_checkpoint(record: RunRecord) -> bool:
+    """Recognize a saved cancellation before a model request started, not an empty usage report."""
+    # Setup initializes the counter before connecting tools; request dispatch increments it first.
+    # A legacy approval can seed zero on resume, but still carries its tool entries.
+    return (
+        record.status is RunStatus.cancelled
+        and type(record.model_calls) is int
+        and record.model_calls == 0
+        and not record.tools
+        and not record.provider_calls
+        and carry_provider_calls(record).complete
+        and record.metrics is not None
+        and record.metrics.to_dict().keys() == {"duration"}
+    )
+
+
 async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: RunRecord | None = None) -> _Recovered:
     identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
 
-    def read(store: ConversationStore, session_id: str) -> tuple[detached_run.Recovered, RunRecord]:
+    def read(store: ConversationStore, session_id: str) -> tuple[detached_run.Recovered, RunRecord, frozenset[str]]:
         recovered = detached_run.recover(store, session_id, row.id, identity, paused)
         records = recovered.records
+        zero_dispatch_roots = frozenset(record.run_id for record in records if _zero_dispatch_checkpoint(record))
         latest = records[-1] if records else RunRecord(run_id=row.id)
         # Empty retries have ledger entries but no replay rows. Keep the latest run's own calls on its record.
         predecessors = {record.run_id for record in records[:-1]}
         for record in records:
             predecessors.update(predecessor_run_ids(record.metadata))
         predecessors.discard(latest.run_id)
+        # Setup-only checkpoints have no usage row to recover.
+        predecessors.difference_update(zero_dispatch_roots)
         if predecessors:
             prior = read_prior_provider_calls(store, session_id, predecessors, include_members=False)
             latest = replace(latest, prior_provider_calls=prior)
-        return recovered, latest
+        return recovered, latest, zero_dispatch_roots
 
-    run, latest = await detached_run.with_agent_store(identity, config, paths, read)
+    run, latest, zero_dispatch_roots = await detached_run.with_agent_store(identity, config, paths, read)
     prior = carry_provider_calls(latest)
     usage_record = RunRecord(
         run_id=row.id,
@@ -280,7 +302,7 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: Run
             answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0), not is_recovered_run(record)
             break
     total = _total_cost(None if usage.cost_unknown else usage.cost_usd, run.receipts)
-    return _Recovered(run, prior, total, answer, latest)
+    return _Recovered(run, prior, total, answer, latest, zero_dispatch_roots)
 
 
 def _total_cost(model_cost: float | None, receipts: SubagentCost) -> float | None:
@@ -482,7 +504,11 @@ class RunService:
                     assert pending is not None
                     await live.flush(pending.handover_after(paused.content if paused else None))
                     await ask_for_approvals(live, suspension.paused, config, paths)
-                    attempt = attempt._replace(cost=recovered.cost, paused=pending)
+                    attempt = attempt._replace(
+                        cost=recovered.cost,
+                        paused=pending,
+                        zero_dispatch_roots=recovered.zero_dispatch_roots,
+                    )
                 else:
                     break
         record = result.completed.record if result.completed and not attempt.paused else None
@@ -509,13 +535,20 @@ class RunService:
             return _Resumed(prompt, metadata)
         recovered = await _recover(row, config, self.paths)
         paused = recovered.paused
+        zero_roots = recovered.zero_dispatch_roots
         if row.cancel_requested:
             budget = None
             # A running cancellation may have dispatched beyond its last saved record.
             if row.state == "waiting" and paused is not None:
                 request = next((event for event in reversed(events) if event.kind == "approval_requested"), None)
                 if request is not None and request.data["approval_id"] in pending_approval_ids(paused):
-                    budget = turn_budget_quote(paused, config, completed=True, require_dated=True)
+                    budget = turn_budget_quote(
+                        paused,
+                        config,
+                        completed=True,
+                        require_dated=True,
+                        zero_dispatch_roots=zero_roots,
+                    )
             return _Ending("cancelled", cost=recovered.cost, budget_cost=budget)
         last = next((event.kind for event in reversed(events) if event.kind != "restarted"), None)
         # Any later event means the approved calls may have started, so their answers no longer apply.
@@ -540,12 +573,18 @@ class RunService:
                 record = recovered.record
                 budget = None
                 if record.status is RunStatus.completed and record.content is not None:
-                    budget = turn_budget_quote(record, config, completed=True, require_dated=True)
+                    budget = turn_budget_quote(
+                        record,
+                        config,
+                        completed=True,
+                        require_dated=True,
+                        zero_dispatch_roots=zero_roots,
+                    )
                 return _Ending("completed", cost=recovered.cost, budget_cost=budget)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
         if paused:
-            return _Resumed(prompt, metadata, recovered.cost, paused=paused)
+            return _Resumed(prompt, metadata, recovered.cost, paused=paused, zero_dispatch_roots=zero_roots)
         identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
         prompt, carry = await detached_run.continuation(
             recovered.run,
@@ -562,4 +601,5 @@ class RunService:
             recovered.cost,
             model_calls=recovered.run.attempt.model_calls,
             prior_calls=recovered.prior_calls,
+            zero_dispatch_roots=zero_roots,
         )

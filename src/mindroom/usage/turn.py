@@ -188,6 +188,7 @@ def turn_budget_quote(
     *,
     completed: bool,
     require_dated: bool = False,
+    zero_dispatch_roots: frozenset[str] = frozenset(),
 ) -> BudgetQuote | None:
     """Project only own usage, pinning its identity before the monitor quotes it with live rates."""
     if record is None:
@@ -207,7 +208,7 @@ def turn_budget_quote(
     )
     # History links can name runs whose spend is not carried into this quote.
     run_ids = frozenset({record.run_id, *prior})
-    month = _dated_dispatch_month(evidence, run_ids) if require_dated else None
+    month = _dated_dispatch_month(evidence, run_ids, zero_dispatch_roots) if require_dated else None
     if require_dated and month is None:
         return None
     return budget_evidence_quote(
@@ -220,12 +221,17 @@ def turn_budget_quote(
     )
 
 
-def _dated_dispatch_month(evidence: BillableEvidence, roots: frozenset[str]) -> date | None:
-    """Require identified, complete dispatches for every root, with no undated residual spend."""
+def _dated_dispatch_month(
+    evidence: BillableEvidence,
+    roots: frozenset[str],
+    zero_dispatch_roots: frozenset[str],
+) -> date | None:
+    """Date every spending root, without dropping proven non-dispatch roots from replacement."""
     if not evidence.attempts_complete or evidence.counters_incomplete or evidence.residual:
         return None
     calls = tuple(item.call for item in evidence.attempts)
-    if not calls or {call.run_id for call in calls} != roots:
+    covered = {call.run_id for call in calls}
+    if not calls or not covered <= roots <= covered | zero_dispatch_roots:
         return None
     for call in calls:
         if (
