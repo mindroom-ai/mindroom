@@ -51,7 +51,6 @@ from mindroom.history.storage import (
     read_chunk_basis,
     read_fold_basis,
     read_scope_state,
-    remove_history_of_redacted_events,
     update_pruned_tool_outputs,
 )
 from mindroom.history.storage import append_fold as storage_append_fold
@@ -61,7 +60,6 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import (
     MID_TURN_COMPACTION_QUEUED_TEXT,
     CompactionLifecycleFailure,
-    CompactionLifecycleProgress,
     CompactionLifecycleStart,
     CompactionOutcome,
     HistoryScope,
@@ -122,6 +120,7 @@ from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
+from mindroom.session_storage.summary_rows import cut_at_event
 from mindroom.token_counting.counts import count, utf8_byte_bound
 from mindroom.tool_jobs import notices as job_notices
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
@@ -2362,13 +2361,8 @@ async def test_failed_mid_turn_fold_resumes_from_a_durable_historical_prefix(
     assert folded_run_ids(storage) == ["FIRST-HISTORY"]
     assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
     assert not any(is_compaction_summary(message) for request in model.requests for message in request.messages)
-    assert [ctx.event_name for ctx in hooks] == [EVENT_COMPACTION_BEFORE, EVENT_COMPACTION_AFTER]
-    assert hooks[-1].compacted_run_count == 1
-    assert [type(event) for event in lifecycle.events] == [
-        CompactionLifecycleStart,
-        CompactionLifecycleProgress,
-        CompactionLifecycleFailure,
-    ]
+    assert [ctx.event_name for ctx in hooks] == [EVENT_COMPACTION_BEFORE]
+    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleFailure]
 
     # A newly opened store sees the prefix and any later raw turns, not the failed current-turn fold.
     reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
@@ -2434,15 +2428,14 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
     lifecycle = RecordingCompactionLifecycle()
     model = ToolLoopModel(tool_rounds=5)
 
-    async def redacted(_event_ids: tuple[str, ...]) -> dict[str, str | None]:
-        return {"$FIRST-HISTORY": None}
+    raced = False
 
-    original_progress = lifecycle.progress
-
-    async def race_after_commit(event: CompactionLifecycleProgress) -> None:
-        await original_progress(event)
-        if event.compacted_run_count != 1:
-            return
+    def race_after_commit(*args: Any, **kwargs: Any) -> int | None:  # noqa: ANN401
+        nonlocal raced
+        row_id = append_compaction_chunk(*args, **kwargs)
+        if row_id is None or raced:
+            return row_id
+        raced = True
         # End on the next model request so a transient conflict cannot start another compaction in this test.
         model.tool_rounds = len(model.requests)
         session = storage.load_session("session-1")
@@ -2455,7 +2448,13 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
             run.messages[0].content = "Rewritten history"
             assert storage.save_interrupted_record(session, run) == "written"
         elif race == "redaction":
-            assert await remove_history_of_redacted_events(storage, session, redacted) == ["$FIRST-HISTORY"]
+            assert cut_at_event(
+                storage,
+                session_id=session.session_id,
+                scope_key=TEST_AGENT_SCOPE.key,
+                event_id="$FIRST-HISTORY",
+                match="any",
+            )
         else:
             proof = read_chunk_basis(storage, session, (), previous_summary=session.summary.text)
             assert proof is not None
@@ -2470,7 +2469,9 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
                 is not None
             )
 
-    monkeypatch.setattr(lifecycle, "progress", race_after_commit)
+        return row_id
+
+    monkeypatch.setattr(compaction, "append_compaction_chunk", race_after_commit)
     runtime, hooks = _observed_compaction_hooks(config, paths, after_only=race == "redaction")
     with tool_runtime_context(runtime):
         record = await _run(
@@ -2486,8 +2487,17 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
         session = storage.load_session("session-1")
         assert session is not None
         assert "TAIL-HISTORY" in {run.run_id for run in session.runs}
-        events = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleProgress)]
-        assert [(event.compacted_run_count, event.runs_remaining) for event in events] == [(1, 2), (2, 1)]
+        assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
+        assert [ctx.event_name for ctx in hooks] == [
+            EVENT_COMPACTION_BEFORE,
+            EVENT_COMPACTION_BEFORE,
+            EVENT_COMPACTION_BEFORE,
+            EVENT_COMPACTION_AFTER,
+        ]
+        first, second, final_before, final_after = hooks
+        assert first.transcript[0].text.startswith("FIRST-HISTORY ")
+        assert second.transcript[0].text.startswith("SECOND-HISTORY ")
+        assert final_after.transcript == (*first.transcript, *second.transcript, *final_before.transcript)
         assert hooks[-1].compacted_run_count == 3
     else:
         assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
@@ -2495,12 +2505,18 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
         assert lifecycle.events[-1].failure_reason == "The conversation changed during compaction."
         if race == "redaction":
             assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
-        after = [ctx for ctx in hooks if ctx.event_name == EVENT_COMPACTION_AFTER]
-        assert [ctx.compacted_run_count for ctx in after] == ([1] if race == "rewrite" else [])
+        if race == "rewrite":
+            # The run kept its sequence and status. The next write rejects its changed messages against the frozen proof.
+            assert len(summary_calls.inputs) == 2
+            assert "SECOND-HISTORY" in summary_calls.inputs[1]
+            assert folded_run_ids(storage) == ["FIRST-HISTORY"]
+        else:
+            assert len(summary_calls.inputs) == 1  # The reread catches the changed summary row before another call.
+        assert not any(ctx.event_name == EVENT_COMPACTION_AFTER for ctx in hooks)
 
 
 @pytest.mark.asyncio
-async def test_cancelling_during_the_historical_write_reports_the_prefix_but_never_folds_the_turn(
+async def test_cancelling_during_the_historical_write_keeps_the_prefix_without_reporting_a_fold(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
     summary_calls: SummaryCalls,
     monkeypatch: pytest.MonkeyPatch,
@@ -2530,9 +2546,8 @@ async def test_cancelling_during_the_historical_write_reports_the_prefix_but_nev
     assert len(summary_calls.inputs) == 1
     assert folded_run_ids(storage) == ["FIRST-HISTORY"]
     assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
-    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleProgress]
-    assert [ctx.event_name for ctx in hooks] == [EVENT_COMPACTION_BEFORE, EVENT_COMPACTION_AFTER]
-    assert hooks[-1].compacted_run_count == 1
+    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart]
+    assert [ctx.event_name for ctx in hooks] == [EVENT_COMPACTION_BEFORE]
 
 
 @pytest.mark.asyncio
@@ -3142,7 +3157,9 @@ async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn
     assert continued.messages[: len(original.messages)] == original.messages
     results = {message.tool_call_id: message for message in continued.messages if message.role == "tool"}
     executions = {execution.tool_call_id: execution for execution in output.tools or []}
-    failure = "Error: Mid-turn compaction failed (transient summary provider outage); context was NOT compacted."
+    failure = (
+        "Error: Mid-turn compaction failed (transient summary provider outage); the live request was not compacted."
+    )
     for call_id in ("call-compact", "call-compact-again"):
         result = results[call_id]
         expected = f"{failure}\n\n{job_note}" if call_id == "call-compact-again" else failure
@@ -3213,7 +3230,7 @@ async def test_manual_compaction_settles_after_summary_failure_or_cancellation(
             resumed = model.requests[-1]
             assert resumed.messages[:-1] == fork.messages[:-1]
             assert resumed.messages[-1].id == notice.id
-            assert "context was NOT compacted" in notice.get_content_string()
+            assert "the live request was not compacted" in notice.get_content_string()
         else:
             assert "interrupted" in notice.get_content_string()
     else:
@@ -3258,7 +3275,7 @@ async def test_indirect_compaction_failure_reaches_the_continuing_model(
     )
 
     assert len(failing.requests) == 1
-    failure = "Error: Mid-turn compaction failed (summary unavailable); context was NOT compacted."
+    failure = "Error: Mid-turn compaction failed (summary unavailable); the live request was not compacted."
     messages = model.requests[1].messages
     if strict:
         tail = messages[len(model.requests[0].messages) :]

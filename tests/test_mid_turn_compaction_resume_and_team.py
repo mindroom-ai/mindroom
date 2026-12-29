@@ -31,6 +31,7 @@ from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session, update_pruned_tool_outputs
 from mindroom.history.summary_message import is_compaction_summary
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOutcome
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.events import RunFinished
@@ -204,6 +205,7 @@ def _resumable(
     with_compaction_tool: bool = False,
     deferred_compaction_tool: bool = False,
     with_code_mode: bool = False,
+    with_fallback: bool = False,
 ) -> _Resumable:
     tools: list[object] = [RESUME_PROBE_TOOL]
     if with_compaction_tool:
@@ -222,6 +224,9 @@ def _resumable(
         "background_tool_jobs": {"enabled": False},
         "timezone": "UTC",
     }
+    if with_fallback:
+        authored["models"]["default"]["fallbacks"] = ["strict-backup"]
+        authored["models"]["strict-backup"] = {"provider": "anthropic", "id": "strict-model"}
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(Config.model_validate(authored), paths)
     install_model_providers(monkeypatch, {"default": model})
@@ -640,20 +645,31 @@ async def test_approval_resume_after_mid_turn_compaction(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("resume_probe")
+@pytest.mark.parametrize("binding", ["primary", "fallback", "possible primary", "configured fallback"])
 async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_approval_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
+    binding: str,
 ) -> None:
+    fold = calls(tool_call("compact_context", "fold"))
     gate = calls(tool_call("approve_me", "gate"))
+    assert isinstance(fold[-1], TurnCompleted)
     assert isinstance(gate[-1], TurnCompleted)
     thinking = {
         "claude_blocks": [{"type": "thinking", "thinking": "Check the measurement.", "signature": "synthetic"}],
     }
     gate[-1].message.provider_data = thinking
+    if binding == "fallback":
+        for turn in (fold[-1], gate[-1]):
+            turn.message.meta = replace(turn.message.meta, fallback_model="strict-backup")
     model = ScriptedModel(
-        [calls(tool_call("compact_context", "fold")), gate, answer("Done")],
-        capabilities=Capabilities(strict_thinking_prefix=lambda _: True),
+        [fold, gate, answer("Done")],
+        capabilities=Capabilities(
+            strict_thinking_prefix=(
+                (lambda _: binding == "primary") if binding in {"primary", "possible primary"} else None
+            ),
+        ),
     )
     agent = _resumable(
         tmp_path,
@@ -663,6 +679,7 @@ async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_ap
         summary_context_window=6_000,
         replays_history=True,
         with_compaction_tool=True,
+        with_fallback=binding == "configured fallback",
     )
     # Each historical run fits whole, but two runs do not fit the same summary request.
     counter = TokenCounter(estimate=lambda text: len(text) + 2_000 * text.count("<run "))
@@ -689,15 +706,19 @@ async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_ap
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("resume_probe")
+@pytest.mark.parametrize("fold_before_approval", [False, True])
 async def test_failed_mid_turn_compaction_keeps_pruned_output_recallable_on_approval_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
+    *,
+    fold_before_approval: bool,
 ) -> None:
+    gate = calls(tool_call("approve_me", "gate"))
+    fold = calls(tool_call("compact_context", "fold"))
     model = ScriptedModel(
         [
-            calls(tool_call("approve_me", "gate")),
-            calls(tool_call("compact_context", "fold")),
+            *([fold, gate] if fold_before_approval else [gate, fold]),
             calls(tool_call("read_tool_output", "recall", tool_call_id="original", message_id="original-result")),
             answer("Done"),
         ],
@@ -731,7 +752,15 @@ async def test_failed_mid_turn_compaction_keeps_pruned_output_recallable_on_appr
         return await summary_calls(**kwargs)
 
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_after_history)
-    paused = await _pause(agent)
+    storage = RunStorage(agent.store, agent.session, TEST_AGENT_SCOPE)
+    paused = await _pause(
+        agent,
+        ctx=RunContext(
+            run_id=str(uuid4()),
+            session=agent.session,
+            tool_output_reader=bind_tool_output_reader(storage, include_folded=True),
+        ),
+    )
     identity = replace(
         build_requester_execution_identity(
             agent_name="test_agent",
@@ -745,7 +774,8 @@ async def test_failed_mid_turn_compaction_keeps_pruned_output_recallable_on_appr
     assert finished.status is RunStatus.completed
     assert len(summary_calls.inputs) >= 4
     assert raw in summary_calls.inputs[2]
-    _, _, after_failure, after_lookup = model.requests
+    _, next_request, after_resume, after_lookup = model.requests
+    after_failure = next_request if fold_before_approval else after_resume
     [placeholder] = [m for m in after_failure.messages if m.id == "original-result"]
     assert "read_tool_output" in placeholder.get_content_string()
     [recall] = [m for m in after_lookup.messages if m.role == "tool" and m.tool_call_id == "recall"]

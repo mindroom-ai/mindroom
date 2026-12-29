@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from functools import cached_property, partial
+from functools import cached_property
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -34,8 +34,7 @@ from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge,
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError, prompt_visible_history, scope_visible_runs
-from mindroom.history.request_messages import request_layout
+from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import compaction_failure_reason, run_scope_compaction_with_lifecycle, try_tier1_prune
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
@@ -538,7 +537,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         if (taken := take_request()) is None:
             return
         notice = (
-            f"Error: Mid-turn compaction failed ({failure}); context was NOT compacted."
+            f"Error: Mid-turn compaction failed ({failure}); the live request was not compacted."
             if failure is not None
             else "Mid-turn compaction skipped: nothing new to compact beyond the existing summary."
         )
@@ -579,7 +578,8 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
                 compaction,
                 policy,
                 layout,
-                state,
+                messages,
+                state.record,
                 scope_fold,
                 request_size.tokens,
                 # Size the lead request with staged input, but do not let a summary fork read it yet.
@@ -798,7 +798,8 @@ async def _summarize(
     compaction: _MidTurnCompaction,
     policy: _Policy,
     layout: _Layout,
-    state: LoopState,
+    messages: list[Message],
+    record: AnyRunRecord,
     scope_fold: tuple[ConversationStore, ConversationSession] | None,
     request_tokens: int,
     live_request: ModelRequest,
@@ -814,7 +815,6 @@ async def _summarize(
     Returns a prepared fold or a redacted failure reason when the request is unchanged.
     """
     # Replay limits trim history; the running turn's own tool results must all reach the summary.
-    messages, record = state.messages, state.record
     settings = replace(policy.inputs.history_settings, max_tool_calls_from_history=None)
     inputs = replace(policy.inputs, history_settings=settings)
     plan = inputs.execution_plan
@@ -848,7 +848,8 @@ async def _summarize(
             policy,
             inputs,
             layout,
-            state,
+            messages,
+            record,
             request_tokens,
             live_request,
             size_request,
@@ -991,37 +992,21 @@ def _select_scope_fold_fork(
     return None
 
 
-def _size_prefix_replay(
-    messages: list[Message],
-    layout: _Layout,
-    session: ConversationSession,
-    settings: ResolvedHistorySettings,
-    size_request: Callable[[list[Message]], int],
-) -> int:
-    """Estimate replay of the stored prefix with this request's live exchanges still verbatim."""
-    history_ids = {id(message) for message in layout.history}
-    start = next((i for i, message in enumerate(messages) if id(message) in history_ids), layout.leading)
-    replay = request_layout(summary=session.summary, history=prompt_visible_history(session, settings))
-    return size_request([*messages[:start], *replay, *(m for m in messages[start:] if id(m) not in history_ids)])
-
-
-def _prefix_excluded_run_ids(layout: _Layout, state: LoopState, basis: FoldBasis) -> frozenset[str]:
-    """Keep pruned inline output recallable when the live reader cannot recall disk folds."""
-    reader = state.run.tool_output_reader
-    if reader is None or reader.stored is None or reader.include_folded or not basis.pruned_tool_outputs:
-        return frozenset()
+def _checkpoint_run_limit(layout: _Layout, basis: FoldBasis) -> int:
+    """Stop before replayed pruned inline output whose disk recall may be disabled on approval resume."""
+    if not basis.pruned_tool_outputs:
+        return len(basis.runs)
     replayed_pruned_ids = {
         message.id
         for message in layout.history
         if message.role == "tool" and basis.pruned_tool_outputs.get(message.id) in SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS
     }
-    return frozenset(
-        run.run_id
-        for run in basis.runs
+    for index, run in enumerate(basis.runs):
         if any(
             message.id in replayed_pruned_ids and is_inline_prunable_tool_output(message) for message in run.messages
-        )
-    )
+        ):
+            return index
+    return len(basis.runs)
 
 
 async def _compact_scope(
@@ -1029,7 +1014,8 @@ async def _compact_scope(
     policy: _Policy,
     inputs: HistoryPreparationInputs,
     layout: _Layout,
-    state: LoopState,
+    messages: list[Message],
+    record: AnyRunRecord,
     request_tokens: int,
     live_request: ModelRequest,
     size_request: Callable[[list[Message]], int],
@@ -1045,7 +1031,6 @@ async def _compact_scope(
 
     Only the final append changes the live request and record.
     """
-    messages, record = state.messages, state.record
     basis = await asyncio.to_thread(read_fold_basis, store, session)
     if basis is None:
         logger.warning("Mid-turn compaction skipped because the conversation changed", run_id=record.run_id)
@@ -1089,13 +1074,22 @@ async def _compact_scope(
 
     plan = inputs.execution_plan
     snapshots = _snapshots(record, layout, inputs)
-    strict_prefix = compaction.model.capabilities.strict_thinking_prefix
-    prefix_excluded_run_ids = _prefix_excluded_run_ids(layout, state, basis) if basis_matches else frozenset()
+    # An approval rebuilds history from storage. Keep it unchanged when this or a later request can bind thinking
+    # to that prefix, even if the current primary's predicate would not bind it yet.
+    active_model = compaction.config.models.get(compaction.model_name)
+    can_bind_thinking = (
+        compaction.model.capabilities.strict_thinking_prefix is not None
+        or has_in_turn_fallback(messages)
+        or bool(active_model and active_model.fallbacks)
+    )
+    checkpoint_run_limit = (
+        _checkpoint_run_limit(layout, basis) if basis_matches and focus is None and not can_bind_thinking else 0
+    )
 
     conversation_changed = False
 
     async def compact(
-        progress: Callable[[CompactionLifecycleProgress], Awaitable[None]] | None,
+        _progress: Callable[[CompactionLifecycleProgress], Awaitable[None]] | None,
         complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
         on_model_attempt: Callable[[str], None],
     ) -> CompactionOutcome:
@@ -1135,25 +1129,7 @@ async def _compact_scope(
                 complete=complete,
                 fork=fork,
                 hook_mode=hook_mode,
-                prefix_request_tokens=(
-                    partial(
-                        _size_prefix_replay,
-                        messages,
-                        layout,
-                        session,
-                        policy.inputs.history_settings,
-                        size_request,
-                    )
-                    # An approval resume rebuilds history from storage, so it must not pick up a partial rewrite
-                    # that the still-running turn did not see when the provider bound its thinking to the prefix.
-                    if basis.runs
-                    and basis_matches
-                    and focus is None
-                    and (strict_prefix is None or not strict_prefix(live_request))
-                    else None
-                ),
-                prefix_excluded_run_ids=prefix_excluded_run_ids,
-                progress=progress,
+                checkpoint_run_limit=checkpoint_run_limit,
             )
         except ConversationChangedError:
             conversation_changed = True

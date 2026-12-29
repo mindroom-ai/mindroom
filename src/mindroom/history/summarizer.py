@@ -677,11 +677,12 @@ async def summarize_runs(
     model: ModelProvider | None = None,
     enforce_xml_budget: bool = False,
     validate_final_summary: Callable[[str], None] | None = None,
-    on_intermediate_chunk: Callable[[SummaryChunk], Awaitable[None]] | None = None,
+    on_intermediate_chunk: Callable[[SummaryChunk], Awaitable[bool]] | None = None,
 ) -> tuple[str, str]:
     """Return the cumulative summary and its final serving model name.
 
-    Only nonterminal XML chunks covering whole runs reach ``on_intermediate_chunk``.
+    A callback can checkpoint nonterminal whole-run XML chunks in order. An excerpt or a declined checkpoint
+    ends publication; subsequent chunks still contribute to the in-memory summary.
 
     When ``enforce_xml_budget`` is False (run-local mid-turn compaction), ``max_summary_tokens`` still gates the warm
     fork so an oversized fork falls back to XML. ``validate_final_summary`` can reject a complete summary before
@@ -706,8 +707,12 @@ async def summarize_runs(
             raise RuntimeError(msg)
         summary, serving_name = chunk.summary, chunk.model_name
         remaining = remaining[len(chunk.included_runs) :]
-        if remaining and chunk.whole_runs and on_intermediate_chunk is not None:
-            await on_intermediate_chunk(chunk)
+        if (
+            remaining
+            and on_intermediate_chunk is not None
+            and (not chunk.whole_runs or not await on_intermediate_chunk(chunk))
+        ):
+            on_intermediate_chunk = None
     assert summary is not None
     return summary, serving_name
 

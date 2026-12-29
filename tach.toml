@@ -18658,7 +18658,6 @@ depends_on = [
     "mindroom.helper_usage",
     "mindroom.history.policy",
     "mindroom.history.replay",
-    "mindroom.history.request_messages",
     "mindroom.history.request_size",
     "mindroom.history.runtime",
     "mindroom.history.storage",

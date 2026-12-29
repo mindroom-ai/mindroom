@@ -97,14 +97,14 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - A fold is run-local when its run may not replay stored history (team members, workflow participants, scheduled tasks with `history_limit: 0`), or when its run stores in no scope (listening turns).
   A run-local summary is an ordinary message of its own run, covers any history the request did replay, and is saved only when that run is.
   A conversation's first turn has no stored history yet, but its fold is still scoped.
-- A scoped mid-turn fold can save an intermediate XML summary when it covers only a contiguous prefix of stored history and fits the reply's history budget on its own.
-  Chunks that use a budget-truncated run excerpt stay in memory until the final fold.
+- A scoped mid-turn fold can save an intermediate XML summary only when it covers whole runs from the start of the stored history and fits the reply's history budget on its own.
   Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
-  Requests with strict signed-thinking prefixes also skip intermediate rows so an approval resume can keep replaying the prefix the turn saw.
-  A chunk stays in memory if saving it would make a pruned tool output in the live request unavailable to that turn's reader.
+  Intermediate rows are also disabled when the primary can bind signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
+  Saving stops at the first chunk that cannot be saved independently, including a chunk with a budget-truncated run or a replayed pruned inline result that an approval resume might no longer be able to look up.
+  That chunk and all later chunks stay in memory until the final fold.
   A restart can reuse a saved prefix, but later runs appended to storage during the fold are not absorbed into its proof or summary.
   The live request stays unchanged until the final row atomically stores all current-turn fold effects, so a later failed or cancelled chunk can leave historical progress without folding any of the running turn.
-  After a failure, compaction observers receive the saved prefix only if it is still the current summary row.
+  A historical checkpoint runs the before hook for its own runs but does not emit a mid-turn progress notice or an after hook; those checkpoints do not complete the live fold.
   Single-chunk XML and warm-fork compactions still write only the final row.
 
 ## Sizing
