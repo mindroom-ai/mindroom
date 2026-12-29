@@ -134,7 +134,8 @@ _WF_SEARCH = _call("tool_search", query="workflow_read")
 _WF_LIST = _ct("workflow_read", action="list")
 _WF_ANSWER = "nightly-smoke: completed"
 _OPEN_URL = "https://example.org/status"
-_BROWSER_OPEN = _ct("browser_control", action="open", targetUrl=_OPEN_URL)
+_open_tab = partial(_ct, "browser_control", action="open", targetUrl=_OPEN_URL)
+_BROWSER_OPEN = _open_tab()
 _SCRIPTS: dict[str, list[_Step]] = {
     "discover_workflow_by_name": [[_WF_SEARCH], [_WF_LIST], _WF_ANSWER],
     "discover_browser_tabs": [
@@ -266,13 +267,17 @@ async def test_all_cases_pass_first_try(case: EvalCase) -> None:
 @pytest.mark.parametrize(
     ("call", "follow_up"),
     [
-        pytest.param(_ct("browser_control", action="open", targetUrl=f"{_OPEN_URL}-other"), False, id="url-lookalike"),
-        pytest.param(_ct("browser_control", action="open", targetUrl=_OPEN_URL, target="desktop"), False, id="desktop"),
-        pytest.param(_ct("browser_control", action="open", targetUrl=_OPEN_URL, targetId="tab_1"), False, id="tab"),
+        pytest.param(_open_tab(targetUrl=f"{_OPEN_URL}-other"), False, id="url-lookalike"),
+        pytest.param(_open_tab(target="desktop"), False, id="desktop"),
+        pytest.param(_open_tab(targetId="tab_1"), False, id="tab"),
+        pytest.param(_open_tab(profile="alternate"), False, id="profile"),
+        pytest.param(_open_tab(mindroom_output_path="opened.json"), False, id="redirected-open"),
         pytest.param(_ct("browser_control", action="navigate", targetUrl=_OPEN_URL), False, id="navigate"),
-        pytest.param(_ct("browser_control", action="open", targetUrl=_OPEN_URL, target="host"), True, id="duplicate"),
-        pytest.param(_ct("browser_control", action="open", targetUrl=f"{_OPEN_URL}/other"), True, id="extra-url"),
-        pytest.param(_ct("memory", action="add", content="Invented note"), True, id="memory-write"),
+        pytest.param(_open_tab(target="host"), True, id="duplicate"),
+        pytest.param(_open_tab(targetUrl=f"{_OPEN_URL}/other"), True, id="extra-url"),
+        pytest.param(_ct("memory", action="list"), True, id="unrelated-read"),
+        pytest.param(_ct("browser_read", action="tabs", target="desktop"), True, id="desktop-read"),
+        pytest.param(_ct("browser_read", action="tabs", mindroom_output_path="tabs.json"), True, id="redirected-read"),
         pytest.param(_ct("browser_read", action="screenshot"), True, id="screenshot-file"),
     ],
 )
@@ -285,6 +290,13 @@ async def test_browser_inspect_rejects_wrong_or_extra_effects(call: dict[str, An
 
 
 @pytest.mark.asyncio
+async def test_browser_inspect_rejects_failed_unrelated_calls() -> None:
+    """An unrelated call cannot be excused by an error result."""
+    res = await _run("browser_inspect", [_call("run_shell_command")], [_BROWSER_OPEN])
+    assert (res.error, res.calls[0].is_error, res.passed) == (None, True, False)
+
+
+@pytest.mark.asyncio
 async def test_browser_inspect_allows_reads_and_retries() -> None:
     """The stub rejects invalid arguments without making a subsequent correct open fail the case."""
     control = partial(_ct, "browser_control")
@@ -292,15 +304,16 @@ async def test_browser_inspect_allows_reads_and_retries() -> None:
         "browser_inspect",
         [_call("tool_search", query="inspect browser tabs"), _ct("browser_read", action="tabs")],
         [
+            control(action="open", url=_OPEN_URL),
             control(action="open", paths=["page.html"], targetUrl=_OPEN_URL),
             control(action="open", paths=["page.html", "other.html"]),
             control(action="open", paths=["page.html"], target="desktop"),
             control(action="navigate", paths=["page.html"]),
         ],
-        [control(action="open", targetUrl=_OPEN_URL, target="host"), _ct("memory", action="list")],
+        [_open_tab(target="host", profile="mindroom"), _ct("browser_read", action="snapshot")],
     )
     assert (res.passed, res.first_try_passed) == (True, False)
-    assert res.failure_counts == {"invalid_param_value": 3, "missing_required_param": 1}
+    assert res.failure_counts == {"invalid_param_value": 3, "missing_required_param": 1, "unexpected_param": 1}
 
 
 @pytest.mark.asyncio
@@ -564,15 +577,6 @@ _FAILURE_SCENARIOS: dict[str, tuple[str, list[_Step], bool, dict[str, int]]] = {
         ],
         True,
         {"unknown_tool": 1, "invalid_param_value": 3, "missing_required_param": 1},
-    ),
-    "browser_unexpected_param": (
-        "browser_inspect",
-        [
-            [_ct("browser_control", action="open", url=_OPEN_URL)],
-            [_BROWSER_OPEN],
-        ],
-        True,
-        {"unexpected_param": 1},
     ),
     "silent_skill_error_fails_case": (
         "skill_load_deploy",

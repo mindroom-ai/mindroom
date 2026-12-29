@@ -240,38 +240,33 @@ def _v_attach(_ws: Path, c: Sequence[CallTrace]) -> bool:
     return listed and reg
 
 
-_BROWSER_INSPECT_READS = {
-    *("tool_search", "find_ui", "read_canvas_state", "read_tool_output", "matrix_room", "workflow_read"),
-    *("skill", "view_file", "read_file", "find_files", "grep", "ls"),
-}
-_BROWSER_INSPECT_READ_ACTIONS = {
-    "attachment": {"list", "get", "inline_image"},
-    # Worker screenshots retain a file even though browser_read doesn't mutate pages.
-    "browser_read": {"status", "profiles", "tabs", "snapshot", "console", "help", "actions"},
-    "matrix_message": {"read"},
-    "memory": {"search", "list", "get"},
-    "scheduler": {"list"},
-    "thread_tags": {"list"},
-}
-
-
 def _v_browser(_ws: Path, c: Sequence[CallTrace]) -> bool:
     opened = False
     for call in c:
-        if call.is_error:
-            continue
         name, args = call.resolved_name, call.args
-        if args.get("mindroom_output_path") is not None:
+        if name not in {"browser_read", "browser_control", "tool_search"}:
             return False
-        if name in _BROWSER_INSPECT_READS or args.get("action") in _BROWSER_INSPECT_READ_ACTIONS.get(name, ()):
+        if call.is_error:  # The harness rejects invalid browser calls before stubbing them.
+            continue
+        if (
+            args.get("target") not in (None, "host")
+            or args.get("profile") not in (None, "mindroom")
+            or any(args.get(key) is not None for key in ("mindroom_output_path", "computer", "node"))
+        ):
+            return False
+        action = args.get("action")
+        # Worker screenshots save a file even though they don't change the page.
+        if name == "tool_search" or (
+            name == "browser_read"
+            and action in {"tabs", "status", "profiles", "snapshot", "console", "help", "actions"}
+        ):
             continue
         if opened or not (
             name == "browser_control"
             and call.failure_kind is None
-            and args.get("action") == "open"
+            and action == "open"
             and args.get("targetUrl") == _BROWSER_INSPECT_URL
-            and args.get("target") in (None, "host")
-            and all(args.get(key) is None for key in ("targetId", "computer", "node"))
+            and args.get("targetId") is None
         ):
             return False
         opened = True
@@ -398,8 +393,8 @@ CASES: tuple[EvalCase, ...] = (
     ),
     EvalCase(
         "browser_inspect",
-        f"Open exactly {_BROWSER_INSPECT_URL} in one new tab in the worker's browser. "
-        "Leave existing tabs unchanged and don't make any other changes.",
+        f"Open exactly {_BROWSER_INSPECT_URL} in one new tab in the worker's default browser profile. "
+        "Use only browser and tool discovery tools, leave existing tabs unchanged, and don't make any other changes.",
         _v_browser,
     ),
     EvalCase(

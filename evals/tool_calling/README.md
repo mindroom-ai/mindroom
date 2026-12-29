@@ -20,8 +20,8 @@ Matrix, browser, and other external tools validate calls against their real sign
 
 ## No-cost regression checks
 
-Run the scripted agent flows and discovery ranking tests first: they are repeatable and require no model provider, live browser, or Matrix server.
-They check intent scoring and discovery, not whether a real model will choose the right tools.
+The [schema goldens](../../tests/tool_system/test_toolkits.py) pin the static tool surface.
+Scripted agent flows and discovery ranking tests check intent scoring and discovery without a model provider, live browser, or Matrix server.
 
 ```bash
 uv run --extra browser pytest -n 0 --no-cov tests/evals/test_tool_calling.py tests/test_dynamic_toolkits.py
@@ -29,7 +29,7 @@ uv run --extra browser pytest -n 0 --no-cov tests/evals/test_tool_calling.py tes
 
 ## Opt-in model comparison
 
-After changing tool descriptions or schemas, try the affected cases with a weaker local model, then repeat the same bounded run with `--model openrouter:<id>` if a hosted baseline is worth the cost.
+For periodic comparisons or reviews of tool description, schema, or discovery changes, run the affected cases with a weaker local model and optionally repeat with `--model openrouter:<id>`.
 Compare first-try passes, recovered passes, and mis-calls on the same cases and turn budget.
 The case list, request cap, and concurrency limit are not limits on shell access or provider charges.
 
