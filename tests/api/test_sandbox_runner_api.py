@@ -1960,21 +1960,33 @@ def test_subprocess_worker_consumes_prepared_request_without_repreparing_worker(
     assert '"result": 3' in str(response.result)
 
 
-@pytest.mark.parametrize("status", [429, 503, None], ids=["rate-limit", "unavailable", "connection"])
+@pytest.mark.parametrize(
+    ("error_kind", "label"),
+    [
+        pytest.param(429, "HTTPError (HTTP 429)", id="rate-limit"),
+        pytest.param(503, "HTTPError (HTTP 503)", id="unavailable"),
+        pytest.param(requests.ConnectionError, "ConnectionError", id="connection"),
+        pytest.param(requests.exceptions.SSLError, "SSLError", id="tls"),
+        pytest.param(requests.exceptions.ProxyError, "ProxyError", id="proxy"),
+        pytest.param(requests.exceptions.RetryError, "Request failure", id="retry"),
+        pytest.param(None, None, id="unclassified"),
+    ],
+)
 def test_subprocess_tool_failure_logs_only_a_safe_diagnostic_in_the_runner(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    status: int | None,
+    error_kind: int | type[requests.RequestException] | None,
+    label: str | None,
 ) -> None:
     """Exercise child serialization and the runner's parse, not just the classifier."""
     url = "https://export.arxiv.org/api/query?search_query=invented+fixture+query"
     error: Exception
-    if status is None:
-        error = requests.ConnectionError(url, request=requests.Request("GET", url).prepare())
-        label = "ConnectionError"
+    if isinstance(error_kind, int):
+        error = arxiv.HTTPError(url, 0, error_kind)
+    elif error_kind is None:
+        error = ValueError(url)
     else:
-        error = arxiv.HTTPError(url, 0, status)
-        label = f"HTTPError (HTTP {status})"
+        error = error_kind(url, request=requests.Request("GET", url).prepare())
 
     def search() -> str:
         raise error
@@ -2009,15 +2021,19 @@ def test_subprocess_tool_failure_logs_only_a_safe_diagnostic_in_the_runner(
         error=f"Sandbox tool execution failed: {type(error).__name__}: {error}",
     )
     assert "metadata" not in response.model_dump()
-    assert [log for log in logs if log["event"] == "sandbox_tool_execution_failed"] == [
-        {
-            "event": "sandbox_tool_execution_failed",
-            "log_level": "warning",
-            "tool_name": "arxiv",
-            "function_name": "arxiv_search",
-            "error_label": label,
-        },
-    ]
+    warnings = [log for log in logs if log["event"] == "sandbox_tool_execution_failed"]
+    if label is None:
+        assert not warnings
+    else:
+        assert warnings == [
+            {
+                "event": "sandbox_tool_execution_failed",
+                "log_level": "warning",
+                "tool_name": "arxiv",
+                "function_name": "arxiv_search",
+                "error_label": label,
+            },
+        ]
     assert "invented+fixture+query" not in repr(logs)
 
 
@@ -2026,6 +2042,7 @@ def test_subprocess_tool_failure_logs_only_a_safe_diagnostic_in_the_runner(
     [
         (False, "HTTPError (HTTP 099)"),
         (False, "HTTPError (HTTP 600)"),
+        (False, "RetryError"),
         (False, "ConnectionError: invented text"),
         (False, {"error_frames": ["invented frame"]}),
         (True, "ConnectionError"),

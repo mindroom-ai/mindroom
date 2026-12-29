@@ -209,8 +209,10 @@ logger = get_logger(__name__)
 
 _SUBPROCESS_WORKER_ARG = "--sandbox-subprocess-worker"
 _SUBPROCESS_ERROR_LABEL_KEY = "_sandbox_error_label"
+_REQUEST_FAILURE_LABEL = "Request failure"
 _SUBPROCESS_ERROR_LABEL = re.compile(
-    r"HTTPError(?: \(HTTP [1-5][0-9]{2}\))?|ConnectionError|ConnectTimeout|ReadTimeout|Timeout|UnexpectedEmptyPageError",
+    r"HTTPError(?: \(HTTP [1-5][0-9]{2}\))?|ConnectionError|ConnectTimeout|ReadTimeout|Timeout|UnexpectedEmptyPageError"
+    rf"|SSLError|ProxyError|{_REQUEST_FAILURE_LABEL}",
 )
 # A spawned request child writes its progress lines to this socket descriptor.
 _PROGRESS_FD_ARG = "--progress-fd"
@@ -1510,7 +1512,12 @@ async def _invoke_resolved_entrypoint(
         except OAuthConnectionRequired as exc:
             return _oauth_connection_required_response(prepared, exc)
         except Exception as exc:
-            label = _safe_subprocess_error_label(exception_log_label(exc))
+            typed_label = exception_log_label(exc)
+            label = (
+                (_safe_subprocess_error_label(typed_label) or _REQUEST_FAILURE_LABEL)
+                if typed_label is not None
+                else None
+            )
             logger.warning(
                 "sandbox_tool_execution_failed",
                 tool_name=prepared.tool_name,
