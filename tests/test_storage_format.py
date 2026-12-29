@@ -13,7 +13,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -774,11 +774,58 @@ async def _prepare_postgres_storage(paths: RuntimePaths, config: Config) -> tupl
         pin_database_settings(config, paths)
 
     try:
-        before = await prepare_runtime_storage(paths, before_conversion=pin_config)
-        after = await prepare_configured_storage(paths, config)
+        initial_statuses = check_storage_format(paths)
+        completed_conversations: set[Path] = set()
+        before = await prepare_runtime_storage(
+            paths,
+            before_conversion=pin_config,
+            initial_statuses=initial_statuses,
+            completed_conversations=completed_conversations,
+        )
+        after = await prepare_configured_storage(
+            paths,
+            config,
+            initial_statuses=initial_statuses,
+            completed_conversations=completed_conversations,
+        )
     finally:
         clear_pinned_database_settings(paths)
     return (*before, *after)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("primary_version", "session_version"),
+    [(2, None), (2, 1), (1, 2), (2, 2)],
+    ids=["shared-v2", "older-session", "older-primary", "split-v2"],
+)
+async def test_postgres_startup_skips_only_the_sweeps_on_converged_volumes(
+    tmp_path: Path,
+    postgres_storage_config: Config,
+    primary_version: int,
+    session_version: int | None,
+) -> None:
+    """The resolved session volume controls both sweeps, never the Postgres preflight."""
+    primary = tmp_path / "data"
+    session = tmp_path / "sessions" if session_version is not None else None
+    paths = _paths(primary, session)
+    _stamp(primary, primary_version)
+    if session is not None and session_version is not None:
+        _stamp(session, session_version)
+    with (
+        patch.object(storage_preparation, "migrate_knowledge_index_state") as knowledge,
+        patch.object(storage_preparation, "migrate_docker_worker_metadata") as docker,
+        patch.object(storage_preparation, "retire_state_root_worker_mounts") as retire_mounts,
+        patch.object(storage_preparation, "migrate_conversation_storage") as pre_sweep,
+        patch.object(agent_storage, "migrate_configured_conversation_storage") as post_sweep,
+        patch.object(agent_storage, "get_postgres_backend") as postgres,
+    ):
+        assert not await _prepare_postgres_storage(paths, postgres_storage_config)
+    assert knowledge.await_count == docker.call_count == int(primary_version < 2)
+    assert pre_sweep.await_count == post_sweep.await_count == int(session_version == 1)
+    retire_mounts.assert_called_once()
+    postgres.assert_called_once()
+    assert postgres.call_args.kwargs == {"verify": True}
 
 
 @pytest.mark.asyncio

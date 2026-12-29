@@ -17,6 +17,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import (
     get_runtime_credentials_manager,
     remove_worker_service_credentials,
+    runtime_credentials_manager_key,
     update_stored_service_credentials,
 )
 from mindroom.durable_write import write_json_file_durable
@@ -24,6 +25,8 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.registry import builtin_tool_registry
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from mindroom.constants import RuntimePaths
 
 __all__ = ["migrate_tool_credential_defaults"]
@@ -40,6 +43,20 @@ async def migrate_tool_credential_defaults(runtime_paths: RuntimePaths, *, block
     await run_blocking_until_complete(_migrate_daytona_verify_ssl, runtime_paths, blockers)
 
 
+def _receipt_exists(receipt: Path, runtime_paths: RuntimePaths) -> bool:
+    # Unlike Path.exists() on Python 3.14+, stat distinguishes a missing receipt from a denied probe.
+    try:
+        try:
+            receipt.stat()
+        except PermissionError:
+            # An owned directory restored without search permission can be repaired by normal hardening.
+            get_runtime_credentials_manager(runtime_paths)
+            receipt.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 # LEGACY_COMPAT: Worker-store copies of settings for tools that never run in a worker.
 # Legacy format: `<tool>_credentials.json` in a worker's own store, `workers/<worker>/credentials/`, for a built-in tool that requires the primary runtime or room context; the dashboard saved a scoped agent's tool settings there, where worker code can read them.
 # Last legacy release: v2026.9.399 for tools that require the primary runtime, except v2026.10.8 for `homeassistant` and `spotify`, whose dedicated dashboard routes kept saving there, and v2026.9.404 for tools that only require room context; replacement: v2026.9.400, v2026.10.9, and v2026.9.405 respectively save them in the primary's agent- or requester-scoped stores and never read worker copies.
@@ -50,8 +67,8 @@ async def migrate_tool_credential_defaults(runtime_paths: RuntimePaths, *, block
 # tests/test_legacy_tool_credentials.py::test_a_worker_copy_that_cannot_be_inspected_keeps_the_cleanup_pending,
 # tests/test_legacy_tool_credentials.py::test_startup_cleans_up_before_credentials_are_used.
 def _remove_worker_copies_of_primary_tool_settings(runtime_paths: RuntimePaths, blockers: list[str] | None) -> None:
-    receipt = get_runtime_credentials_manager(runtime_paths).base_path / _WORKER_COPIES_RECEIPT_NAME
-    if receipt.exists():
+    receipt = runtime_credentials_manager_key(runtime_paths).base_path / _WORKER_COPIES_RECEIPT_NAME
+    if _receipt_exists(receipt, runtime_paths):
         return
     services = frozenset(
         name
@@ -76,8 +93,8 @@ def _remove_worker_copies_of_primary_tool_settings(runtime_paths: RuntimePaths, 
 
 
 def _migrate_daytona_verify_ssl(runtime_paths: RuntimePaths, blockers: list[str] | None) -> None:
-    receipt = get_runtime_credentials_manager(runtime_paths).base_path / _RECEIPT_NAME
-    if receipt.exists():
+    receipt = runtime_credentials_manager_key(runtime_paths).base_path / _RECEIPT_NAME
+    if _receipt_exists(receipt, runtime_paths):
         return
     update = update_stored_service_credentials(runtime_paths, "daytona", _without_false_verify_ssl)
     if update.rewritten:
