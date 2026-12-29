@@ -332,7 +332,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mount_dir: Workspace-relative directory to mount (self-copy only; implies sandbox=true).
             mount_read_only: Read-only mount (requires mount_dir).
             title: 3-6 word title shown to observers.
-            network: Allow public HTTP/HTTPS in a local directory sandbox (default true).
+            network: Omit without mount_dir. With it, allow public HTTP/HTTPS (default true).
             max_cost_usd: Optional USD limit for this child turn, checked between model requests.
             fork_of: Settled subagent ID or prefix. Copies completed turns; keeps model, mode, and persona unless overridden.
             at_turn: Last completed turn to copy (1-based; omit for all).
