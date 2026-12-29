@@ -268,7 +268,7 @@ def _stateful_stub(name: str, action: str, kw: Mapping[str, Any], state: dict[st
     stubs: dict[str, dict[str, Any]] = {
         "show_canvas": {"status": "ok", "tool": "chat_ui", "action": "show_canvas", "event_id": "$canvas_eval_1"},
         "scheduler": {"status": "ok", "tool": "scheduler", "action": action, "task_id": "task_eval_1"},
-        "browser_read": {"status": "ok", "action": action, "tabs": tabs if action == "tabs" else []},
+        "browser_read": {"status": "ok", "action": action, "tabs": tabs if action in {"tabs", "status"} else []},
         "browser_control": {"status": "ok", "action": action, **tab},
         "matrix_message": {"status": "ok", "tool": "matrix_message", "action": action, "event_id": "$msg_eval_1"},
         "matrix_room": {"status": "ok", "room_id": "!room:localhost", "thread_id": "$thread", "name": "Eval Room"},

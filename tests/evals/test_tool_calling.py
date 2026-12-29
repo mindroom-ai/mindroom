@@ -337,13 +337,14 @@ async def test_browser_inspect_allows_reads_and_retries() -> None:
 
 
 @pytest.mark.asyncio
-async def test_browser_inspect_lists_new_tab_without_changing_existing_tab() -> None:
+@pytest.mark.parametrize("read_action", ["tabs", "status"])
+async def test_browser_inspect_lists_new_tab_without_changing_existing_tab(read_action: str) -> None:
     """Blank selectors use the worker defaults, and the opened tab appears in the next listing."""
     res = await _run(
         "browser_inspect",
         [_ct("browser_read", action="tabs")],
         [_open_tab(profile=" ", targetId="")],
-        [_ct("browser_read", action="tabs")],
+        [_ct("browser_read", action=read_action)],
     )
     before, opened, after = (json.loads(call.result_preview) for call in res.calls)
     [beacon] = before["tabs"]

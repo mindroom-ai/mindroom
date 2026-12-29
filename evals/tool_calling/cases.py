@@ -253,7 +253,7 @@ def _v_browser(_ws: Path, c: Sequence[CallTrace]) -> bool:
         profile = args.get("profile")
         if (
             args.get("target") not in (None, "host")
-            or (_str(profile) and profile.strip() != "mindroom")
+            or (isinstance(profile, str) and profile.strip() not in ("", "mindroom"))
             or any(args.get(key) is not None for key in ("mindroom_output_path", "computer", "node"))
         ):
             return False
