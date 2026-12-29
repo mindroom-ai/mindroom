@@ -130,7 +130,7 @@ class Summarizer:
     allow_warm_fork: bool = True
 
     @property
-    def request_prompt(self) -> str:
+    def _request_prompt(self) -> str:
         """Return the configured prompt followed by any per-request focus."""
         return self.prompt + self.focus_directive
 
@@ -442,10 +442,10 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         directive = format_summary_body_budget(summary_body_tokens)
         fork_request, skip_reason = await asyncio.to_thread(
             prepare,
-            summary_prompt=summarizer.request_prompt + directive,
+            summary_prompt=summarizer._request_prompt + directive,
         )
         if directive and skip_reason in {"exceeds_context_window", "near_native_trigger"}:
-            fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer.request_prompt)
+            fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer._request_prompt)
     fields = {"session_id": summarizer.session_id, "scope": summarizer.scope.key, "mid_turn": fork.mid_turn}
     if fork_request is None:
         logger.info(
@@ -695,7 +695,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 summary = await generate_compaction_summary(
                     model=provider,
                     summary_input=summary_input,
-                    summary_prompt=summarizer.request_prompt + directive,
+                    summary_prompt=summarizer._request_prompt + directive,
                     timeout_seconds=summarizer.timeout_seconds,
                     keep_thinking_setting=candidate.keeps_thinking_setting,
                     on_usage=summarizer.on_usage,

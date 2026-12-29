@@ -1197,7 +1197,7 @@ async def test_wire_openai_responses_stored_pre_reply_fork_preserves_portable_re
     def respond(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         n = len(bodies)
-        text = "Stored answer" if n == 1 else formatted_summary("Responses portable fork summary")
+        text = "Stored answer" if n == 1 else "Responses portable fork summary"
         return _responses_sse(n, text, input_tokens=6_000)
 
     model = pipeline_provider(
@@ -1686,11 +1686,18 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
     [
         pytest.param(
             "## Sorry\nI cannot summarize.\n```sh\n# comment\necho no\n```",
-            "## Ziel:\nArbeit fortsetzen.\n## Sonstiges\nNone.",
+            "## Ziel:\nArbeit fortsetzen.\n## Sonstiges\nNone.\n```text\nBeispiel\n```",
             True,
             id="fenced-refusal-localized-recovery",
         ),
         pytest.param("I will not summarize.", "## Sorry\nI will not summarize.", False, id="single-heading-xml"),
+        pytest.param(
+            "```markdown\n## Goal\nExample only.\n## Progress\nNone.\n```\n"
+            "I cannot summarize.\n```text\nAnother example.\n```",
+            "I will not summarize.",
+            False,
+            id="separate-fenced-examples",
+        ),
         pytest.param(
             "## Goal\nFinish the task.\n## Next Steps\n## Progress",
             "##\nFinish the task.\n##\nNone.",
@@ -1712,7 +1719,7 @@ async def test_mid_turn_fork_refusal_is_not_stored(
         [
             calls(tool_call("_probe_tool", "c1"), metrics=usage(1_800, 20)),
             answer(refusal),
-            answer(xml_summary),
+            answer(f"````markdown\n{xml_summary}\n````" if xml_succeeds else xml_summary),
             answer("All finished", metrics=usage(400, 10)),
         ],
     )
