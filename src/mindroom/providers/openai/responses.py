@@ -15,6 +15,7 @@ from mindroom.llm.errors import (
     ENCRYPTED_REPLAY_REJECTED,
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     InvalidRequest,
     ProviderError,
     RateLimited,
@@ -553,14 +554,27 @@ class ResponsesAdapter:
             return None, 0
         if auth is None or auth.manager is None:
             raise login_required_error()
-        generation = await require_included_usage(
-            client.api_key,
-            auth.account_id,
-            provider=self.identity.provider,
-            deadline_error=request.deadline_error,
-            scope_key=scope,
-            force_fresh=force_fresh or request.force_fresh_allowance or request.overrides.transient_retries == "caller",
-        )
+        try:
+            generation = await require_included_usage(
+                client.api_key,
+                auth.account_id,
+                provider=self.identity.provider,
+                deadline_error=request.deadline_error,
+                scope_key=scope,
+                force_fresh=force_fresh
+                or request.force_fresh_allowance
+                or request.overrides.transient_retries == "caller",
+            )
+        except CodexIncludedUsageExhausted as failure:
+            # The borrowed snapshot can outlive a reconnect; do not install its cooldown on the replacement.
+            current_owner = await asyncio.to_thread(
+                codex_login_owner,
+                codex_home=auth.home,
+                credentials_manager=auth.manager,
+            )
+            if auth.owner != current_owner:
+                failure.allowance_recovered = lambda: True
+            raise
         return scope, generation
 
     async def _streamed(

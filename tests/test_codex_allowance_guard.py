@@ -25,6 +25,7 @@ from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.llm.errors import (
     CODEX_INCLUDED_USAGE_BLOCKED,
     CODEX_INCLUDED_USAGE_EXHAUSTED,
+    QUOTA_EXHAUSTED,
     AuthenticationFailed,
     CodexIncludedUsageExhausted,
     ModelSafeguardRefusal,
@@ -48,6 +49,7 @@ from mindroom.providers.pipeline import stream_guard
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage import limit_store
+from mindroom.usage.codex_connections import CodexUsageReader
 from tests.agent_loop.helpers import echo, run_loop, spec, toolkit
 from tests.history_helpers import _completed_run, _summarizer
 from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport, sse_response
@@ -56,7 +58,7 @@ from tests.providers.test_openai_family_wire import _completed, _item_event, _re
 from tests.test_codex_user_auth import _ALICE, _REQUEST, _encrypted_paths
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -83,10 +85,13 @@ _HEADERS = {
 
 
 @dataclass
+class _DeferredUsage:
+    read: Callable[[], Awaitable[httpx.Response]]
+
+
+@dataclass
 class _Traffic:
-    usage: list[httpx.Response | httpx.HTTPError | asyncio.Event | Callable[[], httpx.Response]] = field(
-        default_factory=list,
-    )
+    usage: list[httpx.Response | httpx.HTTPError | asyncio.Event | _DeferredUsage] = field(default_factory=list)
     replies: list[httpx.Response] = field(default_factory=list)
     checks: list[httpx.Request] = field(default_factory=list)
     sends: list[httpx2.Request] = field(default_factory=list)
@@ -99,6 +104,7 @@ def _clear_stores(monkeypatch: pytest.MonkeyPatch) -> None:
     codex_usage._clear_allowance_cache()
     limit_store._clear()
     monkeypatch.setattr(fallback_stage, "_COOLDOWN_UNTIL", {})
+    monkeypatch.setattr(fallback_stage, "_EXHAUSTION_UNTIL", {})
 
 
 def _model(extra: dict[str, object], **kwargs: object) -> ModelConfig:
@@ -114,6 +120,8 @@ def _usage_provider(paths: RuntimePaths, extra: dict[str, object], **model_kwarg
     config = Config(models={"default": _model(extra, **model_kwargs)})
     return registry.build_model_provider(config, paths, execution_identity=identity)
 
+
+_WEEKLY_DENIAL = _PAYLOAD | {"rate_limit": _DENIED | {"secondary_window": _WINDOW | {"reset_after_seconds": 604_800}}}
 
 _API_MODEL = ModelConfig(provider="openrouter", id="anthropic/example", api="responses", api_key="test-key")
 
@@ -133,6 +141,7 @@ def _login(
     *,
     subject: str | None = None,
     refreshable: bool = True,
+    account_id: str | None = None,
 ) -> str:
     token = unsigned_jwt({"exp": 4102444800, "sub": subject or connection})
     write_codex_auth(
@@ -141,7 +150,7 @@ def _login(
             "auth_mode": "chatgpt",
             "tokens": {
                 "access_token": token,
-                "account_id": f"acct-{connection}",
+                "account_id": account_id or f"acct-{connection}",
                 "refresh_token": "fake-refresh" if refreshable else None,
             },
         },
@@ -187,7 +196,7 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
         if isinstance(answer, asyncio.Event):
             answer.set()
             return await asyncio.Future[httpx.Response]()  # Stall until the check is cancelled.
-        return answer() if callable(answer) else answer
+        return await answer.read() if isinstance(answer, _DeferredUsage) else answer
 
     class UsageClient(httpx.AsyncClient):
         def __init__(self, *, timeout: float, follow_redirects: bool) -> None:
@@ -528,7 +537,7 @@ async def test_usage_401_preserves_login_on_reconnect_or_outage(
     monkeypatch.setattr(httpx, "post", refresh)
     traffic.usage.append(httpx.Response(401))
 
-    def reconnect() -> httpx.Response:
+    async def reconnect() -> httpx.Response:
         nonlocal saved
         assert traffic.checks[-1].headers["authorization"] == f"Bearer {fresh}"
         _login(paths, "work", subject="reconnected")
@@ -536,7 +545,7 @@ async def test_usage_401_preserves_login_on_reconnect_or_outage(
         return httpx.Response(401, text="upstream private detail")
 
     if refresh_status == 200:
-        traffic.usage.append(reconnect)
+        traffic.usage.append(_DeferredUsage(reconnect))
     request = replace(_REQUEST, overrides=RequestOverrides(transient_retries="caller"))
     with pytest.raises(AuthenticationFailed if refresh_status == 200 else ProviderUnavailable) as error:
         await complete(_guarded_provider(paths), request)
@@ -1290,24 +1299,21 @@ async def test_guarded_chain_checks_each_login_before_considering_the_api_fallba
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("windows", "delay", "recheck_allowed"),
+    ("windows", "delay"),
     [
-        pytest.param(((100, 90, 1000), (100, 0, 27)), 27, True, id="earliest-exhausted-window"),
-        pytest.param(((100, 85, 8), (99, 5, 5)), 85, True, id="ignore-window-with-remaining-usage"),
-        pytest.param(((95, 24, 1000), (90, 32, 1000)), 24, True, id="no-individually-exhausted-window"),
-        pytest.param(((100, 0, -2), (100, 0, 0)), 120, True, id="missing-reset-hint"),
-        pytest.param(((100, 604_800, 604_800), (100, 0, 0)), 900, True, id="weekly-recovery"),
-        pytest.param(((100, 604_800, 604_800), (100, 0, 0)), 900, False, id="weekly-still-exhausted"),
+        pytest.param(((100, 90, 1000), (100, 0, 27)), 27, id="earliest-exhausted-window"),
+        pytest.param(((100, 85, 8), (99, 5, 5)), 85, id="ignore-window-with-remaining-usage"),
+        pytest.param(((95, 24, 1000), (90, 32, 1000)), 24, id="no-individually-exhausted-window"),
+        pytest.param(((100, 0, -2), (100, 0, 0)), 120, id="missing-reset-hint"),
+        pytest.param(((100, 604_800, 604_800), (100, 0, 0)), 604_800, id="weekly-reset"),
     ],
 )
-async def test_verified_exhaustion_skips_probes_until_cooldown_expires(
+async def test_verified_exhaustion_skips_probes_until_the_primary_reset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     traffic: _Traffic,
     windows: tuple[tuple[int, int, int], ...],
     delay: int,
-    *,
-    recheck_allowed: bool,
 ) -> None:
     wall, mono = _fake_clock(monkeypatch, 1_900_000_000)
     primary, secondary = (
@@ -1335,7 +1341,7 @@ async def test_verified_exhaustion_skips_probes_until_cooldown_expires(
                     ],
                 },
             ),
-            httpx.Response(200, json=_PAYLOAD | {"rate_limit": _ALLOWED if recheck_allowed else _DENIED}),
+            httpx.Response(200, json=_PAYLOAD),
         ],
     )
 
@@ -1344,11 +1350,201 @@ async def test_verified_exhaustion_skips_probes_until_cooldown_expires(
     wall[0] += delay - 1
     assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
     assert traffic.order == ["usage", "openrouter.ai", "openrouter.ai"]
-    traffic.order.clear()
     mono[0] += 1
     wall[0] += 1
-    assert (await complete(provider, _REQUEST)).message.meta.fallback_model == (None if recheck_allowed else "api")
-    assert traffic.order == ["usage", "chatgpt.com" if recheck_allowed else "openrouter.ai"]
+    assert (await complete(provider, _REQUEST)).message.meta.fallback_model is None
+    assert traffic.order[-2:] == ["usage", "chatgpt.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    ["sibling", "wrong-login", "manual", "manual-then-denied", "display", "malformed", "denied-manual", "foreign-echo"],
+)
+async def test_only_verified_live_observations_restore_priority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    traffic: _Traffic,
+    source: str,
+) -> None:
+    wall, mono = _fake_clock(monkeypatch, 1_900_000_000)
+    paths = _signed_in_paths(tmp_path)
+    traffic.allow_api = True
+    traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
+    provider = _provider_with_fallbacks(paths)
+    assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
+    wall[0] += 900
+    mono[0] += 900
+    assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
+    assert traffic.order == ["usage", "openrouter.ai", "openrouter.ai"]
+    traffic.order.clear()
+
+    if source in {"sibling", "wrong-login"}:
+        extra = _EXTRA
+        if source == "wrong-login":
+            _login(paths, "work-2", account_id="acct-work")
+            extra = _EXTRA | {"connection": "work-2"}
+        traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
+        await complete(_usage_provider(paths, extra, id="gpt-6.3-astra"), _REQUEST)
+        assert traffic.order == ["usage", "chatgpt.com"]
+    else:
+        reader = CodexUsageReader()
+        payload = {
+            "malformed": {"plan_type": "pro", "account_id": "acct-work"},
+            "denied-manual": _PAYLOAD | {"rate_limit": _DENIED},
+            "foreign-echo": _SAFE_PAYLOAD | {"account_id": "unrelated-workspace"},
+        }.get(source, _SAFE_PAYLOAD)
+        traffic.usage.append(httpx.Response(200, json=payload))
+        limit_store._clear()  # Make even an incidental display check due.
+        try:
+            await reader.probe_quota(
+                Config(models={"default": _model(_EXTRA)}),
+                paths,
+                _ALICE,
+                "work",
+                can_probe=lambda: True,
+                force=source != "display",
+            )
+        finally:
+            await reader.close()
+        assert traffic.order == ["usage"]
+
+    traffic.order.clear()
+    if source in {"sibling", "manual", "manual-then-denied"}:
+        denied = source == "manual-then-denied"
+        traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL if denied else _PAYLOAD))
+        assert (await complete(provider, _REQUEST)).message.meta.fallback_model == ("api" if denied else None)
+        assert traffic.order == ["usage", "openrouter.ai" if denied else "chatgpt.com"]
+    else:
+        assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
+        assert traffic.order == ["openrouter.ai"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [ProviderError, ProviderUnavailable], ids=["quota", "unavailability"])
+async def test_recovery_keeps_a_shorter_independent_cooldown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    traffic: _Traffic,
+    error_type: type[ProviderError],
+) -> None:
+    _, mono = _fake_clock(monkeypatch, 1_900_000_000)
+    paths = _signed_in_paths(tmp_path)
+    config = Config(models={"default": _model(_EXTRA, fallbacks=["api"]), "api": _API_MODEL})
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    key = registry._cooldown_key(config, "default", runtime_paths=paths, execution_identity=identity)
+    provider = registry.build_model_provider(config, paths, execution_identity=identity)
+    traffic.allow_api = True
+    traffic.usage.extend(httpx.Response(200, json=payload) for payload in (_WEEKLY_DENIAL, _PAYLOAD, _PAYLOAD))
+
+    assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
+    # A concurrent attempt has independently learned a shorter reset for this route.
+    fallback_stage._remember_reset(
+        key,
+        error_type("retry later", provider="Codex", code=QUOTA_EXHAUSTED, retry_after_seconds=30),
+    )
+    await complete(_guarded_provider(paths, id="gpt-6.3-astra"), _REQUEST)
+    assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
+    mono[0] += 30
+    assert (await complete(provider, _REQUEST)).message.meta.fallback_model is None
+    assert traffic.order == ["usage", "openrouter.ai", "usage", "chatgpt.com", "openrouter.ai", "usage", "chatgpt.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_allowed", [True, False], ids=["late-approval", "late-exhaustion"])
+async def test_out_of_order_guard_checks_do_not_overwrite_priority(
+    tmp_path: Path,
+    traffic: _Traffic,
+    *,
+    old_allowed: bool,
+) -> None:
+    paths = _signed_in_paths(tmp_path)
+    primary = _provider_with_fallbacks(paths)
+    sibling = _guarded_provider(paths, id="gpt-6.3-astra")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed() -> httpx.Response:
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json=_PAYLOAD if old_allowed else _WEEKLY_DENIAL)
+
+    traffic.allow_api = True
+    traffic.usage.extend(
+        [_DeferredUsage(delayed), httpx.Response(200, json=_WEEKLY_DENIAL if old_allowed else _PAYLOAD)],
+    )
+    request = replace(_REQUEST, force_fresh_allowance=True)
+    old = asyncio.create_task(complete(primary, request))
+    try:
+        await started.wait()
+        if old_allowed:
+            assert (await complete(primary, request)).message.meta.fallback_model == "api"
+        else:
+            await complete(sibling, request)
+    finally:
+        release.set()
+        assert (await old).message.meta.fallback_model == (None if old_allowed else "api")
+    if not old_allowed:
+        traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
+    traffic.order.clear()
+    assert (await complete(primary, _REQUEST)).message.meta.fallback_model == ("api" if old_allowed else None)
+    assert traffic.order == (["openrouter.ai"] if old_allowed else ["usage", "chatgpt.com"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True], ids=["same-login", "replacement-login"])
+async def test_late_manual_approval_does_not_override_a_newer_guard_denial(
+    tmp_path: Path,
+    traffic: _Traffic,
+    *,
+    reconnect: bool,
+) -> None:
+    paths = _signed_in_paths(tmp_path)
+    primary = _provider_with_fallbacks(paths)
+    reader = CodexUsageReader()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed() -> httpx.Response:
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json=_SAFE_PAYLOAD)
+
+    traffic.allow_api = True
+    traffic.usage.extend(
+        [httpx.Response(200, json=_WEEKLY_DENIAL), _DeferredUsage(delayed), httpx.Response(200, json=_WEEKLY_DENIAL)],
+    )
+    assert (await complete(primary, _REQUEST)).message.meta.fallback_model == "api"
+    refresh = asyncio.create_task(
+        reader.probe_quota(
+            Config(models={"default": _model(_EXTRA)}),
+            paths,
+            _ALICE,
+            "work",
+            can_probe=lambda: True,
+            force=True,
+        ),
+    )
+    try:
+        await started.wait()
+        if reconnect:
+            _login(paths, "work", subject="replacement")
+            fallback_stage.clear_cooldowns_for_scope(user_codex_cooldown_scope(_ALICE, "work"))
+            assert (await complete(primary, _REQUEST)).message.meta.fallback_model == "api"
+        else:
+            with pytest.raises(CodexIncludedUsageExhausted):
+                await complete(_guarded_provider(paths, id="gpt-6.3-astra"), _REQUEST)
+    finally:
+        release.set()
+        await refresh
+        await reader.close()
+    assert (await complete(primary, _REQUEST)).message.meta.fallback_model == "api"
+    assert traffic.order == [
+        "usage",
+        "openrouter.ai",
+        "usage",
+        "usage",
+        *(["openrouter.ai"] if reconnect else []),
+        "openrouter.ai",
+    ]
 
 
 @pytest.mark.asyncio

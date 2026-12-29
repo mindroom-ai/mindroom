@@ -31,6 +31,7 @@ from mindroom.providers.openai.codex_auth import (
     user_codex_home,
     write_codex_auth,
 )
+from mindroom.providers.openai.codex_usage import invalidate_allowance_observations
 from mindroom.providers.pipeline.fallback import clear_cooldowns_for_scope
 from mindroom.runtime_shutdown import close_at_process_shutdown
 from mindroom.tls_trust import verifying_ssl_context
@@ -119,6 +120,7 @@ class _Login:
 
 
 def _credentials_changed(owner: _LoginOwner) -> None:
+    invalidate_allowance_observations(owner.codex_home)
     clear_cooldowns_for_scope(
         SHARED_CODEX_COOLDOWN_SCOPE
         if owner.user_id is None

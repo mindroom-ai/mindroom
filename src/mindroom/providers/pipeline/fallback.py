@@ -3,11 +3,9 @@
 The chain wraps the full request pipeline of each model, so every model keeps its own retries, media fallback,
 idle limit, and request log. A failure after the caller received output or a hosted tool committed is final, as is
 any failure another model would repeat (invalid request, context-window overflow, enterprise DLP, cancellation).
-A failure that names when its limit resets moves that route to the end of the chain until then, but verified
-pre-send Codex exhaustion caps its cooldown at 15 minutes so the next request can check for an early reset.
-An uncommitted failure without a reset hint cools that route down for a short default window if the provider
-was unavailable or Codex's included usage was verified exhausted.
-Repeating model output does not need to affect the next request.
+A failure that names when its limit resets moves that route to the end of the chain until then; an uncommitted
+failure without a reset hint cools that route down for a short default window if the provider was unavailable or
+Codex's included usage was verified exhausted. Repeating model output does not need to affect the next request.
 A safeguard refusal never starts a cooldown. Within the same model loop, later requests prefer routes that have
 not refused, while keeping routes that have refused available as a last resort within their cooldown tier.
 Pre-send Codex exhaustion does not replace a pending safeguard refusal.
@@ -18,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, replace
+from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_policy import AIPolicyError
@@ -68,8 +67,18 @@ logger = get_logger(__name__)
 
 # When each route/account fingerprint may be tried again, on the ``time.monotonic`` clock.
 _COOLDOWN_UNTIL: dict[str, float] = {}
+_EXHAUSTION_UNTIL: dict[str, _ExhaustionCooldown] = {}
+_COOLDOWN_LOCK = Lock()
 _UNAVAILABLE_COOLDOWN_SECONDS = 120.0
-_CODEX_EXHAUSTION_RECHECK_SECONDS = 15 * 60.0
+
+
+@dataclass(frozen=True, slots=True)
+class _ExhaustionCooldown:
+    until: float
+    recovered: Callable[[], bool]
+
+    def active(self, now: float) -> bool:
+        return self.until > now and not self.recovered()
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,8 +164,6 @@ def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) 
         return
     if (hint := error.retry_after_seconds) is not None and hint > 0:
         cooldown_seconds = hint
-        if not committed and isinstance(error, CodexIncludedUsageExhausted):
-            cooldown_seconds = min(cooldown_seconds, _CODEX_EXHAUSTION_RECHECK_SECONDS)
     elif not committed and (
         isinstance(error, CodexIncludedUsageExhausted)
         or (isinstance(error, ProviderUnavailable) and error.code != STREAM_DEGENERATE)
@@ -164,20 +171,47 @@ def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) 
         cooldown_seconds = _UNAVAILABLE_COOLDOWN_SECONDS
     else:
         return
-    until = time.monotonic() + cooldown_seconds
-    _COOLDOWN_UNTIL[key] = max(_COOLDOWN_UNTIL.get(key, 0.0), until)
+    now = time.monotonic()
+    until = now + cooldown_seconds
+    with _COOLDOWN_LOCK:
+        if not committed and isinstance(error, CodexIncludedUsageExhausted) and error.allowance_recovered is not None:
+            # Sweep these entries on insertion so expired or recovered logins do not retain observation history.
+            for route, cooldown in tuple(_EXHAUSTION_UNTIL.items()):
+                if not cooldown.active(now):
+                    _EXHAUSTION_UNTIL.pop(route)
+            if not error.allowance_recovered():
+                prior = _EXHAUSTION_UNTIL.get(key)
+                _EXHAUSTION_UNTIL[key] = _ExhaustionCooldown(
+                    max(until, prior.until) if prior else until,
+                    error.allowance_recovered,
+                )
+        else:
+            _COOLDOWN_UNTIL[key] = max(_COOLDOWN_UNTIL.get(key, 0.0), until)
 
 
 def clear_cooldowns_for_scope(scope_suffix: str) -> None:
     """Forget cooldowns for the account whose credentials changed."""
-    for key in tuple(_COOLDOWN_UNTIL):
-        if key.endswith(scope_suffix):
+    with _COOLDOWN_LOCK:
+        for cooldowns in (_COOLDOWN_UNTIL, _EXHAUSTION_UNTIL):
+            for key in tuple(cooldowns):
+                if key.endswith(scope_suffix):
+                    cooldowns.pop(key)
+
+
+def _clear_cooldown(key: str, seen: tuple[float | None, _ExhaustionCooldown | None]) -> None:
+    with _COOLDOWN_LOCK:
+        if _COOLDOWN_UNTIL.get(key) == seen[0]:
             _COOLDOWN_UNTIL.pop(key, None)
+        if _EXHAUSTION_UNTIL.get(key) is seen[1]:
+            _EXHAUSTION_UNTIL.pop(key, None)
 
 
-def _clear_cooldown(key: str, seen_until: float | None) -> None:
-    if _COOLDOWN_UNTIL.get(key) == seen_until:
-        _COOLDOWN_UNTIL.pop(key, None)
+def _cooling(key: str, now: float) -> bool:
+    if (exhaustion := _EXHAUSTION_UNTIL.get(key)) is not None:
+        if exhaustion.active(now):
+            return True
+        _EXHAUSTION_UNTIL.pop(key)
+    return _COOLDOWN_UNTIL.get(key, 0.0) > now
 
 
 def _log_fallback(failure: tuple[str, ProviderError] | None, *, to_model: str) -> None:
@@ -272,7 +306,7 @@ def _in_turn(
     """Keep configured order within each cooldown tier, with loop-local refusals last in that tier."""
     members = [primary, *chain]
     now = time.monotonic()
-    cooling_keys = {member.cooldown_key for member in members if _COOLDOWN_UNTIL.get(member.cooldown_key, 0.0) > now}
+    cooling_keys = {member.cooldown_key for member in members if _cooling(member.cooldown_key, now)}
     demoted_keys = set(refused_routes) if refused_routes else set()
     if cooling_keys:
         cooling = [member.name for member in members if member.cooldown_key in cooling_keys]
@@ -316,9 +350,13 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
 
     primary = ChainModel(model_name, None, lambda: inner, cooldown_key, connection)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
-    members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
-    seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
+    with _COOLDOWN_LOCK:
+        members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
+        seen = {
+            member.cooldown_key: (_COOLDOWN_UNTIL.get(member.cooldown_key), _EXHAUSTION_UNTIL.get(member.cooldown_key))
+            for member in members
+        }
     failure: tuple[str, ProviderError] | None = None
     login_required_provider = None
     login_required_connection = None

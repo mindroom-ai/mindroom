@@ -28,9 +28,9 @@ Do not redeem resets, rotate logins, buy credits or change sign-in flows.
 Verified primary exhaustion has its own non-retryable, reroutable error code; generic quota exhaustion describes a provider rejection, not an admission decision.
 A usage preflight `401 Unauthorized` signals a rejected access token rather than uncertain allowance, so managed-login refresh and configured auth or outage failover remain permitted without granting allowance to the rejected login.
 HTTP `403`, HTTP `429` rate limits, spend controls, unknown plans, additional-only exhaustion, and all other unverified allowance results remain terminal (`codex_included_usage_blocked`), so neither fallback nor compaction can turn uncertain admission into a send elsewhere.
-For verified pre-send exhaustion, the fallback pipeline uses the earliest relevant positive reset hint, capped at 15 minutes (two minutes without a hint), without shortening any existing cooldown.
-This allows early recovery without changing the reported reset or granting permission to send.
-Do not cache denials in the allowance guard: the last available route must still be able to probe, and reconnect must have only one cooldown to invalidate.
+The fallback pipeline alone demotes the exhausted route until its earliest relevant positive reset hint (or for two minutes without one).
+A later strict raw approval from a guarded check or a manual Connections refresh can end only that login’s pre-send exhaustion cooldown.
+Do not cache denials in the allowance guard: the last available route must still be able to probe.
 Configured compaction fallbacks follow the same distinction between verified exhaustion and uncertain admission; implicit reuse of the active turn still requires the same connection and guard setting.
 
 Use mock HTTP tests to count actual sends and assert account binding, fail-closed decisions, bounded reuse, fresh permission on retries, and no extra I/O for unprotected routes.

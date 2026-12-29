@@ -10,7 +10,7 @@ import sys
 import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -22,7 +22,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.claude_code import launcher as claude_launcher
 from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key, borrow_managed_codex_login
-from mindroom.providers.openai.codex_usage import fetch_codex_usage, fetch_usage_json
+from mindroom.providers.openai.codex_usage import fetch_codex_usage, fetch_usage_json, refresh_allowance_observation
 from mindroom.usage.limit_store import (
     PassiveWindow,
     WindowKind,
@@ -37,6 +37,7 @@ from mindroom.usage.limit_store import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import datetime
 
     from mindroom.credentials.manager import CredentialsManager
@@ -97,6 +98,7 @@ class ProbeResult:
     succeeded: bool = False
     passive: bool = False
     codex_windows: Mapping[str, PassiveWindow] | None = None
+    codex_recovery: Callable[[], None] | None = None
 
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
@@ -136,6 +138,7 @@ async def probe_codex(
     expected_scope: str | None = None,
     expected_owner: str | None = None,
     user_scoped: bool = False,
+    manual_refresh: bool = False,
 ) -> ProbeResult:
     """Probe Codex usage for CLI or managed credentials, never for a replacement login."""
     try:
@@ -162,12 +165,18 @@ async def probe_codex(
         return ProbeResult(unavailable_reason=reason)
     except Exception:
         return ProbeResult(unavailable_reason="probe_failed")
+    verify = (
+        refresh_allowance_observation(expected_scope, account_id)
+        if manual_refresh and expected_scope is not None
+        else None
+    )
     fetched = await fetch_codex_usage(token, account_id)
     if isinstance(fetched, str):
         return ProbeResult(unavailable_reason=fetched)
     if account_id and (reported_id := fetched.get("account_id")) and reported_id != account_id:
         return ProbeResult(unavailable_reason="probe_failed")
-    return _parse_codex_payload(fetched, now)
+    result = _parse_codex_payload(fetched, now)
+    return replace(result, codex_recovery=verify(fetched)) if verify is not None else result
 
 
 async def probe_openrouter(api_key: str | None, now: datetime) -> ProbeResult:

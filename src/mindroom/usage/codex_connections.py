@@ -214,6 +214,7 @@ class CodexUsageReader:
                             connection,
                             datetime.now(UTC),
                             expected_scope=scope,
+                            can_recover=can_probe if force else None,
                         )
                 except TimeoutError:
                     ok = False
