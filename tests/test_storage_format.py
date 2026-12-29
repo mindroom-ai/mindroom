@@ -737,6 +737,24 @@ def test_doctor_reports_format_and_does_not_touch_incompatible_storage(
         assert not (root / _STAMP).exists()
 
 
+def test_doctor_reports_live_storage_format_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Doctor reports the active format version, even if its first invocation sees an override."""
+    config = _write(tmp_path / "config.yaml", b"agents: {}\nmemory:\n  backend: none\n")
+    monkeypatch.setattr(httpx, "get", Mock(return_value=httpx.Response(200, json={"versions": ["v1.11"]})))
+    runner = CliRunner()
+    args = ["doctor", "--config", str(config), "--storage-path", str(tmp_path / "data")]
+    override = CURRENT_STORAGE_FORMAT_VERSION + 1
+    with monkeypatch.context() as patched:
+        patched.setattr(storage_format, "CURRENT_STORAGE_FORMAT_VERSION", override)
+        overridden = runner.invoke(app, args)
+    restored = runner.invoke(app, args)
+
+    assert overridden.exit_code == 0, overridden.output
+    assert restored.exit_code == 0, restored.output
+    assert f"fresh (will initialize as v{override} " in overridden.output
+    assert f"fresh (will initialize as v{CURRENT_STORAGE_FORMAT_VERSION} " in restored.output
+
+
 @pytest.mark.asyncio
 async def test_fresh_split_startup_does_not_stamp_before_finalization(
     tmp_path: Path,

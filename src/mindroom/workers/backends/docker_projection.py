@@ -114,11 +114,10 @@ def _directory_state_fingerprint(path: Path) -> str:
     root_stat = path.stat()
     state_entries = [f"root-dir::{_mode_bits(root_stat.st_mode)}"]
     for asset_path, relative_path in iter_local_copy_source_entries(path):
-        stat = asset_path.stat()
-        kind = "dir" if asset_path.is_dir() else "file"
-        size = 0 if asset_path.is_dir() else stat.st_size
+        status = asset_path.stat()
+        kind, size = ("dir", 0) if stat.S_ISDIR(status.st_mode) else ("file", status.st_size)
         state_entries.append(
-            f"{kind}:{relative_path.as_posix()}:{size}:{stat.st_mtime_ns}:{_mode_bits(stat.st_mode)}",
+            f"{kind}:{relative_path.as_posix()}:{size}:{status.st_mtime_ns}:{_mode_bits(status.st_mode)}",
         )
     return hashlib.sha256("\0".join(state_entries).encode("utf-8")).hexdigest()
 
@@ -149,7 +148,7 @@ def _compute_path_contents_hash(host_path: Path) -> str:
             hasher.update(f"root-dir:{_mode_bits(root_stat.st_mode)}\0".encode())
             for asset_path, relative_path in iter_local_copy_source_entries(resolved_host_path):
                 asset_stat = asset_path.stat()
-                if asset_path.is_dir():
+                if stat.S_ISDIR(asset_stat.st_mode):
                     hasher.update(f"dir:{relative_path.as_posix()}:{_mode_bits(asset_stat.st_mode)}\0".encode())
                     continue
 

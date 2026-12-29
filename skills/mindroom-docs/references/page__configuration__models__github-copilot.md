@@ -23,7 +23,9 @@ If `COPILOT_GITHUB_TOKEN` or `COPILOT_GITHUB_TOKEN_FILE` is configured but suppl
 A blank model `api_key` is treated as unset, as it is for other MindRoom models.
 A signed-in `gh` may work if its token has Copilot access. MindRoom does not read `GH_TOKEN` or `GITHUB_TOKEN` unless configured explicitly, for example with `api_key: ${GH_TOKEN}`.
 
-The route sends text and images. Tools and approvals stay with MindRoom; Copilot's own tools are not available. All requests count against the selected Copilot account's plan.
+The route sends text and images and tries [native documents](https://docs.mindroom.chat/attachments/) when the runtime supports their formats.
+Tools and approvals stay with MindRoom; Copilot's own tools are not available.
+All requests count against the selected Copilot account's plan.
 `extra_kwargs.reasoning_effort` defaults to the selected model's setting. You can set `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when the model supports it.
 Leave `extra_kwargs.reasoning_effort` unset with `id: auto`.
 [`mindroom config init --provider github_copilot`](https://docs.mindroom.chat/cli/#config-init) (alias `copilot`) generates a starter config with `id: auto` for Copilot Free and paid plans.

@@ -30,7 +30,7 @@ from mindroom.config.triggers import TriggersConfig
 from mindroom.event_sources import EventSource, EventSourceEmitter, EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerRecord, ExternalTriggerStore, ExternalTriggerTarget
 from mindroom.matrix.state import MatrixState
-from mindroom.reactive_triggers import management
+from mindroom.reactive_triggers import management, store
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRCheckpoint,
@@ -1026,6 +1026,51 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
     }
 
 
+def test_listing_batches_only_joined_owner_checkpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use one read for both rooms, even with disabled rules, missing checkpoints and an inaccessible room."""
+    h = _Harness(tmp_path)
+    source = ScriptCheckSourceSpec(agent="assistant", room_id=ROOM_A, source_digest="a" * 64, poll_interval_seconds=60)
+    checkpoint = ScriptCheckCheckpoint(source_utf8="pass", updated_at=1, consecutive_errors=2)
+    h.add_reactive("one", source, target_room=ROOM_B, initial_script_check_checkpoint=checkpoint)
+    h.add_reactive("missing", source)
+    h.add_reactive(
+        "two",
+        source,
+        enabled=False,
+        disabled_reason="manual",
+        initial_script_check_checkpoint=checkpoint.model_copy(update={"consecutive_errors": 3}),
+    )
+    h.add_reactive(
+        "unjoined",
+        source.model_copy(update={"room_id": UNREACHABLE}),
+        target_room=UNREACHABLE,
+        initial_script_check_checkpoint=checkpoint,
+    )
+    with closing(sqlite3.connect(h.reactive_store.db_path)) as conn, conn:
+        conn.execute("UPDATE script_check_checkpoints SET state_json = 'broken' WHERE trigger_id = 'unjoined'")
+
+    statements: list[str] = []
+    connect = store._connect
+
+    def trace_connect(path: Path) -> sqlite3.Connection:
+        conn = connect(path)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", trace_connect)
+    response = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
+    assert response.status_code == 200
+    rooms = response.json()["rooms"]
+    errors = {
+        rid: {r["trigger_id"]: r["script_check"]["consecutive_errors"] for r in rows} for rid, rows in rooms.items()
+    }
+    assert errors == {
+        ROOM_A: {"one": 2, "missing": None, "two": 3},
+        ROOM_B: {"one": 2},
+    }
+    assert len([sql for sql in statements if "script_check_checkpoints" in sql]) == 1
+
+
 @pytest.mark.parametrize("method", ["GET", "PATCH"])
 def test_script_check_checkpoint_read_does_not_follow_reused_trigger_id(
     tmp_path: Path,
@@ -1231,7 +1276,7 @@ def test_client_triggers_filter_before_membership_and_keep_health_owner_only(
     h.client.joined_members.reset_mock()
     h.client.room_get_state.reset_mock()
     checkpoint_read = MagicMock(return_value=None)
-    monkeypatch.setattr(ReactiveTriggerStore, "get_script_check_checkpoint", checkpoint_read)
+    monkeypatch.setattr(ReactiveTriggerStore, "get_script_check_checkpoints", checkpoint_read)
     member = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, BOB))
     assert member.status_code == 200
     h.client.joined_members.assert_awaited_once_with(ROOM_A)
