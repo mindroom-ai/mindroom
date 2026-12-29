@@ -18,6 +18,10 @@ from mindroom.dispatch_source import (
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from mindroom.turns.facts import RunIdentity
+
     from .batch import PendingEvent
 
 __all__ = [
@@ -27,7 +31,7 @@ __all__ = [
     "pending_events_sent_together",
     "queue_kind",
     "source_or_event_allows_room_scope_batching",
-    "submission_continues",
+    "submission_groups",
     "submission_is_open",
     "submission_marker",
     "submission_marker_from_source",
@@ -92,17 +96,34 @@ def submission_marker(pending_event: PendingEvent) -> SubmissionMarker | None:
     return submission_marker_from_source(pending_event.event.source)
 
 
-def submission_continues(earlier: PendingEvent, later: PendingEvent) -> bool:
-    """Only the same sender and run identity can add to a still-open submission."""
-    opened, following = submission_marker(earlier), submission_marker(later)
-    return (
-        opened is not None
-        and opened.more
-        and following is not None
-        and opened.submission_id == following.submission_id
-        and earlier.event.sender == later.event.sender
-        and earlier.facts.run_identity == later.facts.run_identity
-    )
+def _submission_key(pending: PendingEvent, marker: SubmissionMarker) -> tuple[str, RunIdentity, str]:
+    return pending.event.sender, pending.facts.run_identity, marker.submission_id
+
+
+def submission_groups[T](
+    events: Iterable[T],
+    *,
+    pending_event: Callable[[T], PendingEvent],
+    in_window: Callable[[T, T], bool] | None = None,
+) -> list[list[T]]:
+    """Group one eligible queue window in opener order, through each sender's first matching close."""
+    groups: list[list[T]] = []
+    open_groups: dict[tuple[str, RunIdentity, str], list[T]] = {}
+    for item in events:
+        pending = pending_event(item)
+        marker = submission_marker(pending)
+        if marker is None:
+            groups.append([item])
+            continue
+        key = _submission_key(pending, marker)
+        group = open_groups.pop(key, None)
+        if group is None or (in_window is not None and not in_window(group[-1], item)):
+            group = []
+            groups.append(group)
+        group.append(item)
+        if marker.more:
+            open_groups[key] = group
+    return groups
 
 
 def pending_events_sent_together(earlier: PendingEvent, later: PendingEvent, *, window_seconds: float) -> bool:
@@ -112,7 +133,13 @@ def pending_events_sent_together(earlier: PendingEvent, later: PendingEvent, *, 
     delivers a backlog at once, so a send burst compares the homeserver's
     origin timestamps. An event without one is never proven to share a burst.
     """
-    if submission_continues(earlier, later):
+    opened, following = submission_marker(earlier), submission_marker(later)
+    if (
+        opened is not None
+        and opened.more
+        and following is not None
+        and (_submission_key(earlier, opened) == _submission_key(later, following))
+    ):
         return True
     earlier_ms = normalize_timestamp_ms(earlier.event.server_timestamp)
     later_ms = normalize_timestamp_ms(later.event.server_timestamp)

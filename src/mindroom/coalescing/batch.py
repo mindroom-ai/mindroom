@@ -34,7 +34,7 @@ from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRec
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.facts import command_for, source_disposition_for
 
-from .policy import submission_continues, submission_marker
+from .policy import submission_groups, submission_is_open, submission_marker
 
 if TYPE_CHECKING:
     import nio
@@ -353,15 +353,12 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         )
         for pending_event in pending_events
     ]
-    mention_sources = [metadata.mention_sources or () for metadata in event_metadata]
-    # Only an actual closing part replaces the addresses in its own earlier parts.
-    closed = False
-    for index in reversed(range(len(pending_events))):
-        if closed and submission_continues(pending_events[index], pending_events[index + 1]):
-            mention_sources[index] = ()
-        else:
-            marker = submission_marker(pending_events[index])
-            closed = marker is not None and not marker.more
+    shadowed_mentions = {
+        id(part)
+        for group in submission_groups(pending_events, pending_event=lambda pending: pending)
+        if not submission_is_open(group[-1].event.source)
+        for part in group[:-1]
+    }
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
             merge_attachment_ids(*(list(metadata.attachment_ids or ()) for metadata in event_metadata)),
@@ -372,7 +369,12 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         ),
         raw_audio_fallback=any(metadata.raw_audio_fallback is True for metadata in event_metadata),
         voice_transcript=any(metadata.voice_transcript is True for metadata in event_metadata),
-        mention_sources=tuple(content for sources in mention_sources for content in sources),
+        mention_sources=tuple(
+            content
+            for pending, metadata in zip(pending_events, event_metadata, strict=True)
+            if id(pending) not in shadowed_mentions
+            for content in metadata.mention_sources or ()
+        ),
     )
 
 

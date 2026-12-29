@@ -1054,7 +1054,7 @@ async def test_thread_caption_promotes_only_the_upload_burst_it_started() -> Non
     await _admit_ready(gate, room_key, _image_pending("$earlier-extra:localhost", 910_100))
     await _admit_ready(gate, room_key, _pending(_text_event("$immediate:localhost", "room text", 999_900)))
     await _admit_ready(gate, room_key, _image_pending("$first:localhost", 1_000_000, submission=_open()))
-    await _admit_ready(gate, room_key, _image_pending("$second:localhost", 1_000_100, submission=_open()))
+    await _admit_ready(gate, room_key, _image_pending("$second:localhost", 1_000_100))
     await _admit_ready(gate, room_key, _image_pending("$third:localhost", 1_040_000))
     await _admit_ready(gate, room_key, _image_pending("$fourth:localhost", 1_040_100))
     room_queue = gate._gates[room_key].queue
@@ -2047,10 +2047,16 @@ async def test_text_dispatches_immediately_while_the_senders_other_submission_is
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("upload", [False, True], ids=["text", "upload"])
-async def test_later_open_submission_does_not_delay_immediate_text(*, upload: bool) -> None:
-    """The complete text turn dispatches before the next submission's final event arrives."""
+@pytest.mark.parametrize("backlog", [False, True], ids=["live-text", "queued-send"])
+async def test_later_open_submission_does_not_delay_completed_turn(*, upload: bool, backlog: bool) -> None:
+    """A complete turn dispatches before the next submission's final event arrives."""
     gate, batches = _recording_gate(60.0)
-    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    room_id, thread_id = "!room:localhost", "$thread:localhost"
+    key = (
+        active_follow_up_coalescing_key(room_id, thread_id)
+        if backlog
+        else requester_coalescing_key(room_id, thread_id, "@user:localhost")
+    )
     first_id, open_id, final_id = "$text:localhost", "$open:localhost", "$final:localhost"
     opening = (
         _image_pending(open_id, 1_000_100, submission=_open())
@@ -2060,7 +2066,11 @@ async def test_later_open_submission_does_not_delay_immediate_text(*, upload: bo
 
     try:
         # Queue both events before the drain first inspects the run.
-        await _admit_ready(gate, key, _pending(_text_event(first_id, "hello", 1_000_000)))
+        await _admit_ready(
+            gate,
+            key,
+            _pending(_text_event(first_id, "hello", 1_000_000, submission=_final("earlier") if backlog else None)),
+        )
         await _admit_ready(gate, key, opening)
         await _wait_for(lambda: bool(batches), deadline_seconds=1.0)
         assert [batch.handled_turn.source_event_ids for batch in batches] == [(first_id,)]

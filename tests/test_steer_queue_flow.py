@@ -768,6 +768,70 @@ async def test_marked_media_waits_for_its_final_part_address(
         assert record.source_event_ids == (first_id, _STEER)
 
 
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("text_position", ["before", "between", "after", "between-other", "between-transcript"])
+async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text_position: str,
+) -> None:
+    """Independent text cannot split the media send and joins its turn only if it addresses the same agent."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    other = "@mindroom_research:localhost"
+    transcribed = text_position == "between-transcript"
+    with_other = transcribed or text_position == "between-other"
+    room = _room(other if with_other else _REQUESTER)
+    if with_other:
+        turn.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
+        persist_entity_accounts(turn.bot.config, turn.bot.runtime_paths)
+        room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.config.voice.enabled = transcribed
+    if transcribed:
+        monkeypatch.setattr("mindroom.voice.handler._handle_voice_message", AsyncMock(return_value="@research listen"))
+    turn.bot.client.download = AsyncMock(
+        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
+    )
+    upload, caption, text = "$upload", "$caption", "$independent"
+    ordered = [upload, caption]
+    ordered.insert({"before": 0, "after": 2}.get(text_position, 1), text)
+
+    async def arrive() -> None:
+        for timestamp, event_id in enumerate(ordered, start=2):
+            content: dict[str, object] = {MID_TURN_MODE_KEY: "queue"}
+            if event_id != text:
+                content[SUBMISSION_CONTENT_KEY] = {"id": "photo-send", "more": event_id == upload}
+            if event_id == upload:
+                content.update(
+                    msgtype="m.audio" if transcribed else "m.image",
+                    body="part.ogg" if transcribed else "photo.png",
+                    url="mxc://localhost/part",
+                )
+                await _dispatch_room_message(turn, event_id, timestamp, content, kind=EventKind.MEDIA)
+            else:
+                content.update(msgtype="m.text", body="Look at this" if event_id == caption else "Focus on color")
+                if with_other:
+                    address = other if text_position == "between-other" and event_id == text else _AGENT_ID
+                    content["m.mentions"] = {"user_ids": [address]}
+                await _dispatch_room_message(turn, event_id, timestamp, content)
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+
+    expected = (upload, caption) if text_position == "between-other" else tuple(ordered)
+    record = await turn.bot._turn_store.get_turn_record(expected[-1])
+    assert record is not None
+    assert record.completed
+    assert record.source_event_ids == expected
+    transcript_echo = [upload] if transcribed else []
+    assert _answered_sources(turn) == [_SOURCE, *transcript_echo, expected[-1]]
+    assert len(model.requests) == 3
+    assert not await turn.bot.journal_principal().is_pending(text)
+
+
 def _thread_observers(helper: _Turn) -> tuple[_Turn, _Turn]:
     """Add a steward and a second eligible agent to the same runtime without replacing their ingress."""
     config, runtime = helper.bot.config, helper.bot.orchestrator
