@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -34,7 +34,8 @@ from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge,
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
+from mindroom.history.replay import HistorySummaryBudgetError, prompt_visible_history, scope_visible_runs
+from mindroom.history.request_messages import request_layout
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import compaction_failure_reason, run_scope_compaction_with_lifecycle, try_tier1_prune
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
@@ -105,7 +106,6 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.session_storage.summary_rows import FoldBasis
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -964,27 +964,19 @@ async def _compact_run_local(
     return _Fold(rewritten_tokens, commit=commit_run_local)
 
 
-async def _select_scope_fold_fork(
+def _select_scope_fold_fork(
     policy: _Policy,
     live_request: ModelRequest,
     *,
     layout: _Layout,
-    basis: FoldBasis,
+    basis_matches: bool,
     scope: HistoryScope,
     session_id: str,
     run_id: str,
 ) -> SummaryFork | None:
-    """Return the warm summary fork when the live history still matches ``basis``, else log the fallback."""
+    """Select a warm summary fork only when the live history still matches the stored basis."""
     if policy.reloaded:
         return None
-    basis_matches = await asyncio.to_thread(
-        holds_fold_basis,
-        layout.history,
-        basis_summary=basis.summary,
-        basis_runs=basis.runs,
-        scope=scope,
-        pruned_tool_outputs=basis.pruned_tool_outputs,
-    )
     if basis_matches:
         return _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains)
     logger.info(
@@ -996,6 +988,20 @@ async def _select_scope_fold_fork(
         fork_skip_reason="fold_basis_mismatch",
     )
     return None
+
+
+def _size_prefix_replay(
+    messages: list[Message],
+    layout: _Layout,
+    session: ConversationSession,
+    settings: ResolvedHistorySettings,
+    size_request: Callable[[list[Message]], int],
+) -> int:
+    """Estimate replay of the stored prefix with this request's live exchanges still verbatim."""
+    history_ids = {id(message) for message in layout.history}
+    start = next((i for i, message in enumerate(messages) if id(message) in history_ids), layout.leading)
+    replay = request_layout(summary=session.summary, history=prompt_visible_history(session, settings))
+    return size_request([*messages[:start], *replay, *(m for m in messages[start:] if id(m) not in history_ids)])
 
 
 async def _compact_scope(
@@ -1016,22 +1022,28 @@ async def _compact_scope(
     hook_mode: CompactionMode,
     focus: str | None,
 ) -> _Fold | str:
-    """Append one summary row to ``session``'s scope, covering its runs after the latest row and this run's exchanges.
+    """Persist eligible historical prefixes and atomically append the current turn's fold.
 
-    The append stores the run's folded part with the row and leaves the turn's session as the store holds it, and
-    once the row is stored, the run's request and record follow. A summary over ``max_summary_tokens`` is not
-    stored, and the request stays as it was.
+    Only the final append changes the live request and record.
     """
     basis = await asyncio.to_thread(read_fold_basis, store, session)
     if basis is None:
         logger.warning("Mid-turn compaction skipped because the conversation changed", run_id=record.run_id)
         raise ConversationChangedError
     scope = owner_scope(session)
-    fork = await _select_scope_fold_fork(
+    basis_matches = await asyncio.to_thread(
+        holds_fold_basis,
+        layout.history,
+        basis_summary=basis.summary,
+        basis_runs=basis.runs,
+        scope=scope,
+        pruned_tool_outputs=basis.pruned_tool_outputs,
+    )
+    fork = _select_scope_fold_fork(
         policy,
         live_request,
         layout=layout,
-        basis=basis,
+        basis_matches=basis_matches,
         scope=scope,
         session_id=session.session_id,
         run_id=record.run_id,
@@ -1061,12 +1073,11 @@ async def _compact_scope(
     conversation_changed = False
 
     async def compact(
-        _progress: Callable[[CompactionLifecycleProgress], Awaitable[None]] | None,
+        progress: Callable[[CompactionLifecycleProgress], Awaitable[None]] | None,
         complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
         on_model_attempt: Callable[[str], None],
     ) -> CompactionOutcome:
         nonlocal conversation_changed
-        # One fold writes one row, so there is no per-chunk progress to report.
         try:
             return await compact_running_turn(
                 storage=store,
@@ -1102,6 +1113,19 @@ async def _compact_scope(
                 complete=complete,
                 fork=fork,
                 hook_mode=hook_mode,
+                prefix_request_tokens=(
+                    partial(
+                        _size_prefix_replay,
+                        messages,
+                        layout,
+                        session,
+                        policy.inputs.history_settings,
+                        size_request,
+                    )
+                    if basis.runs and basis_matches and focus is None
+                    else None
+                ),
+                progress=progress,
             )
         except ConversationChangedError:
             conversation_changed = True

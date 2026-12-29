@@ -387,13 +387,19 @@ def append_summary(
     proof: StoredPrefixProof,
     summary: str,
     fold: Fold | None = None,
+    fence_run: tuple[str, str | None] | None = None,
     session: ConversationSession | None = None,
     initial_session: ConversationSession | None = None,
 ) -> int | None:
     """Append one summary row after the newest covered run, unless ``proof`` went stale; return its id."""
     names = storage.names
 
+    if fold is not None:
+        fence_run = (fold.run.run_id, fold.run.parent_run_id)
+
     def write(connection: Connection) -> tuple[int | None, bool]:
+        if fence_run is not None and is_removed(connection, names, session_id, *fence_run):
+            return None, False
         validated = _validate_prefix_proof(connection, names, session_id=session_id, scope_key=scope_key, proof=proof)
         if validated is None:
             return None, False
@@ -401,8 +407,6 @@ def append_summary(
         empty = [] if isinstance(connection, PostgresSession) else None
         provenance = (None, empty, empty)
         if fold is not None:
-            if is_removed(connection, names, session_id, fold.run.run_id, fold.run.parent_run_id):
-                return None, False
             live = fold.run.metadata
             # The running run's events count even when it later ends paused, cancelled, or failed.
             run_metadata.append(live)

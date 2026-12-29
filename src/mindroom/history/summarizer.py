@@ -49,7 +49,7 @@ from mindroom.timing import timed
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
@@ -327,7 +327,8 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     )
 
 
-async def _check_summary_budget(summary: str, max_summary_tokens: int | None, model: ModelProvider | None) -> None:
+async def check_summary_budget(summary: str, max_summary_tokens: int | None, model: ModelProvider | None) -> None:
+    """Reject a summary that cannot independently replay in the destination history budget."""
     if max_summary_tokens is None or model is None:
         return
     tokens = await asyncio.to_thread(estimate_summary_text_tokens, summary, model, upper_bound=True)
@@ -342,7 +343,7 @@ async def _validate_summary(
     model: ModelProvider | None,
     validate_final_summary: Callable[[str], None] | None,
 ) -> None:
-    await _check_summary_budget(summary, max_summary_tokens, model)
+    await check_summary_budget(summary, max_summary_tokens, model)
     if validate_final_summary is not None:
         await asyncio.to_thread(validate_final_summary, summary)
 
@@ -415,7 +416,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         )
         return None
     # A fork-only call cannot make progress when even the minimum replay wrapper will not fit.
-    await _check_summary_budget("", max_summary_tokens if state.fork_only else None, model)
+    await check_summary_budget("", max_summary_tokens if state.fork_only else None, model)
 
     last_usage: MessageMetrics | None = None
     started = asyncio.get_running_loop().time()
@@ -672,8 +673,11 @@ async def summarize_runs(
     model: ModelProvider | None = None,
     enforce_xml_budget: bool = False,
     validate_final_summary: Callable[[str], None] | None = None,
+    on_intermediate_chunk: Callable[[SummaryChunk], Awaitable[None]] | None = None,
 ) -> tuple[str, str]:
-    """Return the cumulative summary and its final serving model name without writing anything.
+    """Return the cumulative summary and its final serving model name.
+
+    Only nonterminal XML chunks reach ``on_intermediate_chunk``; a warm fork always covers the whole input.
 
     When ``enforce_xml_budget`` is False (run-local mid-turn compaction), ``max_summary_tokens`` still gates the warm
     fork so an oversized fork falls back to XML. ``validate_final_summary`` can reject a complete summary before
@@ -698,6 +702,8 @@ async def summarize_runs(
             raise RuntimeError(msg)
         summary, serving_name = chunk.summary, chunk.model_name
         remaining = remaining[len(chunk.included_runs) :]
+        if remaining and on_intermediate_chunk is not None:
+            await on_intermediate_chunk(chunk)
     assert summary is not None
     return summary, serving_name
 
@@ -707,6 +713,7 @@ __all__ = [
     "Summarizer",
     "SummaryChunk",
     "SummaryModel",
+    "check_summary_budget",
     "load_summarizer",
     "summarize_chunk",
     "summarize_runs",

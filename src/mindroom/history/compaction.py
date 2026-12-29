@@ -21,6 +21,7 @@ from mindroom.history.summarizer import (
     ChunkState,
     Summarizer,
     SummaryChunk,
+    check_summary_budget,
     summarize_chunk,
     summarize_runs,
 )
@@ -44,8 +45,9 @@ from mindroom.tool_system.context_scope import current_requester_id, get_tool_ru
 from mindroom.tool_system.runtime_context import scope_hook_context_kwargs, scope_workspace_root
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Sequence
     from pathlib import Path
+    from typing import Any
 
     from mindroom.history.conversation_text import Utterance
     from mindroom.history.summary_call import SummaryUsageRecorder
@@ -377,20 +379,20 @@ async def compact_scope_history(
     return outcome
 
 
-async def _execute_storage_write(
+async def _execute_storage_write[T](
     storage: ConversationStore,
-    write: Callable[[ConversationStore], bool],
+    write: Callable[[ConversationStore], T],
     *,
     session_id: str,
     reload_session: ConversationSession | None = None,
-) -> tuple[bool, asyncio.CancelledError | None]:
-    """Run one CAS storage write, tracking whether it committed even if cancelled mid-write."""
-    committed = False
+) -> tuple[T | None, asyncio.CancelledError | None]:
+    """Run one CAS storage write, retaining its result even if cancelled mid-write."""
+    result: T | None = None
 
-    def persist(opened: ConversationStore) -> bool:
-        nonlocal committed
-        committed = write(opened)
-        return committed
+    def persist(opened: ConversationStore) -> T:
+        nonlocal result
+        result = write(opened)
+        return result
 
     cancelled: asyncio.CancelledError | None = None
     try:
@@ -404,18 +406,16 @@ async def _execute_storage_write(
             )
         raise
     except asyncio.CancelledError as error:
-        if not committed:
+        if not result:
             raise
-        appended, cancelled = True, error
-    if not appended:
-        if reload_session is not None:
-            await run_session_storage_operation(
-                lambda: storage,
-                lambda opened: opened.reload_log(reload_session),
-                session_id=session_id,
-            )
-        return False, None
-    return True, cancelled
+        appended, cancelled = result, error
+    if not appended and reload_session is not None:
+        await run_session_storage_operation(
+            lambda: storage,
+            lambda opened: opened.reload_log(reload_session),
+            session_id=session_id,
+        )
+    return appended, cancelled
 
 
 async def commit_compaction(
@@ -426,6 +426,7 @@ async def commit_compaction(
     transcript: Sequence[TranscriptLine],
     storage: ConversationStore,
     write: Callable[[ConversationStore], bool],
+    before_transcript: Sequence[TranscriptLine] | None = None,
     on_commit: Callable[[], None] | None = None,
     reload_session: ConversationSession | None = None,
     before_commit: Callable[[], None] | None = None,
@@ -438,7 +439,7 @@ async def commit_compaction(
     workspace_root = await emit_compaction_hook(
         event_name=EVENT_COMPACTION_BEFORE,
         scope=scope,
-        transcript=transcript,
+        transcript=transcript if before_transcript is None else before_transcript,
         session_id=outcome.session_id,
         token_count_before=outcome.before_tokens,
         kind=kind,
@@ -587,13 +588,6 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
             await report(chunk, len(runs) - len(remaining))
         return True
 
-    async def _report_failed_prefix(chunk: SummaryChunk, compacted_run_count: int) -> None:
-        try:
-            await report(chunk, compacted_run_count, failed=True)
-        except (Exception, asyncio.CancelledError):
-            # Observer failures must not replace the error from the rewrite.
-            logger.exception("Could not report committed compaction prefix", session_id=persisted_session.session_id)
-
     try:
         while remaining:
             compacted_run_count = len(runs) - len(remaining)
@@ -638,10 +632,21 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
                 break
     except (Exception, asyncio.CancelledError):
         if remaining and last_chunk is not None and not fork_only:
-            await run_coroutine_until_complete(_report_failed_prefix(last_chunk, len(runs) - len(remaining)))
+            await _report_failed_prefix(
+                partial(report, last_chunk, len(runs) - len(remaining), failed=True),
+                session_id=persisted_session.session_id,
+            )
         raise
     if remaining and last_chunk is not None and not fork_only:
         await run_coroutine_until_complete(report(last_chunk, len(runs) - len(remaining)))
+
+
+async def _report_failed_prefix(report: Callable[[], Coroutine[Any, Any, None]], *, session_id: str) -> None:
+    try:
+        await run_coroutine_until_complete(report())
+    except (Exception, asyncio.CancelledError):
+        # Observer failures must not replace the error from the rewrite.
+        logger.exception("Could not report committed compaction prefix", session_id=session_id)
 
 
 class ConversationChangedError(RuntimeError):
@@ -663,7 +668,7 @@ def _stop_compaction(error: Exception, session_id: str, scope: HistoryScope, com
     )
 
 
-async def compact_running_turn(
+async def compact_running_turn(  # noqa: C901, PLR0915 - prefix and final fold share their lifecycle
     *,
     storage: ConversationStore,
     session: ConversationSession,
@@ -682,61 +687,195 @@ async def compact_running_turn(
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
     fork: SummaryFork | None = None,
     hook_mode: CompactionMode = "auto",
+    prefix_request_tokens: Callable[[], int] | None = None,
+    progress: Callable[[CompactionLifecycleProgress], Awaitable[None]] | None = None,
 ) -> CompactionOutcome:
-    """Summarize ``basis.runs`` and ``snapshots``, validate and size pre-commit, then append one row storing ``fold``."""
+    """Persist replayable historical prefixes, then commit all running-turn effects in one fold.
+
+    ``prefix_request_tokens`` is supplied only when the live request replays the exact historical basis and has no
+    compaction focus. It sizes a replay of the stored prefix without rewriting the live request.
+    """
     scope = owner_scope(session)
+    original_runs = basis.runs
+    runs_before = len(original_runs) + 1
     after_tokens: int | None = None
+    last_prefix: SummaryChunk | None = None
+    prefix_tokens: int | None = None
+    workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT
+    hooks_registered = compaction_hooks_registered()
 
     def validate_final_summary(summary: str) -> None:
         nonlocal after_tokens
         after_tokens = rewritten_request_tokens(summary)
 
-    summary, summary_model = await summarize_runs(
-        summarizer,
-        basis.summary,
-        [*basis.runs, *snapshots],
-        fork=fork,
-        max_summary_tokens=max_summary_tokens,
-        model=model,
-        enforce_xml_budget=True,
-        validate_final_summary=validate_final_summary,
-    )
-    assert after_tokens is not None
-    folded_run = RunRecord(
-        run_id="",
-        user_id=fold.run.user_id,
-        messages=list(fold.messages),
-        metadata=fold.run.metadata,
-    )
-    transcript = _compaction_transcript([*basis.runs, folded_run]) if compaction_hooks_registered() else ()
-    outcome = CompactionOutcome(
-        mode="auto",
-        session_id=session.session_id,
-        scope=scope.key,
-        summary=summary,
-        summary_model=summary_model,
-        before_tokens=before_tokens,
-        after_tokens=after_tokens,
-        window_tokens=replay_window_tokens or 0,
-        threshold_tokens=threshold_tokens or 0,
-        runs_before=len(basis.runs) + 1,
-        runs_after=1,
-        compacted_run_count=len(basis.runs) + 1,
-        compacted_at=iso_utc_now(),
-        history_budget_tokens=available_history_budget,
-    )
-    return await commit_compaction(
-        outcome,
-        scope=scope,
-        kind="mid_turn",
-        transcript=transcript,
-        storage=storage,
-        write=partial(append_fold, session=session, basis=basis, summary=summary, fold=fold),
-        on_commit=on_commit,
-        hook_mode=hook_mode,
-        hook_run_count=outcome.compacted_run_count,
-        complete=complete,
-    )
+    def outcome(summary: str, summary_model: str, tokens: int, remaining: int, compacted: int) -> CompactionOutcome:
+        return CompactionOutcome(
+            mode="auto",
+            session_id=session.session_id,
+            scope=scope.key,
+            summary=summary,
+            summary_model=summary_model,
+            before_tokens=before_tokens,
+            after_tokens=tokens,
+            window_tokens=replay_window_tokens or 0,
+            threshold_tokens=threshold_tokens or 0,
+            runs_before=runs_before,
+            runs_after=remaining,
+            compacted_run_count=compacted,
+            compacted_at=iso_utc_now(),
+            history_budget_tokens=available_history_budget,
+        )
+
+    async def publish_prefix(chunk: SummaryChunk) -> None:
+        nonlocal basis, last_prefix, prefix_tokens, workspace_root
+        if prefix_request_tokens is None or not chunk.included_runs:
+            return
+        count = len(chunk.included_runs)
+        if tuple(chunk.included_runs) != basis.runs[:count]:
+            return
+        try:
+            await check_summary_budget(chunk.summary, max_summary_tokens, model)
+        except SummaryBudgetExceededError:
+            # It can still seed the next chunk, but must not be made visible on its own.
+            return
+        summarizer.check_request_allowed()
+        workspace_root = await emit_compaction_hook(
+            event_name=EVENT_COMPACTION_BEFORE,
+            scope=scope,
+            transcript=_compaction_transcript(chunk.included_runs) if hooks_registered else (),
+            session_id=session.session_id,
+            token_count_before=before_tokens,
+            kind="mid_turn",
+            mode=hook_mode,
+            workspace_root=workspace_root,
+        )
+        summarizer.check_request_allowed()
+        row_id, cancelled = await _execute_storage_write(
+            storage,
+            partial(
+                append_compaction_chunk,
+                session=session,
+                basis=basis.proof,
+                included_run_ids=tuple(run.run_id for run in chunk.included_runs),
+                summary=chunk.summary,
+                fence_run=(fold.run.run_id, fold.run.parent_run_id),
+            ),
+            session_id=session.session_id,
+        )
+        if row_id is None:
+            raise ConversationChangedError
+        remaining = basis.runs[count:]
+        summary = replayed_summary_text(chunk.summary)
+        # Keep the original run snapshots and order; only the summary row this proof builds on changes.
+        proof = replace(basis.proof.subset({run.run_id for run in remaining}), based_on=row_id)
+        basis = replace(basis, proof=proof, runs=remaining, summary=summary)
+        last_prefix, prefix_tokens = chunk, None
+        try:
+            if progress is not None:
+                await run_coroutine_until_complete(report_progress(chunk, runs_remaining=len(remaining) + 1))
+        finally:
+            if cancelled is not None:
+                raise cancelled
+        if remaining:
+            reread = await run_blocking_until_complete(
+                partial(read_chunk_basis, storage, session, remaining, previous_summary=summary),
+            )
+            if reread != proof:
+                raise ConversationChangedError
+
+    async def measure_prefix() -> int:
+        nonlocal prefix_tokens
+        if prefix_tokens is None:
+            assert prefix_request_tokens is not None
+            prefix_tokens = await asyncio.to_thread(prefix_request_tokens)
+        return prefix_tokens
+
+    async def report_progress(chunk: SummaryChunk, *, runs_remaining: int) -> None:
+        assert progress is not None
+        try:
+            tokens = await measure_prefix()
+        except Exception:
+            logger.exception("Could not size committed compaction prefix", session_id=session.session_id)
+            return
+        await progress(
+            CompactionLifecycleProgress(
+                mode="auto",
+                session_id=session.session_id,
+                scope=scope.key,
+                summary_model=chunk.model_name,
+                before_tokens=before_tokens,
+                after_tokens=tokens,
+                history_budget_tokens=available_history_budget,
+                runs_before=runs_before,
+                compacted_run_count=runs_before - runs_remaining,
+                runs_remaining=runs_remaining,
+                threshold_tokens=threshold_tokens,
+            ),
+        )
+
+    async def report_prefix(chunk: SummaryChunk) -> None:
+        if not compaction_hooks_registered(EVENT_COMPACTION_AFTER):
+            return
+        remaining = len(basis.runs) + 1
+        compacted = runs_before - remaining
+        await _report_committed(
+            outcome(chunk.summary, chunk.model_name, await measure_prefix(), remaining, compacted),
+            scope=scope,
+            transcript=_compaction_transcript(original_runs[:compacted]),
+            hook_run_count=compacted,
+            kind="mid_turn",
+            hook_mode=hook_mode,
+            workspace_root=workspace_root,
+        )
+
+    def finish_fold() -> None:
+        nonlocal last_prefix
+        last_prefix = None  # A committed final fold, even if reporting it is cancelled, supersedes the prefix.
+        on_commit()
+
+    try:
+        summary, summary_model = await summarize_runs(
+            summarizer,
+            basis.summary,
+            [*basis.runs, *snapshots],
+            fork=fork,
+            max_summary_tokens=max_summary_tokens,
+            model=model,
+            enforce_xml_budget=True,
+            validate_final_summary=validate_final_summary,
+            on_intermediate_chunk=publish_prefix if prefix_request_tokens is not None else None,
+        )
+        assert after_tokens is not None
+        folded_run = RunRecord(
+            run_id="",
+            user_id=fold.run.user_id,
+            messages=list(fold.messages),
+            metadata=fold.run.metadata,
+        )
+        transcript = _compaction_transcript([*basis.runs, folded_run]) if hooks_registered else ()
+        prefix_transcript = (
+            _compaction_transcript(original_runs[: len(original_runs) - len(basis.runs)])
+            if last_prefix is not None and hooks_registered
+            else ()
+        )
+        return await commit_compaction(
+            outcome(summary, summary_model, after_tokens, 1, runs_before),
+            scope=scope,
+            kind="mid_turn",
+            transcript=(*prefix_transcript, *transcript),
+            before_transcript=transcript,
+            storage=storage,
+            write=partial(append_fold, session=session, basis=basis, summary=summary, fold=fold),
+            on_commit=finish_fold,
+            before_commit=summarizer.check_request_allowed,
+            hook_mode=hook_mode,
+            hook_run_count=runs_before,
+            complete=complete,
+        )
+    except (Exception, asyncio.CancelledError):
+        if last_prefix is not None:
+            await _report_failed_prefix(partial(report_prefix, last_prefix), session_id=session.session_id)
+        raise
 
 
 async def _report_committed(

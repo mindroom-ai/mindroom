@@ -458,6 +458,43 @@ def test_the_fold_fence_checks_the_run_and_its_team_run_within_the_session(store
     assert _log(store) == ["row:S", "run:elsewhere"]
 
 
+@pytest.mark.parametrize("fence", [("gone", None), ("member", "gone")], ids=["run", "parent"])
+def test_a_cut_fences_a_historical_chunk_even_with_a_valid_prefix(
+    store: ConversationStore,
+    fence: tuple[str, str | None],
+) -> None:
+    """Cutting a later turn leaves the older prefix valid, but the cut turn can no longer checkpoint it."""
+    _save(store, _run("history"), _run("gone"))
+    session = _loaded(store)
+    basis = read_chunk_basis(store, session, session.runs[:1], previous_summary=None)
+    assert basis is not None
+    assert _redact(store, "$gone")
+
+    assert (
+        append_compaction_chunk(
+            store,
+            session=session,
+            basis=basis,
+            included_run_ids=("history",),
+            summary="forbidden prefix",
+            fence_run=fence,
+        )
+        is None
+    )
+    assert _log(store) == ["run:history"]
+    row_id = append_compaction_chunk(
+        store,
+        session=session,
+        basis=basis,
+        included_run_ids=("history",),
+        summary="valid prefix",
+        fence_run=("live", None),
+    )
+    assert row_id is not None
+    assert row_id == _latest_id(store)
+    assert _log(store) == ["run:history", "row:valid prefix"]
+
+
 def test_through_is_the_newest_covered_run_or_the_latest_row(store: ConversationStore) -> None:
     """A chunk or fold sorts after its newest covered run; a fold that covers none, and a barrier, sort with the latest row."""
     first = _fold(store, _run("first-turn"), "F0")

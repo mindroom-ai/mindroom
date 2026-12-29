@@ -1271,10 +1271,10 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
 
     appended: list[bool] = []
 
-    def append_chunk(*args: object, **kwargs: object) -> bool:
+    def append_chunk(*args: object, **kwargs: object) -> int | None:
         # The second chunk can lose its compare-and-append to a concurrent writer.
-        stored = append_compaction_chunk(*args, **kwargs) if second_chunk_stored or not appended else False
-        appended.append(stored)
+        stored = append_compaction_chunk(*args, **kwargs) if second_chunk_stored or not appended else None
+        appended.append(stored is not None)
         return stored
 
     with (
@@ -2421,10 +2421,10 @@ async def test_a_fallback_chunk_that_was_not_stored_does_not_name_the_serving_mo
     )
     appended: list[bool] = []
 
-    def append_chunk(*args: object, **kwargs: object) -> bool:
+    def append_chunk(*args: object, **kwargs: object) -> int | None:
         # The fallback's chunk loses its compare-and-append to a concurrent writer.
-        stored = append_compaction_chunk(*args, **kwargs) if not appended else False
-        appended.append(stored)
+        stored = append_compaction_chunk(*args, **kwargs) if not appended else None
+        appended.append(stored is not None)
         return stored
 
     with (
