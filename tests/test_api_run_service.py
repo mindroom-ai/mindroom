@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from shlex import quote
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api import run_approvals, run_service
 from mindroom.api.app_state import app_state
 from mindroom.api.run_service import RunService
+from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -27,9 +29,20 @@ from mindroom.event_journal.store import EventJournalStore
 from mindroom.hooks.decorators import hook
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted
-from mindroom.llm.runs import RunRequirement, ToolExecution, joined_texts
+from mindroom.llm.runs import (
+    PROVIDER_CALLS_INCOMPLETE,
+    RunRecord,
+    RunRequirement,
+    RunStatus,
+    ToolExecution,
+    joined_texts,
+)
+from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.prompts import SUBAGENT_RESTART_CONTINUATION_PROMPT
 from mindroom.response_turn import PausedAttempt
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.types import ConversationSession
 from mindroom.shell import policy as shell_policy
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import current_tool_call
@@ -40,6 +53,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool
 from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import PROBE_TOOL, ProbeTools, registered_probe_tools, registered_toolkit
 from tests.support.plugins import publish_hook_plugin
+from tests.support.sessions import persist_session
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
@@ -200,6 +214,69 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             assert "do not call a finished tool with side effects again" in instruction
             assert "a read-only call whose shortened result is not enough may run again" in instruction
         await resumed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["finished", "continued", "cancelled"])
+async def test_recovered_partial_cost_requests_a_recount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Retained spend can be priced in part without knowing the cost of the API turn."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = run_config()
+    config.budgets = BudgetsConfig(fallback_model="default")
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    model = ScriptedModel([answer("Continued.", usage(0, 0))], identity=IDENTITY)
+    install_model_providers(monkeypatch, {"default": model})
+    async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, store, service):
+        row, _ = await store.api_runs.submit("old", PERSON, PERSON, None, "general", "Work")
+        identity = run_service.api_execution_identity("general", PERSON, row.session_id, paths)
+        metrics = RunMetrics()
+        metrics.add(usage(250_000, 0), model_id=IDENTITY.id, provider=IDENTITY.provider)
+        priced = ProviderCall(
+            provider_attempt_id="priced",
+            provider=IDENTITY.provider,
+            model_id=IDENTITY.id,
+            started_at=datetime.now(UTC).timestamp(),
+            duration_ms=100,
+            outcome="completed",
+            tokens=metrics.tokens,
+        )
+        provider_calls = [priced]
+        metadata = {MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [row.id]}
+        if mode == "continued":
+            interrupted = replace(priced, provider_attempt_id="interrupted", outcome="interrupted", tokens=None)
+            provider_calls.append(interrupted)
+        else:
+            metadata[PROVIDER_CALLS_INCOMPLETE] = True
+        record = RunRecord(
+            run_id="checkpoint",
+            agent_id="general",
+            session_id=row.session_id,
+            user_id=PERSON,
+            status=RunStatus.completed if mode == "finished" else RunStatus.cancelled,
+            content="A result.",
+            metrics=metrics,
+            provider_calls=provider_calls,
+            metadata=metadata,
+        )
+        storage = create_session_storage("general", config, paths, identity)
+        session = ConversationSession(kind="agent", session_id=row.session_id, owner_id="general", runs=[record])
+        persist_session(storage, session)
+        set_month_spend(monitor, {})
+        if mode == "cancelled":
+            await store.api_runs.cancel(row.id, row.owner, row.caller)
+        await service.start()
+        ended = await wait_ended(store.api_runs, row)
+        assert ended.state == ("cancelled" if mode == "cancelled" else "completed"), ended.error
+        assert monitor._spend_usd(PERSON) == 0.0
+        assert monitor._wake.is_set()
+        assert ended.cost_usd is None
+        await monitor._scan(requested=True)
+        assert monitor._spend_usd(PERSON) == pytest.approx(0.25)
 
 
 @pytest.mark.asyncio

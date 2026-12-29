@@ -93,7 +93,7 @@ from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
-from mindroom.usage.turn import project_turn_usage, turn_members, with_prior_usage
+from mindroom.usage.turn import turn_budget_cost_usd, turn_members, with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
@@ -485,10 +485,7 @@ def detached_team_token_counts(record: TeamRunRecord) -> tuple[int, int]:
 
 def detached_team_cost_usd(record: TeamRunRecord | None, config: Config) -> float | None:
     """Report team-turn budget spend, treating unpriced models as free only for a completed turn."""
-    if record is None:
-        return None
-    usage = project_turn_usage(record, config, scope="turn", unpriced_as_zero=record.status is RunStatus.completed)
-    return None if usage.cost_unknown else (usage.cost_usd or 0.0)
+    return turn_budget_cost_usd(record, config, completed=record is not None and record.status is RunStatus.completed)
 
 
 # ---------------------------------------------------------------------------
@@ -779,6 +776,7 @@ class _TeamTurn:
                         error_info=error_info,
                     ),
                     error_info=error_info,
+                    record=attempt.records.record,
                 ),
             )
             return

@@ -159,7 +159,7 @@ from mindroom.tool_system.runtime_context import current_plugins, detached_tool_
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
-from mindroom.usage.turn import with_prior_usage
+from mindroom.usage.turn import turn_budget_cost_usd, with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -1701,6 +1701,11 @@ class TurnResult:
     stop_reason: LoopStopReason | Literal["completed", "error"] = "completed"
     model_calls: int = 0
 
+    def budget_cost_usd(self, config: Config) -> float | None:
+        """Quote only the turn's own spend, without reading its reporting metadata."""
+        ending = self.completed or self.failed
+        return turn_budget_cost_usd(ending.record if ending else None, config, completed=self.completed is not None)
+
     @cached_property
     def run_metadata(self) -> dict[str, Any]:
         """Return the run metadata of the attempt that ended the turn, built when read.
@@ -2083,16 +2088,18 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 )
                 # Below the text this attempt already streamed, the error starts a paragraph of its own.
                 shown = state.assistant_text
+                spent = record if record is not None else attempt.preflight_record()
                 yield AttemptResolved(
                     HandledAttempt(
                         FailedReply(append_stream_text(shown, failure_text, separate=True)[len(shown) :], state.error),
                         build_run_metadata=_attempt_run_metadata_builder(
                             run_context,
-                            record if record is not None else attempt.preflight_record(),
+                            spent,
                             RunStatus.error,
                             error_info=error_info,
                         ),
                         error_info=error_info,
+                        record=spent,
                     ),
                 )
             return

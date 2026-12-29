@@ -38,6 +38,7 @@ __all__ = [
     "prior_usage_by_run",
     "project_turn_usage",
     "stored_by_id",
+    "turn_budget_cost_usd",
     "turn_members",
     "turn_metrics",
     "turn_metrics_by_run",
@@ -164,6 +165,16 @@ def project_turn_usage(
     )
     elapsed = live_elapsed_seconds if live_elapsed_seconds is not None else (metrics.duration if metrics else None)
     return TurnUsage(metrics, elapsed, cost, unknown, tuple(sorted(calls, key=dispatch_order)))
+
+
+def turn_budget_cost_usd(record: AnyRunRecord | None, config: Config, *, completed: bool) -> float | None:
+    """Return exact own-turn spend, zero for completed unpriced work, or None to reconcile from storage."""
+    if record is None:
+        return None
+    usage = project_turn_usage(record, config, scope="turn", unpriced_as_zero=completed)
+    if usage.cost_unknown:
+        return None
+    return 0.0 if completed and usage.cost_usd is None else usage.cost_usd
 
 
 def dispatch_order(call: ProviderCall) -> tuple[float, str]:

@@ -15,7 +15,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
-from mindroom.response_turn import build_matrix_run_metadata
+from mindroom.response_turn import CompletedAttempt, build_matrix_run_metadata
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_telemetry import workflow_reply_summary
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -117,6 +117,8 @@ async def _settle_reply(
                     )
 
                 await run_session_storage_operation(storage, save, session_id=session.session_id)
+    if status is RunStatus.completed and sinks.on_completed is not None:
+        sinks.on_completed(CompletedAttempt(record=record))
     assert recorder.telemetry is not None
     assert sinks.run_metadata_collector is not None
     with _observing(run_id, status, "summary"):

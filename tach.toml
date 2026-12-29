@@ -3373,7 +3373,6 @@ path = "mindroom.api.openai_compat"
 depends_on = [
     "mindroom.agent_run_context",
     "mindroom.ai",
-    "mindroom.ai_run_metadata",
     "mindroom.api.config_lifecycle",
     "mindroom.api.open_access",
     "mindroom.api.openai_request_parsing",
@@ -3403,6 +3402,7 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.api.app_state",
     "mindroom.tool_system.context_scope",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -3436,13 +3436,11 @@ visibility = ["mindroom.api.run_service"]
 path = "mindroom.api.run_service"
 depends_on = [
     "mindroom.ai",
-    "mindroom.ai_run_metadata",
     "mindroom.api.app_state",
     "mindroom.api.openai_compat",
     "mindroom.api.run_approvals",
     "mindroom.authorization",
     "mindroom.background_tasks",
-    "mindroom.budgets.pricing",
     "mindroom.shell.background_scope",
     "mindroom.cancellation",
     "mindroom.detached_run",
@@ -3459,8 +3457,8 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
-    "mindroom.usage.settlement",
     "mindroom.delegation.state",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -7202,6 +7200,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.tool_jobs.instances",
     "mindroom.usage.turn_storage",
+    "mindroom.usage.turn",
 ]
 
 [[modules]]
@@ -22548,7 +22547,6 @@ depends_on = ["mindroom.logging_config"]
 [[modules]]
 path = "mindroom.final_delivery"
 depends_on = [
-    "mindroom.ai_run_metadata",
     "mindroom.approval.failure",
     "mindroom.cancellation",
     "mindroom.run_metadata_keys",

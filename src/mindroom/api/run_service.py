@@ -15,7 +15,6 @@ from fastapi.responses import JSONResponse
 from mindroom import detached_run
 from mindroom import run_metadata_keys as keys
 from mindroom.ai import ai_response
-from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api.app_state import app_state
 from mindroom.api.openai_compat import (
     agent_is_offered,
@@ -28,7 +27,6 @@ from mindroom.api.openai_compat import (
 from mindroom.api.run_approvals import ask_for_approvals, pending_approval_ids, resume_approved_turn, wait_for_approvals
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.budgets.pricing import model_prices
 from mindroom.cancellation import request_task_cancel
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.event_journal.api_runs import recorded_calls, storable_run_text
@@ -36,8 +34,8 @@ from mindroom.failure_text import failure_text
 from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.llm.events import ReportedCall, RunFinished, ToolStarted
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunRecord, RunStatus, joined_texts
-from mindroom.llm.usage import RunMetrics
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, joined_texts
+from mindroom.llm.usage import Decoded, RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_activity import ActiveResponseIdentity
@@ -47,7 +45,7 @@ from mindroom.tool_system.call_record import format_recorded_tool_call, recordin
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
-from mindroom.usage.settlement import price_run_usage
+from mindroom.usage.turn import project_turn_usage, turn_budget_cost_usd
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -60,6 +58,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.cost import SubagentCost
     from mindroom.event_journal.api_runs import ApiRun, ApiRunStore, ApprovalAnswer, EndState
     from mindroom.event_journal.approval_calls import DecisionStatus
+    from mindroom.llm.runs import ProviderCalls
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
 
 __all__ = ["LiveRun", "RunService"]
@@ -197,7 +196,7 @@ class _Ending:
 
 class _Recovered(NamedTuple):
     run: detached_run.Recovered
-    model_cost: float | None
+    usage_record: RunRecord
     cost: float | None
     unknown: bool
     answer: tuple[str, int, bool] | None
@@ -211,13 +210,15 @@ class _Resumed(NamedTuple):
     unknown: bool = False
     model_calls: int = 0
     paused: RunRecord | None = None
+    prior_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
 
 
-def _ending(result: TurnResult, attempt: _Resumed) -> _Ending:
-    wire, completed = result.run_metadata, result.completed
-    budget = reply_cost_usd(wire, completed=completed is not None)
-    unknown = attempt.unknown or wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
-    cost = _total_cost(None if unknown else reply_cost_usd(wire, completed=False), result.subagent_cost)
+def _ending(result: TurnResult, attempt: _Resumed, config: Config) -> _Ending:
+    wire, completed = result.run_metadata.get(keys.AI_RUN_METADATA_KEY, {}), result.completed
+    budget = result.budget_cost_usd(config)
+    unknown = attempt.unknown or wire.get("cost_unknown", False)
+    usd = wire.get("cost", {}).get("usd")
+    cost = _total_cost(None if unknown or usd is None else float(usd), result.subagent_cost)
     if not (unknown or result.subagent_cost.unknown) and cost is None:
         cost = attempt.cost
     if completed is not None and completed.status is not RunStatus.error:
@@ -232,9 +233,12 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: Run
     identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
     read = partial(detached_run.recover, run_id=row.id, identity=identity, paused=paused)
     run = await detached_run.with_agent_store(identity, config, paths, read)
-    calls = {call.provider_attempt_id: call for record in run.records for call in record.provider_calls}
-    metrics, prices = sum(run.attempt.usage.values(), RunMetrics()), model_prices(config)
-    cost, unknown, _ = price_run_usage(metrics, calls.values(), model_provider=None, model_id=None, prices=prices)
+    usage_record = RunRecord(
+        run_id=row.id,
+        metrics=sum(run.attempt.usage.values(), RunMetrics()),
+        prior_provider_calls=_retained_calls(run.records),
+    )
+    usage = project_turn_usage(usage_record, config, scope="turn")
     answer = None
     for record in reversed(run.records):
         if record.status is RunStatus.completed and record.content is not None:
@@ -242,8 +246,17 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: Run
             break
     latest = run.records[-1] if run.records else None
     pending = latest if latest is not None and latest.status is RunStatus.paused else None
-    total = _total_cost(None if unknown else cost, run.receipts)
-    return _Recovered(run, cost, total, unknown, answer, pending)
+    if pending is not None:
+        pending = replace(pending, prior_provider_calls=_retained_calls(run.records[:-1]))
+    total = _total_cost(None if usage.cost_unknown else usage.cost_usd, run.receipts)
+    return _Recovered(run, usage_record, total, usage.cost_unknown, answer, pending)
+
+
+def _retained_calls(records: list[RunRecord]) -> Decoded[ProviderCalls]:
+    return Decoded(
+        tuple(call for record in records for call in record.provider_calls),
+        not any((record.metadata or {}).get(PROVIDER_CALLS_INCOMPLETE) is True for record in records),
+    )
 
 
 def _total_cost(model_cost: float | None, receipts: SubagentCost) -> float | None:
@@ -430,7 +443,7 @@ class RunService:
                             turn,
                             paths,
                             config,
-                            sinks=TurnSinks(persist_interrupted=False),
+                            sinks=TurnSinks(persist_interrupted=False, prior_provider_calls=attempt.prior_calls),
                             on_update=live._prose,
                             resume=TurnResume(paused=resume, include_folded_tool_outputs=resume is None),
                         )
@@ -446,7 +459,7 @@ class RunService:
                     break
         record = result.completed.record if result.completed and not attempt.paused else None
         await live.flush(record.content if record else None)
-        return _ending(result, attempt)
+        return _ending(result, attempt, config)
 
     async def _resume(  # noqa: C901, PLR0911, PLR0912 - ordered recovery outcomes
         self,
@@ -468,7 +481,8 @@ class RunService:
             return _Resumed(prompt, metadata)
         recovered = await _recover(row, config, self.paths)
         if row.cancel_requested:
-            return _Ending("cancelled", cost=recovered.cost, budget_cost=recovered.model_cost)
+            budget = turn_budget_cost_usd(recovered.usage_record, config, completed=False)
+            return _Ending("cancelled", cost=recovered.cost, budget_cost=budget)
         paused = recovered.paused
         last = next((event.kind for event in reversed(events) if event.kind != "restarted"), None)
         # Any later event means the approved calls may have started, so their answers no longer apply.
@@ -490,7 +504,8 @@ class RunService:
             if text:
                 await live.emit("message", {"text": text})
             if completed:
-                return _Ending("completed", cost=recovered.cost, budget_cost=recovered.model_cost or 0.0)
+                budget = turn_budget_cost_usd(recovered.usage_record, config, completed=True)
+                return _Ending("completed", cost=recovered.cost, budget_cost=budget)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
         if paused:
@@ -505,4 +520,11 @@ class RunService:
             self.paths,
         )
         metadata.update(carry)
-        return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, recovered.run.attempt.model_calls)
+        return _Resumed(
+            prompt,
+            metadata,
+            recovered.cost,
+            recovered.unknown,
+            recovered.run.attempt.model_calls,
+            prior_calls=recovered.usage_record.prior_provider_calls,
+        )

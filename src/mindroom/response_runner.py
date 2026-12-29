@@ -123,6 +123,7 @@ from mindroom.reply_turn.workflow import stream_workflow_reply
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import (
+    CompletedAttempt,
     PausedAttempt,
     ResponsePausedForApproval,
     ResponseTurnContext,
@@ -172,6 +173,7 @@ from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
+from mindroom.usage.turn import turn_budget_cost_usd
 from mindroom.usage.turn_storage import prior_provider_calls
 
 from .delivery_gateway import (
@@ -202,7 +204,7 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.inbox import InboxResponses
-    from mindroom.response_turn import CompletedAttempt
+    from mindroom.response_turn import HandledAttempt
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -2314,7 +2316,7 @@ class ResponseRunner:
                 ),
             )
             self._note_final_delivery_timing(request, delivery)
-            return delivery
+            return replace(delivery, response_cost_usd=0.0) if delivery.completed else delivery
 
         await self.locked.run_and_settle_locked_response(
             request,
@@ -2674,9 +2676,10 @@ class ResponseRunner:
                 return None
             return current_reply_event_id()
 
-        completed: list[CompletedAttempt] = []
+        finished: list[CompletedAttempt | HandledAttempt] = []
         sinks = TurnSinks(
-            on_completed=completed.append,
+            on_completed=finished.append,
+            on_failed=finished.append,
             turn_recorder=recorder,
             run_metadata_collector=run_metadata_content,
             on_model_resolved=note_resolved_model,
@@ -2744,14 +2747,24 @@ class ResponseRunner:
             and (recorder.model_call_limit_reached or reply_ended_for_follow_up())
         ):
             # The run ended cleanly without visible output, so retire its placeholder without a failure note.
-            return FinalDeliveryOutcome(
+            outcome = FinalDeliveryOutcome(
                 ending=Completed(),
                 tool_trace=outcome.tool_trace,
                 extra_content=outcome.extra_content,
             )
-        if completed and (login_fallback := completed[-1].login_fallback) is not None:
-            return replace(outcome, login_fallback=login_fallback)
-        return outcome
+        if not finished:
+            return outcome
+        attempt = finished[-1]
+        return replace(
+            outcome,
+            response_cost_usd=turn_budget_cost_usd(
+                attempt.record,
+                turn.runtime.tool_context.config,
+                completed=outcome.completed,
+            ),
+            login_fallback=(attempt.login_fallback if isinstance(attempt, CompletedAttempt) else None)
+            or outcome.login_fallback,
+        )
 
     async def _deliver_generated_final(
         self,

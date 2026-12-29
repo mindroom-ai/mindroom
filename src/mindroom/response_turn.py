@@ -803,6 +803,7 @@ class HandledAttempt:
     build_run_metadata: Callable[[], dict[str, Any]] | None = None
     # Structured ``io.mindroom.ai_run["error"]`` payload when no run-record metadata builder carries it.
     error_info: Mapping[str, Any] | None = None
+    record: AnyRunRecord | None = None
 
 
 @dataclass(frozen=True)

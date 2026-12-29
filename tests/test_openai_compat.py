@@ -3028,6 +3028,7 @@ def test_a_team_completion_without_a_run_record_has_an_unknown_cost(test_config:
 
     assert team_envelope.detached_team_cost_usd(None, test_config) is None
     assert team_envelope.detached_team_cost_usd(record, test_config) == 0.0
+    assert team_envelope.detached_team_cost_usd(replace(record, status=RunStatus.cancelled), test_config) is None
 
 
 @pytest.mark.asyncio

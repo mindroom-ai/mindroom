@@ -27,7 +27,6 @@ from starlette.background import BackgroundTask
 
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import AIStreamChunk, ai_response, stream_agent_response
-from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
 from mindroom.api.open_access import open_access_rejection
@@ -69,7 +68,7 @@ from mindroom.model_usage import context_input_tokens_from_counts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 from mindroom.response_activity import ActiveResponseIdentity  # noqa: TC001 - FastAPI evaluates dependency annotations.
-from mindroom.response_turn import ResponseTurnContext, TurnSinks, detached_turn_context
+from mindroom.response_turn import CompletedAttempt, ResponseTurnContext, TurnSinks, detached_turn_context
 from mindroom.routing import suggest_responder
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import TerminalRecord
@@ -86,6 +85,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
+from mindroom.usage.turn import turn_budget_cost_usd
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
@@ -99,6 +99,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.response_turn import HandledAttempt
     from mindroom.teams.runtime import TeamRunEvent
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -776,7 +777,7 @@ async def _non_stream_completion(
     """Handle non-streaming chat completion: the streamed turn, collected into one answer."""
     agent_name, session_id = turn.entity_label, turn.session_id
     result = await ai_response(replace(turn, show_tool_calls=False), runtime_paths, config)
-    cost.usd = reply_cost_usd(result.run_metadata, completed=result.completed is not None)
+    cost.usd = result.budget_cost_usd(config)
     failed = result.failed
 
     # A failed turn completes no attempt, also when it failed after part of its answer, which its text then holds. One
@@ -829,7 +830,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
 ) -> StreamingResponse | JSONResponse:
     """Handle streaming chat completion via SSE."""
     agent_name, session_id = turn.entity_label, turn.session_id
-    run_metadata: dict[str, Any] = {}
+    finished: list[CompletedAttempt | HandledAttempt] = []
     stream = cast(
         "AsyncGenerator[AIStreamChunk]",
         context_bound_async_stream(
@@ -838,7 +839,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
                 turn,
                 runtime_paths,
                 config,
-                sinks=TurnSinks(run_metadata_collector=run_metadata),
+                sinks=TurnSinks(on_completed=finished.append, on_failed=finished.append),
             ),
         ),
     )
@@ -913,7 +914,12 @@ async def _stream_completion(  # noqa: C901, PLR0915
             stream_completed = failure_body is None
         finally:
             await stream.aclose()
-            cost.usd = reply_cost_usd(run_metadata, completed=stream_completed)
+            attempt = finished[-1] if finished else None
+            cost.usd = turn_budget_cost_usd(
+                attempt.record if attempt else None,
+                config,
+                completed=stream_completed and isinstance(attempt, CompletedAttempt),
+            )
 
     response = OpenAIStreamingResponse(
         event_generator(),
