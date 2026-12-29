@@ -452,6 +452,11 @@ class ResolvedReplayPlan:
     # A schedule can also use mode="limited", but that history must not be widened.
     cut_to_fit: bool = False
 
+    @property
+    def replays_whole_history(self) -> bool:
+        """Return whether this plan replays stored history without a run or message cap."""
+        return self.add_history_to_context and self.num_history_runs is None and self.num_history_messages is None
+
 
 NO_STORED_HISTORY = ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)
 

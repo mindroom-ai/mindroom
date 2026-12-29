@@ -1684,7 +1684,12 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.providers.openai.settings"
-depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
+depends_on = [
+    "mindroom.model_defaults",
+    "mindroom.providers.extra_kwargs",
+    "mindroom.providers.names",
+    "mindroom.providers.wire_options",
+]
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
@@ -2370,7 +2375,7 @@ visibility = ["mindroom.desktop.credentials"]
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
 expose = ["runtime_credentials_manager_key"]
-visibility = ["mindroom.workers.backends.docker_config"]
+visibility = ["mindroom.credentials.legacy_tool_credentials", "mindroom.workers.backends.docker_config"]
 
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
@@ -3378,6 +3383,7 @@ depends_on = [
     "mindroom.api.open_access",
     "mindroom.api.openai_request_parsing",
     "mindroom.api.openai_streaming_protocol",
+    "mindroom.constants",
     "mindroom.api.response_activity",
     "mindroom.run_metadata_keys",
     "mindroom.failure_text",
@@ -3486,6 +3492,7 @@ depends_on = ["mindroom.llm", "mindroom.tool_system.events", "mindroom.constants
 path = "mindroom.api.openai_request_parsing"
 depends_on = [
     "mindroom.api.openai_streaming_protocol",
+    "mindroom.constants",
     "mindroom.matrix.client_visible_messages",
     "mindroom.config.resolution",
 ]
@@ -5942,7 +5949,6 @@ visibility = [
     "mindroom.history.native",
     "mindroom.history.replay",
     "mindroom.history.request_messages",
-    "mindroom.history.summary_fork",
     "mindroom.participation_hook",
     "mindroom.history.context_gauge",
 ]
@@ -6041,8 +6047,6 @@ depends_on = [
     "mindroom.native_compaction",
     "mindroom.history.policy",
     "mindroom.history.request_messages",
-    "mindroom.history.summary_message",
-    "mindroom.history.types",
     "mindroom.llm",
     "mindroom.providers.names",
 ]
@@ -14440,6 +14444,7 @@ visibility = [
 path = "mindroom.workers.backends._metadata_store"
 depends_on = [
     "mindroom.workers.backends._lifecycle",
+    "mindroom.workers.backends.legacy_docker_worker_metadata",
     "mindroom.durable_write",
     "mindroom.atomic_file",
     "mindroom.path_confinement",
@@ -14456,6 +14461,7 @@ path = "mindroom.workers.backends.docker"
 depends_on = [
     "mindroom.constants",
     "mindroom.path_confinement",
+    "mindroom.storage_format",
     "mindroom.tool_system.dependencies",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
@@ -14596,7 +14602,7 @@ depends_on = [
     "mindroom.workers.worker_retirement",
     "mindroom.durable_write",
 ]
-visibility = ["mindroom.workers.backends.docker"]
+visibility = ["mindroom.workers.backends.docker", "mindroom.workers.backends._metadata_store"]
 
 [[modules]]
 path = "mindroom.workers.backends.local"
@@ -16833,7 +16839,7 @@ visibility = ["mindroom.detached_run", "mindroom.headless", "mindroom.orchestrat
 [[modules]]
 path = "mindroom.storage_format"
 depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.startup_errors"]
-visibility = ["mindroom.debug_report", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestrator"]
+visibility = ["mindroom.debug_report", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator", "mindroom.workers.backends.docker"]
 
 # Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
 [[interfaces]]
@@ -16894,6 +16900,7 @@ depends_on = [
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.slack.legacy_watch_migration",
+    "mindroom.storage_format",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.legacy_state_root_mounts",
 ]

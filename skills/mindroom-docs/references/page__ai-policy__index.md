@@ -256,7 +256,7 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 - **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
   Inbound attachments are never inlined automatically into the model request.
   The child does not inherit files the caller's turn registered if, under the live instance policy, its zone allows a tag for any purpose that the caller's run does not, even if no destination has that tag.
-  A shared worker or workspace can still expose those files.
+  A shared worker, shared workspace, or explicit [local directory mount](https://docs.mindroom.chat/tools/execution-and-coding/#local-directory-sandboxed-subagents) can still expose those files.
 - **Containment:** `delegate_to` limits direct delegation only; children can delegate through their own lists.
   The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can also run agents whose bots are in the run's room and that may answer the requester there.
   Check zones along delegation chains and which agents workflows can reach given room membership and requester access.

@@ -98,8 +98,8 @@ def _retained_replay_images(messages: Sequence[Message]) -> set[tuple[int, int]]
 def project_history_media_for_replay(messages: Sequence[Message]) -> list[Message]:
     """Replay batch-pruned tool images with omission notices, without changing stored runs.
 
-    Only images with embedded bytes replay. Audio items let the provider render the same omission note as in the turn.
-    Other attachments replay as text.
+    Only retained images replay with bytes; audio carries metadata for an omission note, and video and files replay
+    as text.
     """
     retained = _retained_replay_images(messages)
     projected: list[Message] = []

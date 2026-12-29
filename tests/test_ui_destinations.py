@@ -63,6 +63,36 @@ def test_bad_publication_is_rejected(defect: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("groups", "group"),
+    [
+        ([{"id": "how", "title": "How-to", "summary": ""}] * 2, "how"),
+        ([{"id": "how", "title": "How-to", "summary": ""}, {"id": "two", "title": "How-to", "summary": ""}], "how"),
+        ([{"id": "", "title": "How-to", "summary": ""}], "how"),
+        ([{"id": "how", "title": " ", "summary": ""}], "how"),
+        ([{"id": "how", "title": "How-to", "summary": ""}], "unknown"),
+        ([], "unknown"),
+        ([], ""),
+        ([], None),
+    ],
+)
+def test_bad_guide_groups_are_rejected(groups: list[dict[str, str]], group: str | None) -> None:
+    """Group declarations are unambiguous and every explicit group reference resolves."""
+    data = {"schema_version": 1, "scheme": "mindroom://ui/", "destinations": [], "patterns": [], "guide_groups": groups}
+    data["guides"] = [
+        {
+            "id": "example",
+            "question": "What is this?",
+            "answer": "A guide.",
+            "keywords": [],
+            "links": [],
+            "group": group,
+        },
+    ]
+    with pytest.raises(ValueError, match=r"[Gg]roup"):
+        _parse_catalog(json.dumps(data))
+
+
+@pytest.mark.parametrize(
     ("query", "kind", "expected"),
     [
         ("notificationSound", "setting", "settings/notifications?setting=notificationSound"),
@@ -126,6 +156,12 @@ def guide_catalog(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         },
     ]
     data = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
+    guides[0]["group"] = "usage"
+    guides[1]["group"] = guides[2]["group"] = "conversation"
+    data["guide_groups"] = [
+        {"id": "conversation", "title": "Conversations", "summary": "Find or organize a room or thread."},
+        {"id": "usage", "title": "Usage", "summary": ""},
+    ]
     data["guides"] = guides
     catalog = _parse_catalog(json.dumps(data))
     monkeypatch.setattr(ui_destinations, "_load_catalog", lambda: catalog)
@@ -242,20 +278,60 @@ def test_filler_only_query_lists_topics_but_not_destinations() -> None:
 
 
 def test_discovery_topics_can_be_reused_verbatim() -> None:
-    """List every guide question before unique destination titles and support exact lookup of either."""
+    """The entire index supplies verbatim queries, even when there is only one result slot."""
     catalog = _load_catalog()
-    questions = [guide.question for guide in catalog.guides]
     found = search_ui_destinations(limit=1)
     assert found["guides"] == []
-    assert found["topics"] == list(dict.fromkeys([*questions, *(entry.title for entry in catalog.destinations)]))
+    topics = found["topics"]
+    assert {question for group in topics["guides"] for question in group["questions"]} == {
+        guide.question for guide in catalog.guides
+    }
+    destinations = topics["destinations"]
+    titles = set()
+    for group in destinations.values():
+        titles.update(group)
+        if isinstance(group, dict):
+            titles.update(title for settings in group.values() for title in settings)
+    assert titles == {entry.title for entry in catalog.destinations}
+    for title in titles:
+        assert title in {hit["title"] for hit in search_ui_destinations(title, limit=25)["results"]}
+    for group in ("Settings", "Room settings"):
+        assert "Developer Tools" in destinations[group]
+    for group in ("Room panels", "Room settings"):
+        assert "Members" in destinations[group]
+    assert "Message Spacing" in destinations["Settings"]["Appearance"]
     for guide in catalog.guides:
         result = search_ui_destinations(guide.question)
         assert [match["question"] for match in result["guides"]] == [guide.question]
         assert "topics" not in result
     # A guide's ID is ordinary keywords, not its question.
     assert search_ui_destinations("snooze thread")["topics"]
-    assert "Message Spacing" in found["topics"]
-    assert search_ui_destinations("Message Spacing")["results"][0]["title"] == "Message Spacing"
+
+
+def test_discovery_exposes_the_published_guide_groups_in_order() -> None:
+    """The packaged Chat export surfaces its editorial labels and summaries without an ungrouped bucket."""
+    catalog = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
+    groups = catalog["guide_groups"]
+    assert groups
+    found = search_ui_destinations("please")["topics"]["guides"]
+    assert [(group["group"], group.get("summary", "")) for group in found] == [
+        (group["title"], group["summary"]) for group in groups
+    ]
+
+
+def test_discovery_groups_guides_in_catalog_order(guide_catalog: dict[str, str]) -> None:
+    """A failed search offers group summaries and questions, including guides without a group."""
+    found = search_ui_destinations("organize wallpaper", kind="room_panel", limit=1)
+    assert found["results"] == found["guides"] == []
+    assert found["topics"]["guides"] == [
+        {
+            "group": "Conversations",
+            "summary": "Find or organize a room or thread.",
+            "questions": [guide_catalog["find-members"], guide_catalog["pin-thread"]],
+        },
+        {"group": "Usage", "questions": [guide_catalog["cost"]]},
+        {"group": "Guides", "questions": [guide_catalog["resolve-thread"], guide_catalog["snooze-thread"]]},
+    ]
 
 
 def test_discovery_guides_have_copyable_links_and_their_own_limit(guide_catalog: dict[str, str]) -> None:
@@ -270,6 +346,8 @@ def test_discovery_guides_have_copyable_links_and_their_own_limit(guide_catalog:
             ],
         },
     ]
+    unbound = search_ui_destinations("room people", limit=1)
+    assert unbound["guides"][0]["links"] == [r"[Open \[Members\]](mindroom://ui/room/panel/members)"]
     assert [guide["question"] for guide in search_ui_destinations("thread", limit=1)["guides"]] == [
         guide_catalog[guide_id] for guide_id in ("pin-thread", "resolve-thread", "snooze-thread")
     ]
@@ -289,14 +367,20 @@ def test_guide_ranking_halves_answer_words_breaks_ties_and_stops_at_five(monkeyp
         "answer-one-long": ("Elm maple birch?", "A kite."),
     }
     data = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
+    data.pop("guide_groups", None)
     data["guides"] = [
         {"id": guide_id, "question": question, "answer": answer or "Nothing.", "keywords": [], "links": []}
         for guide_id, (question, answer) in reversed(questions.items())
     ]
     catalog = _parse_catalog(json.dumps(data))
     monkeypatch.setattr(ui_destinations, "_load_catalog", lambda: catalog)
-    found = [guide["question"] for guide in search_ui_destinations("red kite")["guides"]]
-    assert found == [questions[guide_id][0] for guide_id in ("both", "short", "answer-two", "long", "answer-one")]
+    found = search_ui_destinations("red kite")
+    assert [guide["question"] for guide in found["guides"]] == [
+        questions[guide_id][0] for guide_id in ("both", "short", "answer-two", "long", "answer-one")
+    ]
+    assert found["topics"]["guides"] == [
+        {"group": "Guides", "questions": [question for question, _ in reversed(questions.values())]},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -345,6 +429,26 @@ def test_settings_root_keeps_its_passive_discovery_link() -> None:
     (result,) = search_ui_destinations("settings", kind="settings_root")["results"]
     assert result["destination"] == "settings"
     assert result["url"] == "mindroom://ui/settings"
+    assert not {"fixed_params", "auto_openable", "availability"} & result.keys()
+
+
+def test_discovery_omits_only_unused_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unfamiliar kind remains discoverable, and a required parameter keeps its constraint."""
+    data = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
+    entry = next(entry for entry in data["destinations"] if entry["id"] == "dialog/create-room")
+    entry.update(kind="future_kind", description="")
+    data["guides"] = []
+    catalog = _parse_catalog(json.dumps(data))
+    monkeypatch.setattr(ui_destinations, "_load_catalog", lambda: catalog)
+    found = search_ui_destinations("dialog/create-room", kind="future_kind")
+    (result,) = found["results"]
+    assert not {"description", "params", "fixed_params", "availability", "auto_openable"} & result.keys()
+    assert found["topics"]["destinations"]["Other destinations"] == ["Create Room"]
+
+    entry["params"] = [{"name": "name", "required": True, "description": "", "pattern": ".+"}]
+    catalog = _parse_catalog(json.dumps(data))
+    (result,) = search_ui_destinations("dialog/create-room", kind="future_kind")["results"]
+    assert result["params"] == [{"name": "name", "required": True, "pattern": ".+"}]
 
 
 def test_discovery_preserves_platform_restrictions() -> None:
@@ -352,6 +456,11 @@ def test_discovery_preserves_platform_restrictions() -> None:
     (result,) = search_ui_destinations("settings/thisMac", kind="settings_page", limit=1)["results"]
     assert result["destination"] == "settings/thisMac"
     assert result["availability"] == {"platforms": ("desktop",), "requires": ("desktop_features",)}
+    (watch,) = search_ui_destinations("settings/apple-watch", kind="settings_page", limit=1)["results"]
+    assert watch["availability"] == {"platforms": ("ios",)}
+    (canvas,) = search_ui_destinations("room/panel/canvas", limit=1)["results"]
+    assert canvas["auto_openable"] is False
+    assert canvas["availability"] == {"requires": ("canvases_enabled", "conversation_canvas")}
 
 
 def test_plugin_discovery_never_claims_a_plugin_is_enabled() -> None:

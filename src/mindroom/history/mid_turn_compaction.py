@@ -34,12 +34,12 @@ from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge,
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
+from mindroom.history.replay import HistorySummaryBudgetError, holds_fold_basis, scope_visible_runs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import compaction_failure_reason, run_scope_compaction_with_lifecycle, try_tier1_prune
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
 from mindroom.history.summarizer import load_summarizer, summarize_runs
-from mindroom.history.summary_fork import SummaryFork, holds_fold_basis
+from mindroom.history.summary_fork import SummaryFork
 from mindroom.history.summary_message import (
     compaction_summary_message,
     compaction_summary_text,
@@ -103,7 +103,7 @@ if TYPE_CHECKING:
         ResolvedReplayPlan,
     )
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import Capabilities, ModelProvider, ModelRequest
+    from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
@@ -652,11 +652,6 @@ async def _finish_fold(
         compaction.stopped_config = None
 
 
-def _may_bind_prefix(capabilities: Capabilities) -> bool:
-    """Whether the route can bind the prefix on a later request or approval resume."""
-    return capabilities.strict_tool_continuation or capabilities.strict_thinking_prefix is not None
-
-
 async def _offer_unread_results(
     compaction: _MidTurnCompaction,
     state: LoopState,
@@ -668,7 +663,7 @@ async def _offer_unread_results(
     model = compaction.model
     if (
         (offer := compaction.offer_unread_results) is None
-        or _may_bind_prefix(model.capabilities)
+        or model.capabilities.may_bind_prefix
         or original.fallback_model is not None
         or state.staged_message_ids
         or layout.after_summary
@@ -1087,7 +1082,7 @@ async def _compact_scope(
         or replay_plan.num_history_messages is not None
         or live_request.native_compaction is not None
         or (compaction.model.native_history_route is not None and not live_request.portable_replay)
-        or _may_bind_prefix(compaction.model.capabilities)
+        or compaction.model.capabilities.may_bind_prefix
         or has_in_turn_fallback(messages)
         or bool(active_model and active_model.fallbacks)
     )

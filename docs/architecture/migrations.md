@@ -28,6 +28,10 @@ Attachment adoption keeps a path-keyed receipt in `tracking/attachment_records_c
 The script runtime opens and migrates both script store tables during construction, before it can accept calls.
 Chroma conversion is scheduled from existing publications for configured shared bases, verified private bases and file-memory overlays; publication must succeed before legacy vectors are removed. Older private indexes in worker-writable storage are detected without reading their contents and rebuilt from source into primary-owned storage.
 
+New startup migrations and completed startup sweeps must do only O(1) work on converged v2+ restarts, without directory walks, per-record reads, or unindexed full-table scans.
+Gate pre-floor sweeps on `storage_format.json`, use a fixed-path or index/PRAGMA check, or use a path-keyed receipt only when a moved root needs another pass.
+`src/mindroom/orchestration/storage_preparation.py` documents existing exceptions: live SQLite preparation, gateway OAuth selection checks, and Spotify's discovery of stored credential scopes for removed agents.
+
 `src/mindroom/storage_format.py` owns the storage-root compatibility gate. `CURRENT_STORAGE_FORMAT_VERSION` is the stamp written to each primary or dedicated session volume, `MIN_SUPPORTED_STORAGE_FORMAT_VERSION` is the oldest format startup opens, and `BRIDGE_RELEASES` maps older formats to the release and format at the next hop. These are distinct from per-database schema versions and migration receipts.
 
 1. The historical **Convergence Bridge** introduced the v1 stamp with `CURRENT=1`, `MIN=0`, and no required bridge hops.

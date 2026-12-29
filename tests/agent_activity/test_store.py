@@ -7,7 +7,7 @@ import sqlite3
 import stat
 import threading
 from contextlib import closing
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -270,6 +270,31 @@ async def test_wal_writer_never_blocks_producers_or_readers_and_drains(
         await recorder.stop()
     assert len(await store.read("1", (), 10)) == 4
     assert await store.read("action_id = ?", (action_id("tool", "dropped"),), 1) == []
+
+
+def test_initialize_searches_the_partial_index_for_both_approval_cleanups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check the plans for the real restart SQL, not a duplicate of its predicates."""
+    store = ActivityStore(tmp_path / "actions.sqlite")
+    connect = sqlite3.connect
+    plans: list[str] = []
+
+    def trace(sql: str) -> None:
+        if sql.lstrip().startswith("UPDATE agent_actions") and "source_kind = 'approval'" in sql:
+            with closing(connect(store.path)) as db:
+                plans.extend(row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {sql}"))
+
+    def connect_with_trace(*args: Any, **kwargs: Any) -> sqlite3.Connection:  # noqa: ANN401
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(trace)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", connect_with_trace)
+    store.initialize()
+    assert len(plans) == 2
+    assert all("SEARCH agent_actions USING INDEX idx_agent_actions_approval_cleanup" in plan for plan in plans)
 
 
 @pytest.mark.asyncio

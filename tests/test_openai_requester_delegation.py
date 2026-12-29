@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
@@ -36,10 +38,12 @@ from tests.access_schema_support import membership_index
 from tests.api.conftest import publish_api_config
 from tests.budget_helpers import budget_monitor_with_spend
 from tests.delegation_helpers import default_delegation_executor, direct_failure_text
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
 from tests.runtime_fixture_helpers import bind_runtime_paths
-from tests.support.turn_mocks import completed_ai_response_mock, completing
+from tests.support.turn_mocks import completed_ai_response_mock, completing, install_model_providers
+from tests.test_delegation_dedicated_workers import require_bubblewrap  # noqa: F401 - pytest fixture
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
@@ -296,6 +300,82 @@ def test_team_access_grants_its_members(api: _ApiHarness) -> None:
         json={"model": "team/closed", "messages": [{"role": "user", "content": "help"}]},
     )
     assert response.status_code == 403
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("require_bubblewrap")
+@pytest.mark.parametrize("revocation", ["access", "team_removed", "target_access"])
+def test_mapped_team_can_launch_local_self_copy_until_revoked(
+    api: _ApiHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    revocation: str,
+) -> None:
+    """A mounted self-copy requires both the mapped team's live grant and its own target grant."""
+    config = api.config
+    eligible = config.agents["leader"]
+    eligible.tools = ["shell", "delegate"]
+    eligible.worker_tools = []
+    eligible.file_access = "unrestricted"
+    eligible.delegate_to = ["leader"]
+    eligible.model = "member"
+    eligible.default_subagent_model = "child"
+    config.models["member"] = config.models["child"] = config.models["default"].model_copy()
+    config.defaults.allow_shell_without_worker = True
+    config.memory.backend = "none"
+    config.teams["squad"] = TeamConfig(
+        display_name="Squad",
+        role="Test team",
+        agents=["leader"],
+        access=ResponderAccessConfig(users=["@alice:example.org"]),
+    )
+    persist_entity_accounts(config, api.runtime_paths)
+    project = agent_workspace_root_path(api.runtime_paths.storage_root, "leader") / "project"
+    project.mkdir(parents=True)
+    bash = shutil.which("bash") or "/bin/bash"
+
+    async def revoke() -> None:
+        live = config.model_copy(deep=True)
+        if revocation == "team_removed":
+            del live.teams["squad"]
+            live.agents["squad"] = eligible
+        elif revocation == "target_access":
+            live.agents["leader"].access = ResponderAccessConfig(users=["@bob:example.org"])
+        else:
+            live.teams["squad"].access = ResponderAccessConfig(users=["@bob:example.org"])
+        publish_api_config(api.client.app, live)
+
+    leader = ScriptedModel(
+        [
+            calls(tool_call("delegate_task_to_member", "team-delegate", member_id="leader", task="Check")),
+            answer("Done."),
+        ],
+    )
+    member = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "mount", task="Check", mount_dir="project", network=False)),
+            answer("Checked."),
+        ],
+    )
+    child = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "first", args=[bash, "-c", "printf before > before"])),
+            [Await(revoke), *calls(tool_call("run_shell_command", "next", args=[bash, "-c", "printf after > after"]))],
+            answer("Finished."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": leader, "member": member, "child": child})
+    response = api.client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer alice-key"},
+        json={"model": "team/squad", "messages": [{"role": "user", "content": "Check"}]},
+    )
+    assert response.status_code == 200
+    [first] = [msg for msg in child.requests[1].messages if msg.tool_call_id == "first"]
+    assert first.tool_call_error is not True, first.content
+    assert (project / "before").read_text() == "before"
+    [refusal] = [msg for msg in child.requests[-1].messages if msg.tool_call_id == "next"]
+    assert refusal.content == "Local directory sandbox shell access was revoked."
+    assert not (project / "after").exists()
 
 
 def test_room_membership_access_reads_the_runtime_membership_index(api: _ApiHarness) -> None:

@@ -141,6 +141,8 @@ _TEXT_CHAT_REQUIRED_MESSAGE = (
 )
 
 _MAX_TOOL_RESULT_CHARS = 8000
+# The published index with five guides and up to 25 hits measured up to 35k characters with typical bound links.
+_MAX_FIND_UI_RESULT_CHARS = 40_000
 _CALL_UNAVAILABLE_COMPOSITE_FUNCTIONS = frozenset({"run_workflow"})
 _ROOM_INSTRUCTIONS_TIMEOUT_SECONDS = 5.0
 _SET_SPEAKING_RATE_TOOL_NAME = "set_speaking_rate"
@@ -1266,7 +1268,7 @@ def _call_instructions(build: AgentBuild, system_enrichment: str = "") -> str:
     return content
 
 
-def _normalize_tool_result(result: object) -> str:
+def _normalize_tool_result(result: object, function: ToolFunction) -> str:
     if isinstance(result, str):
         text = result
     else:
@@ -1274,6 +1276,10 @@ def _normalize_tool_result(result: object) -> str:
             text = json.dumps(result, default=str)
         except (TypeError, ValueError):
             text = str(result)
+    if function.registered_toolkit == "chat_ui" and function.name == "find_ui":
+        if len(text) > _MAX_FIND_UI_RESULT_CHARS:
+            return "This Chat UI lookup is too large for voice. Try a lower limit or an exact guide question."
+        return text
     if len(text) > _MAX_TOOL_RESULT_CHARS:
         return text[:_MAX_TOOL_RESULT_CHARS] + " …(truncated)"
     return text
@@ -1436,6 +1442,6 @@ def _wrap_tool_function(
             if result.error is not None:
                 logger.warning("call_tool_failed", tool=function.name, agent=agent_name, error=str(result.error))
                 return f"Tool {function.name} failed: {result.failure_text}"
-        return _normalize_tool_result(client_tool_result(result.value, structured=False))
+        return _normalize_tool_result(client_tool_result(result.value, structured=False), function)
 
     return llm.function_tool(_handler, raw_schema=raw_schema)

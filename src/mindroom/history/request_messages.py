@@ -72,16 +72,16 @@ def scope_history_messages(
     runs: Sequence[AnyRunRecord],
     *,
     scope: HistoryScope,
-    num_history_runs: int | None,
-    num_history_messages: int | None,
-    max_tool_calls_from_history: int | None,
+    num_history_runs: int | None = None,
+    num_history_messages: int | None = None,
+    max_tool_calls_from_history: int | None = None,
     pruned_tool_outputs: Mapping[str, int] | None = None,
 ) -> list[Message]:
     """Return the stored history one request of ``scope`` replays, oldest first.
 
-    ``runs`` are the session's runs in stored order. The two limits are the request's own, which a replay plan may
-    narrow from the configured policy. The run limit applies before the message limit, which counts only messages that
-    replay; leading tool results cannot replay without their calls, even when a media follow-up precedes them.
+    ``runs`` are the session's runs in stored order. Omitted limits keep the whole scope. The run limit applies before
+    the message limit, which counts only messages that replay; leading tool results cannot replay without their calls,
+    even when a media follow-up precedes them.
     Turn context (``is_turn_context=True``) replays where it was sent, except under a message limit, which counts
     conversation only. Continuation notices, context meters, and compaction status notices stay in place in that window
     without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
