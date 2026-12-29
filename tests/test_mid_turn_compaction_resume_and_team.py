@@ -724,7 +724,7 @@ async def test_failed_mid_turn_compaction_does_not_expand_replayed_history_on_ap
     summary_calls: SummaryCalls,
 ) -> None:
     model = ScriptedModel(
-        [calls(tool_call("compact_context", "fold")), calls(tool_call("approve_me", "gate")), answer("Done")]
+        [calls(tool_call("compact_context", "fold")), calls(tool_call("approve_me", "gate")), answer("Done")],
     )
     agent = _resumable(
         tmp_path,
@@ -748,9 +748,11 @@ async def test_failed_mid_turn_compaction_does_not_expand_replayed_history_on_ap
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_second_chunk)
     paused = await _pause(agent)
     first, second = summary_calls.inputs
-    assert "q1" in first and "q2" not in first
+    assert "q1" in first
+    assert "q2" not in first
     assert "Run truncated to fit compaction budget." not in first
-    assert "q2" in second and "Verbose historical recap." in second
+    assert "q2" in second
+    assert "Verbose historical recap." in second
     finished = await _resume(agent, paused)
 
     assert finished.status is RunStatus.completed

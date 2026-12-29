@@ -74,7 +74,10 @@ def estimate_prompt_visible_history_tokens(
     it, optionally capped to the newest ``max_messages`` conversation messages.
     """
     history = prompt_visible_history(
-        session, history_settings, max_messages=max_messages, pruned_tool_outputs=pruned_tool_outputs
+        session,
+        history_settings,
+        max_messages=max_messages,
+        pruned_tool_outputs=pruned_tool_outputs,
     )
     return _added_tokens(model, request_layout(summary=session.summary, history=history))
 

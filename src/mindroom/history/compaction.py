@@ -721,7 +721,11 @@ async def compact_running_turn(
     after_tokens: int | None = None
     original_replay_tokens: int | None = None
     estimate_replay = partial(
-        _estimate_checkpoint_replay_tokens, session, history_settings, model, basis.pruned_tool_outputs
+        _estimate_checkpoint_replay_tokens,
+        session,
+        history_settings,
+        model,
+        basis.pruned_tool_outputs,
     )
     workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT
 
