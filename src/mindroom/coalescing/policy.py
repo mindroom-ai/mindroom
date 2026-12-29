@@ -104,7 +104,6 @@ def submission_groups[T](
     events: Iterable[T],
     *,
     pending_event: Callable[[T], PendingEvent],
-    in_window: Callable[[T, T], bool] | None = None,
 ) -> list[list[T]]:
     """Group one eligible queue window in opener order, through each sender's first matching close."""
     groups: list[list[T]] = []
@@ -117,7 +116,7 @@ def submission_groups[T](
             continue
         key = _submission_key(pending, marker)
         group = open_groups.pop(key, None)
-        if group is None or (in_window is not None and not in_window(group[-1], item)):
+        if group is None:
             group = []
             groups.append(group)
         group.append(item)

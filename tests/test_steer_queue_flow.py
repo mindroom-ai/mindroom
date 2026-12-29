@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock
 
@@ -20,6 +21,7 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.coalescing import gate as gate_module
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.judgment import LLMJudgmentConfig
@@ -97,13 +99,13 @@ from tests.test_reply_endings_characterization import (
     _trace_events,
     _Turn,
     _turn,
+    _wait_shown,
 )
 from tests.test_response_redaction_recovery import _redaction
 from tests.turn_dispatch_helpers import dispatch_test_turn
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
-    from pathlib import Path
 
     from mindroom.coalescing.batch import CoalescingKey
     from mindroom.event_journal.goals import Goal
@@ -405,6 +407,15 @@ async def _reply(turn: _Turn, source_event_id: str) -> rl.Reply:
 
 def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
+
+
+def _current_images(request: ModelRequest) -> list[bytes | None]:
+    return [
+        Path(image.filepath).read_bytes() if image.filepath is not None else image.content
+        for message in request.messages
+        if not message.from_history
+        for image in message.images or ()
+    ]
 
 
 @pytest.mark.parametrize("sender", [_REQUESTER, "@other:localhost"], ids=["requester", "bystander"])
@@ -769,7 +780,10 @@ async def test_marked_media_waits_for_its_final_part_address(
 
 
 @pytest.mark.usefixtures("tools")
-@pytest.mark.parametrize("text_position", ["before", "between", "after", "between-other", "between-transcript"])
+@pytest.mark.parametrize(
+    "text_position",
+    ["before", "between", "after", "between-other", "between-transcript", "after-late-close"],
+)
 async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -779,6 +793,9 @@ async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
     other = "@mindroom_research:localhost"
     transcribed = text_position == "between-transcript"
+    if text_position == "after-late-close":
+        # The receipt times differ, so the bound has passed by the close; the reply still holds both events.
+        monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.0)
     with_other = transcribed or text_position == "between-other"
     room = _room(other if with_other else _REQUESTER)
     if with_other:
@@ -794,7 +811,7 @@ async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
     )
     upload, caption, text = "$upload", "$caption", "$independent"
     ordered = [upload, caption]
-    ordered.insert({"before": 0, "after": 2}.get(text_position, 1), text)
+    ordered.insert({"before": 0, "after": 2, "after-late-close": 2}.get(text_position, 1), text)
 
     async def arrive() -> None:
         for timestamp, event_id in enumerate(ordered, start=2):
@@ -829,7 +846,116 @@ async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
     transcript_echo = [upload] if transcribed else []
     assert _answered_sources(turn) == [_SOURCE, *transcript_echo, expected[-1]]
     assert len(model.requests) == 3
+    if not transcribed:
+        assert _current_images(model.requests[-1]) == [image_bytes()]
     assert not await turn.bot.journal_principal().is_pending(text)
+
+
+@pytest.mark.usefixtures("tools")
+async def test_live_debounce_cannot_cut_off_a_ready_submission_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A quiet-window cutoff for independent uploads cannot cut a ready composer send in half."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [answer("Looked."), answer("Extra.")]})
+    turn.bot.config.defaults.coalescing.debounce_ms = 200
+    turn.bot.client.rooms[_ROOM] = _room()
+    turn.bot.client.download = AsyncMock(
+        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
+    )
+    photo = {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"}
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _dispatch_room_message(
+            turn,
+            "$marked-image",
+            2,
+            photo | {SUBMISSION_CONTENT_KEY: {"id": "upload", "more": True}},
+            kind=EventKind.MEDIA,
+        )
+        await _dispatch_room_message(turn, "$legacy-image", 3, photo, kind=EventKind.MEDIA)
+        await asyncio.sleep(0.25)  # Leave the independent upload's quiet window, not the submission hold.
+        await _dispatch_room_message(
+            turn,
+            "$marked-caption",
+            4,
+            {"msgtype": "m.text", "body": "Look at this", SUBMISSION_CONTENT_KEY: {"id": "upload", "more": False}},
+        )
+        await _wait_shown(turn, "Looked.")
+        await drain_coalescing(turn.bot)
+
+    first = turn.models["default"].requests[0]
+    assert any("Look at this" in content for content in _contents(first))
+    assert _current_images(first) == [image_bytes(), image_bytes()]
+    record = await turn.bot._turn_store.get_turn_record("$marked-caption")
+    assert record is not None
+    assert record.source_event_ids == ("$marked-image", "$legacy-image", "$marked-caption")
+
+
+@pytest.mark.usefixtures("tools")
+async def test_legacy_caption_uses_the_same_upload_for_attention_and_batching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A marked close does not separate an unmarked upload from its caption in only one of the two decisions."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    other = "@mindroom_research:localhost"
+    turn.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
+    persist_entity_accounts(turn.bot.config, turn.bot.runtime_paths)
+    room = _room(other)
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.client.download = AsyncMock(
+        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
+    )
+    photo = {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"}
+
+    async def arrive() -> None:
+        await _dispatch_room_message(
+            turn,
+            "$marked-image",
+            2,
+            photo | {MID_TURN_MODE_KEY: "queue", SUBMISSION_CONTENT_KEY: {"id": "upload", "more": True}},
+            kind=EventKind.MEDIA,
+        )
+        await _dispatch_room_message(
+            turn,
+            "$legacy-image",
+            3,
+            photo | {MID_TURN_MODE_KEY: "steer"},
+            kind=EventKind.MEDIA,
+        )
+        await _dispatch_room_message(
+            turn,
+            "$marked-caption",
+            4,
+            {
+                "msgtype": "m.text",
+                "body": "Look at this",
+                "m.mentions": {"user_ids": [_AGENT_ID]},
+                MID_TURN_MODE_KEY: "queue",
+                SUBMISSION_CONTENT_KEY: {"id": "upload", "more": False},
+            },
+        )
+        await _dispatch_room_message(
+            turn,
+            "$legacy-caption",
+            5,
+            {"msgtype": "m.text", "body": "Look at this one", "m.mentions": {"user_ids": [other]}},
+        )
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+
+    final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
+    assert _completed_run_metadata(final).get("ended_for") is None
+    assert _current_images(model.requests[-1]) == [image_bytes()]
+    record = await turn.bot._turn_store.get_turn_record("$marked-caption")
+    assert record is not None
+    assert record.source_event_ids == ("$marked-image", "$marked-caption")
+    assert not await turn.bot.journal_principal().is_pending("$legacy-image")
 
 
 def _thread_observers(helper: _Turn) -> tuple[_Turn, _Turn]:

@@ -8,7 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from itertools import groupby, islice, takewhile
+from itertools import groupby, takewhile
 from typing import TYPE_CHECKING, Any
 
 from mindroom.cancellation import request_task_cancel
@@ -678,21 +678,19 @@ class CoalescingGate:
             gate.claimed_admissions = []
 
     @staticmethod
-    def _insert_queued_event(gate: _GateEntry, admission: _QueuedEvent) -> int:
+    def _insert_queued_event(gate: _GateEntry, admission: _QueuedEvent) -> None:
         order = (admission.yields, admission.receipt_time)
         for index, queued in enumerate(gate.queue):
             if order < (queued.yields, queued.receipt_time):
                 gate.queue.insert(index, admission)
-                return index
+                return
         gate.queue.append(admission)
-        return len(gate.queue) - 1
 
     @staticmethod
     def _group_submissions(window: Iterable[_QueuedEvent]) -> list[list[_QueuedEvent]]:
         return submission_groups(
             window,
             pending_event=lambda item: item.pending_event,
-            in_window=lambda part, following: following.receipt_time <= part.receipt_time + _SUBMISSION_WAIT_SECONDS,
         )
 
     @staticmethod
@@ -714,15 +712,14 @@ class CoalescingGate:
         yields = gate.queue[0].yields
         window = list(
             takewhile(
-                lambda item: (
-                    item.yields == yields
-                    and (max_receipt_time is None or item.receipt_time <= max_receipt_time)
-                    and self._queued_kind(item) is QueueKind.NORMAL
-                ),
+                lambda item: item.yields == yields and self._queued_kind(item) is QueueKind.NORMAL,
                 gate.queue,
             ),
         )
         groups = self._group_submissions(window)
+        # The window admits independent sends by their opener; it never cuts off a ready part of one.
+        if max_receipt_time is not None:
+            groups = list(takewhile(lambda group: group[0].receipt_time <= max_receipt_time, groups))
         if not is_active_follow_up_coalescing_key(key):
             groups = groups[: self._run_limit(key, groups)]
         return window, groups
@@ -733,7 +730,8 @@ class CoalescingGate:
         identity = groups[0][0].pending_event.facts.run_identity
         open_front = submission_is_open(groups[0][-1].pending_event.event.source)
         addressing: bool | None = None
-        uploads_start: int | None = None
+        captions = CoalescingGate._legacy_captions(groups)
+        previous_upload = False
         immediate_count = 0
         for index, group in enumerate(groups):
             pending = group[-1].pending_event
@@ -742,7 +740,7 @@ class CoalescingGate:
             if pending.facts.run_identity != identity or (
                 index
                 and (
-                    (marker is not None and (marker.more or uploads_start is not None or promoting))
+                    (marker is not None and (marker.more or previous_upload or promoting))
                     # Only room promotion can carry legacy uploads beside a still-open send.
                     or (open_front and not (promoting and event_addressing is None and marker is None))
                 )
@@ -756,13 +754,13 @@ class CoalescingGate:
                     return immediate_count
             elif marker is not None or pending_event_is_text(pending):
                 immediate_count = index + 1
-            if event_addressing is None and marker is None:
-                uploads_start = index if uploads_start is None else uploads_start
-                continue
+            previous_upload = event_addressing is None and marker is None
+            if previous_upload:
+                caption = captions.get(id(group[0]))
+                event_addressing = caption is not None and pending_event_addressing(caption.pending_event) is True
             if addressing is not None and event_addressing != addressing:
-                return index if uploads_start is None else uploads_start
+                return index
             addressing = event_addressing
-            uploads_start = None
         return len(groups)
 
     def _enqueue_path(self, kind: QueueKind, pending_event: PendingEvent) -> str:
@@ -923,6 +921,18 @@ class CoalescingGate:
             timing_scope=event_timing_scope(pending_event.event.event_id),
         )
 
+    @staticmethod
+    def _normal_before(gate: _GateEntry, admission: _QueuedEvent) -> list[_QueuedEvent]:
+        earlier = []
+        for queued in reversed(gate.queue):
+            if queued is admission or (queued.yields, queued.receipt_time) > (admission.yields, admission.receipt_time):
+                continue
+            if queued.yields != admission.yields or CoalescingGate._queued_kind(queued) is not QueueKind.NORMAL:
+                break
+            earlier.append(queued)
+        earlier.reverse()
+        return earlier
+
     def _joins_queued_submission(self, key: CoalescingKey, admission: _QueuedEvent) -> bool:
         gate = self._gates.get(key)
         if (
@@ -931,34 +941,40 @@ class CoalescingGate:
             or self._queued_kind(admission) is not QueueKind.NORMAL
         ):
             return False
-        earlier = []
-        for queued in reversed(gate.queue):
-            if (queued.yields, queued.receipt_time) > (admission.yields, admission.receipt_time):
-                continue
-            if queued.yields != admission.yields or self._queued_kind(queued) is not QueueKind.NORMAL:
-                break
-            earlier.append(queued)
+        earlier = self._normal_before(gate, admission)
         return any(
-            len(group) > 1 and group[-1] is admission
-            for group in self._group_submissions((*reversed(earlier), admission))
+            len(group) > 1 and group[-1] is admission for group in self._group_submissions([*earlier, admission])
         )
 
     @staticmethod
-    def _release_legacy_upload_notices(gate: _GateEntry, index: int) -> None:
-        """Apply a legacy caption's address to only the adjacent unmarked uploads it can batch with."""
-        caption = gate.queue[index]
-        for queued in islice(reversed(gate.queue), len(gate.queue) - index, None):
-            pending = queued.pending_event
-            if (
-                queued.yields != caption.yields
-                or CoalescingGate._queued_kind(queued) is not QueueKind.NORMAL
-                or pending.facts.run_identity != caption.pending_event.facts.run_identity
-                or submission_marker(pending) is not None
-                or pending_event_addressing(pending) is not None
+    def _legacy_captions(groups: list[list[_QueuedEvent]]) -> dict[int, _QueuedEvent]:
+        """Pair unmarked uploads with the next adjacent unmarked caption from the same sender."""
+        captions: dict[int, _QueuedEvent] = {}
+        caption = None
+        for group in reversed(groups):
+            item = group[-1]
+            pending = item.pending_event
+            if submission_marker(pending) is not None:
+                caption = None
+            elif pending_event_addressing(pending) is not None:
+                caption = item
+            elif (
+                caption is not None
+                and pending.event.sender == caption.pending_event.event.sender
+                and pending.facts.run_identity == caption.pending_event.facts.run_identity
             ):
-                break
-            if pending.notice is not None:
-                pending.notice.release()
+                captions[id(item)] = caption
+            else:
+                caption = None
+        return captions
+
+    def _release_legacy_upload_notices(self, gate: _GateEntry, caption: _QueuedEvent) -> None:
+        earlier = self._normal_before(gate, caption)
+        groups = self._group_submissions([*earlier, caption])
+        captions = self._legacy_captions(groups)
+        for item in earlier:
+            if captions.get(id(item)) is caption and item.pending_event.notice is not None:
+                item.pending_event.notice.release()
 
     def _busy_conversation_key(self, key: CoalescingKey, admission: _QueuedEvent) -> CoalescingKey:
         """Keep queued submissions together; otherwise route busy ingress to the follow-up queue."""
@@ -1023,7 +1039,7 @@ class CoalescingGate:
         )
         key = self._busy_conversation_key(key, admission)
         gate = self._gate_for_admission(key)
-        index = self._insert_queued_event(gate, admission)
+        self._insert_queued_event(gate, admission)
         self._schedule_drain(key, gate)
         kind = self._queued_kind(admission)
         if (
@@ -1031,7 +1047,7 @@ class CoalescingGate:
             and submission_marker(pending_event) is None
             and pending_event_addressing(pending_event)
         ):
-            self._release_legacy_upload_notices(gate, index)
+            self._release_legacy_upload_notices(gate, admission)
         path = self._enqueue_path(kind, pending_event)
         self._record_enqueue(
             key,
