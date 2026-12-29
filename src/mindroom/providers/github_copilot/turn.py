@@ -27,7 +27,7 @@ from mindroom.llm.messages import stored_tool_call
 from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import finished_turn
-from mindroom.providers.github_copilot.errors import attribute_document_rejection, classify_copilot_error
+from mindroom.providers.github_copilot.errors import classify_copilot_error
 from mindroom.providers.session_prompt import answer_of, canonical_arguments
 
 if TYPE_CHECKING:
@@ -173,7 +173,13 @@ class _Turn:
             self.message_ids.add(data.message_id)
         match data:
             case SessionErrorData():
-                raise _session_error(data, self.provider, self.documents, self.route, self.undelivered)
+                raise classify_copilot_error(
+                    data,
+                    self.provider,
+                    documents=self.documents,
+                    route=self.route,
+                    undelivered=self.undelivered,
+                )
             case UserMessageData() if self.documents and data.client_turn_id == self.client_turn_id:
                 self.undelivered = _undelivered_documents(data, self.documents)
             case AssistantUsageData():
@@ -225,33 +231,6 @@ def _undelivered_documents(data: UserMessageData, documents: Documents) -> froze
         mid
         for name, (mid, mime) in documents.items()
         if paths or name in rejected_names or mime not in supported or (name, mime) not in blobs
-    )
-
-
-def _session_error(
-    data: SessionErrorData,
-    provider: str,
-    documents: Documents,
-    route: str | None,
-    undelivered: frozenset[str] | None,
-) -> ProviderError:
-    error = classify_copilot_error(
-        data.message,
-        provider=provider,
-        status_code=data.status_code,
-        code=data.error_code,
-        error_type=data.error_type,
-        provider_code=data.provider_error_code,
-        provider_error_type=data.provider_error_type,
-        dlp_block=data.dlp_block is not None,
-    )
-    return attribute_document_rejection(
-        error,
-        data.message,
-        documents,
-        route,
-        codes=(data.error_code, data.provider_error_code),
-        undelivered=undelivered,
     )
 
 

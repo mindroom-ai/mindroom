@@ -14,13 +14,13 @@ from copilot.rpc import HandlePendingToolCallRequest
 from copilot.session_events import ExternalToolRequestedData, SessionErrorData, SessionIdleData
 from copilot.tools import tool_result_to_external_tool_text_result_for_llm
 
-from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.extra_kwargs import settings_params
-from mindroom.providers.github_copilot.errors import attribute_document_rejection, classify_copilot_error
+from mindroom.providers.github_copilot.errors import classify_copilot_error
 from mindroom.providers.github_copilot.prompt import plan_continuation, rebuild_input
 from mindroom.providers.github_copilot.session import SESSIONS
 from mindroom.providers.github_copilot.turn import read_step
@@ -54,15 +54,6 @@ def _still_waiting(session: LiveSession) -> bool:
         ):
             return False
     return True
-
-
-def _rpc_failure(error: JsonRpcError, provider: str) -> ProviderError:
-    return classify_copilot_error(
-        error.message,
-        provider=provider,
-        status_code=error.code if 400 <= error.code <= 599 else None,
-        code=str(error.code),
-    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -142,12 +133,8 @@ class GitHubCopilotProvider:
                 client_turn_id=turn_id if documents else None,
             )
         except JsonRpcError as error:
-            raise attribute_document_rejection(
-                _rpc_failure(error, session.provider),
-                error.message,
-                documents,
-                self.cache_route_key,
-            ) from None
+            failure = classify_copilot_error(error, session.provider, documents=documents, route=self.cache_route_key)
+            raise failure from None
 
     async def _continue(
         self,
@@ -279,7 +266,7 @@ class GitHubCopilotProvider:
             msg = "GitHub Copilot disconnected unexpectedly."
             raise ProviderUnavailable(msg, provider=self.identity.provider) from None
         except JsonRpcError as error:
-            raise _rpc_failure(error, self.identity.provider) from None
+            raise classify_copilot_error(error, self.identity.provider) from None
         except GeneratorExit:
             closed_early = True
             raise
