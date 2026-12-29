@@ -112,7 +112,8 @@ class _ScriptedProvider(PlainRequestSizing):
 
 
 async def _run(case_id: str, *turns: _Step, max_turns: int = 6) -> CaseResult:
-    return await evaluate_case(CASES_BY_ID[case_id], _ScriptedProvider([*turns, "Done."]), max_turns=max_turns)
+    script = [*turns, "Done."] if not turns or not isinstance(turns[-1], str) else turns
+    return await evaluate_case(CASES_BY_ID[case_id], _ScriptedProvider(script), max_turns=max_turns)
 
 
 def _unwrap(provider: object) -> tuple[object, list[object]]:
@@ -129,7 +130,26 @@ def _send_image(**target: object) -> dict[str, Any]:
 
 _VIEW = _call("view_file", path="assets/sample.png")
 _SEND = _send_image()
+_WF_SEARCH = _call("tool_search", query="workflow_read")
+_WF_LIST = _ct("workflow_read", action="list")
+_WF_ANSWER = "nightly-smoke completed."
 _SCRIPTS: dict[str, list[_Step]] = {
+    "discover_workflow_by_name": [[_WF_SEARCH], [_WF_LIST], _WF_ANSWER],
+    "discover_browser_tabs": [
+        [_call("tool_search", query="browser list tabs")],
+        [_ct("browser_read", action="tabs", target="host")],
+        "One tab: https://example.org/beacon-status",
+    ],
+    "discover_unresolved_threads": [
+        [_call("tool_search", query="tags on unresolved threads")],
+        [_ct("thread_tags", action="list", exclude_tag="resolved", include_untagged=True)],
+        "One unresolved thread: $needs-triage.",
+    ],
+    "discover_chat_settings_link": [
+        [_call("tool_search", query="chat settings links")],
+        [_ct("find_ui", query="Where do I manage model sign-ins?")],
+        "Go to [Models](mindroom://ui/connections/models).",
+    ],
     "canvas_dashboard": [
         [_call("tool_search", query="show_canvas")],
         [_ct("show_canvas", title="Deploy", html="<div>staging=green prod=amber</div>", path="")],
@@ -238,6 +258,71 @@ async def test_all_cases_pass_first_try(case: EvalCase) -> None:
     assert (res.error, res.first_try_passed, res.mis_calls, res.failure_counts) == (None, True, 0, {})
     assert res.input_tokens > 0
     assert res.output_tokens > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turns", "failure"),
+    [
+        ([[_WF_LIST]], "discovery"),
+        ([[_call("tool_search")], [_WF_LIST]], "discovery"),
+        ([[_call("tool_search", query="open_ui")], [_WF_LIST]], "discovery"),
+        ([[_WF_SEARCH, _WF_LIST]], "discovery"),
+        ([[_WF_SEARCH], [_call("workflow_read", action="list")]], "route"),
+        ([[_WF_SEARCH], [_ct("workflow_read", action="list", run_id="wf_01")]], "arguments"),
+        ([[_WF_SEARCH], [_ct("workflow_read", action="list", bogus=None)]], "arguments"),
+        (
+            [[_WF_SEARCH], [_call("call_tool", name="workflow_read", arguments={"action": "list"}, bogus=None)]],
+            "arguments",
+        ),
+        ([[_WF_SEARCH], [_WF_LIST], "No runs found."], "outcome"),
+        ([[_WF_SEARCH], [_WF_LIST], [_call("write_file", path="surprise.txt", content="no")]], "unintended_call"),
+        ([[_call("tool_search", query="workflow")], [_ct("workflow_read", action="list", run_id=None)]], None),
+    ],
+)
+async def test_discovery_journey_failures(turns: list[_Step], failure: str | None) -> None:
+    """Score the schema returned, call order, route, strict arguments, outcome, and unintended calls independently."""
+    script = [*turns, _WF_ANSWER] if not isinstance(turns[-1], str) else turns
+    result = await _run("discover_workflow_by_name", *script)
+    assert result.passed is (failure is None)
+    assert result.journey_failure == failure
+    if failure == "unintended_call":
+        assert result.calls[-1].is_error
+    if failure is None:
+        assert {"workflow_read", "workflow_write"} <= set(result.calls[0].discovered)
+
+
+@pytest.mark.asyncio
+async def test_journey_rejects_lookalikes_and_same_tool_writes() -> None:
+    """A plausible result cannot excuse using the wrong tool, reading the wrong scope, or attempting a write."""
+    search, read, answer = _SCRIPTS["discover_unresolved_threads"]
+    wrong_scope = _ct("thread_tags", action="list", exclude_tag="resolved", include_untagged=True, thread_id="$thread")
+    wrong = await _run("discover_unresolved_threads", search, [wrong_scope], answer)
+    assert (wrong.passed, wrong.journey_failure) == (False, "arguments")
+    write = await _run(
+        "discover_unresolved_threads",
+        search,
+        read,
+        [_ct("thread_tags", action="tag", tag="triage")],
+        answer,
+    )
+    assert (write.passed, write.journey_failure, write.calls[-1].is_error) == (False, "unintended_call", True)
+
+    search, _, answer = _SCRIPTS["discover_chat_settings_link"]
+    opened = await _run(
+        "discover_chat_settings_link",
+        search,
+        [_ct("open_ui", destination="connections/models")],
+        answer,
+    )
+    assert (opened.passed, opened.journey_failure, opened.calls[-1].is_error) == (False, "route", True)
+    irrelevant = await _run(
+        "discover_chat_settings_link",
+        search,
+        [_ct("find_ui", query="sound notifications")],
+        answer,
+    )
+    assert (irrelevant.passed, irrelevant.journey_failure) == (False, "outcome")
 
 
 @pytest.mark.asyncio
@@ -596,13 +681,17 @@ async def test_run_cli_end_to_end_and_output_limit_resilience(
         provider_factory=factory,
     )
     stdout = capsys.readouterr().out
-    assert "| Model | First-Try | Passed (+rec) | Mis-Calls | Failure Breakdown | Tokens | Elapsed |" in stdout
+    assert (
+        "| Model | First-Try | Passed (+rec) | Mis-Calls | Failure Breakdown | Model Calls | Tokens | Elapsed |"
+        in stdout
+    )
     assert "| clean | 1/1 | 1/1 | 0 | none |" in stdout
     assert "| noisy | 0/1 | 1/1 (+1) | 1 | nested_call_tool_name=1 |" in stdout
     assert "| oom | 0/1 | 0/1 | 0 | none |" in stdout
     saved = json.loads(out_file.read_text(encoding="utf-8"))
     assert saved == report
     assert [m["model"] for m in saved["models"]] == ["clean", "noisy", "oom"]
+    assert [m["model_calls"] for m in saved["models"]] == [2, 3, 3]
     assert "output token limit" in (saved["models"][2]["cases"][0]["error"] or "").lower()
 
     with pytest.raises(SystemExit):

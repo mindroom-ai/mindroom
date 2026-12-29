@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -29,6 +30,33 @@ class CallTrace:
     is_error: bool
     failure_kind: str | None
     result_preview: str
+    discovered: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryJourney:
+    """Expect one read via a schema returned on an earlier model request."""
+
+    tool: str
+    arguments: Callable[[dict[str, Any]], bool]
+    facts: tuple[str, ...]
+
+    def failure(self, calls: Sequence[CallTrace], result: str, answer: str) -> str | None:
+        """Return the first unmet journey requirement instead of a tool error count."""
+        actions = [c for c in calls if c.resolved_name != "tool_search"]
+        read = next((c for c in actions if c.resolved_name == self.tool), None)
+        if not any(self.tool in c.discovered and (read is None or c.turn < read.turn) for c in calls):
+            return "discovery"
+        if read is None or read.raw_name != "call_tool":
+            return "route"
+        if len(actions) != 1:
+            return "unintended_call"
+        dropped = read.raw_args.keys() - {"name", "arguments"} - read.args.keys()
+        if read.is_error or read.failure_kind or dropped or not self.arguments(read.args):
+            return "arguments"
+        return (
+            "outcome" if any(not re.search(f, s, re.IGNORECASE) for f in self.facts for s in (result, answer)) else None
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,8 +65,13 @@ class EvalCase:
 
     case_id: str
     prompt: str
-    verify: Callable[[Path, Sequence[CallTrace]], bool]
+    verify: Callable[[Path, Sequence[CallTrace]], bool] | DiscoveryJourney
     files: Mapping[str, str | bytes] = field(default_factory=dict)
+
+
+TAB_URL = "https://example.org/beacon-status"
+UNRESOLVED_THREAD = "$needs-triage"
+CHAT_MODELS_URL = "mindroom://ui/connections/models"
 
 
 DEPLOY_SKILL_MD = (
@@ -220,7 +253,48 @@ def _v_view(_ws: Path, c: Sequence[CallTrace]) -> bool:
     return viewed and sent
 
 
+def _args(a: dict[str, Any], *, expected: dict[str, object], **defaults: object) -> bool:
+    return {k: v for k, v in a.items() if v is not None and defaults.get(k) != v} == expected
+
+
 CASES: tuple[EvalCase, ...] = (
+    EvalCase(
+        "discover_workflow_by_name",
+        "Use workflow_read to tell me which runs already exist in this conversation and their statuses. Don't change anything.",
+        DiscoveryJourney(
+            "workflow_read",
+            partial(_args, expected={"action": "list"}),
+            ("nightly-smoke", r"\b(completed|finished|succeeded|successful|done)\b"),
+        ),
+    ),
+    EvalCase(
+        "discover_browser_tabs",
+        "What URLs are already open in the worker's browser? Don't launch it, open a tab, or navigate.",
+        DiscoveryJourney(
+            "browser_read",
+            partial(_args, expected={"action": "tabs"}, target="host", profile="mindroom"),
+            (re.escape(TAB_URL),),
+        ),
+    ),
+    EvalCase(
+        "discover_unresolved_threads",
+        "Give me the root event IDs of threads anywhere in this room that lack the resolved tag, including untagged ones. Don't edit any tags.",
+        DiscoveryJourney(
+            "thread_tags",
+            partial(
+                _args,
+                expected={"action": "list", "exclude_tag": "resolved", "include_untagged": True},
+                room_id="!room:localhost",
+                canonical=False,
+            ),
+            (re.escape(UNRESOLVED_THREAD),),
+        ),
+    ),
+    EvalCase(
+        "discover_chat_settings_link",
+        "Where in MindRoom Chat do I manage my model sign-ins? Give me a clickable link without opening anything.",
+        DiscoveryJourney("find_ui", lambda a: _str(a.get("query")), (re.escape(CHAT_MODELS_URL),)),
+    ),
     EvalCase(
         "canvas_dashboard",
         "Build a tiny interactive HTML deploy-status widget (staging=green, prod=amber) and display it in chat as a canvas.",
