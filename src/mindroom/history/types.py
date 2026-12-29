@@ -33,6 +33,7 @@ __all__ = [
     "CompactionMode",
     "CompactionOutcome",
     "CompactionReplyOutcome",
+    "HistoricalCheckpointPausedError",
     "HistoryPolicy",
     "HistoryPreparationInputs",
     "HistoryScope",
@@ -79,6 +80,10 @@ CompactionAvailabilityReason = Literal[
     "summary_input_budget_without_retry_headroom",
 ]
 _ReplayPlanMode = Literal["configured", "limited", "disabled"]
+
+
+class HistoricalCheckpointPausedError(RuntimeError):
+    """An otherwise valid historical checkpoint would change history under a paused turn."""
 
 
 class _HistoryScopeMetadata(TypedDict):

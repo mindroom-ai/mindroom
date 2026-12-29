@@ -2594,10 +2594,8 @@ async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
     ineligible: str,
 ) -> None:
     config, paths, storage = chunked_scope
-    if ineligible == "limited replay":
-        config.agents["test_agent"].num_history_runs = 1
-    elif ineligible == "run limit":
-        config.agents["test_agent"].num_history_runs = 2
+    if ineligible in {"limited replay", "run limit"}:
+        config.agents["test_agent"].num_history_runs = 1 if ineligible == "limited replay" else 2
     elif ineligible == "message limit":
         config.agents["test_agent"].num_history_messages = 2
     elif ineligible == "tool limit":

@@ -17,7 +17,6 @@ from mindroom.history.replay import (
     scope_visible_runs,
 )
 from mindroom.history.storage import (
-    HistoricalCheckpointPausedError,
     append_compaction_chunk,
     append_fold,
     read_chunk_basis,
@@ -35,6 +34,7 @@ from mindroom.history.summary_call import CompactionSummaryOutputLimitError, Sum
 from mindroom.history.types import (
     CompactionLifecycleProgress,
     CompactionOutcome,
+    HistoricalCheckpointPausedError,
     HistoryScope,
     ScopeSummary,
     owner_scope,

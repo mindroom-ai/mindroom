@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.types import (
+    HistoricalCheckpointPausedError,
     HistoryScopeState,
     history_scope_state_from_metadata,
     owner_scope,
@@ -67,7 +68,6 @@ if TYPE_CHECKING:
 __all__ = [
     "Fold",
     "FoldBasis",
-    "HistoricalCheckpointPausedError",
     "StoredPrefixProof",
     "append_summary",
     "attach_native_after_checkpoint",
@@ -84,10 +84,6 @@ __all__ = [
     "retire",
     "summarized_tool_call_ids",
 ]
-
-
-class HistoricalCheckpointPausedError(RuntimeError):
-    """An otherwise valid historical checkpoint would change history under a paused turn."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -50,7 +50,6 @@ from mindroom.session_storage import summary_rows
 from mindroom.session_storage.codec import seen_event_ids, source_event_ids
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import ConversationStore, save_compaction_usage
-from mindroom.session_storage.summary_rows import HistoricalCheckpointPausedError
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
@@ -63,7 +62,6 @@ if TYPE_CHECKING:
     from mindroom.session_storage.summary_rows import Fold, FoldBasis, StoredPrefixProof
 
 __all__ = [
-    "HistoricalCheckpointPausedError",
     "append_compaction_chunk",
     "append_fold",
     "has_queued_force_compaction",
