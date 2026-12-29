@@ -597,7 +597,7 @@ def _read_sqlite_session_source(sources: DebugReportSources, ids: _DebugReportId
             (sources.storage_root / AGENT_STATE_MIGRATION_STAGING).is_dir()
             or _session_databases_in(sources.storage_root, _AGENT_STATE_ROOT_GLOBS)
         )
-        and inspect_primary_storage_format(sources.storage_root).status != "current"
+        and not inspect_primary_storage_format(sources.storage_root).v2_converged
     ):
         result = _read_runs(sources.session_root, ids, agent_root=None)
         pending = f"{agent_root}: Agent state v2 relocation is pending; start MindRoom to migrate storage."

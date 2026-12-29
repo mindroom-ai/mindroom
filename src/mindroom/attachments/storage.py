@@ -478,10 +478,10 @@ def _record_mtime(path: Path) -> datetime | None:
         return None
 
 
-def _record_created_at(record: AttachmentRecord, record_path: Path) -> datetime | None:
-    if isinstance(record.created_at, str) and record.created_at:
+def _record_created_at(created_at: object, record_path: Path) -> datetime | None:
+    if isinstance(created_at, str) and created_at:
         with contextlib.suppress(ValueError):
-            parsed = datetime.fromisoformat(record.created_at)
+            parsed = datetime.fromisoformat(created_at)
             if parsed.tzinfo is None:
                 return parsed.replace(tzinfo=UTC)
             return parsed.astimezone(UTC)
@@ -500,39 +500,32 @@ def _collect_attachment_cleanup_state(
     storage_path: Path,
     *,
     cutoff: datetime,
-) -> tuple[
-    int,
-    set[Path],
-    dict[Path, int],
-    list[tuple[AttachmentRecord, Path]],
-    list[Path],
-]:
-    """Collect active/expired attachment metadata needed for cleanup."""
+) -> tuple[int, set[Path], list[tuple[Path, Path]], list[Path]]:
+    """Collect references and expiry using the storage root resolved by the cleanup claim."""
+    incoming_media = _incoming_media_dir(storage_path)
     active_media_paths: set[Path] = set()
-    active_media_ref_counts: dict[Path, int] = {}
-    expired_records: list[tuple[AttachmentRecord, Path]] = []
+    expired_records: list[tuple[Path, Path]] = []
     stale_record_paths: list[Path] = []
     metadata_files_scanned = 0
 
     for record_path in _attachments_dir(storage_path).glob("*.json"):
         metadata_files_scanned += 1
-        record = load_attachment(storage_path, record_path.stem)
-        if record is None:
+        loaded = _load_attachment_payload(storage_path, record_path.stem, incoming_media=incoming_media)
+        if loaded is None:
             record_mtime = _record_mtime(record_path)
             if record_mtime is not None and record_mtime < cutoff:
                 stale_record_paths.append(record_path)
             continue
 
-        created_at = _record_created_at(record, record_path)
+        _, payload = loaded
+        media_path = Path(payload["local_path"])
+        created_at = _record_created_at(payload.get("created_at"), record_path)
         if created_at is not None and created_at < cutoff:
-            expired_records.append((record, record_path))
-            continue
+            expired_records.append((record_path, media_path))
+        else:
+            active_media_paths.add(media_path.resolve())
 
-        resolved_media_path = record.local_path.resolve()
-        active_media_paths.add(resolved_media_path)
-        active_media_ref_counts[resolved_media_path] = active_media_ref_counts.get(resolved_media_path, 0) + 1
-
-    return metadata_files_scanned, active_media_paths, active_media_ref_counts, expired_records, stale_record_paths
+    return metadata_files_scanned, active_media_paths, expired_records, stale_record_paths
 
 
 def _remove_paths(paths: list[Path]) -> int:
@@ -551,8 +544,8 @@ def _prune_expired_records_and_collect_removable_media_paths(
     storage_path: Path,
     *,
     cutoff: datetime,
-    expired_records: list[tuple[AttachmentRecord, Path]],
-    active_media_ref_counts: dict[Path, int],
+    expired_records: list[tuple[Path, Path]],
+    active_media_paths: set[Path],
 ) -> tuple[set[Path], int]:
     """Delete expired metadata records and collect removable managed media files.
 
@@ -561,12 +554,12 @@ def _prune_expired_records_and_collect_removable_media_paths(
     already be reusing it.
     """
     removable_media_paths: set[Path] = set()
-    expired_records_deleted = _remove_paths([record_path for _record, record_path in expired_records])
-    for record, _record_path in expired_records:
-        resolved_media_path = record.local_path.resolve()
+    expired_records_deleted = _remove_paths([record_path for record_path, _ in expired_records])
+    for _, media_path in expired_records:
+        resolved_media_path = media_path.resolve()
         if not _is_managed_media_path(storage_path, resolved_media_path):
             continue
-        if active_media_ref_counts.get(resolved_media_path, 0) != 0:
+        if resolved_media_path in active_media_paths:
             continue
         media_mtime = _record_mtime(resolved_media_path)
         if media_mtime is None or media_mtime >= cutoff:
@@ -614,11 +607,9 @@ def _cleanup_attachment_storage(storage_path: Path) -> None:
         return
 
     cutoff = datetime.now(UTC) - timedelta(days=_ATTACHMENT_RETENTION_DAYS)
-    metadata_files_scanned, active_media_paths, active_media_ref_counts, expired_records, stale_record_paths = (
-        _collect_attachment_cleanup_state(
-            storage_path,
-            cutoff=cutoff,
-        )
+    metadata_files_scanned, active_media_paths, expired_records, stale_record_paths = _collect_attachment_cleanup_state(
+        storage_path,
+        cutoff=cutoff,
     )
     stale_records_removed = _remove_paths(stale_record_paths)
 
@@ -626,7 +617,7 @@ def _cleanup_attachment_storage(storage_path: Path) -> None:
         storage_path,
         cutoff=cutoff,
         expired_records=expired_records,
-        active_media_ref_counts=active_media_ref_counts,
+        active_media_paths=active_media_paths,
     )
     expired_media_removed = _remove_paths(list(removable_media_paths))
     orphan_media_removed, incoming_media_files_scanned = _prune_orphan_incoming_media(
@@ -1270,8 +1261,13 @@ def _recover_attachment_record(
     return updated if persist(updated) else None
 
 
-def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord | None:  # noqa: PLR0911
-    """Load attachment metadata by ID."""
+def _load_attachment_payload(  # noqa: PLR0911
+    storage_path: Path,
+    attachment_id: str,
+    *,
+    incoming_media: Path | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Validate and recover metadata for both lookup and retention."""
     normalized_attachment_id = normalize_attachment_id(attachment_id)
     if normalized_attachment_id is None:
         return None
@@ -1292,17 +1288,21 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
     local_path = raw_payload.get("local_path")
     if kind not in {"audio", "file", "image", "video"} or not isinstance(local_path, str) or not local_path:
         return None
-    incoming_media = _incoming_media_dir(storage_path.resolve())
+    if incoming_media is None:
+        incoming_media = _incoming_media_dir(storage_path.resolve())
     if not _is_retained_attachment_path(local_path, incoming_media=incoming_media):
-        raw_payload = _recover_attachment_record(
-            storage_path,
-            normalized_attachment_id,
-            raw_payload,
-            incoming_media,
-        )
+        raw_payload = _recover_attachment_record(storage_path, normalized_attachment_id, raw_payload, incoming_media)
         if raw_payload is None:
             return None
-        local_path = raw_payload["local_path"]
+    return normalized_attachment_id, raw_payload
+
+
+def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord | None:
+    """Load attachment metadata by ID."""
+    loaded = _load_attachment_payload(storage_path, attachment_id)
+    if loaded is None:
+        return None
+    normalized_attachment_id, raw_payload = loaded
 
     filename = raw_payload.get("filename")
     mime_type = raw_payload.get("mime_type")
@@ -1317,8 +1317,8 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
 
     return AttachmentRecord(
         attachment_id=normalized_attachment_id,
-        local_path=Path(local_path),
-        kind=kind,
+        local_path=Path(raw_payload["local_path"]),
+        kind=raw_payload["kind"],
         filename=filename if isinstance(filename, str) else None,
         mime_type=mime_type if isinstance(mime_type, str) else None,
         room_id=room_id if isinstance(room_id, str) else None,

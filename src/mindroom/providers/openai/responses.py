@@ -514,6 +514,7 @@ class ResponsesAdapter:
             chat=False,
             provider=self.identity.provider,
             endpoint=self.identity.endpoint,
+            typed_content=not self.settings.has_body_overrides(("input",)),
         )
 
     def _request_kwargs(

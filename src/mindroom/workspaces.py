@@ -118,14 +118,15 @@ def iter_local_copy_source_entries(source_dir: Path) -> list[tuple[Path, Path]]:
     """Return copy-source entries in deterministic order without following symlinks."""
     entries: list[tuple[Path, Path]] = []
 
-    def _walk(current_dir: Path) -> None:
-        for source_path in sorted(current_dir.iterdir()):
-            relative_path = source_path.relative_to(source_dir)
+    def _walk(current_dir: Path, relative_dir: Path) -> None:
+        for name in sorted(os.listdir(current_dir)):  # noqa: PTH208 - sort basenames, not full paths
+            source_path = current_dir / name
+            relative_path = relative_dir / name
             entries.append((source_path, relative_path))
-            if source_path.is_dir() and not source_path.is_symlink():
-                _walk(source_path)
+            if source_path.is_dir(follow_symlinks=False):
+                _walk(source_path, relative_path)
 
-    _walk(source_dir)
+    _walk(source_dir, Path())
     return entries
 
 

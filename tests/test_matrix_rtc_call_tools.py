@@ -689,6 +689,13 @@ async def test_wrapped_tool_gives_the_realtime_model_the_text_of_a_tool_result()
 
 
 @pytest.mark.asyncio
+async def test_wrapped_ordinary_tool_result_stays_capped() -> None:
+    """The builtin result allowance does not apply to other tools, even if one uses the same name."""
+    function = _function(lambda: "x" * 8_001, name="find_ui")
+    assert await _wrap(function)({}) == "x" * 8_000 + " …(truncated)"
+
+
+@pytest.mark.asyncio
 async def test_wrapped_tool_runs_under_the_builds_tool_call_policy() -> None:
     """A voice tool call runs through the build's policy, which sees the call and may change its result."""
     calls: list[str] = []
@@ -2438,6 +2445,35 @@ async def test_build_call_tools_offers_every_function_of_the_build_in_offer_orde
 
     assert _tool_names(tooling.tools) == ["async_add", "search_knowledge_base", "skill"]
     assert await tooling.tools[0]({"a": 1, "b": 2}) == "3"
+
+
+@pytest.mark.asyncio
+async def test_realtime_find_ui_returns_the_complete_published_lookup(tmp_path: Path) -> None:
+    """The actual realtime tool can read the topic index and its hits, even at the largest result limit."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["chat_ui"])
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id=f"!{'r' * 43}:example.org",
+        thread_id=f"${'t' * 43}",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+    assert tooling.close is not None
+    try:
+        (find_ui,) = (tool for tool in tooling.tools if tool.info.raw_schema["name"] == "find_ui")
+        topics = json.loads(await find_ui({"query": "please"}))["topics"]
+        assert topics["guides"][0]["group"] == "Finding your way"
+        assert "Message Spacing" in topics["destinations"]["Settings"]["Appearance"]
+        result = json.loads(await find_ui({"query": "room", "limit": 25}))
+        assert result["topics"] == topics
+        assert len(result["guides"]) == 5
+        assert len(result["results"]) + len(result["patterns"]) == 25
+    finally:
+        await tooling.close()
 
 
 @pytest.mark.asyncio

@@ -2806,14 +2806,23 @@ async def _run_runtime(  # noqa: C901, PLR0915
                     raise PermanentStartupError(str(exc)) from exc
                 runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
 
+            completed_conversations: set[Path] = set()
             pre_blockers = await prepare_runtime_storage(
                 runtime_paths,
                 start_probes=start_probes if api else None,
                 before_conversion=before_conversion,
+                initial_statuses=initial_statuses,
+                completed_conversations=completed_conversations,
             )
             if startup_config is None:
                 raise agent_state_prerequisites_error(pre_blockers)  # noqa: TRY301 - keep the startup failure inside runtime cleanup.
-            post_blockers = await prepare_configured_storage(runtime_paths, startup_config)
+            post_blockers = await prepare_configured_storage(
+                runtime_paths,
+                startup_config,
+                initial_statuses=initial_statuses,
+                completed_conversations=completed_conversations,
+            )
+            completed_conversations.clear()
 
             logger.info("Starting orchestrator...")
             orchestrator = _MultiAgentOrchestrator(

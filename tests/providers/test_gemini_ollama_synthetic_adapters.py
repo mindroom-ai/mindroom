@@ -3122,19 +3122,25 @@ async def test_ollama_decision_requests_send_no_tools(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_ollama_reads_local_images(tmp_path: Path) -> None:
-    """Local image attachments are read off the event loop and sent as base64."""
+@pytest.mark.parametrize("data", [b"RIFF\x00\x00\x00\x00WAVEdata", b"ID3-test", b"\xff\xfb-test"])
+async def test_ollama_sends_original_audio_bytes_after_images_with_tools(tmp_path: Path, data: bytes) -> None:
+    """The native endpoint sniffs bytes in images; neither the filename nor MIME hint dictates the format."""
     image_path = tmp_path / "photo.png"
     image_path.write_bytes(PNG)
-
-    request, _ = await run_adapter(
-        OLLAMA,
-        _request(Message(role="user", content="Look", images=[Image(filepath=str(image_path))])),
-        tmp_path,
-        ollama_ndjson(_ollama_done()),
+    audio_path = tmp_path / "unknown.bin"
+    audio_path.write_bytes(data)
+    message = Message(
+        role="user",
+        content="Look and listen",
+        images=[Image(filepath=str(image_path))],
+        audio=[Audio(filepath=str(audio_path), mime_type="audio/ogg")],
     )
+    reply = _ollama_done(tool_calls=[{"function": {"name": WEATHER.name, "arguments": {"city": "Oslo"}}}])
+    request, events = await run_adapter(OLLAMA, _request(message, tools=[WEATHER]), tmp_path, ollama_ndjson(reply))
 
-    assert request["body"]["messages"][0]["images"] == [base64.b64encode(PNG).decode()]
+    assert request["body"]["messages"][0]["images"] == [base64.b64encode(item).decode() for item in (PNG, data)]
+    assert request["body"]["tools"][0]["function"]["name"] == WEATHER.name
+    assert json.loads(_completed(events).message.tool_calls[0]["function"]["arguments"]) == {"city": "Oslo"}
 
 
 @pytest.mark.asyncio

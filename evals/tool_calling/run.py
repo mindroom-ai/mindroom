@@ -112,6 +112,8 @@ def _summarize(model: str, results: Sequence[CaseResult], elapsed_s: float) -> d
         "total": len(results),
         "mis_calls": sum(r.mis_calls for r in results),
         "failure_counts": dict(sorted(failures.items())),
+        "journey_failures": dict(sorted(Counter(r.journey_failure for r in results if r.journey_failure).items())),
+        "model_calls": sum(r.turns for r in results),
         "input_tokens": sum(r.input_tokens for r in results),
         "output_tokens": sum(r.output_tokens for r in results),
         "elapsed_s": round(elapsed_s, 3),
@@ -122,8 +124,8 @@ def _summarize(model: str, results: Sequence[CaseResult], elapsed_s: float) -> d
 def format_markdown_table(summaries: Sequence[dict[str, Any]]) -> str:
     """Format model summaries into a compact Markdown table."""
     rows = [
-        "| Model | First-Try | Passed (+rec) | Mis-Calls | Failure Breakdown | Tokens | Elapsed |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| Model | First-Try | Passed (+rec) | Mis-Calls | Failure Breakdown | Model Calls | Tokens | Elapsed |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for s in summaries:
         rec = (
@@ -135,7 +137,7 @@ def format_markdown_table(summaries: Sequence[dict[str, Any]]) -> str:
         )
         tok = f"{s['input_tokens'] + s['output_tokens']:,}"
         rows.append(
-            f"| {s['model']} | {s['first_try_passed']}/{s['total']} | {rec} | {s['mis_calls']} | {brk} | {tok} | {s['elapsed_s']:.1f}s |",
+            f"| {s['model']} | {s['first_try_passed']}/{s['total']} | {rec} | {s['mis_calls']} | {brk} | {s['model_calls']} | {tok} | {s['elapsed_s']:.1f}s |",
         )
     return "\n".join(rows)
 

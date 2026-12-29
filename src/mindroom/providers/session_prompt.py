@@ -11,7 +11,7 @@ from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, stable_serialize, system
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from mindroom.llm.media import Image
+    from mindroom.llm.media import File, Image
     from mindroom.llm.messages import Message
 
 __all__ = [
@@ -33,15 +33,16 @@ _CHECKPOINT_INTRO = (
 CONTINUE_TEXT = "Continue from the results above."
 
 
-type PromptPart = str | Image
+type PromptPart = str | Image | File
 
 
 def user_parts(messages: Sequence[Message]) -> list[PromptPart]:
-    """Return each message's text followed by its image references."""
+    """Return each message's text followed by its image and document references."""
     parts: list[PromptPart] = []
     for message in messages:
         parts.extend(_text_parts(message))
         parts.extend(message.images or ())
+        parts.extend(message.files or ())
     return parts
 
 
@@ -56,17 +57,17 @@ def _text_parts(message: Message) -> list[str]:
 
 
 def _history_parts(message: Message, tool_name: Callable[[str], str], names: dict[str, str]) -> list[PromptPart]:
-    """Render trusted tags around escaped history, keeping user and tool-result images separate."""
+    """Render trusted tags around escaped history, keeping media outside the tagged result body."""
     if message.role == "tool":
         result = tool_result_view(message)
         name = names.get(result.call_id or "", result.name)
         output = {"id": result.call_id, "name": _history_name(name, tool_name), "output": result.content}
         if result.is_error:
             output["is_error"] = True
-        return [f"<tool-result>\n{_json(output)}\n</tool-result>", *(message.images or ())]
+        return [f"<tool-result>\n{_json(output)}\n</tool-result>", *(message.images or ()), *(message.files or ())]
     texts = [text.replace("<", "&lt;") for text in _text_parts(message)]
     if message.role == "user":
-        return ["<user>", *texts, *(message.images or ()), "</user>"]
+        return ["<user>", *texts, *(message.images or ()), *(message.files or ()), "</user>"]
     calls = [
         _json(
             {
@@ -158,15 +159,14 @@ def plan_continuation(answer: Answer, tail: Sequence[Message]) -> _Continuation 
     answered, rest = tail[0], tail[1:]
     # The answer of a session is plain text, so blocks do not match even when they contain the same text.
     same = isinstance(answered.content, str | None) and answer_of(answered.content, answered.tool_calls or ()) == answer
-    if (
-        answered.role != "assistant"
-        or not same
-        or any(message.files or message.audio or message.videos for message in rest)
-    ):
+    if answered.role != "assistant" or not same or any(message.audio or message.videos for message in rest):
         return None
     call_ids = answer.call_ids
     if not call_ids:
         return _Continuation({}, rest) if rest and all(message.role == "user" for message in rest) else None
+    # Documents require a user turn, even when a single tool made them.
+    if any(message.files for message in rest):
+        return None
     # Media of a batch are pooled; only those of a single call can be attributed to it. Rebuild to keep a note
     # describing omitted media in the history, rather than folding just the surviving images into the result.
     media = (
