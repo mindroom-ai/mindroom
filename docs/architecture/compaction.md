@@ -81,9 +81,9 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   This is prompt guidance, not a wire output limit: lowering `max_tokens` can truncate the handoff or leave no room for reasoning.
   Guidance is omitted if it would prevent the same XML input or warm fork from fitting.
   A cold tokenizer's byte bound can suppress guidance but cannot rule out a draft fitting a positive replay budget.
-  XML summaries that carry forward into another chunk or come from a smaller route are asked to leave extra room for new history.
+  When replay guidance applies, XML summaries carried into another chunk or produced by a smaller route are asked to leave extra room for new history.
   Replay and rewrite checks still decide whether the whole summary may be used, and nothing saves a truncated response.
-  Run-local XML can proceed without replay headroom because the rewritten request has its own fit check.
+  Run-local XML omits replay-budget guidance because the rewritten request has its own fit check.
   Before any provider work has committed, an XML summary over its replay budget can use its one existing retry if tighter guidance fits alongside the same input.
   A final rewritten request that does not fit does not trigger that retry, but an eligible fallback can still produce a summary that fits.
   A provider output-limit stop still requires a smaller input.

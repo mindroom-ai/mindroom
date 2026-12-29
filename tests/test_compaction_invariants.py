@@ -1226,11 +1226,19 @@ async def test_summary_chunk_fails_before_dispatch_when_only_the_replay_wrapper_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("warm_on", "reject_first"),
-    [("summary-model", False), ("summary-model", True), ("backup", False)],
-    ids=["primary-fits", "retry-after-warming", "backup-fits"],
+    ("warm_on", "retry_reply", "serving_name"),
+    [
+        pytest.param("summary-model", None, "summary-model", id="primary-fits"),
+        pytest.param("summary-model", "Short handoff", "summary-model", id="retry-after-warming"),
+        pytest.param("backup", None, "backup", id="backup-fits"),
+        pytest.param("summary-model", TimeoutError(), "backup", id="backup-after-warming"),
+    ],
 )
-async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(warm_on: str, *, reject_first: bool) -> None:
+async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(
+    warm_on: str,
+    retry_reply: str | TimeoutError | None,
+    serving_name: str,
+) -> None:
     warm = False
 
     def estimate(text: str) -> int | None:
@@ -1238,11 +1246,14 @@ async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(warm_
 
     def begin_attempt(name: str) -> None:
         nonlocal warm
-        warm = name == warm_on
+        warm = warm or name == warm_on
 
     destination = summary_model(token_counter=TokenCounter(estimate=estimate))
-    first = ["Long draft " * 100] if reject_first else []
-    primary = summary_model(*first, "Short handoff", default=None)
+    primary = (
+        summary_model("Short handoff", default=None)
+        if retry_reply is None
+        else summary_model("Long draft " * 100, retry_reply, default=None)
+    )
     fallback = summary_model("Backup handoff", default=None)
     summarizer = replace(
         _summarizer(primary, fallback=SummaryModel(fallback, "backup", 4_000)),
@@ -1254,17 +1265,21 @@ async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(warm_
     chunk = await summarize_chunk(summarizer, None, [_completed_run("one")], max_summary_tokens=cap, model=destination)
 
     assert chunk is not None
-    assert chunk.model_name == warm_on
+    assert chunk.model_name == serving_name
     assert estimate_summary_text_tokens(chunk.summary, destination, upper_bound=True) <= cap
     request, *retries = primary.requests
     assert request.messages[0].content == summarizer.prompt
-    if reject_first:
+    if retry_reply is not None:
         [retry] = retries
         assert retry.messages[-1].content == request.messages[-1].content
         assert retry.messages[0].content != request.messages[0].content
     else:
         assert not retries
-    assert len(fallback.requests) == (warm_on == "backup")
+    assert len(fallback.requests) == (serving_name == "backup")
+    if retry_reply is not None and serving_name == "backup":
+        [backup_request] = fallback.requests
+        body_tokens = cap - estimate_summary_text_tokens("", destination, upper_bound=True)
+        assert backup_request.messages[0].content == summarizer.prompt + format_summary_body_budget(body_tokens)
 
 
 @pytest.mark.asyncio
@@ -1297,7 +1312,8 @@ async def test_optional_guidance_does_not_strand_carried_summary_or_skip_the_pri
 
 
 @pytest.mark.asyncio
-async def test_run_local_xml_uses_full_input_budget_without_replay_body_room() -> None:
+@pytest.mark.parametrize("extra_tokens", [0, 1], ids=["no-body-room", "positive-body-room"])
+async def test_run_local_xml_uses_full_input_budget_without_replay_guidance(extra_tokens: int) -> None:
     input_budget = 4_000
     carried = "c" * (input_budget - 220)
     primary = summary_model(
@@ -1312,14 +1328,15 @@ async def test_run_local_xml_uses_full_input_budget_without_replay_body_room() -
     result = await summarize_runs(
         summarizer,
         None,
-        [_completed_run("one", padding=4_000), _completed_run("two", padding=4_000)],
-        max_summary_tokens=wrapper,
+        [_completed_run("one", padding=1_200), _completed_run("two", padding=4_000)],
+        max_summary_tokens=wrapper + extra_tokens,
         model=primary,
     )
 
     assert result == ("Final handoff", "summary-model")
     first, second = primary.requests
     assert first.messages[0].content == second.messages[0].content == summarizer.prompt
+    assert utf8_byte_bound(first.messages[-1].get_content_string() + format_summary_body_budget(1)) <= input_budget
     xml = second.messages[-1].get_content_string()
     assert f"<previous_summary>\n{carried}\n</previous_summary>" in xml
     assert 'run_id="two"' in xml

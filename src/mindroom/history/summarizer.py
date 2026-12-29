@@ -521,22 +521,25 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         if model is not None and max_summary_tokens is not None
         else (None, False)
     )
-    available_body_tokens = None
-    if max_summary_tokens is not None and wrapper_tokens is not None:
-        room = max_summary_tokens - wrapper_tokens
-        if room > 0:
-            available_body_tokens = room
-        elif wrapper_measured or max_summary_tokens <= 0:
-            # The cold byte bound gives guidance, not proof that a positive cap cannot fit a draft.
-            if xml_budget != "none" or st.fork_only:
-                msg = "The summary exceeds the history budget: the replay wrapper leaves no room for text."
-                raise SummaryBudgetExceededError(
-                    msg,
-                    summary_tokens=wrapper_tokens,
-                    available_tokens=max_summary_tokens,
-                )
-            # The fork enforces the history cap; run-local XML instead checks the rewritten request.
-            st.fork = None
+
+    def available_body_tokens() -> int | None:
+        if max_summary_tokens is None or wrapper_tokens is None:
+            return None
+        return max(0, max_summary_tokens - wrapper_tokens) or None
+
+    fork_body_tokens = available_body_tokens()
+    # The cold byte bound cannot rule out a draft fitting a positive cap.
+    if (
+        max_summary_tokens is not None
+        and wrapper_tokens is not None
+        and fork_body_tokens is None
+        and (wrapper_measured or max_summary_tokens <= 0)
+    ):
+        if xml_budget != "none" or st.fork_only:
+            msg = "The summary exceeds the history budget: the replay wrapper leaves no room for text."
+            raise SummaryBudgetExceededError(msg, summary_tokens=wrapper_tokens, available_tokens=max_summary_tokens)
+        # The fork enforces the history cap; run-local XML instead checks the rewritten request.
+        st.fork = None
     if st.fork is not None and runs:
         chunk = await _try_fork_summary(
             summarizer,
@@ -545,7 +548,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             max_summary_tokens,
             model,
             validate_final_summary,
-            summary_body_tokens=available_body_tokens,
+            summary_body_tokens=fork_body_tokens,
         )
         if chunk is not None:
             return chunk
@@ -631,7 +634,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             covered = len(runs) - len(source.runs)
             folded_count = covered + len(included_runs)
             final_chunk = folded_count == len(runs)
-            body_tokens = available_body_tokens
+            body_tokens = available_body_tokens() if xml_budget != "none" else None
             if body_tokens is not None and (not final_chunk or smaller_route):
                 body_tokens = min(body_tokens, carry_target)
             directive = tighter_guidance or _fitting_summary_guidance(body_tokens, budget - input_est)
