@@ -278,7 +278,11 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
         if as_job:
             mode += "Subagents that run at the same time can message each other. "
-        workspace = " except in dedicated scratch" if self._scratch_workers and self._dedicated_workers else ""
+        workspace = ""
+        if self._local_sandbox:
+            workspace = " except with mount_dir"
+        elif self._scratch_workers and self._dedicated_workers:
+            workspace = " except in dedicated scratch"
         return (
             f"New child; allowed: {available_targets}. "
             f"Keeps configured tools/workspace/memory{workspace}, not this conversation. "

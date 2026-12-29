@@ -8,11 +8,12 @@ import shutil
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 from unittest.mock import MagicMock
 
 import pytest
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai_policy import (
     AIPolicyScope,
     _narrow_ai_policy_scope,
@@ -22,13 +23,18 @@ from mindroom.ai_policy import (
     team_ai_policy_scope,
 )
 from mindroom.attachments.storage import register_local_attachment
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
-from mindroom.delegation.lifecycle import child_run_context, prepare_child_turn, start_child_turn
+from mindroom.delegation.lifecycle import (
+    child_run_context,
+    execution_caller_access,
+    prepare_child_turn,
+    start_child_turn,
+)
 from mindroom.delegation.sessions import load_subagent, reserve_subagent_turn
 from mindroom.delegation.state import DelegationChild, DelegationExecutor
 from mindroom.delegation.targets import resolve_fresh_target
@@ -623,6 +629,7 @@ def test_local_directory_sandbox_options(
     properties = fn.parameters["properties"]
     assert options & properties.keys() == ({"mount_dir", "mount_read_only", "network"} if local else set())
     assert ("network" in fn.strict_boolean_arguments) is local
+    assert ("except with mount_dir" in (fn.description or "")) is local
     if local:
         assert properties["mount_dir"]["description"] == "Mount in a shell-only self-copy."
     if backend == "kubernetes":
@@ -1051,6 +1058,43 @@ async def test_named_local_shell_allows_pending_requester_membership(
     [removed] = [message for message in helper.requests[-1].messages if message.tool_call_id == "removed"]
     assert removed.content == "Local directory sandbox shell access was revoked."
     assert not (project / "after").exists()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    ("grant", "via_code", "allowed"),
+    [
+        pytest.param("delegate", False, False, id="delegate-self-copy"),
+        pytest.param("delegate", True, False, id="root-recurs"),
+        pytest.param("workflow", False, True, id="workflow-self-copy"),
+    ],
+)
+def test_inline_ancestry_distinguishes_team_and_child_requester_grants(
+    tmp_path: Path,
+    grant: Literal["delegate", "workflow"],
+    via_code: bool,
+    allowed: bool,
+) -> None:
+    """The team's grant covers its root and workflow self-copy, not an ordinary child with the same name."""
+    paths = _paths(tmp_path, _DOCKER)
+    config = _config(paths)
+    config.teams["squad"] = TeamConfig(display_name="Squad", role="Test team", agents=["leader"])
+    with_responder_access(config, "squad", users=[_REQUESTER])
+    with_responder_access(config, "leader", users=["@bob:example.org"])
+    config.agents["leader"].tools = ["workflow"]
+    config.agents["code"].delegate_to.append("leader")
+    owner = replace(_identity(), transport_agent_name="squad")
+    memberships = AgentReplyMembershipIndex()
+
+    assert execution_caller_access(config, owner, (), paths, memberships) == (None, "allowed")
+    decision = execution_caller_access(
+        config,
+        owner,
+        (("leader", "code", "delegate"), ("code", "leader", grant)) if via_code else (("leader", "leader", grant),),
+        paths,
+        memberships,
+    )
+    assert decision == ((None, "allowed") if allowed else ("requester_denied", "denied"))
 
 
 @pytest.mark.asyncio

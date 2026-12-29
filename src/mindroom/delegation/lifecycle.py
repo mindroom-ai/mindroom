@@ -418,13 +418,10 @@ def execution_caller_access(
     if owner.agent_name not in config.agents:
         return None, None  # The tool's binding/availability check handles a removed agent.
 
-    # Delegated children and their callers need their own grants; the root actor may hold its team's.
-    callers = ({owner.agent_name, *(caller for caller, _, _ in edges)} - {root}) | accessed_entities(
-        config,
-        recipient,
-        root,
-    )
-    access = requester_access(config, owner.requester_id, owner.room_id, callers, runtime_paths, membership_index)
+    # A team can grant root dispatch, but only workflow self-copies inherit their caller's grant.
+    entities = accessed_entities(config, recipient, root)
+    entities.update(child for caller, child, grant in edges if grant != "workflow" or child != caller)
+    access = requester_access(config, owner.requester_id, owner.room_id, entities, runtime_paths, membership_index)
     # Accepted work keeps executing while membership resolves; only a proven denial stops it.
     return ("requester_denied" if access == "denied" else None), access
 
