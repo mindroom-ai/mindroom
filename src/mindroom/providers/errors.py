@@ -87,6 +87,17 @@ _BAD_REQUEST_STATUS = 400
 _PAYMENT_REQUIRED_STATUS = 402
 _INVALID_REQUEST_STATUSES = frozenset({_BAD_REQUEST_STATUS, 404, 413, 422})
 _HTTP_CLIENT_ERROR_RANGE = range(400, 500)
+# llama-server throws these request rejections as HTTP 500 on both native Ollama and compatible OpenAI endpoints.
+_LLAMA_MEDIA_REJECTIONS = frozenset(
+    {
+        "multimodal data provided, but model does not support multimodal requests.",
+        "failed to load image or audio file",
+        *(
+            f"{kind} input is not supported - hint: if this is unexpected, you may need to provide the mmproj"
+            for kind in ("audio", "image", "video")
+        ),
+    },
+)
 # The names providers give a throttled request: Anthropic's error type and the Responses code.
 _RATE_LIMIT_NAMES = frozenset({"rate_limit_error", "rate_limit_exceeded"})
 # The names of a refusal that only a change to the account's billing or limits lets through, whatever its status.
@@ -317,9 +328,8 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
        request alone is larger than the account's tokens-per-minute limit, which makes it ``ContextWindowExceeded``
        marked ``TOKENS_PER_MINUTE``: only a smaller request passes. A rate-limit name with that wording decides on any
        status, as Groq sends it with a 413; otherwise a status other than 429 outranks a rate-limit name.
-    2. A transient status, 408, 409, or any 5xx, is ``ProviderUnavailable``, unless its wording is llama.cpp's for an
-       input larger than the server's physical batch, which makes it ``ContextWindowExceeded``: only a smaller input
-       passes.
+    2. A transient status, 408, 409, or any 5xx, is ``ProviderUnavailable``, except for llama-server's exact media
+       rejections on HTTP 500 (``InvalidRequest``) and physical batch size errors (``ContextWindowExceeded``).
     3. A 401 status or Anthropic's ``authentication_error`` is ``AuthenticationFailed``.
     4. Wording or a code that names the context window, on a client error or an event without a status, is
        ``ContextWindowExceeded``: a retry cannot make the request fit. A 5xx that mentions it stays transient.
@@ -363,6 +373,8 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
     over_tokens_per_minute = _REQUEST_TOO_LARGE in lowered
     if status == _RATE_LIMIT_STATUS or (names & _RATE_LIMIT_NAMES and (status is None or over_tokens_per_minute)):
         return typed(ContextWindowExceeded, marker=TOKENS_PER_MINUTE) if over_tokens_per_minute else typed(RateLimited)
+    if status_code == 500 and lowered in _LLAMA_MEDIA_REJECTIONS:
+        return typed(InvalidRequest)
     if is_transient_status(status):
         too_large = _PHYSICAL_BATCH_TOO_SMALL in lowered
         return typed(ContextWindowExceeded) if too_large else typed(ProviderUnavailable)

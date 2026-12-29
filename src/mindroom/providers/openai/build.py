@@ -534,10 +534,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         omitted_media=omitted,
         media_protocol="chat",
         media_model_id=sent_model_id,
-        media_learning=settings.pins_media_model(
-            sent_model_id,
-            openrouter=is_openrouter_endpoint(route_key, identity.endpoint),
-        ),
+        media_learning=settings.pins_media_model(sent_model_id),
         # Cerebras takes image_url parts, but their URLs must be inline data.
         url_media=frozenset() if host == _CEREBRAS_HOST else frozenset({"image"}),
         provider_default_sampling=_provider_default_sampling(sent_model_id or identity.id),
@@ -786,7 +783,7 @@ def _build_responses(
         omitted_media=frozenset({"video"}) if endpoint in {OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL} else frozenset(),
         media_protocol="responses",
         media_model_id=sent_model_id,
-        media_learning=settings.pins_media_model(sent_model_id, openrouter=is_openrouter_endpoint(route_key, endpoint)),
+        media_learning=settings.pins_media_model(sent_model_id),
         url_media=frozenset({"file", "image"}),
         live_screen=supports_live_image(identity, settings),
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),

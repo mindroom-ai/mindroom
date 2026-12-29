@@ -114,11 +114,11 @@ class _WireSettings:
             return None
         return sent
 
-    def pins_media_model(self, sent_model_id: str | None, *, openrouter: bool) -> bool:
+    def pins_media_model(self, sent_model_id: str | None) -> bool:
         """Return whether a media rejection can be attributed to the model the request sends."""
         if not sent_model_id:
             return False
-        return not openrouter or not is_unpinned_openrouter_route(
+        return not is_unpinned_openrouter_route(
             sent_model_id,
             {**self._body_request_params(), **self.effective_extra_body()},
         )

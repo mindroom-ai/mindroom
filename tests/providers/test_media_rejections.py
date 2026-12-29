@@ -37,7 +37,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.provider import ModelRequest, ToolSpec, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
@@ -94,7 +94,8 @@ _PHOTO = Image(id="att_photo", content=b"PNG photo", mime_type="image/png")
 _SCAN = Image(id="att_scan", content=b"PNG scan", mime_type="image/png")
 _REPORT = File(id="att_report", content=b"%PDF-1.4 report", filename="report.pdf", mime_type="application/pdf")
 _CLIP = Audio(id="att_clip", content=b"RIFF clip", format="wav", mime_type="audio/wav")
-_LLAMA_CPP_NO_VIDEO = "video input is not supported - hint: if this is unexpected, you may need to provide the mmproj"
+_MMPROJ_HINT = " - hint: if this is unexpected, you may need to provide the mmproj"
+_LLAMA_CPP_NO_VIDEO = "video input is not supported" + _MMPROJ_HINT
 
 # Recorded rejections, each the ``error`` object of a 400 response.
 _CHAT_MARKDOWN_FILE = {
@@ -446,6 +447,36 @@ async def test_request_local_video_rejection_does_not_teach_the_route(tmp_path: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("family", "field"), [("openai_chat", "models"), ("openai_responses", "fallbacks")])
+async def test_compatible_proxy_with_authored_routing_does_not_learn_media_limits(
+    tmp_path: Path,
+    family: str,
+    field: str,
+) -> None:
+    """Authored routing overrides disable learning on compatible proxies, not only OpenRouter hosts."""
+    spec = FAMILIES[family]
+    extra = {"base_url": "https://router.test/v1"}
+    routed = replace(
+        spec,
+        config={
+            **spec.config,
+            "extra_kwargs": {**extra, "request_params": {"extra_body": {field: ["upstream/alternate"]}}},
+        },
+    )
+    rejection = _rejected({"message": "Video input is not supported"})
+    wire = Wire(rejection, spec.reply())
+    provider = pipeline_provider(routed.adapter(tmp_path, wire))
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, videos=[Video(content=b"mp4 video")])])
+
+    await complete(provider, request)
+    await complete(provider, request)
+
+    assert len(wire.requests) == 3
+    assert wire.body(0)[field] == ["upstream/alternate"]
+    assert [sends(wire.body(i), b"mp4 video") for i in range(3)] == [True, False, True]
+
+
+@pytest.mark.asyncio
 async def test_openrouter_404_video_rejection_preserves_other_media_and_learns_gap(tmp_path: Path) -> None:
     """OpenRouter's 404 video capability gap retries without video, keeps other media, and skips video next turn."""
     spec = replace(
@@ -503,9 +534,64 @@ async def test_ollama_rejects_incorrect_audio_bytes_by_id_without_teaching_a_kin
 
 
 @pytest.mark.asyncio
-async def test_llama_cpp_mmproj_500_omits_only_video_and_remembers_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("error", "keeps_image"),
+    [
+        pytest.param("audio input is not supported" + _MMPROJ_HINT, True, id="no-audio"),
+        pytest.param(
+            "Multimodal data provided, but model does not support multimodal requests.",
+            False,
+            id="text-only",
+        ),
+        pytest.param("Failed to load image or audio file", False, id="decode-failure"),
+    ],
+)
+async def test_ollama_media_http_500_retries_with_tools(
+    tmp_path: Path,
+    error: str,
+    *,
+    keeps_image: bool,
+) -> None:
+    """A native media rejection is not transient; only explicit audio incompatibility is learned."""
+    spec = FAMILIES["ollama"]
+    wire = Wire(httpx.Response(500, json={"error": error}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    wav = replace(_CLIP, content=b"RIFF\x00\x00\x00\x00WAVEdata")
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[wav])
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=[message], tools=[tool])
+
+    await complete(provider, request)
+    await complete(provider, request)
+
+    assert len(wire.requests) == 3
+    assert [sends(wire.body(i), wav.content or b"") for i in range(3)] == [True, False, not keeps_image]
+    assert [sends(wire.body(i), b"PNG photo") for i in range(3)] == [True, keeps_image, True]
+    assert all(set(spec.wire_tools(wire.body(i))) == {tool.name} for i in range(3))
+    assert _FALLBACK_MARKER in prompt_text(wire.body(1))
+    assert message.audio == [wav]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route",
+    [
+        pytest.param({"provider": "llama_cpp"}, id="llama-cpp"),
+        pytest.param({"provider": "openai"}, id="compatible-default"),
+        pytest.param({"provider": "openai", "api": "chat_completions"}, id="compatible-chat"),
+    ],
+)
+async def test_llama_cpp_mmproj_500_omits_only_video_and_remembers_it(tmp_path: Path, route: dict[str, str]) -> None:
     """llama.cpp reports unsupported video as 500; retry and later turns keep the image without resending video."""
-    spec = replace(FAMILIES["openai_chat"], config={"provider": "llama_cpp", "id": "no-video-mmproj"})
+    spec = replace(
+        FAMILIES["openai_chat"],
+        config={
+            **route,
+            "id": "no-video-mmproj",
+            "api_key": "test-key",
+            "extra_kwargs": {"base_url": "http://llama.test:8080/v1"},
+        },
+    )
     error = {"code": 500, "message": _LLAMA_CPP_NO_VIDEO, "type": "server_error"}
     wire = Wire(httpx.Response(500, json={"error": error}), spec.reply())
     provider = pipeline_provider(spec.adapter(tmp_path, wire))
@@ -529,7 +615,7 @@ async def test_llama_cpp_mmproj_500_omits_only_video_and_remembers_it(tmp_path: 
 
 @pytest.mark.parametrize(
     ("provider", "message"),
-    [("LlamaCpp", "Video encoder failed unexpectedly"), ("OpenAI", _LLAMA_CPP_NO_VIDEO)],
+    [("LlamaCpp", "Video encoder failed unexpectedly"), ("OpenAI", "video input is not supported")],
 )
 def test_other_video_500s_are_still_transient(provider: str, message: str) -> None:
     """Neither a generic llama.cpp crash nor another backend's wording opts out of transient retry."""
