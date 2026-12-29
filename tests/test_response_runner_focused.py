@@ -9169,17 +9169,33 @@ async def test_a_finished_approval_continuation_links_its_reply_event_onto_the_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("succeeded", [True, False])
-async def test_automations_hear_of_every_final_response(succeeded: bool) -> None:
+@pytest.mark.parametrize(
+    ("delivery", "succeeded", "expected_cost"),
+    [
+        pytest.param(
+            FinalDeliveryOutcome(ending=Completed(), response_cost_usd=0.0),
+            True,
+            0.0,
+            id="completed-known-zero",
+        ),
+        pytest.param(FinalDeliveryOutcome(ending=Completed()), True, None, id="completed-unknown"),
+        pytest.param(FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR)), False, None, id="failed"),
+    ],
+)
+async def test_automations_hear_of_every_final_response(
+    delivery: FinalDeliveryOutcome,
+    succeeded: bool,
+    expected_cost: float | None,
+) -> None:
     """A failed run must still reach verify, which asks for a re-check when a broken run left the files off."""
     finished = Mock()
 
     await apply_post_response_effects(
-        FinalDeliveryOutcome(ending=Completed() if succeeded else Failed(FailureCause.ERROR)),
+        delivery,
         ResponseOutcome(response_run_id="run-1", run_succeeded=succeeded),
         PostResponseEffectsDeps(logger=MagicMock(), notify_response_finished=finished),
     )
-    finished.assert_called_once_with(0.0 if succeeded else None, succeeded)
+    finished.assert_called_once_with(expected_cost, succeeded)
 
 
 @pytest.mark.asyncio
