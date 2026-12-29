@@ -641,34 +641,79 @@ async def test_ollama_can_retry_webp_after_rejecting_audio(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("family", "diagnostic", "reject_retry"),
+    ("family", "diagnostic", "sent_media", "kept_media", "reject_retry"),
     [
         pytest.param(
             "openai_responses",
             "'type' must be one of 'input_text', 'input_image', or 'input_file'",
+            ("input_audio", "input_video"),
+            ("input_image",),
             False,
             id="responses-allowlist",
         ),
-        pytest.param("openai_chat", "invalid message format", False, id="chat-invalid-format"),
-        pytest.param("openai_chat", "invalid message format", True, id="chat-backstop"),
+        pytest.param(
+            "openai_responses",
+            "input[0]: content[2]: unknown content type: input_audio",
+            ("input_audio",),
+            ("input_image",),
+            False,
+            id="ollama-responses-audio",
+        ),
+        pytest.param(
+            "openai_responses",
+            "input[0]: content[2]: unknown content type: input_video",
+            ("input_video",),
+            ("input_image",),
+            False,
+            id="ollama-responses-video",
+        ),
+        pytest.param(
+            "openai_responses",
+            "input[0]: content[1]: unknown content type: input_audio",
+            ("input_audio",),
+            (),
+            False,
+            id="responses-type-mismatch",
+        ),
+        pytest.param(
+            "openai_chat",
+            "invalid message format",
+            ("input_audio", "video_url"),
+            ("image_url", "input_audio"),
+            False,
+            id="ollama-chat-audio-sibling",
+        ),
+        pytest.param(
+            "openai_chat",
+            "unsupported content[].type",
+            ("video_url",),
+            ("image_url",),
+            False,
+            id="older-llama-chat",
+        ),
+        pytest.param("openai_chat", "invalid message format", ("video_url",), ("image_url",), True, id="chat-backstop"),
     ],
 )
 async def test_compatible_http_400_retries_with_the_standard_image_part(
     tmp_path: Path,
     family: str,
     diagnostic: str,
+    sent_media: tuple[str, ...],
+    kept_media: tuple[str, ...],
     *,
     reject_retry: bool,
 ) -> None:
     """Keep the supported wire parts on retry without learning from a format rejection."""
     spec = FAMILIES[family]
     responses = family == "openai_responses"
+    image_type = "input_image" if responses else "image_url"
+    video_type = "input_video" if responses else "video_url"
     message = Message(
         role="user",
         content=_PROMPT,
         images=[_PHOTO],
-        audio=[replace(_CLIP, content=pcm_to_wav(b"\x00\x00"))] if responses else None,
-        videos=None if responses else [Video(id="att_clip", content=b"mp4 video")],
+        audio=[replace(_CLIP, content=pcm_to_wav(b"\x00\x00"))] if "input_audio" in sent_media else None,
+        videos=[Video(id="att_video", content=b"mp4 video")] if video_type in sent_media else None,
     )
     tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
     request = ModelRequest(messages=[message], tools=[tool])
@@ -680,8 +725,10 @@ async def test_compatible_http_400_retries_with_the_standard_image_part(
     assert (await complete(provider, request)).content == "ok"
     first, retry = wire.body(0), wire.body(1)
     parts = user_parts(first)
-    assert parts[2]["type"] == ("input_audio" if responses else "video_url")
-    assert user_parts(retry)[1:] == parts[1:2]
+    assert tuple(part["type"] for part in parts[1:]) == (image_type, *sent_media)
+    expected_parts = [part for part in parts[1:] if part["type"] in kept_media]
+    assert user_parts(retry)[1:] == expected_parts
+    assert _FALLBACK_MARKER in prompt_text(retry)
     if reject_retry:
         assert len(wire.requests) == 3
         assert not sends(wire.body(), b"PNG photo")
