@@ -21,7 +21,7 @@ from mindroom.history.types import (
 from mindroom.llm.provider import ModelRequest
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_checkpoint_id
-from mindroom.token_counting.counts import count
+from mindroom.token_counting.counts import count, utf8_byte_bound
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -39,6 +39,7 @@ __all__ = [
     "estimate_prompt_visible_history_tokens",
     "estimate_summary_text_tokens",
     "estimate_summary_tokens",
+    "estimate_summary_wrapper_tokens",
     "has_effective_persisted_replay",
     "log_replay_plan",
     "plan_replay_that_fits",
@@ -128,6 +129,15 @@ def estimate_summary_text_tokens(summary: str, model: ModelProvider, *, upper_bo
     message = compaction_summary_message(summary, run_local=False)
     tokens = count(model.token_counter, str(message.content), upper_bound=upper_bound)
     return max(tokens, _added_tokens(model, (message,)))
+
+
+def estimate_summary_wrapper_tokens(model: ModelProvider) -> tuple[int, bool]:
+    """Return the empty replay message's size and whether its text counter is available."""
+    message = compaction_summary_message("", run_local=False)
+    text = str(message.content)
+    measured = model.token_counter.estimate(text)
+    tokens = measured if measured is not None else utf8_byte_bound(text)
+    return max(tokens, _added_tokens(model, (message,))), measured is not None
 
 
 def scope_visible_runs(session: ConversationSession) -> list[AnyRunRecord]:

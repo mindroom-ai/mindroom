@@ -18,7 +18,11 @@ from mindroom.ai_policy import (
 )
 from mindroom.failure_text import failure_text
 from mindroom.history.policy import same_compaction_connection
-from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
+from mindroom.history.replay import (
+    HistorySummaryBudgetError,
+    estimate_summary_text_tokens,
+    estimate_summary_wrapper_tokens,
+)
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
     CompactionForkToolCallError,
@@ -31,12 +35,7 @@ from mindroom.history.summary_call import (
 )
 from mindroom.history.summary_focus import focused_summary_budget, format_compaction_focus, format_summary_body_budget
 from mindroom.history.summary_fork import prepare_fork_request
-from mindroom.history.summary_input import (
-    build_summary_input,
-    minimum_summary_input_tokens,
-    safe_summary_body_share,
-    whole_run_input_tokens,
-)
+from mindroom.history.summary_input import build_summary_input, minimum_summary_input_tokens, whole_run_input_tokens
 from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
 from mindroom.llm.errors import (
     NOT_REROUTABLE_CODES,
@@ -402,19 +401,19 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
     assert fork is not None
     current_provider = state.current_model.model
     assert current_provider is not None
-    fork_request, skip_reason = (
-        await asyncio.to_thread(
+    fork_request, skip_reason = None, "different_provider_binding"
+    if summarizer.allow_warm_fork:
+        prepare = partial(
             prepare_fork_request,
             fork,
-            summary_prompt=summarizer.prompt,
             summary_model_identity=current_provider.identity,
-            summary_body_tokens=summary_body_tokens,
             fork_only=state.fork_only,
             clock=summarizer.clock,
         )
-        if summarizer.allow_warm_fork
-        else (None, "different_provider_binding")
-    )
+        directive = format_summary_body_budget(summary_body_tokens)
+        fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer.prompt + directive)
+        if directive and skip_reason in {"exceeds_context_window", "near_native_trigger"}:
+            fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer.prompt)
     fields = {"session_id": summarizer.session_id, "scope": summarizer.scope.key, "mid_turn": fork.mid_turn}
     if fork_request is None:
         logger.info(
@@ -499,6 +498,11 @@ def _terminal_summary_error(error: Exception) -> bool:
 type _XmlBudget = Literal["each_chunk", "last_chunk", "none"]
 
 
+def _fitting_summary_guidance(body_tokens: int | None, input_headroom: int) -> str:
+    directive = format_summary_body_budget(body_tokens)
+    return directive if utf8_byte_bound(directive) <= input_headroom else ""
+
+
 async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and per-model retries
     summarizer: Summarizer,
     previous_summary: str | None,
@@ -512,15 +516,18 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
 ) -> SummaryChunk | None:
     """Try the warm fork once, else summarize an XML prefix unless the caller requires a fork."""
     st = state if state is not None else ChunkState(summarizer.model, summarizer.fallbacks)
-    wrapper_tokens = (
-        await asyncio.to_thread(estimate_summary_text_tokens, "", model, upper_bound=True)
+    wrapper_tokens, wrapper_measured = (
+        await asyncio.to_thread(estimate_summary_wrapper_tokens, model)
         if model is not None and (max_summary_tokens is not None or validate_final_summary is not None)
-        else None
+        else (None, False)
     )
     available_body_tokens = None
     if max_summary_tokens is not None and wrapper_tokens is not None:
-        available_body_tokens = max(0, max_summary_tokens - wrapper_tokens)
-        if available_body_tokens == 0:
+        room = max_summary_tokens - wrapper_tokens
+        if room > 0:
+            available_body_tokens = room
+        elif wrapper_measured or max_summary_tokens <= 0:
+            # The cold byte bound gives guidance, not proof that a positive cap cannot fit a draft.
             if xml_budget != "none" or st.fork_only:
                 msg = "The summary exceeds the history budget: the replay wrapper leaves no room for text."
                 raise SummaryBudgetExceededError(
@@ -530,7 +537,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 )
             # The fork enforces the history cap; run-local XML instead checks the rewritten request.
             st.fork = None
-            available_body_tokens = None
     if st.fork is not None and runs:
         chunk = await _try_fork_summary(
             summarizer,
@@ -567,8 +573,6 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     last_error: Exception | None = (
         st.warm_failure if isinstance(st.warm_failure, _FORK_ALTERNATE_ROUTE_ERRORS) else None
     )
-    # Reserve only for initial guidance, which can get shorter on a smaller route or an intermediate chunk.
-    directive_tokens = utf8_byte_bound(format_summary_body_budget(available_body_tokens))
     for route in st._xml_models():
         if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.
@@ -583,9 +587,10 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         provider = candidate.model
         assert provider is not None
         input_budget = candidate.input_budget_tokens
-        safe_share = safe_summary_body_share(input_budget)
+        # Leave room beside a carried summary for its XML envelope, escaping, and fresh history.
+        carry_target = max(1, input_budget // 4)
         smaller_route = input_budget < summarizer.primary_input_budget_tokens
-        budget = input_budget - directive_tokens
+        budget = input_budget
         estimate = candidate.estimate
         shrunk_budget = st.shrunk_budget_tokens if candidate is first else None
         if shrunk_budget is not None and sources[0].runs:
@@ -619,7 +624,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             if source.runs
             else await asyncio.to_thread(estimate, xml.text)
         )
-        tighter_body_tokens = None
+        tighter_guidance = None
         for attempt in range(1, retry.max_attempts + 1):
             summary_input, included_runs, source = xml
             input_est = await asyncio.to_thread(estimate, summary_input)
@@ -628,9 +633,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             final_chunk = folded_count == len(runs)
             body_tokens = available_body_tokens
             if body_tokens is not None and (not final_chunk or smaller_route):
-                body_tokens = min(body_tokens, safe_share)
-            if tighter_body_tokens is not None:
-                body_tokens = tighter_body_tokens
+                body_tokens = min(body_tokens, carry_target)
+            directive = tighter_guidance or _fitting_summary_guidance(body_tokens, budget - input_est)
             check_replay_fit = xml_budget == "each_chunk" or (xml_budget == "last_chunk" and final_chunk)
             fields = {
                 "session_id": summarizer.session_id,
@@ -655,7 +659,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 summary = await generate_compaction_summary(
                     model=provider,
                     summary_input=summary_input,
-                    summary_prompt=summarizer.prompt + format_summary_body_budget(body_tokens),
+                    summary_prompt=summarizer.prompt + directive,
                     timeout_seconds=summarizer.timeout_seconds,
                     keep_thinking_setting=candidate.keeps_thinking_setting,
                     on_usage=summarizer.on_usage,
@@ -677,20 +681,28 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 if _terminal_summary_error(exc):
                     raise
                 last_error = exc
+                if (
+                    attempt < retry.max_attempts
+                    and model is not None
+                    and not wrapper_measured
+                    and isinstance(exc, (HistorySummaryBudgetError, SummaryBudgetExceededError))
+                    and exc.available_tokens is not None
+                ):
+                    wrapper_tokens, wrapper_measured = await asyncio.to_thread(estimate_summary_wrapper_tokens, model)
                 decision = retry.retry_budget(
                     attempt=attempt,
                     budget=budget,
                     input_tokens=input_est,
                     minimum_progress_input_tokens=min_tokens,
                     error=exc,
-                    body_tokens=body_tokens if body_tokens is not None else safe_share,
+                    body_tokens=body_tokens if body_tokens is not None else carry_target,
                     wrapper_tokens=wrapper_tokens,
                 )
                 if decision is not None:
                     if decision.kind == "tighter-guidance":
-                        if input_est + utf8_byte_bound(format_summary_body_budget(decision.body_tokens)) > input_budget:
+                        tighter_guidance = _fitting_summary_guidance(decision.body_tokens, budget - input_est)
+                        if not tighter_guidance:
                             break
-                        tighter_body_tokens = decision.body_tokens
                         continue
                     if decision.kind == "same-budget-transient":
                         await asyncio.sleep(retry.same_input_retry_delay_seconds)
@@ -710,7 +722,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
 
     if last_error is not None:
         raise last_error
-    unfocused_budget = first.input_budget_tokens - directive_tokens + summarizer.focus_tokens
+    unfocused_budget = first.input_budget_tokens + summarizer.focus_tokens
     if summarizer.focus_tokens and (await build(unfocused_budget, first.estimate)).text:
         raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
     return None

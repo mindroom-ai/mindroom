@@ -45,12 +45,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
 
-__all__ = [
-    "build_summary_input",
-    "minimum_summary_input_tokens",
-    "safe_summary_body_share",
-    "whole_run_input_tokens",
-]
+__all__ = ["build_summary_input", "minimum_summary_input_tokens", "whole_run_input_tokens"]
 
 _WRAPPER_OVERHEAD_TOKENS = 200
 
@@ -149,11 +144,6 @@ def build_summary_input(
     if oversized_excerpt is None:
         return summary_block, []
     return _compose_summary_input(summary_block, oversized_excerpt), [compacted_runs[0]]
-
-
-def safe_summary_body_share(input_tokens: int) -> int:
-    """Leave room beside a carried summary for its XML envelope, escaping, and fresh history."""
-    return max(1, input_tokens // 4)
 
 
 def minimum_summary_input_tokens(

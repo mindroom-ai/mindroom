@@ -6038,7 +6038,6 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summary_fork"
 depends_on = [
-    "mindroom.history.summary_focus",
     "mindroom.native_compaction",
     "mindroom.history.policy",
     "mindroom.history.request_messages",
@@ -18642,7 +18641,7 @@ visibility = ["mindroom.ai", "mindroom.history.mid_turn_compaction", "mindroom.l
 [[modules]]
 path = "mindroom.history.summary_focus"
 depends_on = ["mindroom.token_counting.counts"]
-visibility = ["mindroom.history.manual", "mindroom.history.summarizer", "mindroom.history.summary_fork"]
+visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"

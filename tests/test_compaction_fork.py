@@ -1821,6 +1821,38 @@ async def test_no_replay_body_room_skips_the_fork_but_allows_run_local_xml(*, fo
 
 
 @pytest.mark.asyncio
+async def test_optional_guidance_cannot_displace_a_warm_fork() -> None:
+    xml = summary_model("Unneeded XML", model_id=_ID.id, provider=_ID.provider)
+    fork_model, summarizer, fork, runs = _fork_case(summary_steps("Short fork summary"), xml)
+    prepare = partial(prepare_fork_request, summary_model_identity=fork_model.identity)
+    unguided, reason = prepare(fork, summary_prompt=summarizer.prompt)
+    assert unguided is not None
+    assert reason is None
+    unguided_tokens = fork.sizer.size(unguided).tokens
+    # Lower the fork window until the unguided request just fits.
+    fork = next(
+        candidate
+        for window in range(1, fork.context_window + 1)
+        if (candidate := replace(fork, context_window=window)).input_limit_tokens >= unguided_tokens
+    )
+    chunk = await summarize_chunk(
+        summarizer,
+        None,
+        runs,
+        state=ChunkState(summarizer.model, fork=fork),
+        max_summary_tokens=estimate_summary_text_tokens("", fork_model, upper_bound=True) + 128,
+        model=fork_model,
+    )
+
+    assert chunk is not None
+    assert chunk.summary == "Short fork summary"
+    [request] = fork_model.requests
+    assert request.messages[:-1] == unguided.messages[:-1]
+    assert request.messages[-1].content == unguided.messages[-1].content
+    assert not xml.requests
+
+
+@pytest.mark.asyncio
 async def test_fork_fallback_to_primary_xml() -> None:
     recorded: list[tuple[ModelIdentity, MessageMetrics]] = []
 
@@ -2272,7 +2304,7 @@ async def test_passing_warm_fork_summary_is_tokenized_only_once(
         fork=fork,
     )
     assert outcome is not None
-    assert checked == ["", "## Goal\nConcise fork summary"]
+    assert checked == ["## Goal\nConcise fork summary"]
     assert xml_primary.requests == []
 
 

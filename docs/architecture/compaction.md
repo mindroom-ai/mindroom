@@ -79,9 +79,11 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   Idle compaction never falls back, because it exists to use the cache while it is warm.
 - The destination history budget guides the generated summary body after reserving space for the replay wrapper.
   This is prompt guidance, not a wire output limit: lowering `max_tokens` can truncate the handoff or leave no room for reasoning.
-  XML summaries that have to carry forward into another chunk or come from a smaller route leave additional room for new history in the next request.
-  The directive is not a fit guarantee: replay and rewrite checks still decide whether the whole summary may be used, and nothing saves a truncated response.
-  When the replay wrapper leaves no room for the summary body, run-local XML can still use its full input budget without guidance because the rewritten request has its own fit check.
+  Guidance is omitted if it would prevent the same XML input or warm fork from fitting.
+  A cold tokenizer's byte bound can suppress guidance but cannot rule out a draft fitting a positive replay budget.
+  XML summaries that carry forward into another chunk or come from a smaller route are asked to leave extra room for new history.
+  Replay and rewrite checks still decide whether the whole summary may be used, and nothing saves a truncated response.
+  Run-local XML can proceed without replay headroom because the rewritten request has its own fit check.
   Before any provider work has committed, an XML summary rejected by a fit check can use its one existing retry if tighter guidance fits alongside the same input.
   A provider output-limit stop still requires a smaller input.
 - The XML request turns off the provider's own retries, because the summary retry policy owns them, and the prompt cache, because a one-off summary never reuses its prefix.

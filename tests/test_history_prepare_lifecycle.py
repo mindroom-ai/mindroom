@@ -36,7 +36,6 @@ from mindroom.history.session_context import (
     load_scope_session,
 )
 from mindroom.history.storage import read_chunk_basis, read_scope_state
-from mindroom.history.summary_focus import format_summary_body_budget
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import (
     COMPACTION_SUMMARY_MIN_INPUT_TOKENS,
@@ -62,7 +61,6 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.token_counting.counts import utf8_byte_bound
 from tests.fakes.scripted_model import ScriptedModel, estimate_only_model
 from tests.fakes.summary_model import ScriptedSummaryModel, summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
@@ -125,11 +123,8 @@ def _compaction_plan(
     """Return a plan that compacts automatically with ``summary-model`` past ``trigger_history`` tokens of history.
 
     The budgets are whole-request totals; the request holds the ``prompt`` turn besides its summary and history, so
-    the trigger and limit add that turn to ``trigger_history`` and ``limit_history``. ``summary_input_budget`` is the
-    fixture's XML payload budget, before accounting for the guidance added to the prompt.
+    the trigger and limit add that turn to ``trigger_history`` and ``limit_history``. ``overrides`` sets other fields.
     """
-    wrapper = estimate_summary_text_tokens("", estimate_only_model(), upper_bound=True)
-    directive_tokens = utf8_byte_bound(format_summary_body_budget(limit_history - wrapper))
     plan = ResolvedHistoryExecutionPlan(
         automatic_compaction=True,
         text_compaction_available=True,
@@ -140,7 +135,7 @@ def _compaction_plan(
         reserve_tokens=0,
         trigger_tokens=trigger_history + _turn_tokens(prompt),
         limit_tokens=limit_history + _turn_tokens(prompt),
-        summary_input_budget_tokens=summary_input_budget + directive_tokens,
+        summary_input_budget_tokens=summary_input_budget,
         compaction_timeout_seconds=600.0,
     )
     return replace(plan, **overrides)

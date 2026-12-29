@@ -26,7 +26,6 @@ from mindroom.history.runtime import run_scope_compaction_with_lifecycle
 from mindroom.history.storage import append_compaction_chunk, read_scope_seen_event_ids, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk, summarize_runs
 from mindroom.history.summary_call import DEFAULT_SUMMARY_RETRY_POLICY, CompactionSummaryOutputLimitError
-from mindroom.history.summary_focus import format_summary_body_budget
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import (
     CompactionLifecycleFailure,
@@ -61,7 +60,6 @@ from mindroom.providers.errors import classify_provider_error
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.token_counting.counts import utf8_byte_bound
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
@@ -164,7 +162,7 @@ def _assert_fold_reported(report: AsyncMock, storage: ConversationStore, run_cou
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("guided", [False, True], ids=["no-replay-cap", "guided"])
-async def test_rewrite_reserves_the_directive_from_the_input_budget(tmp_path: Path, *, guided: bool) -> None:
+async def test_rewrite_builds_with_full_summary_input_budget(tmp_path: Path, *, guided: bool) -> None:
     """Regression for ISSUE-216: rewrite must forward the full summary_input_budget.
 
     Locks the contract that one healthy pass folds every selected run in one summary
@@ -211,8 +209,7 @@ async def test_rewrite_reserves_the_directive_from_the_input_budget(tmp_path: Pa
     _assert_fold_reported(report, storage, 5)
     assert len(summary_inputs) == 1
     assert build_summary_input_spy.call_count == 1
-    directive_cost = utf8_byte_bound(format_summary_body_budget(500)) if guided else 0
-    assert build_summary_input_spy.call_args.kwargs["max_input_tokens"] == 110_000 - directive_cost
+    assert build_summary_input_spy.call_args.kwargs["max_input_tokens"] == 110_000
     assert "run-1 user" in summary_inputs[0]
     assert "run-5 user" in summary_inputs[0]
     assert len(folded_run_ids(storage)) == 5
@@ -1475,10 +1472,7 @@ async def test_compact_scope_history_keeps_earlier_chunks_when_a_later_summary_e
     )
     destination = ScriptedModel([])
     max_summary_tokens = estimate_summary_text_tokens(short_summary, destination, upper_bound=True)
-    body_tokens = max_summary_tokens - estimate_summary_text_tokens("", destination, upper_bound=True)
-    summary_input_budget += utf8_byte_bound(format_summary_body_budget(body_tokens))
-    oversized = "long " * 400
-    model = summary_model(short_summary, oversized, oversized, default=None)
+    model = summary_model(short_summary, "long " * 400, default=None)
 
     outcome = await compact_scope_history(
         storage=storage,
@@ -1495,7 +1489,7 @@ async def test_compact_scope_history_keeps_earlier_chunks_when_a_later_summary_e
         model=destination,
     )
 
-    assert len(model.requests) == 3
+    assert len(model.requests) == 2
     assert outcome is not None
     assert outcome.summary == short_summary
     assert outcome.compacted_run_count == 1
