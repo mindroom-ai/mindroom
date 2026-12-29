@@ -198,6 +198,13 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         ("Can I show that I'm away?", "personal-status"),
         ("How do I sort my rooms alphabetically?", "sort-room-list"),
         ("How do I change my password?", "change-password"),
+        ("How do I look for a message in a room?", "message-search"),
+        ("How do I hide a private room?", "archive-room"),
+        ("How do I restore a hidden room?", "archive-room"),
+        ("How do I start a space?", "create-room-or-space"),
+        ("How do I move a room into a space?", "space-contents"),
+        ("How do I reply to an older message?", "reply-to-message"),
+        ("How do I link my OpenAI account?", "connect-model-key-app"),
     ],
 )
 def test_published_guides_answer_common_questions(query: str, guide_id: str) -> None:

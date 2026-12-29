@@ -7162,6 +7162,7 @@
         "ban",
         "unban",
         "ignore",
+        "unignore",
         "mute",
         "harass"
       ],
@@ -7177,7 +7178,7 @@
       "question": "How do I block someone or remove them from a room?"
     },
     {
-      "answer": "Settings has no option for changing the password you log in with. The login page offers “Forgot Password?” where password login is available: enter your account’s email and a new password, then open the link in the email you get. That logs out your other sessions, and it only works if your server sends these emails, so ask its admin before you log out to try it. If you log in through a provider such as Google, change the password there. The password for your encrypted messages is separate: when offered, choose “Change” or “Set recovery password” under Settings → Privacy & security → “Recovery password”.",
+      "answer": "Settings has no option for changing the password you log in with. The login page offers “Forgot Password?” where password login is available: enter your account’s email and a new password, choose “Reset Password”, open the link in the email you get, then return to that page and choose “Continue”. That sets the new password and logs out your other sessions. It only works if your server sends these emails, so ask its admin before you log out to try it. If you log in through a provider such as Google, change the password there. The password for your encrypted messages is separate: when offered, choose “Change” or “Set recovery password” under Settings → Privacy & security → “Recovery password”.",
       "id": "change-password",
       "keywords": [
         "forgot",
@@ -7253,10 +7254,16 @@
       "answer": "Open Connections from the sidebar, or use “Open Connections” in Settings → Agents & servers. On an available server, use the model-account section for sign-ins, the keys section for API keys, or the external-apps section for tool access.",
       "id": "connect-model-key-app",
       "keywords": [
+        "add",
+        "link",
+        "login",
         "provider",
         "credential",
         "oauth",
-        "integration"
+        "integration",
+        "openai",
+        "claude",
+        "google"
       ],
       "links": [
         {
@@ -7311,6 +7318,8 @@
       "id": "create-room-or-space",
       "keywords": [
         "add",
+        "make",
+        "start",
         "new chat",
         "group",
         "organization",
@@ -7340,6 +7349,7 @@
       "id": "direct-message",
       "keywords": [
         "dm",
+        "directly",
         "private chat",
         "one to one"
       ],
@@ -7547,6 +7557,7 @@
       "id": "message-search",
       "keywords": [
         "find",
+        "look",
         "lookup",
         "history",
         "private"
@@ -8025,6 +8036,8 @@
       "keywords": [
         "space hierarchy",
         "nest subspace",
+        "put",
+        "move",
         "remove"
       ],
       "links": [],
