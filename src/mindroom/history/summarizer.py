@@ -522,6 +522,11 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         else (None, False)
     )
 
+    async def refresh_xml_wrapper() -> None:
+        nonlocal wrapper_tokens, wrapper_measured
+        if xml_budget != "none" and model is not None and wrapper_tokens is not None and not wrapper_measured:
+            wrapper_tokens, wrapper_measured = await asyncio.to_thread(estimate_summary_wrapper_tokens, model)
+
     def available_body_tokens() -> int | None:
         if max_summary_tokens is None or wrapper_tokens is None:
             return None
@@ -627,6 +632,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             if source.runs
             else await asyncio.to_thread(estimate, xml.text)
         )
+        # A previous route may have warmed the destination tokenizer, even without a replay rejection.
+        await refresh_xml_wrapper()
         tighter_guidance = None
         for attempt in range(1, retry.max_attempts + 1):
             summary_input, included_runs, source = xml
@@ -688,12 +695,10 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     last_error = exc
                 if (
                     attempt < retry.max_attempts
-                    and model is not None
-                    and not wrapper_measured
                     and isinstance(exc, SummaryBudgetExceededError)
                     and exc.available_tokens is not None
                 ):
-                    wrapper_tokens, wrapper_measured = await asyncio.to_thread(estimate_summary_wrapper_tokens, model)
+                    await refresh_xml_wrapper()
                 decision = retry.retry_budget(
                     attempt=attempt,
                     budget=budget,

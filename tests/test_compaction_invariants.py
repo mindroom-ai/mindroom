@@ -1226,17 +1226,28 @@ async def test_summary_chunk_fails_before_dispatch_when_only_the_replay_wrapper_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("warm_on", "retry_reply", "serving_name"),
+    ("warm_on", "primary_replies", "serving_name"),
     [
-        pytest.param("summary-model", None, "summary-model", id="primary-fits"),
-        pytest.param("summary-model", "Short handoff", "summary-model", id="retry-after-warming"),
-        pytest.param("backup", None, "backup", id="backup-fits"),
-        pytest.param("summary-model", TimeoutError(), "backup", id="backup-after-warming"),
+        pytest.param("summary-model", ("Short handoff",), "summary-model", id="primary-fits"),
+        pytest.param(
+            "summary-model",
+            ("Long draft " * 100, "Short handoff"),
+            "summary-model",
+            id="retry-after-warming",
+        ),
+        pytest.param("backup", ("Short handoff",), "backup", id="backup-fits"),
+        pytest.param("summary-model", ("Long draft " * 100, TimeoutError()), "backup", id="backup-after-warming"),
+        pytest.param(
+            "summary-model",
+            (RuntimeError("summary service unavailable"),),
+            "backup",
+            id="backup-after-ordinary-failure",
+        ),
     ],
 )
 async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(
     warm_on: str,
-    retry_reply: str | TimeoutError | None,
+    primary_replies: tuple[str | Exception, ...],
     serving_name: str,
 ) -> None:
     warm = False
@@ -1249,11 +1260,7 @@ async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(
         warm = warm or name == warm_on
 
     destination = summary_model(token_counter=TokenCounter(estimate=estimate))
-    primary = (
-        summary_model("Short handoff", default=None)
-        if retry_reply is None
-        else summary_model("Long draft " * 100, retry_reply, default=None)
-    )
+    primary = summary_model(*primary_replies, default=None)
     fallback = summary_model("Backup handoff", default=None)
     summarizer = replace(
         _summarizer(primary, fallback=SummaryModel(fallback, "backup", 4_000)),
@@ -1269,14 +1276,14 @@ async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(
     assert estimate_summary_text_tokens(chunk.summary, destination, upper_bound=True) <= cap
     request, *retries = primary.requests
     assert request.messages[0].content == summarizer.prompt
-    if retry_reply is not None:
+    if len(primary_replies) > 1:
         [retry] = retries
         assert retry.messages[-1].content == request.messages[-1].content
         assert retry.messages[0].content != request.messages[0].content
     else:
         assert not retries
     assert len(fallback.requests) == (serving_name == "backup")
-    if retry_reply is not None and serving_name == "backup":
+    if warm_on == "summary-model" and serving_name == "backup":
         [backup_request] = fallback.requests
         body_tokens = cap - estimate_summary_text_tokens("", destination, upper_bound=True)
         assert backup_request.messages[0].content == summarizer.prompt + format_summary_body_budget(body_tokens)
