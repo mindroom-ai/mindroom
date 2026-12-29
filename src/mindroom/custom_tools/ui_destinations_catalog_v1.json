@@ -7049,17 +7049,17 @@
     },
     {
       "id": "threads",
-      "summary": "“Resolve” marks done; “Snooze” sets aside until later; “Not for me” hides for you until you reply or are mentioned. “Fork thread” branches; “Pin thread” keeps it atop the list; “Keep on the side” keeps it open beside another.",
+      "summary": "“Resolve” marks a thread done for the room; “Not for me” hides it only for you until you reply or are mentioned. “Snooze” defers only unpinned, unresolved threads. “Fork thread” branches; “Pin thread” keeps it atop the list and pins its first message; “Keep on the side” keeps it open beside another.",
       "title": "Threads"
     },
     {
       "id": "messages",
-      "summary": "“Pin Message” adds to room pins; “Save for later” bookmarks privately; “Remind me” nudges you later.",
+      "summary": "“Pin Message” adds to room pins; “Save for later” bookmarks privately; “Remind me” nudges you later; manage it in Activity → Reminders.",
       "title": "Messages"
     },
     {
       "id": "rooms-and-spaces",
-      "summary": "Spaces group rooms. “Archive Room” hides a room without leaving; “Leave Room” ends membership; “Mute” silences notifications.",
+      "summary": "Spaces group rooms. “Archive Room” hides a room without leaving; “Leave Room” ends membership. In the room menu, Notifications → Mute silences alerts.",
       "title": "Rooms & spaces"
     },
     {
@@ -7079,7 +7079,7 @@
     },
     {
       "id": "connections",
-      "summary": "Model accounts: Codex sign-in. Agent Keys: credentials for agent commands. Agents & tools: OAuth services for agents. External apps: share agent tools via MCP.",
+      "summary": "Model accounts: Codex sign-in. Agent Keys: API keys for agent command requests, not model access. Agents & tools: OAuth services for agents. External apps: share agent tools via MCP.",
       "title": "Connections"
     },
     {
