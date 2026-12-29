@@ -78,7 +78,7 @@ Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.
 A fresh, completed agent or team reply's own cost counts as soon as the reply finishes if the full amount is known, in chat and on the [OpenAI-compatible API](openai-api.md).
-Replies with only a subtotal, chat replies quoted at stale prices, and replies that finish after approval or restart recovery request a recount from recorded usage instead.
+Replies with only a subtotal, replies quoted at stale prices, and replies that finish after approval or restart recovery request a recount from recorded usage instead.
 Stopped or failed replies can also request a recount when their spend is unknown.
 Composer edits (`composer_edit`) also count toward the requester's cap immediately when the provider reports usage, including on model refusals.
 Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.

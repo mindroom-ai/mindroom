@@ -308,7 +308,14 @@ class BudgetMonitor:
         if fingerprint != previous:
             self._request_scan()
 
-    def response_finished(self, requester_id: str | None, cost_usd: float | None, started_at: datetime | None) -> None:
+    def response_finished(
+        self,
+        requester_id: str | None,
+        cost_usd: float | None,
+        started_at: datetime | None,
+        *,
+        priced_with: Config | None = None,
+    ) -> None:
         """Add a finished reply's cost to its requester's spend until a scan covers the reply, or request a scan.
 
         ``requester_id`` is the requester the reply ran for, which its stored run names, so the cost counts for the
@@ -318,7 +325,8 @@ class BudgetMonitor:
         ``cost_usd`` is the exact cost of the reply's stored usage, zero when it used no priced model, or None when it
         is unknown; then a scan counts the usage instead. ``started_at`` is when the reply's turn was requested, None
         when its cost cannot be dated; a scan dates usage by request, so a reply that started in an earlier month has
-        an unknown cost for this one.
+        an unknown cost for this one. ``priced_with`` is the config used to quote the turn; if its effective prices
+        changed, a scan after settlement must count the usage at current rates instead.
         """
         if requester_id is None:
             return
@@ -330,7 +338,7 @@ class BudgetMonitor:
             return
         if started_at is None or month_bounds(started_at)[0] != month_bounds(self.clock())[0]:
             cost_usd = None
-        if cost_usd is None:
+        if cost_usd is None or (priced_with is not None and model_prices(priced_with) != model_prices(config)):
             self._request_scan()
         elif cost_usd:
             self._costs_since_scan[user_id] = self._costs_since_scan.get(user_id, 0.0) + cost_usd

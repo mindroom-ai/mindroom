@@ -790,17 +790,23 @@ async def test_a_reply_counts_for_the_person_a_scan_charges(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-async def test_a_completed_unpriced_reply_neither_adds_nor_scans(
+@pytest.mark.parametrize("stale", [False, True], ids=["same-prices", "newly-priced"])
+async def test_a_zero_quote_requests_a_scan_only_if_prices_changed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stale: bool,
 ) -> None:
-    monitor, scans, _current = await _started(tmp_path, monkeypatch, {ALICE: 3.0})
+    monitor, scans, current = await _started(tmp_path, monkeypatch, {ALICE: 3.0})
+    priced_with = current[0].model_copy(deep=True)
+    if stale:
+        priced_with.models["luna"].pricing = None
 
-    monitor.response_finished(ALICE, 0.0, OCTOBER)
-    monitor.response_finished(BOB, 0.0, OCTOBER)
-    await _quiet()
-
-    assert scans.calls == 1
+    monitor.response_finished(ALICE, 0.0, OCTOBER, priced_with=priced_with)
+    if stale:
+        await _until(lambda: scans.calls == 2)
+    else:
+        await _quiet()
+    assert scans.calls == (2 if stale else 1)
     assert [(user.user_id, user.spend_usd) for user in monitor.status().users] == [(ALICE, 3.0)]
     await monitor.stop()
 

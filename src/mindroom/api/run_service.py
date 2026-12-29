@@ -194,6 +194,7 @@ class _Ending:
     error: str | None = None
     cost: float | None = None
     budget_cost: float | None = None
+    priced_with: Config | None = None
 
 
 class _Recovered(NamedTuple):
@@ -213,19 +214,20 @@ class _Resumed(NamedTuple):
     prior_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
 
 
-def _ending(result: TurnResult, attempt: _Resumed, budget: float | None) -> _Ending:
+def _ending(result: TurnResult, attempt: _Resumed, priced_with: Config | None) -> _Ending:
     wire = result.run_metadata.get(keys.AI_RUN_METADATA_KEY, {})
     usd = wire.get("cost", {}).get("usd")
     cost = None
     if not (wire.get("cost_unknown") or result.subagent_cost.unknown):
         cost = _total_cost(float(usd), result.subagent_cost) if usd is not None else attempt.cost
     completed = result.completed
+    budget = result.budget_cost_usd(priced_with) if priced_with is not None else None
     if completed is not None and completed.status is not RunStatus.error:
-        return _Ending("completed", cost=cost, budget_cost=budget)
+        return _Ending("completed", cost=cost, budget_cost=budget, priced_with=priced_with)
     error = result.text if completed else "Agent execution failed"
     if result.failed:
         error = redact_sensitive_text(failure_text(result.failed.reply.error))
-    return _Ending("failed", error, cost, budget)
+    return _Ending("failed", error, cost, budget, priced_with)
 
 
 async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: RunRecord | None = None) -> _Recovered:
@@ -389,7 +391,12 @@ class RunService:
             if number is not None:
                 live.last_event = number
                 monitor = app_state(self.app).runtime.budget_monitor
-                monitor.response_finished(row.requester_id, ending.budget_cost, datetime.fromisoformat(row.created_at))
+                monitor.response_finished(
+                    row.requester_id,
+                    ending.budget_cost,
+                    datetime.fromisoformat(row.created_at),
+                    priced_with=ending.priced_with,
+                )
         except Exception:
             logger.exception("Couldn't settle API run", run_id=row.id)
             if self.ready:
@@ -464,8 +471,7 @@ class RunService:
         record = result.completed.record if result.completed and not attempt.paused else None
         await live.flush(record.content if record else None)
         # A scan may already have counted spend saved before an approval or recovery.
-        budget = None if attempt.paused or row.restarts else result.budget_cost_usd(config)
-        return _ending(result, attempt, budget)
+        return _ending(result, attempt, None if attempt.paused or row.restarts else config)
 
     async def _resume(  # noqa: C901, PLR0911, PLR0912 - ordered recovery outcomes
         self,

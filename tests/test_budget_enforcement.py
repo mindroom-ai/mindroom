@@ -153,8 +153,12 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
     _budget(config, monthly_limit_usd=None)
     assert bot.client is not None
     bot.client.room_send.return_value = nio.RoomSendResponse(event_id="$response", room_id="!room:localhost")
-    response_finished = MagicMock()
-    monkeypatch.setattr(bot.orchestrator.budgets, "response_finished", response_finished)
+    monitor = BudgetMonitor(
+        runtime_paths=coordinator.deps.runtime_paths,
+        config_provider=lambda: bot.orchestrator.config,
+    )
+    set_month_spend(monitor, {})
+    monkeypatch.setattr(bot.orchestrator, "_budgets", monitor)
     if usage_kind in {"unpriced", "priced-before-generation"}:
         config.models["default"].pricing = None
     if usage_kind == "priced-before-generation":
@@ -207,11 +211,9 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
         ]
         assert published[-1]["cost"] == {"usd": "0.008"}
         assert published[-1]["cost_unknown"] is True
-    expected = {"partial": None, "unpriced": 0.0, "repriced-after-delivery": None}.get(
-        usage_kind,
-        pytest.approx(0.008),
-    )
-    response_finished.assert_called_once_with("@user:localhost", expected, request.requested_at)
+    recount = usage_kind in {"partial", "repriced-after-delivery"}
+    assert monitor._wake.is_set() is recount
+    assert monitor._spend_usd("@user:localhost") == pytest.approx(0.0 if recount or usage_kind == "unpriced" else 0.008)
 
 
 def _budgets_with_spend(
@@ -613,7 +615,12 @@ def test_openai_compat_completion_adds_its_cost_for_its_requester(
 
     assert reply.status_code == 200
     # Alice is over her zero cap, so the reply runs on luna: 1,000 input tokens at $0.20 and 100 at $1.25 per million.
-    response_finished.assert_called_once_with("@alice:localhost", None if cost is None else pytest.approx(cost), ANY)
+    response_finished.assert_called_once_with(
+        "@alice:localhost",
+        None if cost is None else pytest.approx(cost),
+        ANY,
+        priced_with=config,
+    )
     assert response_finished.call_args.args[2] <= datetime.now(UTC)
 
 

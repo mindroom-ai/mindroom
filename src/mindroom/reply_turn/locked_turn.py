@@ -19,7 +19,6 @@ from mindroom.ai_run_metadata import model_payload
 from mindroom.ai_runtime import bind_mid_turn_conversation_context, follow_up_sources
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
-from mindroom.budgets.pricing import model_prices
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import mid_turn
 from mindroom.contacts.turns import contact_room
@@ -264,14 +263,7 @@ class LockedTurns:
             try:
                 orchestrator.automations.response_finished(source_event_ids, succeeded=succeeded)
             finally:
-                # A pricing reload may already have scanned before this turn stored its usage.
-                if (
-                    cost_usd is not None
-                    and priced_with is not None
-                    and model_prices(priced_with) != model_prices(self.deps.runtime.config)
-                ):
-                    cost_usd = None
-                orchestrator.budgets.response_finished(requester_id, cost_usd, started_at)
+                orchestrator.budgets.response_finished(requester_id, cost_usd, started_at, priced_with=priced_with)
 
         return notify
 

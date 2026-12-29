@@ -2935,7 +2935,7 @@ async def test_an_agent_stream_the_client_left_tells_budgets_its_cost_is_unknown
         session_id="session-123",
         execution_identity=execution_identity,
     )
-    cost = openai_compat._CompletionCost()
+    cost = openai_compat._CompletionCost(priced_with=test_config)
     monitor = MagicMock(spec=BudgetMonitor)
     completion_lock = asyncio.Lock()
     await completion_lock.acquire()
@@ -2959,7 +2959,12 @@ async def test_an_agent_stream_the_client_left_tells_budgets_its_cost_is_unknown
     with suppress(ClientDisconnect, OSError):
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
 
-    monitor.response_finished.assert_called_once_with("@alice:localhost", None, cost.started_at)
+    monitor.response_finished.assert_called_once_with(
+        "@alice:localhost",
+        None,
+        cost.started_at,
+        priced_with=test_config,
+    )
     assert not completion_lock.locked()
 
 
@@ -2999,7 +3004,7 @@ async def test_detached_team_finishes_budget_with_only_a_complete_quote(partial:
     async def events() -> AsyncGenerator[RunFinished]:
         yield RunFinished(record)
 
-    cost = openai_compat._CompletionCost()
+    cost = openai_compat._CompletionCost(priced_with=config)
     monitor = MagicMock(spec=BudgetMonitor)
     lock = asyncio.Lock()
     await lock.acquire()
@@ -3018,7 +3023,12 @@ async def test_detached_team_finishes_budget_with_only_a_complete_quote(partial:
         pass
 
     await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
-    monitor.response_finished.assert_called_once_with("@alice:localhost", None if partial else 0.25, cost.started_at)
+    monitor.response_finished.assert_called_once_with(
+        "@alice:localhost",
+        None if partial else 0.25,
+        cost.started_at,
+        priced_with=config,
+    )
     assert not lock.locked()
 
 

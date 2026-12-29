@@ -158,6 +158,7 @@ class _CompletionCost:
 
     usd: float | None = None
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    priced_with: Config | None = None
 
 
 async def _finish_openai_completion(
@@ -168,7 +169,7 @@ async def _finish_openai_completion(
 ) -> None:
     """Release the session lock and add the finished completion's cost to its requester's spend."""
     _release_openai_completion_lock(completion_lock)
-    budget_monitor.response_finished(requester_id, cost.usd, cost.started_at)
+    budget_monitor.response_finished(requester_id, cost.usd, cost.started_at, priced_with=cost.priced_with)
 
 
 def _attach_openai_completion_lock_release(
@@ -648,7 +649,7 @@ async def _chat_completions(
     )
     execution_identity = api_execution_identity(agent_name, requester_id, session_id, runtime_paths)
     runtime = app_state(request.app).runtime
-    cost = _CompletionCost()
+    cost = _CompletionCost(priced_with=config)
     completion_lock = _openai_completion_lock(
         runtime_paths=runtime_paths,
         agent_name=agent_name,

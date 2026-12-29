@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from shlex import quote
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
 
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api import run_approvals, run_service
 from mindroom.api.app_state import app_state
-from mindroom.api.openai_compat import api_execution_identity
+from mindroom.api.openai_compat import api_execution_identity, current_config
 from mindroom.api.run_service import RunService
 from mindroom.budgets.monitor import BudgetMonitor, budget_model
 from mindroom.config.access import ResponderAccessConfig
@@ -164,6 +166,93 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
                 "failed": False,
                 "result": "contents of note",
             }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["run", "json", "sse"])
+async def test_fresh_api_turn_recounts_after_reload_before_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+) -> None:
+    """A recount during the held request misses its usage; settlement must request another at the new rates."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "fixture-key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"fixture-key": PERSON}),
+        },
+    )
+    config = run_config()
+    config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
+    config.agents["general"].tools = []
+    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
+    config.budgets = BudgetsConfig(monthly_limit_usd=0.10, fallback_model="fallback")
+    repriced = config.model_copy(deep=True)
+    repriced.models["default"].pricing = ModelPricing(input=10, output=20)
+    dispatched, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_usage() -> None:
+        dispatched.set()
+        await release.wait()
+
+    primary = ScriptedModel(
+        [[Await(hold_usage), *answer("Metered.", usage(10_000, 1_000), chunk=32)]],
+        identity=IDENTITY,
+    )
+    fallback = ScriptedModel(
+        [answer("Fallback.", usage(1, 0), chunk=32)],
+        identity=ModelIdentity(id="fallback", provider="Ollama"),
+    )
+    install_model_providers(
+        monkeypatch,
+        {"default": pipeline_provider(primary), "fallback": pipeline_provider(fallback)},
+    )
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: current_config(app, paths))
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    async with (
+        api_run_runtime(tmp_path, paths, app=app, config=config) as (_, _, service),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client,
+    ):
+        await service.start()
+
+        async def invoke() -> tuple[str, float | None]:
+            if route == "run":
+                row, _ = await service.submit(PERSON, PERSON, None, "general", "Work")
+                live = service.live(row.id)
+                assert live is not None
+                await live.task
+                ended = await wait_ended(service.store, row)
+                assert ended.state == "completed", ended.error
+                assert ended.output is not None
+                return ended.output, ended.cost_usd
+            response = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer fixture-key"},
+                json={"model": "general", "messages": [{"role": "user", "content": "Work"}], "stream": route == "sse"},
+            )
+            assert response.status_code == 200, response.text
+            return response.text, None
+
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(invoke())
+            await asyncio.wait_for(dispatched.wait(), 8)
+            publish_api_config(app, repriced)
+            await monitor._scan(requested=True)
+            assert monitor.spend_ready_for(repriced)
+            assert monitor._spend_usd(PERSON) == 0.0
+            release.set()
+        output, public_cost = first.result()
+        assert "Metered." in output
+        if route == "run":
+            assert public_cost == pytest.approx(0.012)
+        assert monitor._spend_usd(PERSON) == 0.0
+        assert monitor._wake.is_set()
+        await monitor._scan(requested=True)
+        assert monitor._spend_usd(PERSON) == pytest.approx(0.12)
+        assert "Fallback." in (await invoke())[0]
+        assert (len(primary.requests), len(fallback.requests)) == (1, 1)
 
 
 @pytest.mark.asyncio

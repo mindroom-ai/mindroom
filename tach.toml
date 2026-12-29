@@ -7088,7 +7088,6 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.cancellation",
     "mindroom.memory.functions",
-    "mindroom.budgets.pricing",
 ]
 visibility = [
     "mindroom.bot",
