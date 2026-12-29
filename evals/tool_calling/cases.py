@@ -326,7 +326,7 @@ CASES: tuple[EvalCase, ...] = (
             "find_ui",
             lambda a: _str(a.get("query")),
             (CHAT_MODELS_URL,),
-            rf"\[[^\[\]\\<>\r\n]+\]\({re.escape(CHAT_MODELS_URL)}\)",
+            rf"\[(?=\s*[^\s\]])[^\[\]\\<>`*_~\r\n]+\]\({re.escape(CHAT_MODELS_URL)}\)",
         ),
     ),
     EvalCase(

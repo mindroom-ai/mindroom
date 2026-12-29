@@ -305,6 +305,11 @@ async def test_discovery_journey_failures(turns: list[_Step], failure: str | Non
         ("discover_chat_settings_link", "[mindroom://ui/connections/models](mindroom://ui/settings/account)"),
         ("discover_chat_settings_link", "[Models](mindroom://ui/connections/models-other)"),
         ("discover_chat_settings_link", r"[Models\](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[ \t ](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[`Models`](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[**Models**](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[_Models_](mindroom://ui/connections/models)"),
+        ("discover_chat_settings_link", "[~~Models~~](mindroom://ui/connections/models)"),
     ],
 )
 @pytest.mark.asyncio
@@ -312,6 +317,26 @@ async def test_discovery_journey_checks_exact_final_fact(case_id: str, answer: s
     """A matching substring is not the requested status, ID, URL, or link destination."""
     result = await _run(case_id, *_SCRIPTS[case_id][:-1], answer)
     assert (result.passed, result.journey_failure) == (False, "outcome")
+
+
+@pytest.mark.asyncio
+async def test_discovery_journey_checks_all_final_text_blocks() -> None:
+    """The right answer in the first block does not excuse extra text in a later block."""
+    answer = Message(
+        role="assistant",
+        content=[{"type": "text", "text": _WF_ANSWER}, {"type": "text", "text": "Another run is pending."}],
+    )
+    provider = _ScriptedProvider([[_WF_SEARCH], [_WF_LIST], TurnCompleted(message=answer, stop_reason="end")])
+    result = await evaluate_case(CASES_BY_ID["discover_workflow_by_name"], provider)
+    assert (result.passed, result.journey_failure) == (False, "outcome")
+
+
+@pytest.mark.asyncio
+async def test_discovery_thread_tags_returns_room_wide_mapping() -> None:
+    """Room-wide tag listings map thread IDs to their tags."""
+    case_id = "discover_unresolved_threads"
+    result = await _run(case_id, *_SCRIPTS[case_id])
+    assert json.loads(result.calls[-1].result_preview)["threads"] == {"$needs-triage": {}}
 
 
 @pytest.mark.parametrize("flag", ["saveOnly", "returnAttachment"])

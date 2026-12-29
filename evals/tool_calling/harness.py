@@ -242,7 +242,7 @@ def _stateful_stub(name: str, action: str, kw: Mapping[str, Any], state: dict[st
             tags.pop(str(kw["tag"]), None)
         extra: dict[str, Any] = {"tags": dict(tags)} if action == "list" else {"tag": kw["tag"]}
         if lists_unresolved_threads(kw):
-            extra = {"include_untagged": True, "threads": [{"thread_id": UNRESOLVED_THREAD, "tags": {}}]}
+            extra = {"include_untagged": True, "threads": {UNRESOLVED_THREAD: {}}}
         return {"status": "ok", "tool": "thread_tags", "action": action, **extra}
     wf_run = {"run_id": "wf_01", "title": "nightly-smoke", "status": "completed"}
     if name == "workflow_read":
@@ -461,7 +461,7 @@ def _verify_case(
     try:
         if isinstance(verifier := case.verify, DiscoveryJourney):
             final = record.messages[-1] if record and record.messages else None
-            answer = final.get_content_string() if final and final.role == "assistant" and not final.tool_calls else ""
+            answer = final.authored_text() if final and final.role == "assistant" and not final.tool_calls else ""
             tools = record.tools if record else None
             result = next((c.result or "" for c in tools or () if c.tool_name == verifier.tool), "")
             failure = verifier.failure(calls, result, answer)
