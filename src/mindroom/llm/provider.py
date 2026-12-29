@@ -72,8 +72,8 @@ class Capabilities:
     omitted_media: frozenset[MediaKind] = frozenset()
     url_media: frozenset[MediaKind] = frozenset()
     media_protocol: str | None = None
-    # A resource endpoint can route the same model body to different Azure deployments.
-    media_deployment: str | None = None
+    # Azure can serve the same model body through different deployments and API versions.
+    media_azure_route: tuple[str | None, str | None] | None = None
     # Learn against the model sent on the wire, and only if the route pins that model.
     media_model_id: str | None = None
     media_learning: bool = True

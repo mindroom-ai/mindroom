@@ -33,6 +33,7 @@ __all__ = [
     "LEARNED_WEBP_UNSUPPORTED",
     "MAX_SCANNED_ERROR_CHARS",
     "PAYLOAD_TOO_LARGE_STATUS",
+    "UNSUPPORTED_MEDIA_TYPE_STATUS",
     "MediaRoute",
     "is_combination_rejection",
     "is_webp_transcode_candidate",
@@ -43,7 +44,7 @@ __all__ = [
 ]
 
 PAYLOAD_TOO_LARGE_STATUS = 413
-_UNSUPPORTED_MEDIA_TYPE_STATUS = 415
+UNSUPPORTED_MEDIA_TYPE_STATUS = 415
 # Provider errors naming a capability or format are short; capping the scan keeps regexes cheap on huge errors.
 MAX_SCANNED_ERROR_CHARS = 2000
 _MAX_WEBP_OUTPUT_BYTES = MAX_INLINE_IMAGE_BYTES
@@ -77,7 +78,7 @@ class MediaRoute:
     model_id: str
     endpoint: str | None
     protocol: str | None
-    deployment: str | None
+    azure_route: tuple[str | None, str | None] | None
 
 
 # Learned WebP limits live for the process only; a provider may add support at any time.
@@ -96,7 +97,7 @@ def media_route(inner: ModelProvider) -> MediaRoute | None:
         model_id,
         identity.endpoint,
         capabilities.media_protocol,
-        capabilities.media_deployment,
+        capabilities.media_azure_route,
     )
 
 
@@ -213,7 +214,7 @@ def is_webp_transcode_candidate(
     """Return whether ``error`` looks like an image format/MIME rejection worth retrying with transcoded WebP."""
     if (
         not local_images
-        or not (isinstance(error, InvalidRequest) or error.status_code == _UNSUPPORTED_MEDIA_TYPE_STATUS)
+        or not (isinstance(error, InvalidRequest) or error.status_code == UNSUPPORTED_MEDIA_TYPE_STATUS)
         or (isinstance(error, InvalidRequest) and error.inline_file_rejection is not None)
         or error.status_code == PAYLOAD_TOO_LARGE_STATUS
         or is_image_capability_gap

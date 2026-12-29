@@ -537,7 +537,9 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         structured_output=structured_output,
         omitted_media=omitted,
         media_protocol="chat",
-        media_deployment=settings.effective_azure_deployment if route_key == "azure" and not base_url else None,
+        media_azure_route=settings.effective_azure_route(include_deployment=not base_url)
+        if route_key == "azure"
+        else None,
         media_model_id=sent_model_id,
         media_learning=settings.pins_media_route(sent_model_id),
         # Cerebras takes image_url parts, but their URLs must be inline data.

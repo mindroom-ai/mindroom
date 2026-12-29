@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.providers.extra_kwargs import SECRET
 from mindroom.providers.names import is_unpinned_openrouter_route
 from mindroom.providers.wire_options import (
@@ -241,10 +242,11 @@ class ChatSettings(_WireSettings):
     kimi_home: str | None = None
     prompt_cache_key: str | None = None
 
-    @property
-    def effective_azure_deployment(self) -> str | None:
-        """The deployment the Azure client receives, including an explicit client override."""
-        return (self.client_params or {}).get("azure_deployment", self.azure_deployment)
+    def effective_azure_route(self, *, include_deployment: bool = True) -> tuple[str | None, str | None]:
+        """Return the Azure deployment and API version, including explicit client overrides."""
+        client = self.client_params or {}
+        deployment = client.get("azure_deployment", self.azure_deployment) if include_deployment else None
+        return deployment, client.get("api_version", self.api_version or AZURE_OPENAI_API_VERSION_DEFAULT)
 
     def request_fields(self) -> dict[str, Any]:
         """Return the request fields a Chat request sends from these settings, unset ones as None.

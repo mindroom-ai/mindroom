@@ -285,6 +285,8 @@ def _names_capability_gap(
     """Return explicitly unsupported kinds fully removed by a successful retry, excluding input-specific errors."""
     if isinstance(error, ContextWindowExceeded) or error.status_code == webp.PAYLOAD_TOO_LARGE_STATUS:
         return frozenset()
+    if for_learning and error.status_code == webp.UNSUPPORTED_MEDIA_TYPE_STATUS:
+        return frozenset()
     text = str(error).lower()
     if any(marker in text for marker in _INPUT_SPECIFIC_ERROR_MARKERS):
         return frozenset()
@@ -379,7 +381,7 @@ def _remember_inline_retry(
 
 async def _wait_for_rejected_session(error: ProviderError) -> None:
     """Wait for the retry's own slot outside the timed stream read, so slow teardown cannot mask the rejection."""
-    if isinstance(error, InvalidRequest) and (retirement := error.session_retirement) is not None:
+    if (retirement := error.session_retirement) is not None:
         # The registry releases the slot and reports close errors independently of the retry.
         await asyncio.gather(retirement, return_exceptions=True)
 

@@ -105,6 +105,7 @@ class ProviderError(Exception):
         self.replay_stripped = False
         # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
         self.retry_budget: object | None = None
+        self.session_retirement: Future[None] | None = None  # The failed CLI attempt's shielded slot release.
 
 
 class CodexIncludedUsageExhausted(ProviderError):  # noqa: N818
@@ -142,7 +143,6 @@ class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
 
     inline_file_rejection: InlineFileRejection | None = None  # None means no recognized inline file rejection.
-    session_retirement: Future[None] | None = None  # The rejected CLI attempt's shielded slot release.
 
     def rejecting_files(self, ids: Iterable[str], route: str | None = None) -> Self:
         """Return this error naming ``ids`` as the only inline files it rejects, which the media retry then omits."""

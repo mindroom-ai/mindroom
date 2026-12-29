@@ -14,7 +14,7 @@ from copilot.rpc import HandlePendingToolCallRequest
 from copilot.session_events import ExternalToolRequestedData, SessionErrorData, SessionIdleData
 from copilot.tools import tool_result_to_external_tool_text_result_for_llm
 
-from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderUnavailable
+from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
@@ -201,7 +201,7 @@ class GitHubCopilotProvider:
         ):
             session = SESSIONS.claim((conversation, prefix, tuple(call["id"] for call in tail[0].tool_calls or ())))
         rests = False
-        failure: BaseException | None = None
+        failure: ProviderError | GeneratorExit | None = None
         no_tools = disables_tools(request.tool_choice)
         keep_idle = self.scope is not None and not is_one_off(request)
         turn_id = uuid4().hex
@@ -264,11 +264,12 @@ class GitHubCopilotProvider:
                 yield event
         except ProcessExitedError:
             msg = "GitHub Copilot disconnected unexpectedly."
-            raise ProviderUnavailable(msg, provider=self.identity.provider) from None
+            failure = ProviderUnavailable(msg, provider=self.identity.provider)
+            raise failure from None
         except JsonRpcError as error:
             failure = classify_copilot_error(error, self.identity.provider)
             raise failure from None
-        except (GeneratorExit, InvalidRequest) as error:
+        except (GeneratorExit, ProviderError) as error:
             failure = error
             raise
         finally:

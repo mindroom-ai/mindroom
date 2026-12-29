@@ -743,6 +743,37 @@ async def test_compatible_http_400_retries_with_the_standard_image_part(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param({"message": "Unsupported MIME type: audio/wav"}, id="mime"),
+        pytest.param({"message": "Unsupported Media Type", "param": "input[0].content[2].input_audio"}, id="param"),
+        pytest.param({"message": "Audio input is not supported by this model."}, id="capability-wording"),
+    ],
+)
+async def test_responses_http_415_keeps_the_png_without_learning_an_audio_ban(
+    tmp_path: Path,
+    error: dict[str, str],
+) -> None:
+    """The rejected WAV is not evidence that the same route rejects other audio."""
+    spec = FAMILIES["openai_responses"]
+    config = {**spec.config, "extra_kwargs": {"base_url": "http://compatible.test/v1"}}
+    wire = Wire(httpx.Response(415, json={"error": error}), spec.reply(), spec.reply())
+    provider = pipeline_provider(replace(spec, config=config).adapter(tmp_path, wire))
+    wav = replace(_CLIP, content=pcm_to_wav(b"\x00\x00"))
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[wav])])
+
+    assert (await complete(provider, request)).content == "ok"
+    assert (await complete(provider, request)).content == "ok"
+
+    assert len(wire.requests) == 3
+    first, retry, fresh = (user_parts(wire.body(i)) for i in range(3))
+    assert [part["type"] for part in first] == ["input_text", "input_image", "input_audio"]
+    assert retry[1:] == first[1:2]
+    assert fresh == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("route", "kind"),
     [
         pytest.param({"provider": "llama_cpp"}, "video", id="llama-cpp-video"),
@@ -950,29 +981,33 @@ async def test_learned_video_rejection_stays_on_the_provider_and_wire_that_rejec
 
 
 @pytest.mark.asyncio
-async def test_learned_azure_media_rejection_stays_on_the_effective_deployment(tmp_path: Path) -> None:
-    """Identical model bodies can target different Azure deployment paths through client overrides."""
+@pytest.mark.parametrize("by_version", [False, True], ids=["deployment", "api-version"])
+async def test_learned_azure_media_rejection_stays_on_the_effective_route(tmp_path: Path, *, by_version: bool) -> None:
+    """Identical model bodies can target different Azure deployments or API versions through client overrides."""
     model = "same-wire-model"
     reply = FAMILIES["openai_chat"].reply
     wire = Wire(_rejected({"message": "This model does not support audio input"}), reply(), reply(), reply())
     request = ModelRequest(messages=[Message(role="user", content=_PROMPT, audio=[_CLIP])])
     config = {"provider": "azure", "id": "configured-model", "api_key": "test-key"}
 
-    for index, deployment in enumerate(("rejects-audio", "accepts-audio", "rejects-audio")):
+    rejected = ("rejects-audio", "2024-10-21")
+    accepted = ("rejects-audio", "2025-04-01-preview") if by_version else ("accepts-audio", rejected[1])
+    for index, (deployment, version) in enumerate((rejected, accepted, rejected)):
         root = tmp_path / str(index)
         root.mkdir()
         extra = {
             "azure_endpoint": "https://resource.openai.azure.com",
             "azure_deployment": "shadowed",
-            "client_params": {"azure_deployment": deployment},
+            "api_version": rejected[1] if index == 1 else accepted[1],
+            "client_params": {"azure_deployment": deployment, "api_version": version},
             "request_params": {"model": model},
         }
         adapter = openai_family_adapter({**config, "extra_kwargs": extra}, root, wire.respond)
         assert (await complete(pipeline_provider(adapter), request)).content == "ok"
 
-    assert [sent.url.path for sent in wire.requests] == [
-        f"/openai/deployments/{deployment}/chat/completions"
-        for deployment in ("rejects-audio", "rejects-audio", "accepts-audio", "rejects-audio")
+    assert [(sent.url.path, sent.url.params["api-version"]) for sent in wire.requests] == [
+        (f"/openai/deployments/{deployment}/chat/completions", version)
+        for deployment, version in (rejected, rejected, accepted, rejected)
     ]
     assert [wire.body(i)["model"] for i in range(4)] == [model] * 4
     assert [sends(wire.body(i), b"RIFF clip") for i in range(4)] == [True, False, True, False]

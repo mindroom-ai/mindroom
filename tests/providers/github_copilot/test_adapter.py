@@ -569,9 +569,24 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
     assert all(session["tools"]["definitions"][0]["name"] == _LOOKUP.name for session in cli.rpc("session.create"))
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param({"statusCode": 400, "message": "Bad request"}, id="invalid-request"),
+        pytest.param(
+            {
+                "statusCode": 400,
+                "providerErrorCode": "context_length_exceeded",
+                "message": "Maximum context length exceeded",
+            },
+            id="context-overflow",
+        ),
+    ],
+)
 async def test_remote_document_retry_keeps_an_unrelated_parked_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    error: dict[str, int | str],
 ) -> None:
     monkeypatch.setattr(SESSIONS, "max_processes", 2)
     other = fake_cli(tmp_path / "other", {"calls": [["call_parked", "a"]]})
@@ -584,7 +599,7 @@ async def test_remote_document_retry_keeps_an_unrelated_parked_session(
 
     refusal = {
         "user_message": {"supportedNativeDocumentMimeTypes": [_PDF]},
-        "session_error": {"errorType": "api_error", "statusCode": 400, "message": "Bad request"},
+        "session_error": {"errorType": "api_error", **error},
     }
     cli = fake_cli(tmp_path / "request", refusal, {"text": ["Retried."]})
     idle_limit = 1.0

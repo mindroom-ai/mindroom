@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from mindroom.llm.errors import InvalidRequest
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
@@ -174,7 +174,7 @@ class ClaudeCodeProvider:
             if session is None or not await self._continue(request, continued, session):
                 session = await self._rebuild(request, session)
             rests = False
-            failure: InvalidRequest | GeneratorExit | None = None
+            failure: ProviderError | GeneratorExit | None = None
             try:
                 async for event in read_step(session, self.identity, timer):
                     answer = session.answer
@@ -195,7 +195,7 @@ class ClaudeCodeProvider:
                     raise
                 # The process that starts over closes this one when it takes its slot, and no sooner.
                 rests = True
-            except (GeneratorExit, InvalidRequest) as error:
+            except (GeneratorExit, ProviderError) as error:
                 failure = error
                 raise
             else:

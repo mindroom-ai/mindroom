@@ -85,7 +85,7 @@ _BAD_REQUEST_STATUS = 400
 # also sends one with a ``Retry-After`` header when the requests it is still settling fill a low balance's in-flight
 # spending budget, which a wait can let through; that one is final too.
 _PAYMENT_REQUIRED_STATUS = 402
-_INVALID_REQUEST_STATUSES = frozenset({_BAD_REQUEST_STATUS, 404, 413, 422})
+_INVALID_REQUEST_STATUSES = frozenset({_BAD_REQUEST_STATUS, 404, 413, 415, 422})
 _HTTP_CLIENT_ERROR_RANGE = range(400, 500)
 # llama-server throws these request rejections as HTTP 500 on both native Ollama and compatible OpenAI endpoints.
 _LLAMA_MEDIA_REJECTIONS = frozenset(
