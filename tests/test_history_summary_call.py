@@ -13,7 +13,9 @@ import pytest
 from structlog.testing import capture_logs
 
 import mindroom.background_tasks as background_tasks_module
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionOverrideConfig, ModelConfig, ReasoningConfig
 from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS
@@ -48,6 +50,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import TableNames
+from mindroom.tool_system.runtime_context import live_config_context
 from tests.fakes.scripted_model import Await
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.fakes.token_counter import quarter_tokens
@@ -350,29 +353,44 @@ async def test_compaction_summary_outer_cancellation_returns_without_waiting_for
 
 
 @pytest.mark.asyncio
-async def test_compaction_summary_outer_cancellation_wins_over_provider_cleanup_error() -> None:
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_compaction_summary_outer_cancellation_wins_over_provider_cleanup_error(opt_out: bool) -> None:
     call = _ProviderCall()
-    summary_task = asyncio.create_task(
-        generate_compaction_summary(
-            model=summary_model([Await(call.failing_cleanup)]),
-            summary_input="Current prompt",
-            summary_prompt=COMPACTION_SUMMARY_PROMPT,
-            timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
-            on_usage=None,
-        ),
-    )
+    config = Config(agents={"agent": AgentConfig(display_name="Agent")})
+    live = config.model_copy(deep=True)
+    live.agents["agent"].log_llm_requests = False if opt_out else None
+    with patch("mindroom.history.summary_call.logger") as logger:
+        with agent_ai_policy_scope(config, "agent"), live_config_context(lambda: config):
+            summary_task = asyncio.create_task(
+                generate_compaction_summary(
+                    model=summary_model([Await(call.failing_cleanup)]),
+                    summary_input="Current prompt",
+                    summary_prompt=COMPACTION_SUMMARY_PROMPT,
+                    timeout_seconds=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
+                    on_usage=None,
+                ),
+            )
 
-    await asyncio.wait_for(call.started.wait(), timeout=0.1)
-    summary_task.cancel()
+        await asyncio.wait_for(call.started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        config = live
+        summary_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(summary_task, timeout=SETTLE_TIMEOUT_SECONDS)
 
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(summary_task, timeout=0.1)
+        assert call.task is not None
+        # The caller registered its logging callback before returning from cancellation.
+        callbacks_finished = asyncio.Event()
+        call.task.add_done_callback(lambda _: callbacks_finished.set())
+        await asyncio.wait_for(callbacks_finished.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        with pytest.raises(RuntimeError, match="provider cleanup failed"):
+            call.task.result()
 
-    await asyncio.wait_for(call.cancelled.wait(), timeout=0.1)
-    assert call.task is not None
-    assert call.task.done() is True
-    with pytest.raises(RuntimeError, match="provider cleanup failed"):
-        call.task.result()
+    [late] = [
+        event
+        for event in logger.warning.call_args_list
+        if event.args == ("Detached compaction request raised after caller moved on",)
+    ]
+    assert bool(late.kwargs.get("exc_info")) is not opt_out
 
 
 @pytest.mark.asyncio

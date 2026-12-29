@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.recovery import ApprovalRecovery
@@ -685,10 +686,15 @@ async def test_resumed_completed_finishes_without_finalizing_again(tmp_path: Pat
     )
 
 
-async def test_resumed_raised_fences_with_error_and_settles_its_text(tmp_path: Path) -> None:
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_resumed_raised_fences_with_error_and_settles_its_text(tmp_path: Path, opt_out: bool) -> None:
     """A resume that raised before its answer fences the observed claim with its error and settles it."""
     bot = _new_bot(tmp_path)
-    with _observed(bot) as observer:
+    if opt_out:
+        live = bot.config.model_copy(deep=True)
+        live.agents["general"].log_llm_requests = False
+        bot.orchestrator.config = live
+    with _observed(bot) as observer, capture_logs() as logs:
         assert (
             await _resume(
                 bot,
@@ -698,6 +704,8 @@ async def test_resumed_raised_fences_with_error_and_settles_its_text(tmp_path: P
             is False
         )
     assert await _outcome(bot, observer) == _settled(NoteKind.ERROR, "context refresh failed", ReplyState.FAILED)
+    [failure] = [entry for entry in logs if entry["event"] == "approval_continuation_failed"]
+    assert bool(failure.get("exc_info")) is not opt_out
 
 
 async def test_resumed_raised_after_its_answer_finalizes_it_again(tmp_path: Path) -> None:

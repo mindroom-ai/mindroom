@@ -1124,6 +1124,7 @@ async def _compact_scope(
         runs_before=len(basis.runs) + 1,
         compaction_lifecycle=compaction.lifecycle,
         compact=compact,
+        config=policy.config,
     )
     if conversation_changed:
         raise ConversationChangedError

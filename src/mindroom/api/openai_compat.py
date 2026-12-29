@@ -27,6 +27,7 @@ from starlette.background import BackgroundTask
 
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import AIStreamChunk, ai_response, stream_agent_response
+from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
@@ -83,6 +84,7 @@ from mindroom.tool_system.runtime_context import (
     detached_judgment_observation,
     detached_tool_scope,
     live_config_context,
+    payload_logging_vetoed,
 )
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
@@ -767,6 +769,27 @@ async def prepare_agent_turn(
 # ---------------------------------------------------------------------------
 
 
+def _log_completion_failure(
+    config: Config,
+    entity: str,
+    event: str,
+    error: Exception | None,
+    *,
+    session_id: str | None = None,
+    traceback: bool = False,
+) -> None:
+    # The inner stream may already have unwound. Take the roster from this request, not a reloaded team.
+    with entity_ai_policy_scope(config, entity):
+        vetoed = payload_logging_vetoed(config, entity)
+    fields = {"team": entity} if session_id is None else {"model": entity, "session_id": session_id}
+    error_type = type(error).__name__ if error is not None else None
+    if traceback:
+        logger.error(event, **fields, error_type=error_type, exc_info=not vetoed)
+    else:
+        detail = redact_sensitive_text(failure_text(error)) if error is not None and not vetoed else None
+        logger.warning(event, **fields, error_type=error_type, error=detail)
+
+
 async def _non_stream_completion(
     turn: ResponseTurnContext,
     config: Config,
@@ -783,11 +806,12 @@ async def _non_stream_completion(
     # that failed for want of a provider key answers with its reply, the setup guidance the user has to read.
     if result.completed is None and not (failed is not None and needs_provider_key(failed.reply.error)):
         # The reply text can hold the answer the turn had started, which is conversation content; log only why it failed.
-        logger.warning(
+        _log_completion_failure(
+            config,
+            agent_name,
             "AI response failed",
-            model=agent_name,
+            failed.reply.error if failed is not None else None,
             session_id=session_id,
-            error=redact_sensitive_text(failure_text(failed.reply.error)) if failed is not None else None,
         )
         return error_response(500, "Agent execution failed", error_type="server_error")
 
@@ -829,6 +853,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
 ) -> StreamingResponse | JSONResponse:
     """Handle streaming chat completion via SSE."""
     agent_name, session_id = turn.entity_label, turn.session_id
+    log_failure = partial(_log_completion_failure, config, agent_name, session_id=session_id)
     run_metadata: dict[str, Any] = {}
     stream = cast(
         "AsyncGenerator[AIStreamChunk]",
@@ -846,8 +871,8 @@ async def _stream_completion(  # noqa: C901, PLR0915
     # Peek at first event to detect errors before committing to SSE
     try:
         first_event = await anext(stream, None)
-    except Exception:
-        logger.exception("Agent stream failed before the first event", model=agent_name, session_id=session_id)
+    except Exception as error:
+        log_failure("Agent stream failed before the first event", error, traceback=True)
         await stream.aclose()
         return error_response(500, "Agent execution failed", error_type="server_error")
     if first_event is None:
@@ -855,12 +880,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
         return error_response(500, "Agent returned empty response", error_type="server_error")
 
     if (first_failure := _stream_failure(first_event)) is not None:
-        logger.warning(
-            "Stream returned error",
-            model=agent_name,
-            session_id=session_id,
-            error=redact_sensitive_text(failure_text(first_failure.error)),
-        )
+        log_failure("Stream returned error", first_failure.error)
         await stream.aclose()
         return error_response(500, "Agent execution failed", error_type="server_error")
 
@@ -882,12 +902,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
                     content = event.record.content
                     completed_body = content if content is not None else completed_body
                 elif (failure := _stream_failure(event)) is not None:
-                    logger.warning(
-                        "Stream emitted terminal failure",
-                        model=agent_name,
-                        session_id=session_id,
-                        error=redact_sensitive_text(failure_text(failure.error)),
-                    )
+                    log_failure("Stream emitted terminal failure", failure.error)
                     failure_body = failure.text
                     break
                 elif text := extract_stream_text(event, state.tool_state):
@@ -896,8 +911,8 @@ async def _stream_completion(  # noqa: C901, PLR0915
                     yield sse_chunk(state, {"content": text})
                 try:
                     event = await anext(stream, None)
-                except Exception:
-                    logger.exception("Agent stream failed during iteration", model=agent_name, session_id=session_id)
+                except Exception as error:
+                    log_failure("Agent stream failed during iteration", error, traceback=True)
                     failure_body = "Agent execution failed."
                     break
 
@@ -942,8 +957,8 @@ async def _non_stream_team_completion(
         async with closing_async_stream(events):
             async for event in events:
                 records.collect(event)
-    except Exception:
-        logger.exception("Team execution failed", team=team_name)
+    except Exception as error:
+        _log_completion_failure(config, team_name, "Team execution failed", error, traceback=True)
         return error_response(500, "Team execution failed", error_type="server_error")
     finally:
         cost.usd = detached_team_cost_usd(records.record, config)
@@ -987,8 +1002,8 @@ async def _stream_team_completion(  # noqa: C901
         if isinstance(first_event, RunFinished) and first_event.record.status is RunStatus.error:
             # A run that failed before it streamed anything ends with its record; the next read raises why.
             first_event = await anext(stream, None)
-    except Exception:
-        logger.exception("Team execution failed", team=team_name)
+    except Exception as error:
+        _log_completion_failure(config, team_name, "Team execution failed", error, traceback=True)
         await stream.aclose()
         return error_response(500, "Team execution failed", error_type="server_error")
 
@@ -1019,8 +1034,8 @@ async def _stream_team_completion(  # noqa: C901
                             saw_leader_text_delta = True
                         yield sse_chunk(state, {"content": text})
                     event = await anext(stream, None)
-            except Exception:
-                logger.exception("Team stream failed during iteration", team=team_name)
+            except Exception as error:
+                _log_completion_failure(config, team_name, "Team stream failed during iteration", error, traceback=True)
                 failed = True
             # Tool calls that started but never completed, such as those a pause left waiting.
             if pending := finalize_pending_tools(tool_state):

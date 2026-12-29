@@ -3371,6 +3371,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.openai_compat"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.agent_run_context",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
@@ -6066,6 +6067,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summary_call"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.native_compaction",
     "mindroom.cancellation",
     "mindroom.history.types",
@@ -6393,6 +6395,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.runtime"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.history.native_checkpoint",
     "mindroom.history.tool_pruning",
     "mindroom.llm",

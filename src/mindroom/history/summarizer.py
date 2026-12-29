@@ -119,6 +119,7 @@ class Summarizer:
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
     allow_warm_fork: bool = True
+    payload_vetoed: Callable[[], bool] = payload_logging_vetoed
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
@@ -194,14 +195,23 @@ def _load_compaction_model(
         )
 
 
-def _warn_model_load_failure(session_id: str, scope: HistoryScope, primary: str, name: str, error: Exception) -> None:
+def _warn_model_load_failure(
+    session_id: str,
+    scope: HistoryScope,
+    primary: str,
+    name: str,
+    error: Exception,
+    *,
+    payload_vetoed: Callable[[], bool],
+) -> None:
     logger.warning(
         "Compaction model failed to load; trying any remaining candidates",
         session_id=session_id,
         scope=scope.key,
         compaction_model=primary,
         model_name=name,
-        error=failure_text(error),
+        error_type=type(error).__name__,
+        error=None if payload_vetoed() else failure_text(error),
     )
 
 
@@ -248,6 +258,8 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     primary = plan.compaction_model_name
     active_config = active_config or config
     active_route = active_config.models.get(plan.active_model_name)
+    agent_name = execution_identity.agent_name if execution_identity is not None else scope.scope_id
+    payload_vetoed = partial(payload_logging_vetoed, config, agent_name, bound_scope=current_ai_policy_scope())
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):
@@ -302,7 +314,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
                         if isinstance(exc, AIPolicyError):
                             raise
                         primary_error = exc
-                    _warn_model_load_failure(session_id, scope, primary, name, exc)
+                    _warn_model_load_failure(session_id, scope, primary, name, exc, payload_vetoed=payload_vetoed)
                     continue
             models.append(candidate)
     if not models:
@@ -321,6 +333,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - input_budget,
+        payload_vetoed=payload_vetoed,
         # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
         allow_warm_fork=(
             plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
@@ -468,8 +481,12 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
         ):
             raise
+        error_fields = {
+            "error_type": type(exc).__name__,
+            "error": None if summarizer.payload_vetoed() else failure_text(exc),
+        }
         if state.fork_only:
-            log_outcome("Compaction fork failed", compaction_strategy="fork", error=failure_text(exc))
+            log_outcome("Compaction fork failed", compaction_strategy="fork", **error_fields)
             raise
         state.warm_failure = exc
         fork_fallback_reason = _fork_fallback_reason(exc)
@@ -477,7 +494,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             "Compaction fork failed; falling back to XML summary",
             compaction_strategy="xml",
             fork_fallback_reason=fork_fallback_reason,
-            error=failure_text(exc),
+            **error_fields,
         )
         return None
 
@@ -542,7 +559,14 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         try:
             candidate = await asyncio.to_thread(route.load) if route.loader is not None else route
         except Exception as exc:
-            _warn_model_load_failure(summarizer.session_id, summarizer.scope, summarizer.model.name, route.name, exc)
+            _warn_model_load_failure(
+                summarizer.session_id,
+                summarizer.scope,
+                summarizer.model.name,
+                route.name,
+                exc,
+                payload_vetoed=summarizer.payload_vetoed,
+            )
             continue
         provider = candidate.model
         assert provider is not None
@@ -628,7 +652,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 logger.warning(
                     "Compaction summary chunk failed",
                     **fields,
-                    error=None if payload_logging_vetoed() else failure_text(exc),
+                    error_type=type(exc).__name__,
+                    error=None if summarizer.payload_vetoed() else failure_text(exc),
                 )
                 if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
                     break

@@ -1174,11 +1174,13 @@ class TestChatCompletions:
         assert not constants.matrix_state_file(runtime_paths=runtime_paths).exists()
 
     @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("opt_out", [False, True])
     def test_a_completion_that_fails_after_its_answer_began_reports_the_failure(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         stream: bool,
+        opt_out: bool,
     ) -> None:
         """A turn that fails after streaming part of its answer reports the failure in either mode.
 
@@ -1190,6 +1192,8 @@ class TestChatCompletions:
             models={"default": ModelConfig(provider="ollama", id="test-model")},
             router=RouterConfig(model="default"),
         )
+        if opt_out:
+            config.agents["general"].log_llm_requests = False
         runtime_paths = resolve_runtime_paths(
             config_path=tmp_path / "config.yaml",
             storage_path=tmp_path / "data",
@@ -1212,14 +1216,14 @@ class TestChatCompletions:
                 json={"model": "general", "messages": [{"role": "user", "content": "Hi"}], "stream": stream},
             )
 
+        event = "Stream emitted terminal failure" if stream else "AI response failed"
+        [warning] = [log for log in logs if log["event"] == event]
+        assert warning.get("error") == (None if opt_out else "provider connection lost")
+        assert "Checking." not in str(warning)
         if not stream:
             assert response.status_code == 500
             assert response.json()["error"]["message"] == "Agent execution failed"
             assert response.json()["error"]["type"] == "server_error"
-            # The warning names why the turn failed, never the answer it had started, which is conversation content.
-            [warning] = [log for log in logs if log["event"] == "AI response failed"]
-            assert warning["error"] == "provider connection lost"
-            assert "Checking." not in str(warning)
             return
         assert response.status_code == 200
         content = "".join(
@@ -4681,9 +4685,20 @@ class TestTeamCompletion:
         assert response.status_code == 500
         assert response.json()["error"]["message"] == "Team execution failed"
 
-    def test_team_streaming_build_failure_returns_500(self, team_app_client: TestClient) -> None:
+    @pytest.mark.parametrize("opt_out", [False, True])
+    def test_team_streaming_build_failure_returns_500(
+        self,
+        team_app_client: TestClient,
+        team_config: Config,
+        opt_out: bool,
+    ) -> None:
         """Streaming team build failures should surface a server error response before SSE starts."""
-        with patch("mindroom.teams.envelope._build_detached_team", side_effect=RuntimeError("team build failed")):
+        if opt_out:
+            team_config.agents["code"].log_llm_requests = False
+        with (
+            patch("mindroom.teams.envelope._build_detached_team", side_effect=RuntimeError("team build failed")),
+            capture_logs() as logs,
+        ):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4695,6 +4710,8 @@ class TestTeamCompletion:
 
         assert response.status_code == 500
         assert response.json()["error"]["message"] == "Team execution failed"
+        [failure] = [entry for entry in logs if entry["event"] == "Team execution failed"]
+        assert bool(failure.get("exc_info")) is not opt_out
 
     def test_a_member_that_fails_to_build_is_a_failed_delegation_the_leader_answers_around(
         self,
