@@ -7017,7 +7017,7 @@
       "question": "What does Activity show?"
     },
     {
-      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. Under “Agent Keys”, expand the agent. For a service in its list, choose “Set key”, or open its “More actions” menu (⋯) for “Use an API key instead” or “Replace key”; paste the key and press “Save”. For a new service, choose “Add service”, pick a preset or fill in the details, enter the key, and press “Save service”. You need permission to manage that agent’s keys. MindRoom adds them to requests the agent’s commands make; they don’t change which model it uses.",
+      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. Under “Agent Keys”, expand an agent whose keys you can manage. For a service in its list, choose “Set key”, or open its “More actions” menu (⋯) for “Replace key” or “Use an API key instead”; paste the key and press “Save”. For a new service, choose “Add service” and pick a preset or fill in the details. Choose “Paste a token instead” if the form offers it, enter the key, and press “Save service”. If the form shows accounts instead of a key field, choose “The account your tools use”, save the service, and add the key from its row as above. Services with a separate account or a GitHub App don’t take keys. MindRoom adds each key to matching requests the agent’s commands make; it doesn’t change which model the agent uses.",
       "id": "add-api-key",
       "keywords": [
         "connect",
@@ -7201,7 +7201,7 @@
       "question": "How do I block someone or remove them from a room?"
     },
     {
-      "answer": "Settings has no option for changing the password you log in with. The login page offers “Forgot Password?” where password login is available: enter your account’s email and a new password, choose “Reset Password”, open the link in the email you get, then return to that page and choose “Continue”. That sets the new password and logs out your other sessions. It only works if your server sends these emails, so ask its admin before you log out to try it. If you log in through a provider such as Google, change the password there. The password for your encrypted messages is separate: when offered, choose “Change” or “Set recovery password” under Settings → Privacy & security → “Recovery password”. Enter the current password or key, press “Continue”, enter the new password twice, and press “Change”. Then tick “I saved my recovery password” and press “Done”.",
+      "answer": "Settings has no option for changing the password you log in with. The login page offers “Forgot Password?” where password login is available: enter your account’s email and a new password twice, choose “Reset Password”, open the link in the email you get, then return to that page and choose “Continue”. That sets the new password and logs out your other sessions. It only works if your server sends these emails, so ask its admin before you log out to try it. If you log in through a provider such as Google, change the password there. The password for your encrypted messages is separate: when offered, choose “Change” or “Set recovery password” under Settings → Privacy & security → “Recovery password”. Enter the current password or key, press “Continue”, enter a new recovery password of at least 12 characters, not counting spaces, twice, and press “Change”. Save it somewhere safe, then tick “I saved my recovery password” and press “Done”.",
       "id": "change-password",
       "keywords": [
         "forgot",
@@ -7274,7 +7274,7 @@
       "question": "Where can I watch an agent use its computer?"
     },
     {
-      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. If “External apps” is offered, expand an agent under “Tool access” there and tick the tools to share. Then run the command shown for your app in a terminal and sign in, with “/mcp” in Claude Code or “codex mcp login mindroom” in Codex. The tools you tick are available to every app you connect this way.",
+      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. Open “External apps” if your server offers it. If access isn’t enabled for your account, an administrator has to enable it. Otherwise, expand an agent under “Tool access” and tick the tools to share. Then run the command shown for your app in a terminal and sign in, with “/mcp” in Claude Code or “codex mcp login mindroom” in Codex. The tools you tick are available to every app you connect this way.",
       "id": "connect-external-app",
       "keywords": [
         "connect",
@@ -7316,7 +7316,7 @@
       "question": "How do I connect a model account such as Codex?"
     },
     {
-      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. Under “Agents & tools”, expand the agent and press “Connect” beside the service. Choose “Continue in browser”, sign in, and approve the access. If Chat doesn’t finish by itself, paste the code from the browser into “Return code” there and press “Submit code”; never paste it into a conversation. You see only the services your server offers.",
+      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. Under “Agents & tools”, choose “By agent” if needed, expand the agent, and press “Connect” or “Reconnect” beside the service. If a review of who can use the account appears, press “Continue”. Then choose “Continue in browser”, sign in, and approve the access. If Chat doesn’t finish by itself, paste the code from the browser into “Return code” there and press “Submit code”; never paste it into a conversation. Some services can only be connected by a credential manager. You see only the services your server offers. To remove a connection you manage, press “Disconnect” beside the service and confirm.",
       "id": "connect-service",
       "keywords": [
         "link",
@@ -7441,7 +7441,7 @@
       "question": "How do I edit or delete a message?"
     },
     {
-      "answer": "The filter bar is there in Compact view, and in rooms with agents in the other view too. If it is hidden, use the filter icon in the room header or look for “Thread filters” or “Thread filters (active)” in the room menu (“More Options”, ⋮). Use “Time” to narrow by recent activity or “Filters” to choose what to show. In the list layout, click the sort button (“Natural” or “Last Reply”) to change the order. “All threads” in Home filters threads from all your rooms.",
+      "answer": "The filter bar is there in Compact view, and in Threads view in rooms with agents; Classic view has none. If it is hidden, use the filter icon in the room header or look for “Thread filters” or “Thread filters (active)” in the room menu (“More Options”, ⋮). Use “Time” to narrow by recent activity or “Filters” to choose what to show. In the list layout, click the sort button (“Natural” or “Last Reply”) to change the order. “All threads” in Home filters threads across your rooms, except archived ones.",
       "id": "filter-threads",
       "keywords": [
         "narrow",
@@ -7473,7 +7473,7 @@
       "question": "How do I branch a thread from an earlier message?"
     },
     {
-      "answer": "With a supported Mac and an eligible agent, use “Give Mac Access” in the room header or room menu (“More Options”, ⋮), or “Mac Access” if access is already active. In the native app, “/desktop” by itself also opens the dialog when access is available. In the Mac app, choose the agent, then “Allow Full Access” to allow everything, or “Choose limits...” to set limits and confirm with “Allow with limits”. Screen control and shell approval are set per agent, but the allowed apps, folders, and shell switch are shared by all agents paired with your account. If this agent already has access, choose “Edit limits...” and “Save limits” to change it, or “Disconnect” to end it. Screen control also needs macOS Accessibility and Screen Recording permission for MindRoom.",
+      "answer": "With a supported Mac and an eligible agent, use “Give Mac Access” in the room header or room menu (“More Options”, ⋮), or “Mac Access” if access is already active. In the native app, “/desktop” by itself also opens the dialog when access is available. In the Mac app, choose the agent, then “Allow Full Access” to allow everything, or “Choose limits...” to set limits and confirm with “Allow with limits”. Screen control and shell approval are set per agent, but the allowed apps, folders, and shell switch are shared by all agents paired with your account. If this agent already has access, choose “Edit limits...” and “Save limits” to change it, or “Disconnect” (beside this Mac if several computers are listed) to end it. Screen control also needs macOS Accessibility and Screen Recording permission for MindRoom.",
       "id": "give-mac-access",
       "keywords": [
         "pair",
@@ -7533,7 +7533,7 @@
       "question": "How do I invite a person or an agent to a room?"
     },
     {
-      "answer": "On the “Rooms” tab in Home, choose “Join a Room” directly if Home is empty, or from the plus menu by “Outside spaces” otherwise. Search or paste a Matrix address or link, then press “Join” beside the result. If it says “Request to join”, choose that, add a message if you want, and press “Send request”; an admin has to let you in. To browse public rooms and spaces, choose “Browse more on Explore” there, or “Explore Community” in the sidebar or “Home Options” (⋮). For an invite, press “Join” on it in Activity, or “Accept” in the list of invites.",
+      "answer": "On the “Rooms” tab in Home, choose “Join a Room” directly if Home is empty, or from the plus menu by “Outside spaces” otherwise. Search or paste a Matrix address or link, then press “Join” beside the result. If it says “Request to join”, choose that, add a message if you want, and press “Send request”; once it is approved, accept the invite you get. To browse public rooms and spaces, choose “Browse more on Explore” there, or “Explore Community” in the sidebar or “Home Options” (⋮). For an invite, press “Join” on it in Activity, or “Accept” in the list of invites.",
       "id": "join-room-or-space",
       "keywords": [
         "room address",
@@ -8123,7 +8123,7 @@
       "question": "How do I add an existing room or create a subspace inside a space?"
     },
     {
-      "answer": "If the composer at the bottom of the room says it will start a new thread, write your first message there and send it. In Compact view that opens the new thread right away. Otherwise, choose “Reply in Thread” in the menu of a room message, then write your reply and send it.",
+      "answer": "If the composer at the bottom of the room says it will start a new thread, write your first message there and send it. In Compact view that opens the new thread right away. Otherwise, choose “Reply in Thread” in the menu of a room message without a thread, then write your reply and send it.",
       "id": "start-thread",
       "keywords": [
         "compose",
