@@ -11,6 +11,7 @@ import venv
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import patch
 
 import pytest
 
@@ -20,6 +21,7 @@ from mindroom.constants import RuntimePaths, build_execution_tool_env, shell_ext
 from mindroom.runtime_env_policy import scrub_active_service_venv_path
 from mindroom.shell.environment import sandbox_command_environment, shell_subprocess_env
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
+from mindroom.tools import shell
 from mindroom.tools.shell import shell_tools
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest
@@ -262,9 +264,11 @@ def test_worker_shell_discovers_cli_without_service_venv(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("workdir", [None, "build", "absolute", "~"])
 async def test_worker_shell_falls_back_to_system_path_before_installing_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    workdir: str | None,
 ) -> None:
     """An all-service PATH still finds bash, and launcher installation stays off the event loop."""
     # NixOS does not have bash in /bin or /usr/bin.
@@ -281,7 +285,12 @@ async def test_worker_shell_falls_back_to_system_path_before_installing_cli(
         ensure_launcher(bin_dir, name, script)
 
     monkeypatch.setattr(agent_cli_launchers, "_ensure_launcher", record_launcher_thread)
-    runtime_paths = _runtime_paths(tmp_path, service_env | {"PATH": "service-venv/bin"})
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "service-venv").symlink_to(service_env["VIRTUAL_ENV"], target_is_directory=True)
+    if workdir == "absolute":
+        workdir = str(build)
+    runtime_paths = _runtime_paths(tmp_path, service_env | {"PATH": "service-venv/bin", "HOME": str(build)})
     tool = shell_tools()(
         runtime_paths=runtime_paths,
         base_dir=tmp_path,
@@ -289,11 +298,24 @@ async def test_worker_shell_falls_back_to_system_path_before_installing_cli(
         in_sandbox_request=True,
     )
 
-    result = await tool.functions["run_shell_command"](["bash", "-c", 'printf "%s" "$PATH"'])
+    args = ["bash", "-lc", 'printf "%s" "$PATH"']
+    exports = {"SCRATCH_EXPORT": "explicit"}
+    with (
+        collected_tool_environment(ToolEnvironment(scratch_exports=exports)),
+        patch.object(shell, "run_foreground", wraps=shell.run_foreground) as runner,
+    ):
+        result = await tool.functions["run_shell_command"](args, workdir=workdir)
+        assert launcher_threads
+        assert threading.get_ident() not in launcher_threads
+        launch, _ = tool.command_launch(args, workdir=workdir, process_environ=None)
 
+    called = runner.await_args.kwargs
+    assert launch.cwd == called["cwd"] == str((tmp_path if workdir is None else build).resolve())
+    assert launch.env == called["env"]
+    assert launch.argv == tuple(called["argv"])
+    assert launch.env["SCRATCH_EXPORT"] == exports["SCRATCH_EXPORT"]
+    assert launch.env["_MINDROOM_LOGIN_PATH"] == launch.env["PATH"] == result
     assert result == f"{os.defpath}{os.pathsep}{runtime_paths.storage_root / 'agent_cli_bin'}"
-    assert launcher_threads
-    assert threading.get_ident() not in launcher_threads
 
 
 @pytest.mark.parametrize("source", ["call", "workspace-hook"])
