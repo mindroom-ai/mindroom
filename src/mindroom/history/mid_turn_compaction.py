@@ -34,12 +34,12 @@ from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge,
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
+from mindroom.history.replay import HistorySummaryBudgetError, holds_fold_basis, scope_visible_runs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import compaction_failure_reason, run_scope_compaction_with_lifecycle, try_tier1_prune
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
 from mindroom.history.summarizer import load_summarizer, summarize_runs
-from mindroom.history.summary_fork import SummaryFork, holds_fold_basis
+from mindroom.history.summary_fork import SummaryFork
 from mindroom.history.summary_message import (
     compaction_summary_message,
     compaction_summary_text,
@@ -659,12 +659,9 @@ async def _offer_unread_results(
 ) -> None:
     """Try one extra request size estimate after the baseline fold and all its effects have committed."""
     model = compaction.model
-    capabilities = model.capabilities
     if (
         (offer := compaction.offer_unread_results) is None
-        or capabilities.strict_tool_continuation
-        # A prefix binding can apply on the next request or resume even when it does not apply now.
-        or capabilities.strict_thinking_prefix is not None
+        or model.capabilities.may_bind_prefix
         or original.fallback_model is not None
         or state.staged_message_ids
         or layout.after_summary
