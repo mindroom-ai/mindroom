@@ -74,7 +74,7 @@ def test_saas_default_config_models_match_central_defaults() -> None:
 
 
 def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
-    """Hosted tenants may only have an OpenRouter key, so router and memory must not need other providers."""
+    """Hosted tenants may only have an OpenRouter key for chat, memory, and voice."""
     repo_root = Path(__file__).resolve().parents[1]
     config_path = repo_root / "cluster" / "k8s" / "instance" / "default-config.yaml"
     config = Config.model_validate(yaml.safe_load(config_path.read_text(encoding="utf-8")))
@@ -89,6 +89,11 @@ def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
     assert config.voice.stt.host == model_defaults.OPENROUTER_BASE_URL_DEFAULT
     assert config.voice.stt.credentials_service == "openrouter"
     assert config.models[config.voice.intelligence.model].provider == "openrouter"
+    voice_tool = next(
+        tool for tool in config.personal_agents["mind"].agent.tools if tool.name == "matrix_voice_message"
+    )
+    assert voice_tool.defer is True
+    assert voice_tool.overrides == {"model": "hexgrad/kokoro-82m", "voice": "af_heart"}
     embedder = config.memory.embedder
     assert embedder.provider == "openai"
     assert embedder.config.host == model_defaults.OPENROUTER_BASE_URL_DEFAULT

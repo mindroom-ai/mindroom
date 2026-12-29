@@ -178,6 +178,9 @@ personal_agents:
         defer: true
       - name: matrix_voice_message
         defer: true
+        overrides:
+          model: hexgrad/kokoro-82m
+          voice: af_heart
       - name: matrix_api
         defer: true
       - name: thread_model

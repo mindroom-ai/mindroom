@@ -64,6 +64,7 @@ from mindroom.model_defaults import (
     OLLAMA_GEMMA,
     OLLAMA_HOST_DEFAULT,
     OLLAMA_QWEN,
+    OPENROUTER_TTS_PRESET,
     SENTENCE_TRANSFORMERS_DEFAULT,
     ModelPreset,
     llama_cpp_server_command,
@@ -1442,6 +1443,10 @@ def _full_template(
     helper_model = selection.helper_model
     router_model = helper_model or "default"
     thread_summary_model_block = f"\n  thread_summary_model: {helper_model}" if helper_model else ""
+    voice_overrides_block = ""
+    if provider_preset == "openrouter":
+        voice_model, voice = OPENROUTER_TTS_PRESET
+        voice_overrides_block = f"\n        overrides:\n          model: {voice_model}\n          voice: {voice}"
 
     if matrix_selection.uses_provisioning:
         mindroom_user_block = ""
@@ -1531,7 +1536,7 @@ agents:
       - name: matrix_room
         defer: true
       - name: matrix_voice_message
-        defer: true
+        defer: true{voice_overrides_block}
       - name: matrix_api
         defer: true
       - name: thread_model

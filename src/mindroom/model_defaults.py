@@ -52,6 +52,7 @@ __all__ = (
     "OPENAI_TTS",
     "OPENROUTER_BASE_URL_DEFAULT",
     "OPENROUTER_SYSTEM_UPDATE_MODELS",
+    "OPENROUTER_TTS_PRESET",
     "REPLICATE_VIDEO",
     "SENTENCE_TRANSFORMERS_DEFAULT",
     "ZAI_BASE_URL_DEFAULT",
@@ -199,6 +200,8 @@ SENTENCE_TRANSFORMERS_DEFAULT = "sentence-transformers/all-MiniLM-L6-v2"
 OPENAI_TRANSCRIPTION = "gpt-transcribe"
 _OPENROUTER_OPENAI_TRANSCRIPTION = f"openai/{OPENAI_TRANSCRIPTION}"
 OPENAI_TTS = "gpt-realtime-2.1-mini"
+# Model and compatible voice for the OpenRouter starter.
+OPENROUTER_TTS_PRESET = ("hexgrad/kokoro-82m", "af_heart")
 OPENAI_LIVE_NATIVE_VIDEO = "gpt-live-1.2"
 OPENAI_IMAGE = "gpt-image-2.6-sunburst"
 OPENAI_AVATAR_IMAGE = OPENAI_IMAGE

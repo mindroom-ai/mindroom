@@ -2019,7 +2019,7 @@ class TestConfigInit:
         assert "# OPENAI_API_KEY=your-openai-key-here" in env_content
 
     def test_init_openrouter_preset_uses_openrouter_models(self, tmp_path: Path) -> None:
-        """Config init --provider openrouter uses OpenRouter with Claude model."""
+        """Config init --provider openrouter uses OpenRouter for chat and speech."""
         target = tmp_path / "config.yaml"
         result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "openrouter"])
         assert result.exit_code == 0
@@ -2027,6 +2027,11 @@ class TestConfigInit:
         assert config["models"]["default"]["provider"] == "openrouter"
         assert config["models"]["default"]["id"] == "anthropic/claude-sonnet-5.6"
         assert config["models"]["default"]["context_window"] == 1_000_000
+        assert {
+            "name": "matrix_voice_message",
+            "defer": True,
+            "overrides": {"model": "hexgrad/kokoro-82m", "voice": "af_heart"},
+        } in config["agents"]["mind"]["tools"]
 
     def test_init_azure_preset_uses_azure_openai_models(self, tmp_path: Path) -> None:
         """Config init --provider azure uses Azure OpenAI deployment defaults."""
