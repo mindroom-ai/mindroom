@@ -623,7 +623,6 @@ async def test_matrix_voice_message_uses_shared_keys_only_at_official_endpoints(
     [
         ("base_url", "http://localhost:8880/v1"),
         ("TTS_URL", "https://custom.invalid/v1"),
-        ("OPENAI_BASE_URL", "https://compatible.invalid/v1/"),
         ("base_url", "http://openrouter.ai/api/v1"),
         ("base_url", "https://openrouter.ai:8443/api/v1"),
         ("base_url", "https://openrouter.ai/custom/v1"),
@@ -642,8 +641,7 @@ async def test_matrix_voice_message_keeps_shared_keys_off_custom_endpoints(
     if setting == "TTS_URL":
         env += f"{setting}={base_url}\n"
     (tmp_path / ".env").write_text(env, encoding="utf-8")
-    process_env = {setting: base_url} if setting == "OPENAI_BASE_URL" else None
-    context = _context(tmp_path, thread_id=None, process_env=process_env)
+    context = _context(tmp_path, thread_id=None)
     store = get_runtime_shared_credentials_manager(context.runtime_paths)
     store.save_credentials("openai", {"api_key": "synthetic-openai-dashboard"})
     store.save_credentials("openrouter", {"api_key": "synthetic-openrouter-dashboard"})
@@ -657,6 +655,41 @@ async def test_matrix_voice_message_keeps_shared_keys_off_custom_endpoints(
 
     assert _payload(result)["status"] == "ok"
     speech.openai.assert_called_once_with(api_key=explicit_key or LOCAL_OPENAI_API_KEY_DEFAULT, base_url=base_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth", ["env", "file", "explicit", "dashboard-only"])
+async def test_matrix_voice_message_exported_openai_proxy_requires_its_own_key(
+    tmp_path: Path,
+    speech: _SpeechMocks,
+    auth: str,
+) -> None:
+    """The deployment's implicit speech proxy keeps env auth without borrowing a dashboard key."""
+    base_url = "http://llm-proxy.test.svc.cluster.local:8080/v1/"
+    process_env = {"OPENAI_BASE_URL": base_url}
+    if auth == "env":
+        process_env["OPENAI_API_KEY"] = "synthetic-proxy"
+    elif auth == "file":
+        key_file = tmp_path / "proxy-key"
+        key_file.write_text("synthetic-proxy\n", encoding="utf-8")
+        process_env["OPENAI_API_KEY_FILE"] = str(key_file)
+    context = _context(tmp_path, thread_id=None, process_env=process_env)
+    get_runtime_shared_credentials_manager(context.runtime_paths).save_credentials(
+        "openai",
+        {"api_key": "synthetic-dashboard"},
+    )
+    explicit_key = "synthetic-tool" if auth == "explicit" else None
+
+    with tool_runtime_context(context):
+        result = await MatrixVoiceMessageTools(api_key=explicit_key, model="tts-test").matrix_voice_message("hello")
+
+    if auth == "dashboard-only":
+        assert _payload(result)["status"] == "error"
+        speech.openai.assert_not_called()
+        speech.send_audio.assert_not_awaited()
+    else:
+        assert _payload(result)["status"] == "ok"
+        speech.openai.assert_called_once_with(api_key=explicit_key or "synthetic-proxy", base_url=base_url)
 
 
 @pytest.mark.asyncio

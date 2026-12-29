@@ -134,7 +134,7 @@ class MatrixVoiceMessageTools(Toolkit):
             room_id=room_id,
         )
 
-    def _base_url_for_context(self, context: ToolRuntimeContext) -> str:
+    def _speech_base_url(self, context: ToolRuntimeContext) -> str | None:
         explicit = self._base_url or _normalize_openai_base_url(get_secret_from_env("TTS_URL", context.runtime_paths))
         if explicit is not None:
             return explicit
@@ -145,10 +145,9 @@ class MatrixVoiceMessageTools(Toolkit):
                 reason="provider_prefixed_model_without_explicit_base_url",
             )
             return OPENROUTER_BASE_URL_DEFAULT
-        # Match the SDK's process-only override without letting it choose the destination after key lookup.
-        return context.runtime_paths.process_env.get("OPENAI_BASE_URL", OPENAI_BASE_URL_DEFAULT)
+        return None
 
-    def _api_key_for_context(self, context: ToolRuntimeContext, *, base_url: str) -> str | None:
+    def _api_key_for_context(self, context: ToolRuntimeContext, *, base_url: str, implicit: bool) -> str | None:
         if self._api_key:
             return self._api_key
         endpoint = base_url.removesuffix("/")
@@ -156,6 +155,8 @@ class MatrixVoiceMessageTools(Toolkit):
             return get_api_key_for_provider("openrouter", context.runtime_paths)
         if endpoint == OPENAI_BASE_URL_DEFAULT:
             return get_api_key_for_provider("openai", context.runtime_paths)
+        if implicit:
+            return get_secret_from_env("OPENAI_API_KEY", context.runtime_paths)
         return LOCAL_OPENAI_API_KEY_DEFAULT
 
     def _response_format_for_target(self, base_url: str | None) -> str:
@@ -268,7 +269,13 @@ class MatrixVoiceMessageTools(Toolkit):
                 message=f"response_format must be one of: {', '.join(sorted(_ALLOWED_RESPONSE_FORMATS))}.",
             )
 
-        base_url = self._base_url_for_context(context)
+        speech_base_url = self._speech_base_url(context)
+        # Resolve the SDK's process-only fallback before choosing which key may reach it.
+        base_url = (
+            speech_base_url
+            if speech_base_url is not None
+            else context.runtime_paths.process_env.get("OPENAI_BASE_URL", OPENAI_BASE_URL_DEFAULT)
+        )
         response_format = self._response_format_for_target(base_url)
         if not can_prepare_voice_audio(response_format):
             return self._payload(
@@ -294,12 +301,12 @@ class MatrixVoiceMessageTools(Toolkit):
                 message=limit_error,
             )
 
-        api_key = self._api_key_for_context(context, base_url=base_url)
+        api_key = self._api_key_for_context(context, base_url=base_url, implicit=speech_base_url is None)
         if not api_key:
             missing_key_message = (
                 "Set an OpenRouter API key in the dashboard or via OPENROUTER_API_KEY to use OpenRouter speech."
-                if _is_openrouter_base_url(base_url)
-                else "Set an OpenAI API key in the dashboard or via OPENAI_API_KEY, or configure a local TTS endpoint."
+                if base_url.removesuffix("/") == OPENROUTER_BASE_URL_DEFAULT
+                else "Set the tool's api_key or OPENAI_API_KEY, or save a dashboard key for the official OpenAI endpoint."
             )
             return self._payload(
                 "error",

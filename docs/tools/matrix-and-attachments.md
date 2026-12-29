@@ -124,9 +124,11 @@ Each agent, requester, and room combination may send six voice messages per 30 s
 | `response_format` | `opus` | Format the endpoint returns: `aac`, `flac`, `mp3`, `opus`, or `wav`; OpenRouter always uses `mp3`, and `gpt-realtime` models ignore it |
 
 `base_url` accepts a bare host, a `/v1` URL, or a full `/audio/speech` URL, which is used as given.
-At the official endpoint, a dashboard-saved provider key takes precedence over `OPENAI_API_KEY` or `OPENROUTER_API_KEY` and their `_FILE` variants.
+At the official endpoint, a dashboard key saved under the canonical service `openai` or `openrouter` takes precedence over the provider's environment variable and its `_FILE` variant.
+A dashboard record saved under the environment variable's name is only a fallback.
 Without `base_url` or `TTS_URL`, non-OpenRouter speech honors an exported `OPENAI_BASE_URL`, not one set only in the config directory's `.env`.
-Custom endpoints never receive shared provider keys; set the tool's `api_key` if your endpoint requires authentication.
+For a custom exported `OPENAI_BASE_URL`, set the tool's `api_key`, `OPENAI_API_KEY`, or `OPENAI_API_KEY_FILE`; dashboard keys are never used for that proxy.
+For a custom endpoint set with `base_url` or `TTS_URL`, set the tool's `api_key` if the endpoint requires authentication.
 `gpt-realtime` models and formats other than `opus` require `ffmpeg` and `ffprobe` on the backend host; `opus` from a speech endpoint works without them but the voice note then has no duration.
 
 ```yaml

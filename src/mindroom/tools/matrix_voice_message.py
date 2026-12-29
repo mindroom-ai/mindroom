@@ -32,7 +32,7 @@ __all__ = ["matrix_voice_message_tools"]
             type="password",
             required=False,
             default=None,
-            description="When empty, only the official OpenAI and OpenRouter endpoints use shared provider credentials.",
+            description="When empty, official endpoints use shared provider credentials; a custom exported OPENAI_BASE_URL uses OPENAI_API_KEY or OPENAI_API_KEY_FILE instead.",
         ),
         ConfigField(
             name="model",
