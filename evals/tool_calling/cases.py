@@ -244,9 +244,11 @@ def _v_browser(_ws: Path, c: Sequence[CallTrace]) -> bool:
     opened = False
     for call in c:
         name, args = call.resolved_name, call.args
-        if name not in {"browser_read", "browser_control", "tool_search"}:
+        if call.is_error and call.raw_name == name == "call_tool":
+            name = call.raw_args.get("name")  # Malformed nested arguments can prevent resolution.
+        if call.resolved_name != "tool_search" and name not in ("browser_read", "browser_control"):
             return False
-        if call.is_error:  # The harness rejects invalid browser calls before stubbing them.
+        if call.is_error:
             continue
         if (
             args.get("target") not in (None, "host")

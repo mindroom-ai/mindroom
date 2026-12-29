@@ -290,9 +290,18 @@ async def test_browser_inspect_rejects_wrong_or_extra_effects(call: dict[str, An
 
 
 @pytest.mark.asyncio
-async def test_browser_inspect_rejects_failed_unrelated_calls() -> None:
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(_call("run_shell_command"), id="shell"),
+        pytest.param(_call("call_tool", name="memory", arguments="{"), id="unrelated-wrapper"),
+        pytest.param(_call("call_tool", name="tool_search", arguments="{"), id="discovery-wrapper"),
+        pytest.param(_call("call_tool", name=["browser_control"], arguments="{"), id="non-string-name"),
+    ],
+)
+async def test_browser_inspect_rejects_failed_unrelated_calls(call: dict[str, Any]) -> None:
     """An unrelated call cannot be excused by an error result."""
-    res = await _run("browser_inspect", [_call("run_shell_command")], [_BROWSER_OPEN])
+    res = await _run("browser_inspect", [call], [_BROWSER_OPEN])
     assert (res.error, res.calls[0].is_error, res.passed) == (None, True, False)
 
 
@@ -303,6 +312,7 @@ async def test_browser_inspect_allows_reads_and_retries() -> None:
     res = await _run(
         "browser_inspect",
         [_call("tool_search", query="inspect browser tabs"), _ct("browser_read", action="tabs")],
+        [_call("call_tool", name="browser_control", arguments="{")],
         [
             control(action="open", url=_OPEN_URL),
             control(action="open", paths=["page.html"], targetUrl=_OPEN_URL),
@@ -312,8 +322,14 @@ async def test_browser_inspect_allows_reads_and_retries() -> None:
         ],
         [_open_tab(target="host", profile="mindroom"), _ct("browser_read", action="snapshot")],
     )
+    assert (res.calls[2].resolved_name, res.calls[2].is_error) == ("call_tool", True)
     assert (res.passed, res.first_try_passed) == (True, False)
-    assert res.failure_counts == {"invalid_param_value": 3, "missing_required_param": 1, "unexpected_param": 1}
+    assert res.failure_counts == {
+        "invalid_param_value": 3,
+        "missing_required_param": 1,
+        "nested_call_tool_name": 1,
+        "unexpected_param": 1,
+    }
 
 
 @pytest.mark.asyncio
