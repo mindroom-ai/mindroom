@@ -1646,7 +1646,12 @@ async def test_a_call_to_a_tool_mindroom_did_not_offer_is_left_to_claude_code(
     events: list[StreamEvent] = []
     request = ModelRequest(messages=[user("Look up the markers.")], tools=[LOOKUP])
 
-    await asyncio.wait_for(drain_into(events, cli.provider(), request), 10)
+    with capture_logs() as logs:
+        await asyncio.wait_for(drain_into(events, cli.provider(), request), 10)
+
+    [warning] = [entry for entry in logs if entry["event"] == "claude_code_unoffered_tool_called"]
+    assert warning["log_level"] == "warning"
+    assert expected not in str(warning)
 
     assert not any(isinstance(event, ToolCallReady) for event in events)
     completed = [event for event in events if isinstance(event, TurnCompleted)]

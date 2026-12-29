@@ -282,7 +282,7 @@ def _tool_call(block: ToolUseBlock, session: LiveSession) -> dict[str, Any] | No
     if name is None:
         # The process has only MindRoom's tools, so Claude Code answers this call with an error the model can correct.
         session.bridge.ignore(block.id)
-        logger.warning("claude_code_unoffered_tool_called", tool=block.name)
+        logger.warning("claude_code_unoffered_tool_called")
         return None
     if not session.bridge.made(block.id, short, block.input):
         msg = f"Claude wrote the tool call {block.id} twice."
