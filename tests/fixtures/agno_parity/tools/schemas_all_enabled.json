@@ -823,7 +823,7 @@
     "functions": [
       {
         "name": "find_ui",
-        "description": "Look up how MindRoom Chat works, with copyable links to its views and settings. Does not open anything.\nIf no guide answers it, look for a relevant question in topics and query it verbatim.",
+        "description": "Look up how MindRoom Chat works, with copyable links to its views and settings. Does not open anything.\nPass the question. If the guides and results do not answer it, query the closest topic verbatim.",
         "parameters": {
           "type": "object",
           "properties": {

@@ -52,7 +52,7 @@ The backend packages the checked-in copy at `src/mindroom/custom_tools/ui_destin
 Cross-repo contract CI (`sharedFixturesParity.test.ts` and `chatUiBackendContract.test.ts`) validates compatibility rather than rigid byte equality across repos: when the backend catalog file is present, Chat validates `schema_version === 1` and asserts that every backend destination, alias, parameter spec, plugin pattern, and legacy wire downgrade resolves cleanly in Chat's live `resolveDestination`.
 Allowing Chat to add new settings or reword English labels without failing backend `main` CI prevents cross-repo lockstep breaks and allows either repository to merge first cleanly while capability-gated contract assertions test both legacy and `open_destination` wire payloads independently.
 
-The catalog contains only static OSS built-in declarations and parameterized plugin destination patterns (`room/panel/plugin/{pluginId}/{panelId}` and `page/plugin/{pluginId}`).
+The catalog contains only built-in destinations, how-to guides, and parameterized plugin destination patterns (`room/panel/plugin/{pluginId}/{panelId}` and `page/plugin/{pluginId}`).
 Clients never broadcast enabled plugins, server origins, account flags, or local capabilities per message or per turn.
 
 Rejected alternatives:

@@ -440,7 +440,7 @@ class ChatUITools(Toolkit):
     async def find_ui(self, query: str = "", kind: str | None = None, limit: int = 10) -> str:
         """Look up how MindRoom Chat works, with copyable links to its views and settings. Does not open anything.
 
-        If no guide answers it, look for a relevant question in topics and query it verbatim.
+        Pass the question. If the guides and results do not answer it, query the closest topic verbatim.
 
         Args:
             query: Question, keywords, or destination ID.

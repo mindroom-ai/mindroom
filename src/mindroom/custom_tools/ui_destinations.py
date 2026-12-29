@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
 from dataclasses import asdict, dataclass, field
 from functools import cache
 from importlib.resources import files
 from ipaddress import IPv4Address
-from math import fsum, log
 from typing import TYPE_CHECKING, Annotated, Literal
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -43,7 +41,6 @@ _STOP_WORDS = frozenset(
     "there these they this those to turn want was way were what when where whether which who why will with would you "
     "your".split(),
 )
-_MIN_GUIDE_COVERAGE = 0.35
 _PLURAL = re.compile(r"(?<=\w{3})(?<![su])s$")
 _VERB_SUFFIX = re.compile(r"(?<=\w{3})(ing|ed)$")
 _PLUGIN_PLACEHOLDER = re.compile(r"\{([A-Za-z][A-Za-z0-9]*)\}")
@@ -446,26 +443,14 @@ def _rank(declaration: _Declaration, query: str) -> int:
     return 2 if all(term in texts for term in terms) else 0
 
 
-def _rank_guides(guides: tuple[_Guide, ...], query: str) -> list[tuple[float, _Guide]]:
-    """Return guides with the share of the question they cover, counting rare words more and answer-only words half."""
-    terms = _terms(query)
-    fields = [
-        (guide, _terms(_words(" ".join((guide.id, guide.question, *guide.keywords)))), _terms(_words(guide.answer)))
+def _rank_guides(guides: tuple[_Guide, ...], terms: set[str]) -> list[_Guide]:
+    matches = [
+        (score, guide)
         for guide in guides
+        if (score := len(terms & _terms(_words(" ".join((guide.id, guide.question, *guide.keywords))))))
     ]
-    counts = Counter(term for _, primary, answer in fields for term in primary | answer)
-    # An unseen word counts as rare too: matching only "thread" must not answer an unknown thread question.
-    rarity = {term: 1 / (1 + log(max(1, counts[term]))) for term in terms}
-    total = fsum(rarity.values())
-    ranked = []
-    for guide, primary, answer in fields:
-        if query in {_words(guide.question), _words(guide.id)}:
-            return [(1, guide)]
-        score = fsum(rarity[term] * (1 if term in primary else 0.5) for term in terms & (primary | answer))
-        if terms & primary and score >= _MIN_GUIDE_COVERAGE * total:
-            ranked.append((score / total, guide))
-    ranked.sort(key=lambda item: (-item[0], item[1].id))
-    return ranked
+    matches.sort(key=lambda item: (-item[0], item[1].id))
+    return [guide for _, guide in matches[:3]]
 
 
 def _bind_room(
@@ -515,10 +500,13 @@ def search_ui_destinations(
     """Return how-to guides, copyable destination links, and optional enabled-plugin templates."""
     catalog = _load_catalog()
     words = _words(query)
-    matches = _rank_guides(catalog.guides, words) if kind is None and words else []
+    terms = _terms(words)
+    candidates = catalog.guides if kind is None and words else ()
+    exact = next((guide for guide in candidates if words in {_words(guide.question), _words(guide.id)}), None)
+    matches = [exact] if exact is not None else _rank_guides(candidates, terms)
     bases = {entry.id: entry for entry in catalog.destinations if not entry.fixed_params}
     guides: list[dict[str, object]] = []
-    for _, guide in matches[:3]:
+    for guide in matches:
         links = []
         for link in guide.links:
             params = _bind_room(bases[link.destination], link.params, room_id, thread_id)
@@ -526,13 +514,13 @@ def search_ui_destinations(
         guides.append({"question": guide.question, "answer": guide.answer, "links": links})
     ranked: list[tuple[int, _DestinationEntry | _DestinationPattern]] = []
     # Match the query as written first, then its meaningful words alone.
-    for text in (words, " ".join(sorted(_terms(words)))):
+    for text in (words, " ".join(sorted(terms))) if terms else (words,):
         ranked = [
             (score, entry)
             for entry in (*catalog.destinations, *catalog.patterns)
             if (kind is None or entry.kind == kind) and (score := _rank(entry, text))
         ]
-        if ranked or not text:
+        if ranked:
             break
     ranked.sort(key=lambda item: (-item[0], item[1].id))
     results: list[dict[str, object]] = []
@@ -557,6 +545,8 @@ def search_ui_destinations(
             metadata["advanced"] = True
         results.append(metadata)
     response: dict[str, object] = {"guides": guides, "results": results, "patterns": patterns}
-    if kind is None and (not matches or matches[0][0] < 1):
-        response["topics"] = [guide.question for guide in catalog.guides]
+    if kind is None and exact is None:
+        questions = [guide.question for guide in catalog.guides]
+        titles = (entry.title for entry in catalog.destinations)
+        response["topics"] = list(dict.fromkeys([*questions, *titles]))
     return response

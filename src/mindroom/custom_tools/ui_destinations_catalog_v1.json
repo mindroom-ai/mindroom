@@ -7016,6 +7016,28 @@
       "question": "What does Activity show?"
     },
     {
+      "answer": "Open “Usage” in the sidebar; if you hid that button, use “Home Options” (⋮) in “Home”. The page shows the last 7 days for everyone using that MindRoom, not a monthly total or only your share: “7-day est. spend”, “Subscription quotas”, and “Where usage goes”. The button appears only when a connected MindRoom reports usage, and spending only when it has cost estimates.",
+      "id": "ai-spending",
+      "keywords": [
+        "cost",
+        "money",
+        "budget",
+        "bill",
+        "usage",
+        "limits",
+        "quota",
+        "tokens"
+      ],
+      "links": [
+        {
+          "destination": "page/usage",
+          "params": {},
+          "title": "Usage"
+        }
+      ],
+      "question": "How much have I spent on AI this week or month, and what is left of my plan?"
+    },
+    {
       "answer": "Open the room menu (“More Options”, ⋯) and choose Room Settings → MindRoom. Set “Agents answer” to “Only when mentioned”, or to “Any message” to turn automatic answers back on, if you can edit room settings. Agents can still answer follow-ups in a thread they already replied in.",
       "id": "answer-when-mentioned",
       "keywords": [
@@ -7579,6 +7601,25 @@
         }
       ],
       "question": "How do I resolve a thread, and what is the shortcut?"
+    },
+    {
+      "answer": "Open the room menu (“More Options”, ⋯) and choose Room Settings → General. Beside “Room Encryption”, press “Enable” and confirm with “Enable E2E Encryption”; this needs permission in the room. Encryption can never be turned off again in that room.",
+      "id": "room-encryption",
+      "keywords": [
+        "encrypted",
+        "e2ee",
+        "secure",
+        "private",
+        "disable"
+      ],
+      "links": [
+        {
+          "destination": "room/settings/general",
+          "params": {},
+          "title": "General"
+        }
+      ],
+      "question": "How do I turn on encryption in a room, and can I turn it off again?"
     },
     {
       "answer": "Open the room menu (“More Options”, ⋯), choose Notifications, and pick “Mute” or another mode. To get notifications for specific words, go to Settings → Notifications → “Keyword Messages” to add words that should notify you.",
