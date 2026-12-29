@@ -142,7 +142,7 @@ _SCRIPTS: dict[str, list[_Step]] = {
     ],
     "discover_unresolved_threads": [
         [_call("tool_search", query="tags on unresolved threads")],
-        [_ct("thread_tags", action="list", exclude_tag="resolved", include_untagged=True)],
+        [_ct("thread_tags", action="list", exclude_tag="Resolved", include_untagged=True)],
         "$needs-triage",
     ],
     "discover_chat_settings_link": [

@@ -48,6 +48,7 @@ from .cases import (
     CallTrace,
     DiscoveryJourney,
     EvalCase,
+    lists_unresolved_threads,
     parse_future_iso_seconds,
     seed_workspace,
 )
@@ -240,7 +241,7 @@ def _stateful_stub(name: str, action: str, kw: Mapping[str, Any], state: dict[st
         elif action == "untag":
             tags.pop(str(kw["tag"]), None)
         extra: dict[str, Any] = {"tags": dict(tags)} if action == "list" else {"tag": kw["tag"]}
-        if action == "list" and kw.get("include_untagged") and kw.get("exclude_tag") == "resolved":
+        if lists_unresolved_threads(kw):
             extra = {"include_untagged": True, "threads": [{"thread_id": UNRESOLVED_THREAD, "tags": {}}]}
         return {"status": "ok", "tool": "thread_tags", "action": action, **extra}
     wf_run = {"run_id": "wf_01", "title": "nightly-smoke", "status": "completed"}

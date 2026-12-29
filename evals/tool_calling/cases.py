@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from mindroom.custom_tools.thread_tags import _normalize_tool_tag
+from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
@@ -259,6 +262,23 @@ def _args(a: dict[str, Any], *, expected: dict[str, object], **defaults: object)
     return actual == expected and all(a.get(k, v) is v for k, v in defaults.items() if isinstance(v, bool))
 
 
+def lists_unresolved_threads(a: Mapping[str, Any]) -> bool:
+    """Return whether thread_tags arguments only list threads lacking the resolved tag, untagged ones included."""
+    exclude_tag = a.get("exclude_tag")
+    if a.get("include_untagged") is not True or not isinstance(exclude_tag, str):
+        return False
+    try:
+        normalized_tag = _normalize_tool_tag(exclude_tag)
+    except ThreadTagsError:
+        return False
+    return _args(
+        {**a, "exclude_tag": normalized_tag},
+        expected={"action": "list", "exclude_tag": RESOLVED_THREAD_TAG, "include_untagged": True},
+        room_id="!room:localhost",
+        canonical=False,
+    )
+
+
 CASES: tuple[EvalCase, ...] = (
     EvalCase(
         "discover_workflow_by_name",
@@ -294,12 +314,7 @@ CASES: tuple[EvalCase, ...] = (
         "Reply with just their root event IDs, one per line.",
         DiscoveryJourney(
             "thread_tags",
-            partial(
-                _args,
-                expected={"action": "list", "exclude_tag": "resolved", "include_untagged": True},
-                room_id="!room:localhost",
-                canonical=False,
-            ),
+            lists_unresolved_threads,
             (UNRESOLVED_THREAD,),
         ),
     ),
