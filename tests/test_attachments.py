@@ -896,6 +896,65 @@ def test_load_attachment_keeps_moved_record_when_persisting_its_relocation_fails
     assert relocated.read_bytes() == b"registered contents"
 
 
+@pytest.mark.parametrize("scenario", ["orphan_pass", "expired_sibling", "mtime_fallback"])
+def test_attachment_cleanup_classifies_verified_relocation_after_save_failure(tmp_path: Path, scenario: str) -> None:
+    """A failed rewrite must not make an active moved record or its verified media eligible for deletion."""
+    storage, record = _move_registered_attachment(tmp_path)
+    relocated = storage / "incoming_media" / record.local_path.name
+    metadata = storage / "attachments" / f"{record.attachment_id}.json"
+    old = datetime.now(UTC) - timedelta(days=45)
+    sibling = metadata.with_name("att_expired.json")
+    if scenario == "expired_sibling":
+        sibling.write_text(
+            json.dumps({**record.to_payload(), "local_path": str(relocated), "created_at": old.isoformat()}),
+            encoding="utf-8",
+        )
+    elif scenario == "mtime_fallback":
+        metadata.write_text(json.dumps({**record.to_payload(), "created_at": None}), encoding="utf-8")
+    unchanged = metadata.read_bytes()
+    for path in (metadata, relocated):
+        os.utime(path, (old.timestamp(), old.timestamp()))
+
+    with patch.object(attachments_module, "_persist_attachment_record", return_value=False):
+        attachments_module._cleanup_attachment_storage(storage)
+
+    assert not sibling.exists()
+    if scenario == "mtime_fallback":
+        assert not metadata.exists()
+        assert not relocated.exists()
+        return
+    assert metadata.read_bytes() == unchanged
+    assert relocated.read_bytes() == b"registered contents"
+    loaded = load_attachment(storage, record.attachment_id)
+    assert loaded is not None
+    assert loaded.local_path == relocated
+    assert json.loads(metadata.read_bytes())["local_path"] == str(relocated)
+
+
+@pytest.mark.parametrize("payload", [b"\xff", b'{"kind": []}', b'{"kind": {}}'])
+def test_attachment_cleanup_isolates_malformed_metadata(tmp_path: Path, payload: bytes) -> None:
+    """Unreadable data receives the usual metadata grace without stopping unrelated pruning."""
+    records = tmp_path / "attachments"
+    records.mkdir()
+    fresh = records / "fresh.json"
+    stale = records / "stale.json"
+    orphan = tmp_path / "incoming_media" / "orphan.txt"
+    orphan.parent.mkdir()
+    orphan.write_bytes(b"orphan")
+    for path in (fresh, stale):
+        path.write_bytes(payload)
+    old = (datetime.now(UTC) - timedelta(days=45)).timestamp()
+    for path in (stale, orphan):
+        os.utime(path, (old, old))
+
+    assert load_attachment(tmp_path, fresh.stem) is None
+    attachments_module._cleanup_attachment_storage(tmp_path)
+
+    assert fresh.read_bytes() == payload
+    assert not stale.exists()
+    assert not orphan.exists()
+
+
 def test_attachment_records_to_media_includes_images(tmp_path: Path) -> None:
     """Image attachments should resolve into model image media."""
     image_path = tmp_path / "photo.png"

@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeIs
 from uuid import uuid4
 
 import nio
@@ -516,7 +516,7 @@ def _collect_attachment_cleanup_state(
 
     for record_path in _attachments_dir(storage_path).glob("*.json"):
         metadata_files_scanned += 1
-        record = load_attachment(storage_path, record_path.stem)
+        record = _load_attachment(storage_path, record_path.stem, allow_unsaved_relocation=True)
         if record is None:
             record_mtime = _record_mtime(record_path)
             if record_mtime is not None and record_mtime < cutoff:
@@ -1232,6 +1232,7 @@ def _recover_attachment_record(
     incoming_media: Path,
     *,
     blockers: list[str] | None = None,
+    allow_unsaved_relocation: bool = False,
 ) -> dict[str, Any] | None:
     """Recover a moved copy before treating the old path as a legacy in-place source."""
 
@@ -1266,12 +1267,26 @@ def _recover_attachment_record(
         )
 
     updated = {**raw_payload, "local_path": str(relocated)}
-    # Leave the record for a later load if the write fails; legacy adoption could delete it.
-    return updated if persist(updated) else None
+    # Leave the record for a later load if the write fails, but let retention classify the verified copy.
+    return updated if persist(updated) or allow_unsaved_relocation else None
 
 
-def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord | None:  # noqa: PLR0911
+def _is_attachment_kind(kind: object) -> TypeIs[_AttachmentKind]:
+    return isinstance(kind, str) and kind in {"audio", "file", "image", "video"}
+
+
+def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord | None:
     """Load attachment metadata by ID."""
+    return _load_attachment(storage_path, attachment_id, allow_unsaved_relocation=False)
+
+
+def _load_attachment(  # noqa: PLR0911
+    storage_path: Path,
+    attachment_id: str,
+    *,
+    allow_unsaved_relocation: bool,
+) -> AttachmentRecord | None:
+    """Load metadata, optionally exposing a verified relocation to retention before it is saved."""
     normalized_attachment_id = normalize_attachment_id(attachment_id)
     if normalized_attachment_id is None:
         return None
@@ -1281,7 +1296,7 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
 
     try:
         raw_payload = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         logger.exception("Failed to parse attachment metadata", attachment_id=normalized_attachment_id)
         return None
 
@@ -1290,7 +1305,7 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
 
     kind = raw_payload.get("kind")
     local_path = raw_payload.get("local_path")
-    if kind not in {"audio", "file", "image", "video"} or not isinstance(local_path, str) or not local_path:
+    if not _is_attachment_kind(kind) or not isinstance(local_path, str) or not local_path:
         return None
     incoming_media = _incoming_media_dir(storage_path.resolve())
     if not _is_retained_attachment_path(local_path, incoming_media=incoming_media):
@@ -1299,6 +1314,7 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
             normalized_attachment_id,
             raw_payload,
             incoming_media,
+            allow_unsaved_relocation=allow_unsaved_relocation,
         )
         if raw_payload is None:
             return None
@@ -1346,7 +1362,7 @@ def migrate_legacy_attachments(storage_path: Path, *, blockers: list[str] | None
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (RecursionError, ValueError):
             return False  # Invalid legacy metadata is left alone.
-        if not isinstance(payload, dict) or payload.get("kind") not in {"audio", "file", "image", "video"}:
+        if not isinstance(payload, dict) or not _is_attachment_kind(payload.get("kind")):
             return False
         local_path = payload.get("local_path")
         if (
