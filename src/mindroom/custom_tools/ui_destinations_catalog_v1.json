@@ -7780,10 +7780,7 @@
       "keywords": [
         "keybind",
         "hotkey",
-        "keypress",
-        "next",
-        "previous",
-        "jump"
+        "keypress"
       ],
       "links": [
         {

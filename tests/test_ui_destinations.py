@@ -171,6 +171,8 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         ("How do I send a voice message on my phone?", "voice-message"),
         ("How do I hide a thread from the list for a day?", "snooze-thread"),
         ("How do I start a new conversation in a room?", "start-thread"),
+        ("How do I jump to a room by name?", "command-palette"),
+        ("How do I change the model for my next reply in this thread?", "thread-model"),
     ],
 )
 def test_published_guides_answer_common_questions(query: str, guide_id: str) -> None:
