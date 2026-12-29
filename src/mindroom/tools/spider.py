@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.logging_config import get_logger, text_shape
+from mindroom.logging_config import get_logger, text_log_field
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -118,7 +118,7 @@ class _SpiderTools(Toolkit):
                 # Applied after the optional_params spread so an explicit call argument always wins.
                 if max_results is not None:
                     options["num"] = max_results
-                logger.info("spider_search", query_shape=text_shape(query), max_results=options["num"])
+                logger.info("spider_search", **text_log_field("query", query), max_results=options["num"])
                 result = app.search(query, options)
             elif action == "scrape":
                 assert url is not None

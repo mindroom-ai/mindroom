@@ -16,7 +16,7 @@ from mindroom.interactive_models import (
     reaction_key_appearance,
     valid_recommended_key,
 )
-from mindroom.logging_config import get_logger, text_shape
+from mindroom.logging_config import get_logger, text_log_field
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
@@ -291,7 +291,7 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
             line=exc.lineno,
             column=exc.colno,
             position=exc.pos,
-            json_shape=text_shape(raw_json),
+            **text_log_field("json", raw_json),
         )
         return None
 
@@ -299,7 +299,7 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
         logger.warning(
             "Interactive JSON payload must be an object",
             payload_type=type(interactive_data).__name__,
-            json_shape=text_shape(raw_json),
+            **text_log_field("json", raw_json),
         )
         return None
 
@@ -309,7 +309,7 @@ def _coerce_interactive_payload(raw_json: str) -> tuple[str, list[dict[str, str]
         logger.warning(
             "Interactive JSON options must be a list",
             options_type=type(raw_options).__name__,
-            json_shape=text_shape(raw_json),
+            **text_log_field("json", raw_json),
         )
         return None
 
@@ -422,7 +422,7 @@ def _remove_inline_unparsed_interactive_fences(text: str, *, warn_unparsed: bool
     if warn_unparsed:
         logger.warning(
             "Interactive block not parsed",
-            response_shape=text_shape(text),
+            **text_log_field("response", text),
         )
     return cleaned_text.strip()
 
@@ -515,7 +515,7 @@ def parse_and_format_interactive(
         if warn_unparsed and _should_warn_unparsed_interactive(response_text):
             logger.warning(
                 "Interactive block not parsed",
-                response_shape=text_shape(response_text),
+                **text_log_field("response", response_text),
             )
         return _InteractiveResponse(response_text)
 

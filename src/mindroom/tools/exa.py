@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from mindroom.logging_config import get_logger, text_shape
+from mindroom.logging_config import get_logger, text_log_field
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -283,7 +283,7 @@ class _ExaTools(Toolkit):
         kwargs = {key: value for key, value in kwargs.items() if value is not None}
         return self._run_lookup(
             "exa_search",
-            {"query_shape": text_shape(query)},
+            text_log_field("query", query),
             lambda: self.exa.search_and_contents(query, **kwargs),
         )
 
@@ -318,7 +318,7 @@ class _ExaTools(Toolkit):
 
         return self._run_lookup(
             "exa_answer",
-            {"query_shape": text_shape(query)},
+            text_log_field("query", query),
             lambda: self.exa.answer(query=query, **answer_kwargs),
             serializer=_serialize_answer,
         )
@@ -359,7 +359,7 @@ class _ExaTools(Toolkit):
         try:
             logger.debug(
                 "exa_research_create_run",
-                instructions_shape=text_shape(instructions),
+                **text_log_field("instructions", instructions),
                 has_schema=output_schema is not None,
             )
             create_kwargs: dict[str, Any] = {

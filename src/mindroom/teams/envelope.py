@@ -41,7 +41,7 @@ from mindroom.llm.messages import Message, render_transient_context, wake_prompt
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
-from mindroom.logging_config import exception_log_fields, get_logger, text_shape
+from mindroom.logging_config import exception_log_fields, get_logger, text_log_field
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.model_usage import context_input_tokens_from_counts
@@ -687,7 +687,7 @@ class _TeamTurn:
             "executing_team_response",
             agent_count=len(members.requested_agent_names),
             mode=self.spec.mode.value,
-            prompt_shape=text_shape(prepared.prompt_text),
+            **text_log_field("prompt", prepared.prompt_text),
         )
         run_input = prepared.run_input()
         storage = bind_turn_session(run, replays=partial(self.replays, budget=run.model_call_budget))
@@ -881,7 +881,7 @@ class _TeamTurn:
         logger.info(
             "team_response_completed",
             agents=attempt.members.display_names,
-            response_shape=text_shape(rendered),
+            **text_log_field("response", rendered),
         )
         return CompletedAttempt(
             response_text=terminal if terminal and terminal != shown else ("" if shown is not None else rendered),

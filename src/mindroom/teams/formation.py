@@ -22,7 +22,7 @@ from mindroom.helper_usage import record_system_usage
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
 from mindroom.llm.provider import RequestOverrides
-from mindroom.logging_config import get_logger, text_shape
+from mindroom.logging_config import get_logger, text_log_field
 from mindroom.providers import registry as provider_registry
 from mindroom.teams.spec import TeamMode
 
@@ -222,7 +222,7 @@ async def select_ad_hoc_team_mode(
     if not isinstance(decision, _TeamModeDecision):
         logger.debug("team_mode_decision_unexpected_type", response_type=type(decision).__name__)
         return fallback_mode
-    logger.info("team_mode_decided", mode=decision.mode, reasoning_shape=text_shape(decision.reasoning))
+    logger.info("team_mode_decided", mode=decision.mode, **text_log_field("reasoning", decision.reasoning))
     return TeamMode(decision.mode)
 
 

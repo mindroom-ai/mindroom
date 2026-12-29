@@ -42,6 +42,7 @@ __all__ = [
     "setup_logging",
     "setup_subprocess_logging",
     "subprocess_logging_env",
+    "text_log_field",
     "text_shape",
     "use_library_logging",
     "uses_default_logging",
@@ -679,6 +680,11 @@ def text_shape(text: str) -> dict[str, int | bool]:
         "triple_backticks": text.count("```"),
         "ascii": text.isascii(),
     }
+
+
+def text_log_field(name: str, text: str) -> dict[str, dict[str, int | bool]]:
+    """Return a structured log field describing the text's shape."""
+    return {f"{name}_shape": text_shape(text)}
 
 
 def exception_frames(error: BaseException) -> list[str]:

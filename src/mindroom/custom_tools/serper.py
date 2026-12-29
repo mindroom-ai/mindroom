@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from mindroom.logging_config import get_logger, text_shape
+from mindroom.logging_config import get_logger, text_log_field
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tools.native_helpers import (
     format_http_error,
@@ -168,5 +168,5 @@ class SerperTools(Toolkit):
         endpoint, empty_error = _SEARCH_SPECS[action]
         if not query:
             return _error_json(empty_error)
-        logger.debug("Searching via Serper", endpoint=endpoint, query_shape=text_shape(query))
+        logger.debug("Searching via Serper", endpoint=endpoint, **text_log_field("query", query))
         return self._post(endpoint, {"q": query, "num": num_results or self.num_results})
