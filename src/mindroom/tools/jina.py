@@ -109,6 +109,7 @@ class _JinaReaderTools(Toolkit):
                 "jina_search_query_failed",
                 query_shape=text_shape(query),
                 error_type=type(exc).__name__,
+                **({"status_code": exc.response.status_code} if isinstance(exc, httpx.HTTPStatusError) else {}),
             )
             return error_msg
         else:
