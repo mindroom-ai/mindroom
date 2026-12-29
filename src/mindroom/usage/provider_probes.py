@@ -10,7 +10,7 @@ import sys
 import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -37,7 +37,6 @@ from mindroom.usage.limit_store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from datetime import datetime
 
     from mindroom.credentials.manager import CredentialsManager
@@ -99,7 +98,6 @@ class ProbeResult:
     succeeded: bool = False
     passive: bool = False
     codex_windows: Mapping[str, PassiveWindow] | None = None
-    codex_recovery: Callable[[], None] | None = None
 
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
@@ -169,13 +167,13 @@ async def probe_codex(
     if allowance_refresh is not None and expected_scope is not None:
         allowance_refresh.start(expected_scope, account_id)
     fetched = await fetch_codex_usage(token, account_id)
-    recover = allowance_refresh.verify(fetched, account_id) if allowance_refresh is not None else None
+    if allowance_refresh is not None:
+        allowance_refresh.record_result(fetched, account_id)
     if isinstance(fetched, str):
         return ProbeResult(unavailable_reason=fetched)
     if account_id and (reported_id := fetched.get("account_id")) and reported_id != account_id:
         return ProbeResult(unavailable_reason="probe_failed")
-    result = _parse_codex_payload(fetched, now)
-    return replace(result, codex_recovery=recover) if recover is not None else result
+    return _parse_codex_payload(fetched, now)
 
 
 async def probe_openrouter(api_key: str | None, now: datetime) -> ProbeResult:

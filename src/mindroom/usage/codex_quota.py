@@ -199,8 +199,6 @@ async def probe_codex_quota(
     def publish() -> bool:
         if generation != codex_login_owner(codex_home=home, credentials_manager=manager):
             return False
-        if result.codex_recovery is not None:
-            result.codex_recovery()
         # A WHAM refusal clears display windows, but isn't a reason to retry the credential borrow.
         record_codex_windows(
             scope,
@@ -209,6 +207,8 @@ async def probe_codex_quota(
             now=result.observed_at or now,
             preserve_newer=True,
         )
+        if allowance_refresh is not None:
+            allowance_refresh.publish()
         return result.succeeded
 
     return await run_blocking_until_complete(publish)

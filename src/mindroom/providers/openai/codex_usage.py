@@ -132,7 +132,7 @@ class _AllowanceObservation:
 
     def publish(self, *, allowed: bool) -> None:
         # The caller holds _LOCK. Do not let a superseded check alter route ordering.
-        if allowed and self.generation == self.lineage.latest:
+        if allowed and not self.lineage.retired and self.generation == self.lineage.latest:
             self.lineage.recovered_through = self.generation
 
 
@@ -174,32 +174,33 @@ class AllowanceRefresh:
     def __init__(self, can_recover: Callable[[], bool] | None) -> None:
         self._can_recover = can_recover
         self._observation: _AllowanceObservation | None = None
+        self._approved = False
 
     def request(self, can_recover: Callable[[], bool]) -> None:
         """Register a current manual caller, even if the check has already started."""
         if can_recover():
-            self._can_recover = can_recover
-            if self._observation is not None:
-                with _LOCK:
+            with _LOCK:
+                self._can_recover = can_recover
+                if self._observation is not None:
                     self._observation.activate()
 
     def start(self, scope: str, account_id: str | None) -> None:
         """Reserve the actual fetch order without letting an automatic-only check supersede a guard."""
         self._observation = _begin_allowance_observation(scope, account_id, active=self._can_recover is not None)
 
-    def verify(self, payload: object, account_id: str | None) -> Callable[[], None] | None:
-        """Hand back recovery for strict raw approval, subject to the manual caller's owner recheck."""
-        observation, self._observation = self._observation, None
-        can_recover = self._can_recover
-        if observation is None or can_recover is None or _included_usage_decision(payload, account_id)[0] != "allowed":
-            return None
+    def record_result(self, payload: object, account_id: str | None) -> None:
+        """Record strict raw approval without closing the flight to manual callers."""
+        self._approved = _included_usage_decision(payload, account_id)[0] == "allowed"
 
-        def publish() -> None:
-            if can_recover():
-                with _LOCK:
-                    observation.publish(allowed=True)
-
-        return publish
+    def publish(self) -> None:
+        """Close registration and publish recovery after the managed login has been rechecked."""
+        # Publication runs in a worker; joining callers can register on the event loop until this point.
+        with _LOCK:
+            observation, self._observation = self._observation, None
+            can_recover = self._can_recover
+        if self._approved and observation is not None and can_recover is not None and can_recover():
+            with _LOCK:
+                observation.publish(allowed=True)
 
 
 async def _read_usage(url: str, headers: dict[str, str], *, overall_timeout: float | None = None) -> _UsageAttempt:
@@ -439,9 +440,10 @@ def _publish_probe(
                 reusable &= used < _SAFE_REUSE_PERCENT and window["reset_after_seconds"] > 0 and reset > now
                 windows[slot] = _WindowSnapshot(duration, reset)
     with _LOCK:
+        # Grant invalidation or eviction must not discard verified evidence for route priority.
+        observation.publish(allowed=allowed)
         if (entry := _SCOPES.get(scope)) is None or entry.probe_key != key:
             return
-        observation.publish(allowed=allowed)
         if readings:
             record_codex_windows(scope, readings, plan=format_codex_plan(plan_type), now=observed_at)
         elif payload in ("not_signed_in", "unauthorized"):

@@ -48,7 +48,7 @@ from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline import stream_guard
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from mindroom.usage import limit_store
+from mindroom.usage import codex_quota, limit_store
 from mindroom.usage.codex_connections import CodexUsageReader
 from tests.agent_loop.helpers import echo, run_loop, spec, toolkit
 from tests.history_helpers import _completed_run, _summarizer
@@ -1434,12 +1434,46 @@ async def test_only_verified_live_observations_restore_priority(
 
 
 @pytest.mark.asyncio
+async def test_guard_approval_restores_priority_after_grant_invalidation(tmp_path: Path, traffic: _Traffic) -> None:
+    paths = _signed_in_paths(tmp_path)
+    primary = _provider_with_fallbacks(paths)
+    sibling = _guarded_provider(paths, id="gpt-6.3-astra")
+    unguarded = _usage_provider(paths, _EXTRA | {"require_included_usage": False})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_approval() -> httpx.Response:
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json=_SAFE_PAYLOAD)
+
+    traffic.allow_api = True
+    traffic.usage.extend([httpx.Response(200, json=_WEEKLY_DENIAL), _DeferredUsage(delayed_approval)])
+    assert (await complete(primary, _REQUEST)).message.meta.fallback_model == "api"
+    check = asyncio.create_task(complete(sibling, _REQUEST))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await complete(unguarded, _REQUEST)  # Invalidates the reusable grant, not the live observation.
+    finally:
+        release.set()
+        await check
+    assert traffic.order == ["usage", "openrouter.ai", "usage", "chatgpt.com", "chatgpt.com"]
+
+    traffic.order.clear()
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
+    assert (await complete(primary, _REQUEST)).message.meta.fallback_model is None
+    assert traffic.order == ["usage", "chatgpt.com"]  # A new guard check, not a reinstated grant.
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["current-owner", "stale-owner", "newer-denial"])
+@pytest.mark.parametrize("after_wham", [False, True], ids=["while-fetching", "while-publishing"])
 async def test_manual_refresh_can_join_a_running_display_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     traffic: _Traffic,
     state: str,
+    *,
+    after_wham: bool,
 ) -> None:
     paths = _signed_in_paths(tmp_path)
     provider = _provider_with_fallbacks(paths)
@@ -1447,13 +1481,23 @@ async def test_manual_refresh_can_join_a_running_display_probe(
     traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
     assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
     limit_store._clear()  # Make the automatic entry check due.
-    traffic.order.clear()
 
     started, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    run_blocking = codex_quota.run_blocking_until_complete
 
-    async def delayed() -> httpx.Response:
+    async def hold_for_join() -> None:
         started.set()
         await release.wait()
+
+    async def delayed_publish[T](operation: Callable[..., T], *args: object) -> T:
+        await hold_for_join()  # WHAM has returned; the final login owner recheck is pending.
+        return await run_blocking(operation, *args)
+
+    async def delayed() -> httpx.Response:
+        if after_wham:
+            monkeypatch.setattr(codex_quota, "run_blocking_until_complete", delayed_publish)
+        else:
+            await hold_for_join()
         return httpx.Response(200, json=_SAFE_PAYLOAD)
 
     traffic.usage.append(_DeferredUsage(delayed))
@@ -1487,13 +1531,17 @@ async def test_manual_refresh_can_join_a_running_display_probe(
                 release.set()
     finally:
         await reader.close()
-    assert traffic.order == ["usage"] * (2 if state == "newer-denial" else 1)
 
-    traffic.order.clear()
     traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
     restored = state == "current-owner"
     assert (await complete(provider, _REQUEST)).message.meta.fallback_model == (None if restored else "api")
-    assert traffic.order == (["usage", "chatgpt.com"] if restored else ["openrouter.ai"])
+    assert traffic.order == [
+        "usage",
+        "openrouter.ai",
+        "usage",
+        *(["usage"] if state == "newer-denial" else []),
+        *(["usage", "chatgpt.com"] if restored else ["openrouter.ai"]),
+    ]
 
 
 @pytest.mark.asyncio
