@@ -643,6 +643,15 @@ async def test_approval_resume_after_mid_turn_compaction(
     assert [str(message.content) for message in resumed.messages][: len(paused_contents)] == paused_contents
 
 
+def _pad_checkpoint_history(agent: _Resumable, *, start: int = 0) -> None:
+    """Give stored runs enough replay text that an ordinary summary could replace one without growing history."""
+    for run in agent.session.runs[start:]:
+        question, reply = run.messages
+        question = replace(question, content=f"{question.content} " + "Invented detail. " * 55)
+        padded = replace(run, messages=[question, reply])
+        assert agent.store.save_interrupted_record(agent.session, padded) == "written"
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("resume_probe")
 @pytest.mark.parametrize("binding", ["primary", "fallback", "possible primary", "configured fallback"])
@@ -676,11 +685,12 @@ async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_ap
         monkeypatch,
         model,
         context_window=100_000,
-        summary_context_window=6_000,
+        summary_context_window=7_500,
         replays_history=True,
         with_compaction_tool=True,
         with_fallback=binding == "configured fallback",
     )
+    _pad_checkpoint_history(agent)
     # Each historical run fits whole, but two runs do not fit the same summary request.
     counter = TokenCounter(estimate=lambda text: len(text) + 2_000 * text.count("<run "))
     install_model_providers(monkeypatch, {"summary": summary_model(token_counter=counter)})
@@ -698,9 +708,56 @@ async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_ap
 
     assert finished.status is RunStatus.completed
     _, paused_request, resumed = model.requests
-    assert [m.content for m in paused_request.messages if m.from_history] == ["q1", "a1", "q2", "a2"]
-    assert [m.content for m in resumed.messages if m.from_history] == ["q1", "a1", "q2", "a2"]
+    original = [m.content for m in model.requests[0].messages if m.from_history]
+    assert len(original) == 4
+    assert [m.content for m in paused_request.messages if m.from_history] == original
+    assert [m.content for m in resumed.messages if m.from_history] == original
     assert any(m.provider_data == thinking for m in resumed.messages)
+    assert summary_rows_of(agent.store, TEST_AGENT_SCOPE.key) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_failed_mid_turn_compaction_does_not_expand_replayed_history_on_approval_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    model = ScriptedModel(
+        [calls(tool_call("compact_context", "fold")), calls(tool_call("approve_me", "gate")), answer("Done")]
+    )
+    agent = _resumable(
+        tmp_path,
+        monkeypatch,
+        model,
+        context_window=100_000,
+        summary_context_window=7_500,
+        replays_history=True,
+        with_compaction_tool=True,
+    )
+    _pad_checkpoint_history(agent, start=1)
+    # This fits the summary cap and is smaller than all stored history, but exceeds the first run it would replace.
+    summary_calls.summary = "Verbose historical recap. " * 18
+    counter = TokenCounter(estimate=lambda text: len(text) + 2_000 * text.count("<run "))
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=counter)})
+
+    async def fail_second_chunk(**kwargs: Any) -> str:  # noqa: ANN401
+        summary_calls.fail = bool(summary_calls.inputs)
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_second_chunk)
+    paused = await _pause(agent)
+    first, second = summary_calls.inputs
+    assert "q1" in first and "q2" not in first
+    assert "Run truncated to fit compaction budget." not in first
+    assert "q2" in second and "Verbose historical recap." in second
+    finished = await _resume(agent, paused)
+
+    assert finished.status is RunStatus.completed
+    first_request, _, resumed_request = model.requests
+    original = [m.content for m in first_request.messages if m.from_history]
+    assert len(original) == 4
+    assert [m.content for m in resumed_request.messages if m.from_history] == original
     assert summary_rows_of(agent.store, TEST_AGENT_SCOPE.key) == []
 
 
@@ -732,6 +789,7 @@ async def test_failed_mid_turn_compaction_keeps_pruned_output_recallable_on_appr
         replays_history=True,
         with_compaction_tool=True,
     )
+    _pad_checkpoint_history(agent)
     raw = "Original exact value " * 110
     past = _completed_run(
         "run-with-output",

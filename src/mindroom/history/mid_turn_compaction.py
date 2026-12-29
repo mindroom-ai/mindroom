@@ -1124,6 +1124,7 @@ async def _compact_scope(
                 available_history_budget=plan.limit_tokens,
                 max_summary_tokens=max_summary_tokens,
                 model=compaction.model,
+                history_settings=policy.inputs.history_settings,
                 on_commit=on_commit,
                 # Size the prospective rewritten request before SQLite commit.
                 rewritten_request_tokens=size_rewritten,

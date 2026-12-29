@@ -50,13 +50,13 @@ from mindroom.tool_system.context_scope import current_requester_id, get_tool_ru
 from mindroom.tool_system.runtime_context import scope_hook_context_kwargs, scope_workspace_root
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.history.conversation_text import Utterance
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.summary_fork import SummaryFork
-    from mindroom.history.types import CompactionMode
+    from mindroom.history.types import CompactionMode, ResolvedHistorySettings
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
@@ -671,6 +671,27 @@ def _stop_compaction(error: Exception, session_id: str, scope: HistoryScope, com
     )
 
 
+def _estimate_checkpoint_replay_tokens(
+    session: ConversationSession,
+    history_settings: ResolvedHistorySettings,
+    model: ModelProvider,
+    pruned_tool_outputs: Mapping[str, int],
+    summary: str | None,
+    runs: Sequence[AnyRunRecord],
+) -> int:
+    """Estimate the stored history an approval would rebuild, without loading a new fold basis."""
+    return estimate_prompt_visible_history_tokens(
+        session=replace(
+            session,
+            runs=list(runs),
+            summary=ScopeSummary(text=summary, updated_at=datetime.now(UTC)) if summary else None,
+        ),
+        history_settings=history_settings,
+        model=model,
+        pruned_tool_outputs=pruned_tool_outputs,
+    )
+
+
 async def compact_running_turn(
     *,
     storage: ConversationStore,
@@ -685,6 +706,7 @@ async def compact_running_turn(
     available_history_budget: int | None,
     max_summary_tokens: int | None,
     model: ModelProvider,
+    history_settings: ResolvedHistorySettings,
     on_commit: Callable[[], None],
     rewritten_request_tokens: Callable[[str], int],
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
@@ -697,6 +719,10 @@ async def compact_running_turn(
     proof = basis.proof
     checkpointed = 0
     after_tokens: int | None = None
+    original_replay_tokens: int | None = None
+    estimate_replay = partial(
+        _estimate_checkpoint_replay_tokens, session, history_settings, model, basis.pruned_tool_outputs
+    )
     workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT
 
     def validate_final_summary(summary: str) -> None:
@@ -704,7 +730,7 @@ async def compact_running_turn(
         after_tokens = rewritten_request_tokens(summary)
 
     async def checkpoint(chunk: SummaryChunk) -> bool:
-        nonlocal proof, checkpointed, workspace_root
+        nonlocal proof, checkpointed, workspace_root, original_replay_tokens
         end = checkpointed + len(chunk.included_runs)
         if end > checkpoint_run_limit or tuple(chunk.included_runs) != basis.runs[checkpointed:end]:
             return False
@@ -712,6 +738,12 @@ async def compact_running_turn(
             await check_summary_budget(chunk.summary, max_summary_tokens, model)
         except SummaryBudgetExceededError:
             return False  # Later chunks would build on an unpublished prefix.
+        remaining = basis.runs[end:]
+        if original_replay_tokens is None:
+            original_replay_tokens = await asyncio.to_thread(estimate_replay, basis.summary, basis.runs)
+        # An approval replays the uncovered suffix and paused exchanges too; the summary's cap alone is not enough.
+        if await asyncio.to_thread(estimate_replay, chunk.summary, remaining) > original_replay_tokens:
+            return False
         summarizer.check_request_allowed()
         workspace_root = await emit_compaction_hook(
             event_name=EVENT_COMPACTION_BEFORE,
@@ -742,10 +774,9 @@ async def compact_running_turn(
             raise ConversationChangedError
         checkpointed = end
         # Rebase only the frozen suffix. A fresh fold basis would absorb concurrent appends.
-        remaining = basis.runs[checkpointed:]
         proof = replace(proof.subset({run.run_id for run in remaining}), based_on=row_id)
-        if remaining:
-            reread = await run_blocking_until_complete(
+        if remaining and (
+            await run_blocking_until_complete(
                 partial(
                     read_chunk_basis,
                     storage,
@@ -754,8 +785,9 @@ async def compact_running_turn(
                     previous_summary=replayed_summary_text(chunk.summary),
                 ),
             )
-            if reread != proof:
-                raise ConversationChangedError
+            != proof
+        ):
+            raise ConversationChangedError
         return checkpointed < checkpoint_run_limit
 
     summary, summary_model = await summarize_runs(

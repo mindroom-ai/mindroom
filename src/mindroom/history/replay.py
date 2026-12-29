@@ -66,13 +66,16 @@ def estimate_prompt_visible_history_tokens(
     history_settings: ResolvedHistorySettings,
     model: ModelProvider,
     max_messages: int | None = None,
+    pruned_tool_outputs: Mapping[str, int] | None = None,
 ) -> int:
     """Estimate the durable summary plus visible persisted history of the scope owning ``session`` for one run.
 
     The history is the selection a request under ``history_settings`` sends, estimated as ``model``'s route renders
     it, optionally capped to the newest ``max_messages`` conversation messages.
     """
-    history = prompt_visible_history(session, history_settings, max_messages=max_messages)
+    history = prompt_visible_history(
+        session, history_settings, max_messages=max_messages, pruned_tool_outputs=pruned_tool_outputs
+    )
     return _added_tokens(model, request_layout(summary=session.summary, history=history))
 
 
