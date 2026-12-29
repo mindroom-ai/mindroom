@@ -5949,7 +5949,6 @@ visibility = [
     "mindroom.history.native",
     "mindroom.history.replay",
     "mindroom.history.request_messages",
-    "mindroom.history.summary_fork",
     "mindroom.participation_hook",
     "mindroom.history.context_gauge",
 ]
@@ -6048,8 +6047,6 @@ depends_on = [
     "mindroom.native_compaction",
     "mindroom.history.policy",
     "mindroom.history.request_messages",
-    "mindroom.history.summary_message",
-    "mindroom.history.types",
     "mindroom.llm",
     "mindroom.providers.names",
 ]
