@@ -85,7 +85,7 @@ from tests.access_schema_support import (
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import record_room_history_recovery
 from tests.runtime_fixture_helpers import (
@@ -2009,7 +2009,7 @@ async def test_a_silent_turn_reads_memory_an_earlier_one_saw_added(
     runtime_paths = test_runtime_paths(tmp_path)
     bot = _bot(config, runtime_paths, journal_store.principal("agent@scribe"))
     model = ScriptedModel([answer(""), answer("")])
-    install_model_providers(monkeypatch, {"default": model, "summary": summary_model("## Goal\nSUMMARY")})
+    install_model_providers(monkeypatch, {"default": model, "summary": summary_model(formatted_summary("SUMMARY"))})
     listen = config.agents["scribe"].listen
     assert listen is not None
 
@@ -2049,7 +2049,7 @@ async def test_a_silent_turn_that_folds_mid_turn_keeps_no_summary(
     model = ScriptedModel(
         [calls(tool_call("react", "call-1", event_id="$a", emoji="👍"), metrics=usage(1_000_000, 1)), answer("Done.")],
     )
-    summaries = summary_model("## Goal\nSUMMARY")
+    summaries = summary_model(formatted_summary("SUMMARY"))
     install_model_providers(monkeypatch, {"default": model, "summary": summaries})
     listen = config.agents["scribe"].listen
     assert listen is not None

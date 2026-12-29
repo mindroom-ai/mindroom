@@ -23,6 +23,7 @@ from mindroom.llm.messages import Message
 from mindroom.loop_hooks import _answer_tool_calls
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.fakes.summary_model import formatted_summary
 from tests.providers.golden_support import httpx2_transport
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.turn_mocks import make_turn_context
@@ -192,7 +193,7 @@ def _fake_claude(monkeypatch: pytest.MonkeyPatch, responses: list[dict[str, Any]
         body = json.loads(request.content)
         bodies.append(body)
         message = (
-            _answer("## Goal\nThe agent started writing big.py in one call.")
+            _answer(formatted_summary("The agent started writing big.py in one call."))
             if _is_compaction_request(body)
             else next(pending)
         )

@@ -37,7 +37,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.delegation_helpers import registered_report_tool, turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_mocks import install_model_providers
@@ -258,7 +258,7 @@ async def test_unread_steering_triggers_compaction_without_being_folded(
         return tool_result
 
     conversation = _Conversation(tmp_path, monkeypatch, config=config)
-    summary = summary_model("## Goal\nIntermediate report summary")
+    summary = summary_model(formatted_summary("Intermediate report summary"))
     report_call = tool_call("write_report", "report")
     with registered_report_tool() as reports:
         monkeypatch.setattr(reports, "write_report", write_report)

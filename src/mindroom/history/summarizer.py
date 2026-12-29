@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
+
+from markdown_it import MarkdownIt
 
 from mindroom.ai_policy import (
     AIPolicyError,
@@ -125,7 +126,13 @@ class Summarizer:
     before_request: Callable[[], None] | None = None
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
+    focus_directive: str = ""
     allow_warm_fork: bool = True
+
+    @property
+    def request_prompt(self) -> str:
+        """Return the configured prompt followed by any per-request focus."""
+        return self.prompt + self.focus_directive
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
@@ -319,7 +326,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     # A warm fork sends on the turn's provider; separate logins can have identical upstream identities.
     return Summarizer(
         first,
-        config.get_prompt("COMPACTION_SUMMARY_PROMPT") + steer,
+        config.get_prompt("COMPACTION_SUMMARY_PROMPT"),
         plan.compaction_timeout_seconds,
         history_settings,
         session_id,
@@ -329,6 +336,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - primary_budget,
+        focus_directive=steer,
         # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
         allow_warm_fork=(
             plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
@@ -345,6 +353,21 @@ async def _check_summary_budget(summary: str, max_summary_tokens: int | None, mo
         raise SummaryBudgetExceededError(msg, summary_tokens=tokens, available_tokens=max_summary_tokens)
 
 
+def _has_populated_sections(summary: str) -> bool:
+    tokens = MarkdownIt("commonmark").parse(summary)
+    # Each top-level heading is an open, inline title, and close token, then the next block.
+    return (
+        sum(
+            token.type == "heading_open"
+            and token.level == 0
+            and bool(tokens[i + 1].content.strip())
+            and tokens[i + 3].type != "heading_open"
+            for i, token in enumerate(tokens[:-3])
+        )
+        >= 2
+    )
+
+
 async def _validate_summary(
     summary: str,
     prompt: str,
@@ -352,8 +375,8 @@ async def _validate_summary(
     model: ModelProvider | None,
     validate_final_summary: Callable[[str], None] | None,
 ) -> None:
-    if prompt.startswith(COMPACTION_SUMMARY_PROMPT) and not re.search(r"^#+ ", summary, re.MULTILINE):
-        msg = "The compaction response has no Markdown headings."
+    if prompt == COMPACTION_SUMMARY_PROMPT and not await asyncio.to_thread(_has_populated_sections, summary):
+        msg = "The compaction response must contain at least two populated Markdown sections."
         raise CompactionSummaryIncompleteError(msg)
     await _check_summary_budget(summary, max_summary_tokens, model)
     if validate_final_summary is not None:
@@ -417,9 +440,12 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             clock=summarizer.clock,
         )
         directive = format_summary_body_budget(summary_body_tokens)
-        fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer.prompt + directive)
+        fork_request, skip_reason = await asyncio.to_thread(
+            prepare,
+            summary_prompt=summarizer.request_prompt + directive,
+        )
         if directive and skip_reason in {"exceeds_context_window", "near_native_trigger"}:
-            fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer.prompt)
+            fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer.request_prompt)
     fields = {"session_id": summarizer.session_id, "scope": summarizer.scope.key, "mid_turn": fork.mid_turn}
     if fork_request is None:
         logger.info(
@@ -669,7 +695,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 summary = await generate_compaction_summary(
                     model=provider,
                     summary_input=summary_input,
-                    summary_prompt=summarizer.prompt + directive,
+                    summary_prompt=summarizer.request_prompt + directive,
                     timeout_seconds=summarizer.timeout_seconds,
                     keep_thinking_setting=candidate.keeps_thinking_setting,
                     on_usage=summarizer.on_usage,

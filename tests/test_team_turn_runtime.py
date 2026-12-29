@@ -90,7 +90,7 @@ from tests.approval_continuation_helpers import (
 )
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import _completed_team_run, _team_session
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
@@ -2800,7 +2800,7 @@ async def test_the_next_team_turn_reads_a_leader_fold_s_summary_in_place_of_what
         writer=[answer("Draft.")],
         context_window=4000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("## Goal\nSUMMARY")})
+    install_model_providers(monkeypatch, {"summary": summary_model(formatted_summary("SUMMARY"))})
     earlier = make_visible_message(
         sender="@alice:localhost",
         body="The deploy key is in vault slot 7.",
@@ -3326,7 +3326,7 @@ async def test_team_approval_keeps_the_scheduled_history_budget(
         approval_rules=_TOUCH_NEEDS_APPROVAL,
         context_window=4000 if folding else None,
     )
-    summary = "Folded earlier context."
+    summary = formatted_summary("Folded earlier context.")
     if folding:
         install_model_providers(monkeypatch, {"summary": summary_model(summary)})
     team.config.teams["squad"].num_history_runs = 2

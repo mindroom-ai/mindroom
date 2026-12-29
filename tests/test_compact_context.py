@@ -49,7 +49,7 @@ from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
-from tests.fakes.summary_model import summary_model, summary_steps
+from tests.fakes.summary_model import formatted_summary, summary_model, summary_steps
 from tests.history_helpers import (
     RecordingCompactionLifecycle,
     _runtime_paths,
@@ -386,7 +386,7 @@ async def test_compact_context_warm_fork_succeeds_when_cold_xml_cannot_fit_exist
     existing_handoff = ("Keep benchmark numbers and exact file paths in mind. " * 380).strip()
     counter = model_token_counter(config, runtime_paths, "default")
     active_model = ScriptedModel(
-        [summary_steps("## Goal\nWarm fork summary")],
+        [summary_steps("Warm fork summary")],
         token_counter=counter,
     )
     system_message = Message(role="system", content="System.")
@@ -472,7 +472,7 @@ async def test_compact_context_warm_fork_succeeds_when_cold_xml_cannot_fit_exist
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "## Goal\nWarm fork summary"
+    assert persisted.summary.text == "Warm fork summary"
     assert not has_queued_force_compaction(storage, "session-1")
 
 
@@ -1245,7 +1245,7 @@ async def test_compact_context_with_delegation_compacts_before_next_request(
         monkeypatch,
         {"default": coder_model, "helper": helper_model, "summary": summary_model()},
     )
-    summary_mock = AsyncMock(return_value="## Goal\ndelegated mid-turn summary")
+    summary_mock = AsyncMock(return_value=formatted_summary("delegated mid-turn summary"))
     runtime_context = _member_runtime_context(config, runtime_paths, agent_name="coder")
     turn_ctx = replace(
         make_turn_context(
@@ -1281,7 +1281,7 @@ async def test_compact_context_with_delegation_compacts_before_next_request(
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "## Goal\ndelegated mid-turn summary"
+    assert persisted.summary.text == formatted_summary("delegated mid-turn summary")
     assert not has_queued_force_compaction(storage, "session-1")
 
     with tool_runtime_context(runtime_context):

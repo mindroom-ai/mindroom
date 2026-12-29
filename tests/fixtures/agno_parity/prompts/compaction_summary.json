@@ -161,7 +161,7 @@
           "role": "system"
         },
         {
-          "content": "The earlier part of this conversation was compacted into this summary:\n\n<compacted_history>\n## Goal\nAlice asked the assistant to compact the conversation; it scheduled compaction.\n</compacted_history>\n\nThe conversation continues after this summary. If it records progress on the current request, continue that work from its next steps instead of starting over.",
+          "content": "The earlier part of this conversation was compacted into this summary:\n\n<compacted_history>\n## Goal\nAlice asked the assistant to compact the conversation; it scheduled compaction.\n## Progress\nNone.\n</compacted_history>\n\nThe conversation continues after this summary. If it records progress on the current request, continue that work from its next steps instead of starting over.",
           "provider_data": {
             "mindroom_compaction_summary": "scope"
           },

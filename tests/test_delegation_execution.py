@@ -67,7 +67,7 @@ from tests.delegation_helpers import (
     subagent_id_from_result,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
 from tests.support.turn_mocks import make_turn_context
@@ -881,7 +881,7 @@ async def test_an_approval_resume_can_recall_its_live_fold_across_delegation(
     identity = replace(_leader_identity(), agent_name="code")
     store = create_session_storage("code", config, paths, identity)
     _seed_folded_lookup(store, "parent")
-    summary = summary_model("## Goal\nRecent work summarized.")
+    summary = summary_model(formatted_summary("Recent work summarized."))
     code = ScriptedModel(
         [
             calls(tool_call("write_report", "write-call")),

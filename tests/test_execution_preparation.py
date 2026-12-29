@@ -74,7 +74,7 @@ from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.authorization_helpers import isolated_membership_index
 from tests.fakes.scripted_model import ScriptedModel
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import _runtime_paths, replay_settings
 from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
@@ -840,7 +840,10 @@ async def test_no_tools_turn_forces_compaction_without_gemini_grounding(
                 "candidates": [
                     {
                         "index": 0,
-                        "content": {"role": "model", "parts": [{"text": "## Goal\nRelease notes discussed."}]},
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": formatted_summary("Release notes discussed.")}],
+                        },
                         "finishReason": "STOP",
                     },
                 ],
@@ -885,7 +888,7 @@ async def test_no_tools_turn_forces_compaction_without_gemini_grounding(
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "## Goal\nRelease notes discussed."
+    assert persisted.summary.text == formatted_summary("Release notes discussed.")
 
 
 @pytest.mark.asyncio

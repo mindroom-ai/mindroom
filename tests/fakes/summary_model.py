@@ -22,6 +22,11 @@ if TYPE_CHECKING:
 type Reply = str | TurnCompleted | BaseException | Sequence[ScriptStep]
 
 
+def formatted_summary(detail: str) -> str:
+    """Return a small synthetic handoff that satisfies the built-in summary format check."""
+    return f"## Goal\n{detail}\n## Progress\nNone."
+
+
 def summary_turn(
     text: str | None,
     *,
@@ -72,7 +77,7 @@ def summary_model(
     model_id: str = "summary-model",
     provider: str = "fake",
     token_counter: TokenCounter | None = None,
-    default: str | None = "## Goal\nok",
+    default: str | None = formatted_summary("Continue the task."),
 ) -> ScriptedSummaryModel:
     """Return a summary model named ``model_id``, counting with ``token_counter``, a quarter token per character if None."""
     return ScriptedSummaryModel(
@@ -83,4 +88,4 @@ def summary_model(
     )
 
 
-__all__ = ["Reply", "ScriptedSummaryModel", "summary_model", "summary_steps", "summary_turn"]
+__all__ = ["Reply", "ScriptedSummaryModel", "formatted_summary", "summary_model", "summary_steps", "summary_turn"]

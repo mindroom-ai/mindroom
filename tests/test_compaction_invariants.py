@@ -91,7 +91,7 @@ from mindroom.token_counting.families import counter_for_model, load_o200k
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.fakes.scripted_model import Await, ScriptedModel
-from tests.fakes.summary_model import summary_model, summary_turn
+from tests.fakes.summary_model import formatted_summary, summary_model, summary_turn
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import (
     _reported,
@@ -1026,7 +1026,7 @@ async def test_summary_chunk_switches_to_fallback_once_with_unchanged_prompt_and
     run = _completed_run("run-1")
     primary = summary_model()
     fallback = summary_model(model_id="fallback-model-id")
-    recovered_summary = "## Goal\nrecovered summary"
+    recovered_summary = formatted_summary("recovered summary")
     generate_summary = AsyncMock(
         side_effect=[ModelSafeguardRefusal(provider="fake", usage=MessageMetrics()), recovered_summary],
     )
@@ -1179,12 +1179,17 @@ async def test_summary_chunk_tightens_replay_guidance_only_before_committed_work
     *,
     committed: bool,
 ) -> None:
-    turn = summary_turn("too big " * 800)
-    primary = summary_model([StreamProgress(commits=True), turn] if committed else turn, "Short handoff", default=None)
+    turn = summary_turn(formatted_summary("too big " * 800))
+    handoff = formatted_summary("Short handoff") if base_prompt == COMPACTION_SUMMARY_PROMPT else "Short handoff"
+    primary = summary_model([StreamProgress(commits=True), turn] if committed else turn, handoff, default=None)
     destination = summary_model(model_id="destination", token_counter=TokenCounter(estimate=utf8_byte_bound))
     fallback = summary_model("Unexpected fallback", model_id="backup")
-    prompt = base_prompt + format_compaction_focus("Keep <milestones>")
-    summarizer = _summarizer(primary, fallback=SummaryModel(fallback, "backup", 16_000), prompt=prompt)
+    focus_directive = format_compaction_focus("Keep <milestones>")
+    prompt = base_prompt + focus_directive
+    summarizer = replace(
+        _summarizer(primary, fallback=SummaryModel(fallback, "backup", 16_000), prompt=base_prompt),
+        focus_directive=focus_directive,
+    )
     wrapper = estimate_summary_text_tokens("", destination, upper_bound=True)
     runs = [_completed_run("one")]
 
@@ -1198,7 +1203,7 @@ async def test_summary_chunk_tightens_replay_guidance_only_before_committed_work
         chunk = await summarize_chunk(summarizer, None, runs, max_summary_tokens=wrapper + 256, model=destination)
 
         assert chunk is not None
-        assert (chunk.summary, chunk.model_name) == ("Short handoff", "summary-model")
+        assert (chunk.summary, chunk.model_name) == (handoff, "summary-model")
         first, second = primary.requests
         assert first.messages[-1].content == second.messages[-1].content
         assert second.messages[0].get_content_string().startswith(prompt)
@@ -2098,7 +2103,9 @@ async def test_promoted_summary_model_guidance_uses_configured_primary_budget(
     assert result == ("Recovered handoff", "backup")
     [request] = backup.requests
     target = summarizer.model.input_budget_tokens // 4 if backup_window < 10_000 else 5_000
-    assert request.messages[0].content == summarizer.prompt + format_summary_body_budget(target)
+    assert request.messages[0].content == summarizer.prompt + format_compaction_focus(
+        "Keep milestones",
+    ) + format_summary_body_budget(target)
     assert not destination.requests
 
 

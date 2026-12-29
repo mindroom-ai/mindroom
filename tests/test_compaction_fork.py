@@ -111,7 +111,7 @@ from mindroom.session_storage.store import persist_to
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
+from tests.fakes.summary_model import formatted_summary, summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
     _ALL_HISTORY_SETTINGS,
     TEST_AGENT_SCOPE,
@@ -206,6 +206,7 @@ def _fork_config(tmp_path: Path, **comp_kw: Any) -> tuple[Any, Any, Any]:  # noq
         "other": ModelConfig(provider="openai", id="other-model", context_window=100_000),
     }
     config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=True, **comp_kw), models=models)
+    config.prompts.pop("COMPACTION_SUMMARY_PROMPT")
     return config, paths, create_session_storage("test_agent", config, paths, execution_identity=None)
 
 
@@ -416,7 +417,7 @@ def test_execution_plan_exposes_compaction_context_window(tmp_path: Path) -> Non
 async def test_request_compaction_summary_rejects_tool_calls_after_billing(stop_reason: str) -> None:
     tc = tool_call("search", "call_1")
     metrics = MessageMetrics(tokens=TokenCounts(input_tokens=400, output_tokens=20, cache_read_tokens=300))
-    assistant = Message(role="assistant", content="## Goal\nSummary", tool_calls=[tc], metrics=metrics)
+    assistant = Message(role="assistant", content="Summary", tool_calls=[tc], metrics=metrics)
     model = ScriptedModel(
         [[UsageReported(metrics), ToolCallReady(tc), TurnCompleted(message=assistant, stop_reason=stop_reason)]],
     )
@@ -795,7 +796,7 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
             return sse_reply([{"type": "text", "text": "Working."}], stop_reason="end_turn", usage=u)
         u = {"input_tokens": 50, "cache_read_input_tokens": 1_950, "output_tokens": 30}
         return sse_reply(
-            [{"type": "text", "text": "## Goal\nForked Anthropic summary"}],
+            [{"type": "text", "text": "Forked Anthropic summary"}],
             stop_reason="end_turn",
             usage=u,
         )
@@ -837,7 +838,7 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
             max_summary_tokens=estimate_summary_text_tokens("", model, upper_bound=True) + 256,
         )
 
-    assert summary == "## Goal\nForked Anthropic summary"
+    assert summary == "Forked Anthropic summary"
     live_body, fork_body = bodies
     assert live_body["tools"][-1]["cache_control"].pop("ttl") == "1h"
     assert live_body["system"][0]["cache_control"].pop("ttl") == "1h"
@@ -991,7 +992,7 @@ async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Pa
     def respond(request: Any) -> httpx.Response:  # noqa: ANN401
         bodies.append(json.loads(request.content))
         n = len(bodies)
-        text = "## Goal\nHeld fork summary" if n == 3 else f"reply-{n}"
+        text = "Held fork summary" if n == 3 else f"reply-{n}"
         choice = {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}
         toks = {"prompt_tokens": 500, "completion_tokens": 20, "total_tokens": 520}
         return streamed_reply({"id": f"gen-{n}", "created": 1, "model": model_id, "choices": [choice], "usage": toks})
@@ -1032,7 +1033,7 @@ async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Pa
     assert model.context_key(fork) == model.context_key(replace(fork, overrides=parent.overrides))
     assert request_prefixes(model, fork)[len(m2)] == t2.message.meta.request_identity
     summary = await complete(model, fork)
-    assert summary.content == "## Goal\nHeld fork summary"
+    assert summary.content == "Held fork summary"
     assert (hold_path.read_bytes(), hold_path.stat().st_mtime_ns) == before
     fork_body = bodies[2]
     assert fork_body["messages"][0]["content"][0]["text"] == "System v1."
@@ -1057,7 +1058,7 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(
     def respond(request: httpx.Request) -> httpx.Response:
         recorded.append((dict(request.headers), json.loads(request.content)))
         n = len(recorded)
-        text = "Initial answer" if n == 1 else "## Goal\nCodex forked summary"
+        text = "Initial answer" if n == 1 else "Codex forked summary"
         return _responses_sse(n, text, input_tokens=900, cached_tokens=700)
 
     model_cfg = ModelConfig(provider="codex", id="gpt-5.4", extra_kwargs={"codex_home": placeholders["<codex_home>"]})
@@ -1129,7 +1130,7 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(
         [_completed_run("r1", messages=[live.messages[1], turn.message])],
         fork=fork,
     )
-    assert (summary, unbound_bodies) == ("## Goal\nCodex forked summary", [])
+    assert (summary, unbound_bodies) == ("Codex forked summary", [])
     (live_h, live_b), (fork_h, fork_b) = recorded
     assert fork_b["prompt_cache_key"] == live_b["prompt_cache_key"]
     assert fork_b["prompt_cache_key"]
@@ -1144,7 +1145,7 @@ async def test_wire_gemini_mid_turn_fork_preserves_tools_and_function_response_o
     def respond(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         cand = {
-            "content": {"role": "model", "parts": [{"text": "## Goal\nGemini mid-turn summary"}]},
+            "content": {"role": "model", "parts": [{"text": "Gemini mid-turn summary"}]},
             "finishReason": "STOP",
         }
         meta = {
@@ -1178,7 +1179,7 @@ async def test_wire_gemini_mid_turn_fork_preserves_tools_and_function_response_o
         mid_turn=True,
         reserve=8_192,
     )
-    assert summary == "## Goal\nGemini mid-turn summary"
+    assert summary == "Gemini mid-turn summary"
     [fork_body] = bodies
     assert fork_body["tools"][0]["functionDeclarations"][0]["name"] == "get_weather"
     assert (fork_body.get("generationConfig") or {}).get("responseMimeType") != "application/json"
@@ -1196,7 +1197,7 @@ async def test_wire_openai_responses_stored_pre_reply_fork_preserves_portable_re
     def respond(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         n = len(bodies)
-        text = "Stored answer" if n == 1 else "## Goal\nResponses portable fork summary"
+        text = "Stored answer" if n == 1 else formatted_summary("Responses portable fork summary")
         return _responses_sse(n, text, input_tokens=6_000)
 
     model = pipeline_provider(
@@ -1300,14 +1301,16 @@ async def _run_pre_reply(
 @pytest.mark.asyncio
 async def test_pre_reply_auto_compaction_fork_hit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fork_usage = MessageMetrics(tokens=TokenCounts(input_tokens=6_200, output_tokens=40, cache_read_tokens=5_900))
-    turn = summary_turn("## Goal\nPre-reply fork summary", usage=fork_usage)
+    turn = summary_turn(formatted_summary("Pre-reply fork summary"), usage=fork_usage)
     active, xml_calls = ScriptedModel([[UsageReported(fork_usage), turn]]), SummaryCalls()
     run = _warm_run(active, ModelRequest(messages=(), tools=(_TOOL,)), 6_000)
     prepared, storage, logs = await _run_pre_reply(tmp_path, monkeypatch, active, run, "sess-warm", xml_calls)
     assert (prepared.compaction_reply_outcome, xml_calls.inputs, len(active.requests)) == ("success", [], 1)
     assert active.requests[0].tools == (_TOOL,)
     assert all("Turn 2" not in str(m.content) for m in active.requests[0].messages)
-    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-warm")[-1].summary == "## Goal\nPre-reply fork summary"
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-warm")[-1].summary == formatted_summary(
+        "Pre-reply fork summary",
+    )
     assert any(entry.get("compaction_strategy") == "fork" and entry.get("cache_read_tokens") == 5_900 for entry in logs)
 
 
@@ -1322,7 +1325,7 @@ async def test_pre_reply_auto_compaction_fork_fallbacks(
     case: str,
     expected: str,
 ) -> None:
-    active, xml_calls = ScriptedModel([]), SummaryCalls(summary=f"xml-{case}")
+    active, xml_calls = ScriptedModel([]), SummaryCalls(summary=formatted_summary(f"xml-{case}"))
     ts = int(time.time()) - 400 if case == "stale" else int(time.time())
     run = _warm_run(active, ModelRequest(messages=(), tools=(_TOOL,)), 6_000, ts, f"r-{case}")
     if case == "redacted":
@@ -1373,7 +1376,7 @@ async def test_pre_reply_auto_compaction_skips_fork_for_different_requester_rout
     assert alice_answer.meta.cache_routing == alice_model.cache_route_key
 
     stored_run = _completed_run("r-alice", messages=[turn.prompt, alice_answer])
-    xml_calls = SummaryCalls(summary="xml-for-bob-pre-reply")
+    xml_calls = SummaryCalls(summary=formatted_summary("xml-for-bob-pre-reply"))
     prepared, storage, logs = await _run_pre_reply(
         tmp_path,
         monkeypatch,
@@ -1384,8 +1387,8 @@ async def test_pre_reply_auto_compaction_skips_fork_for_different_requester_rout
     )
     assert (prepared.compaction_reply_outcome, len(xml_calls.inputs), bob_model.requests) == ("success", 1, [])
     assert any(entry.get("fork_skip_reason") == "routing_key_mismatch" for entry in logs)
-    assert (
-        summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-shared-pre-reply")[-1].summary == "xml-for-bob-pre-reply"
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-shared-pre-reply")[-1].summary == formatted_summary(
+        "xml-for-bob-pre-reply",
     )
 
 
@@ -1416,28 +1419,32 @@ async def test_live_compact_scope_now_warm_hit_and_cold_or_drifted_fallback(
         ctx = _scope_ctx(storage, sid, config, paths)
         return await compact_scope_now(ctx, inputs, lambda: model, RecordingCompactionLifecycle(), config, paths)
 
-    active, xml_calls = ScriptedModel([summary_steps("## Goal\nLive /compact fork summary")]), SummaryCalls()
+    active, xml_calls = ScriptedModel([summary_steps(formatted_summary("Live /compact fork summary"))]), SummaryCalls()
     assert await compact_live("sess-live", active, xml_calls, _SYS) is False
     assert (xml_calls.inputs, len(active.requests)) == ([], 1)
-    assert (
-        summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-live")[-1].summary == "## Goal\nLive /compact fork summary"
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-live")[-1].summary == formatted_summary(
+        "Live /compact fork summary",
     )
     assert read_scope_state(storage.load_session("sess-live")).force_compact_before_next_run is False
 
     for mode, remembered in [("cold", None), ("drifted", (_msg("system", "Drifted."),))]:
-        model, xml_calls = ScriptedModel([]), SummaryCalls(summary=f"xml-{mode}")
+        model, xml_calls = ScriptedModel([]), SummaryCalls(summary=formatted_summary(f"xml-{mode}"))
         await compact_live(f"sess-live-{mode}", model, xml_calls, remembered)
         assert (len(xml_calls.inputs), model.requests) == (1, [])
 
-    config.prompts.pop("COMPACTION_SUMMARY_PROMPT", None)
-    refusal = "I will not write a summary."
+    refusal = "## Sorry\nI will not write a summary."
     active = ScriptedModel([summary_steps(refusal)])
     xml_calls = SummaryCalls(summary=refusal)
     await compact_live("sess-live-refusal", active, xml_calls, _SYS, focus="Keep the decision")
     [fork] = active.requests
-    assert "<compaction_focus>\nKeep the decision\n</compaction_focus>" in fork.messages[-1].get_content_string()
-    assert len(xml_calls.inputs) == 1
+    [xml_prompt] = xml_calls.prompts
+    for prompt in (fork.messages[-1].get_content_string(), xml_prompt):
+        assert "<compaction_focus>\nKeep the decision\n</compaction_focus>" in prompt
+        assert "Write the summary body in at most" in prompt
     assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-live-refusal") == []
+    session = storage.load_session("sess-live-refusal")
+    assert session is not None
+    assert [run.run_id for run in session.runs] == ["r-sess-live-refusal"]
 
 
 @pytest.mark.asyncio
@@ -1458,7 +1465,7 @@ async def test_live_compact_scope_now_skips_fork_for_different_requester_routing
     remember_fork_frame((storage.path, TEST_AGENT_SCOPE.key, "sess-shared"), template, _SYS)
 
     # Bob triggers /compact with a different requester-derived (prompt_cache_key, session_id) -> falls back to XML.
-    xml_calls = SummaryCalls(summary="xml-for-bob")
+    xml_calls = SummaryCalls(summary=formatted_summary("xml-for-bob"))
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
     _install_default(monkeypatch, bob_model)
     ctx = _scope_ctx(storage, "sess-shared", config, paths)
@@ -1473,7 +1480,7 @@ async def test_live_compact_scope_now_skips_fork_for_different_requester_routing
         )
     assert (empty, len(xml_calls.inputs), bob_model.requests) == (False, 1, [])
     assert any(entry.get("fork_skip_reason") == "routing_key_mismatch" for entry in logs)
-    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-shared")[-1].summary == "xml-for-bob"
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-shared")[-1].summary == formatted_summary("xml-for-bob")
 
 
 @pytest.mark.asyncio
@@ -1488,7 +1495,10 @@ async def test_compact_scope_now_sizes_with_active_model_name_when_compaction_mo
     active = ScriptedModel([], identity=ModelIdentity(id="scripted-model", provider="openai"))
     summary_provider = ScriptedModel([], identity=ModelIdentity(id="other-model", provider="openai"))
     install_model_providers(monkeypatch, {"default": active, "other": summary_provider})
-    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", SummaryCalls(summary="xml"))
+    monkeypatch.setattr(
+        "mindroom.history.summarizer.generate_compaction_summary",
+        SummaryCalls(summary=formatted_summary("xml")),
+    )
     sizer_model_names: list[str] = []
 
     def spy_sizer(model: Any, cfg: Any, model_name: str) -> RequestSizer:  # noqa: ANN401
@@ -1608,9 +1618,9 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
     xml_calls = SummaryCalls()
     scoped_turns = [
         [*calls(tool_call("_probe_tool", "c1"), metrics=usage(1_800, 20))],
-        summary_steps("## Goal\nFold 1 forked summary"),
+        summary_steps(formatted_summary("Fold 1 forked summary")),
         [*calls(tool_call("_probe_tool", "c2"), metrics=usage(1_800, 20))],
-        summary_steps("## Goal\nFold 2 forked summary"),
+        summary_steps(formatted_summary("Fold 2 forked summary")),
         [*answer("All finished", metrics=usage(400, 10))],
     ]
     model = ScriptedModel(scoped_turns)
@@ -1620,11 +1630,11 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
         assert model.requests[idx].tools
         assert is_transient_context(model.requests[idx].messages[-1].content)
     rows = [r.summary for r in summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-mid-scoped")]
-    assert rows == ["## Goal\nFold 1 forked summary", "## Goal\nFold 2 forked summary"]
+    assert rows == [formatted_summary("Fold 1 forked summary"), formatted_summary("Fold 2 forked summary")]
     assert lookup_fork_frame((storage.path, TEST_AGENT_SCOPE.key, "sess-mid-scoped")) is not None
 
     # 2. Scoped basis mismatch: concurrent run lands in storage during tool call -> skips fork, falls back to XML.
-    xml_calls = SummaryCalls(summary="xml-after-mismatch")
+    xml_calls = SummaryCalls(summary=formatted_summary("xml-after-mismatch"))
     seed_session(storage, _session("sess-mismatch", runs=[_completed_run("r-old")]))
     mismatch = ScriptedModel(
         [
@@ -1657,7 +1667,7 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
     xml_calls = SummaryCalls()
     local_turns = [
         [*calls(tool_call("_probe_tool", "c1"), metrics=usage(1_800, 20))],
-        summary_steps("## Goal\nRun-local forked summary"),
+        summary_steps(formatted_summary("Run-local forked summary")),
         [*answer("Local done", metrics=usage(400, 10))],
     ]
     local_model = ScriptedModel(local_turns)
@@ -1672,21 +1682,32 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "heading",
-    ["## Goal", "## Goal:", "# Goal", "## Ziel", None],
-    ids=["summary", "colon", "h1", "localized", "refusal"],
+    ("refusal", "xml_summary", "xml_succeeds"),
+    [
+        pytest.param(
+            "## Sorry\nI cannot summarize.\n```sh\n# comment\necho no\n```",
+            "## Ziel:\nArbeit fortsetzen.\n## Sonstiges\nNone.",
+            True,
+            id="fenced-refusal-localized-recovery",
+        ),
+        pytest.param("I will not summarize.", "## Sorry\nI will not summarize.", False, id="single-heading-xml"),
+        pytest.param(
+            "## Goal\nFinish the task.\n## Next Steps\n## Progress",
+            "##\nFinish the task.\n##\nNone.",
+            False,
+            id="empty-and-bare-headings",
+        ),
+    ],
 )
 async def test_mid_turn_fork_refusal_is_not_stored(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    refusal: str,
+    xml_summary: str,
     *,
-    heading: str | None,
+    xml_succeeds: bool,
 ) -> None:
     env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500)
-    env[0].prompts.pop("COMPACTION_SUMMARY_PROMPT", None)
-    refusal = "I will not write a summary. My work is still in progress."
-    xml_succeeds = heading is not None
-    xml_summary = f"{heading}\nFinish the work." if xml_succeeds else refusal
     model = ScriptedModel(
         [
             calls(tool_call("_probe_tool", "c1"), metrics=usage(1_800, 20)),
@@ -1696,7 +1717,11 @@ async def test_mid_turn_fork_refusal_is_not_stored(
         ],
     )
 
-    record = await _run_mid_turn(monkeypatch, env, model, "sess-refusal", scoped=True)
+    with capture_logs() as logs:
+        record = await _run_mid_turn(monkeypatch, env, model, "sess-refusal", scoped=True)
+
+    error = "The compaction response must contain at least two populated Markdown sections."
+    assert sum(entry.get("error") == error for entry in logs) == (1 if xml_succeeds else 2)
 
     _, fork, xml, resumed = model.requests
     assert "CONTEXT COMPACTION" in fork.messages[-1].get_content_string()
@@ -1707,15 +1732,18 @@ async def test_mid_turn_fork_refusal_is_not_stored(
     assert [row.summary for row in rows] == ([xml_summary] if xml_succeeds else [])
     assert any(is_compaction_summary(m) for m in resumed.messages) is xml_succeeds
     assert any(m.tool_call_id == "c1" for m in resumed.messages) is not xml_succeeds
+    assert any(m.tool_call_id == "c1" for m in record.messages) is not xml_succeeds
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", COMPACTION_SUMMARY_PROMPT], ids=["replacement", "extension"])
 async def test_mid_turn_fork_accepts_an_authored_summary_format(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    prefix: str,
 ) -> None:
     env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500)
-    env[0].prompts["COMPACTION_SUMMARY_PROMPT"] = "Summarize in one sentence without headings."
+    env[0].prompts["COMPACTION_SUMMARY_PROMPT"] = prefix + "\nSummarize in one sentence without headings."
     summary = "The probe ran, and the work can continue."
     model = ScriptedModel(
         [
@@ -1738,7 +1766,7 @@ async def test_mid_turn_fork_with_inline_media_does_not_retry_media_dropped_on_c
 ) -> None:
     env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=6_000)
     storage = env[2]
-    xml_calls = SummaryCalls(summary="xml-after-media-cwe")
+    xml_calls = SummaryCalls(summary=formatted_summary("xml-after-media-cwe"))
     inner = ScriptedModel(
         [
             [*calls(tool_call("_probe_tool", "c1"), metrics=usage(5_200, 20))],
@@ -1761,7 +1789,9 @@ async def test_mid_turn_fork_with_inline_media_does_not_retry_media_dropped_on_c
     assert len(fork_requests) == 1
     assert any(message.images for message in fork_requests[0].messages)
     assert (len(inner.requests), len(xml_calls.inputs), record.content) == (3, 1, "Finished after XML fallback")
-    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-mid-media-cwe")[-1].summary == "xml-after-media-cwe"
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-mid-media-cwe")[-1].summary == formatted_summary(
+        "xml-after-media-cwe",
+    )
 
 
 @pytest.mark.asyncio
@@ -1770,11 +1800,11 @@ async def test_mid_turn_run_local_oversized_fork_falls_back_to_xml(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500)
-    xml_calls = SummaryCalls(summary="## Goal\nConcise XML summary")
+    xml_calls = SummaryCalls(summary=formatted_summary("Concise XML summary"))
     model = ScriptedModel(
         [
             [*calls(tool_call("_probe_tool", "c1"), metrics=usage(1_800, 20))],
-            summary_steps("word " * 2_000),
+            summary_steps(formatted_summary("word " * 2_000)),
             [*answer("Recovered concisely", metrics=usage(400, 10))],
         ],
     )
@@ -1802,8 +1832,12 @@ async def test_promoted_fallback_uses_its_own_provider_even_with_a_warm_fork(
     config.models["backup"] = config.models["default"].model_copy()
     assert config.defaults.compaction is not None
     config.models["other"].fallbacks = [alias]
-    active = ScriptedModel([summary_steps("Active fork summary")])
-    backup = summary_model("Backup XML summary", model_id=active.identity.id, provider=active.identity.provider)
+    active = ScriptedModel([summary_steps(formatted_summary("Active fork summary"))])
+    backup = summary_model(
+        formatted_summary("Backup XML summary"),
+        model_id=active.identity.id,
+        provider=active.identity.provider,
+    )
     install_model_providers(monkeypatch, {"default": active, "backup": backup})
     inputs = _inputs(config)
     summarizer = load_summarizer(
@@ -1833,12 +1867,12 @@ async def test_promoted_fallback_uses_its_own_provider_even_with_a_warm_fork(
         assert not active.requests
         [request] = backup.requests
         assert "<new_conversation>" in request.messages[-1].get_content_string()
-        assert summary == "Backup XML summary"
+        assert summary == formatted_summary("Backup XML summary")
     else:
         assert not backup.requests
         [request] = active.requests
         assert is_transient_context(request.messages[-1].content)
-        assert summary == "Active fork summary"
+        assert summary == formatted_summary("Active fork summary")
 
 
 def _fork_case(
@@ -1937,7 +1971,7 @@ async def test_fork_fallback_to_primary_xml() -> None:
     tc = tool_call("search", "call_1")
     billed = MessageMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=15, cache_read_tokens=900))
     tc_turn = TurnCompleted(
-        message=Message(role="assistant", content="## Goal\nText", tool_calls=[tc], metrics=billed),
+        message=Message(role="assistant", content="Text", tool_calls=[tc], metrics=billed),
         stop_reason="end",
     )
     cases: list[tuple[list[Any], str, str, int | None, Any]] = [
@@ -2336,7 +2370,7 @@ async def test_passing_warm_fork_summary_is_tokenized_only_once(
     """A warm fork summary passing max_summary_tokens is validated once in summarizer, not re-tokenized by callers."""
     _, _, storage = _fork_config(tmp_path)
     template = ModelRequest(messages=())
-    fork_model = ScriptedModel([summary_steps("## Goal\nConcise fork summary")], identity=_ID)
+    fork_model = ScriptedModel([summary_steps("Concise fork summary")], identity=_ID)
     seed_session(storage, _session("sess-once", runs=[_warm_run(fork_model, template, 1_000)]))
     loaded = storage.load_session("sess-once")
     assert loaded is not None
@@ -2379,7 +2413,7 @@ async def test_passing_warm_fork_summary_is_tokenized_only_once(
         fork=fork,
     )
     assert outcome is not None
-    assert checked == ["## Goal\nConcise fork summary"]
+    assert checked == ["Concise fork summary"]
     assert xml_primary.requests == []
 
 
@@ -2409,11 +2443,11 @@ async def test_scope_fork_fails_fast_when_native_compaction_active(
 
     frame = RequestFrame(ModelRequest(messages=()), _SYS, TurnMessages(prompt=_msg("user", "Turn 2")))
     fork_model = ScriptedModel(
-        [summary_steps("## Goal\nCanonical fork hit")],
+        [summary_steps(formatted_summary("Canonical fork hit"))],
         capabilities=Capabilities(native_compaction=True),
         native_history_route=_NativeRoute(),
     )
-    xml_calls = SummaryCalls(summary="xml-summary")
+    xml_calls = SummaryCalls(summary=formatted_summary("xml-summary"))
     _install_default(monkeypatch, fork_model)
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
 
@@ -2431,7 +2465,9 @@ async def test_scope_fork_fails_fast_when_native_compaction_active(
         allow_native_compaction=True,
     )
     assert (prepared_c.compaction_reply_outcome, xml_calls.inputs, len(fork_model.requests)) == ("success", [], 1)
-    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-canonical")[-1].summary == "## Goal\nCanonical fork hit"
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-canonical")[-1].summary == formatted_summary(
+        "Canonical fork hit",
+    )
 
     # 2. Native prior answer (recorded_native_settings present) skips fork construction in O(1).
     monkeypatch.setattr(history_runtime, "build_scope_fork", lambda **_kw: pytest.fail("must not build fork"))

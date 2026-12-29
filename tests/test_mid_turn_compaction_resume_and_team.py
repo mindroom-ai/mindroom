@@ -54,7 +54,7 @@ from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_snapshot
 from tests.approval_continuation_helpers import resume_agent_attempt
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
     TOOL_RESULT,
@@ -118,7 +118,11 @@ def _personal_fallback(config: Config, monkeypatch: pytest.MonkeyPatch) -> tuple
     config.models[alias] = ModelConfig(provider="codex", id="gpt-6.2-sol", context_window=100_000)
     refusal = ModelSafeguardRefusal(provider="openai", usage=MessageMetrics())
     primary = summary_model(refusal, provider="openai")
-    fallback = summary_model("## Goal\nSummary from personal fallback", model_id="gpt-6.2-sol", provider="codex")
+    fallback = summary_model(
+        formatted_summary("Summary from personal fallback"),
+        model_id="gpt-6.2-sol",
+        provider="codex",
+    )
     install_model_providers(monkeypatch, {"summary": primary, alias: fallback})
     build_model = Mock(wraps=registry.build_single_model_provider)
     monkeypatch.setattr(registry, "build_single_model_provider", build_model)
@@ -607,7 +611,7 @@ async def test_scoped_compaction_after_resume_keeps_the_run_local_summary(
     # The first leg's folds were run-local; only the resume's folds reached the scope.
     rows = summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)
     assert [row.summary for row in rows] == [
-        f"## Goal\nSUMMARY-{number}" for number in range(local_summaries + 1, len(summary_calls.inputs) + 1)
+        formatted_summary(f"SUMMARY-{number}") for number in range(local_summaries + 1, len(summary_calls.inputs) + 1)
     ]
 
 

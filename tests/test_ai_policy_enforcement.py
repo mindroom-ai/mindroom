@@ -83,7 +83,7 @@ from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import _completed_run
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import drain
@@ -537,7 +537,7 @@ async def test_lazy_compaction_fallback_build_uses_live_policy(
         raise refusal
 
     primary = summary_model([Await(refuse_after_reload)], model_id="primary", provider="OpenAI")
-    backup = summary_model("## Goal\nBackup summary", model_id="backup", provider="OpenAI")
+    backup = summary_model(formatted_summary("Backup summary"), model_id="backup", provider="OpenAI")
     adapters = {provider.identity.id: provider for provider in (primary, backup)}
 
     def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
@@ -564,7 +564,7 @@ async def test_lazy_compaction_fallback_build_uses_live_policy(
         assert not route.eligible()
         runs = [_completed_run("old", agent_id="agent")]
         if change == "allow-existing-tag":
-            assert await summarize_runs(summarizer, None, runs) == ("## Goal\nBackup summary", "backup")
+            assert await summarize_runs(summarizer, None, runs) == (formatted_summary("Backup summary"), "backup")
             assert route.eligible()
             assert built == ["primary", "backup"]
             assert len(backup.requests) == 1

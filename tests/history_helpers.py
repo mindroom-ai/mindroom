@@ -82,7 +82,7 @@ from tests.authorization_helpers import (
 )
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import ScriptedModel
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
 from tests.support.sessions import persist_session, seed_session, seed_session_row
@@ -311,7 +311,7 @@ def _make_config(
                 ),
             },
             teams=teams or {},
-            # These tests script free-form summaries.
+            # Sizing and lifecycle tests script free-form summaries with exact text and token counts.
             prompts={"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
             defaults=DefaultsConfig(tools=[], compaction=defaults_compaction),
             models=(
@@ -841,7 +841,7 @@ class SummaryCalls:
         if self.fail:
             msg = "summary model unavailable"
             raise RuntimeError(msg)
-        return self.summary or f"## Goal\nSUMMARY-{len(self.inputs)}"
+        return self.summary or formatted_summary(f"SUMMARY-{len(self.inputs)}")
 
 
 def blank_pdf(pages: int, *, delete: int = 0, padding_bytes: int = 0) -> bytes:

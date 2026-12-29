@@ -66,7 +66,7 @@ from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import answered_calls
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import SYNTHETIC, ScriptedModel, answer
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import formatted_summary, summary_model
 from tests.history_helpers import seed_folded_tool_output
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -623,7 +623,7 @@ async def test_compaction_cli_compacts_real_session_mid_turn(response_harness) -
     h = response_harness
     h.runtime.config.agents["helper"].tools = ["shell", "compact_context"]
     h.runtime.config.models["default"].context_window = 128000
-    summary = "## Goal\ncompacted summary"
+    summary = formatted_summary("compacted summary")
     result = await h.respond([_bash_call("compact_context", "compact_context", {}), summary, "done"])
     assert "done" in result
     assert "before the next model request in this scope" in h.shell.receipts[-1]["outcome"]
@@ -749,7 +749,7 @@ async def test_in_place_cli_approval_fences_disk_folds_through_a_model_switch(re
     config.models["default"].context_window = 48_000
     for name in ("summary", "other"):
         config.models[name] = config.models["default"].model_copy(update={"id": name})
-    summary = summary_model("## Goal\nRecent work summarized.")
+    summary = summary_model(formatted_summary("Recent work summarized."))
     install_model_providers(monkeypatch, {"default": h.provider, "other": h.provider, "summary": summary})
     store = create_session_storage("helper", config, runtime.runtime_paths, runtime.execution_identity)
     marker = "folded copper marker"
