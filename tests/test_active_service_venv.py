@@ -20,6 +20,7 @@ from mindroom.api import sandbox_exec, sandbox_runner
 from mindroom.constants import RuntimePaths, build_execution_tool_env, shell_extra_env_values
 from mindroom.runtime_env_policy import scrub_active_service_venv_path
 from mindroom.shell.environment import sandbox_command_environment, shell_subprocess_env
+from mindroom.shell.runner import run_foreground
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
 from mindroom.tools import shell
 from mindroom.tools.shell import shell_tools
@@ -270,7 +271,10 @@ async def test_worker_shell_falls_back_to_system_path_before_installing_cli(
     monkeypatch: pytest.MonkeyPatch,
     workdir: str | None,
 ) -> None:
-    """An all-service PATH still finds bash, and launcher installation stays off the event loop."""
+    """Ordinary and streaming launches agree on cwd, env, and argv after PATH fallback.
+
+    Ordinary launcher installation stays off the event loop.
+    """
     # NixOS does not have bash in /bin or /usr/bin.
     if shutil.which("bash", path=os.defpath) is None:
         bash = shutil.which("bash")
@@ -302,7 +306,7 @@ async def test_worker_shell_falls_back_to_system_path_before_installing_cli(
     exports = {"SCRATCH_EXPORT": "explicit"}
     with (
         collected_tool_environment(ToolEnvironment(scratch_exports=exports)),
-        patch.object(shell, "run_foreground", wraps=shell.run_foreground) as runner,
+        patch.object(shell, "run_foreground", wraps=run_foreground) as runner,
     ):
         result = await tool.functions["run_shell_command"](args, workdir=workdir)
         assert launcher_threads
