@@ -70,6 +70,9 @@ _FILE_WORDING = ("you uploaded an invalid file", "the file type you uploaded is 
 # Responses' reported rejection of a file by its extension: "Expected file type to be a supported format: .pdf but got
 # .md."
 _REJECTED_EXTENSION = re.compile(r"but got (\.[a-z0-9]{1,16})(?![a-z0-9])")
+_CHAT_TEXT_OR_IMAGE_ONLY = re.compile(
+    r"Invalid 'messages\[[0-9]{1,9}\]'\. Content blocks are expected to be either text or image_url type\.",
+)
 # Ollama Responses reports the index and type of the one content part its parser does not recognize.
 _RESPONSES_UNKNOWN_PART = re.compile(
     r"(?P<path>input\[[0-9]{1,9}\]: content\[[0-9]{1,9}\]): unknown content type: (?P<type>[a-z_]+)",
@@ -359,11 +362,13 @@ def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
         if chat
         else ("'type' must be one of 'input_text', 'input_image', or 'input_file'",)
     )
-    if text not in diagnostics:
+    chat_allowlist = chat and _CHAT_TEXT_OR_IMAGE_ONLY.fullmatch(text) is not None
+    if not chat_allowlist and text not in diagnostics:
         return frozenset()
     types = {part["type"] for part in _sent_parts(body, "messages" if chat else "input")}
-    # The Chat diagnostics are ambiguous: try removing video only when it was actually sent.
+    # Ambiguous Chat diagnostics only justify trying without video, when it was sent.
     excluded = ("video_url",) if chat else ("input_audio", "input_video")
+    excluded += ("input_audio", "file") if chat_allowlist else ()
     return frozenset(
         mid for part_type in types.intersection(excluded) for mid in media_ids(messages, _PART_KINDS[part_type])
     )

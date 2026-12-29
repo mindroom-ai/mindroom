@@ -360,21 +360,55 @@ async def test_chat_timing_out_on_a_quoted_image_url_retries_without_only_that_i
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [_CHAT_AUDIO, {"message": "invalid message format"}], ids=["unnamed", "no-video"])
-async def test_a_chat_rejection_that_names_no_part_or_kind_retries_without_any_media(
-    tmp_path: Path,
-    error: dict[str, Any],
-) -> None:
+async def test_a_chat_rejection_that_names_no_part_or_kind_retries_without_any_media(tmp_path: Path) -> None:
     """A whole-message rejection names neither a rejected part nor a kind, so the retry is media-free."""
     spec = FAMILIES["openai_chat"]
     notes = File(id="att_notes", content=b"# notes one", filename="notes.md", mime_type="text/markdown")
     message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[_CLIP], files=[notes])
-    wire = Wire(_rejected(error), spec.reply())
+    wire = Wire(_rejected({"message": "invalid message format"}), spec.reply())
 
     await complete(pipeline_provider(spec.adapter(tmp_path, wire)), ModelRequest(messages=[message]))
 
     assert len(wire.requests) == 2
     assert wire.body()["messages"][-1]["content"] == f"{_PROMPT}\n\n{_NOTE}"
+
+
+@pytest.mark.asyncio
+async def test_groq_proxy_chat_allowlist_keeps_the_png_without_learning_a_ban(tmp_path: Path) -> None:
+    """The whole-message validator explicitly accepts image_url, even though its param names no part."""
+    spec = FAMILIES["openai_chat"]
+    rejected = {**_CHAT_AUDIO, "message": _CHAT_AUDIO["message"].replace("[0]", "[1]"), "param": "messages[1]"}
+    wire = Wire(_rejected(rejected), spec.reply(), spec.reply())
+    config = {
+        "provider": "groq",
+        "id": "same-model",
+        "api_key": "test-key",
+        "extra_kwargs": {"base_url": "https://proxy.test"},
+    }
+    provider = pipeline_provider(openai_family_adapter(config, tmp_path, wire.respond))
+    message = Message(
+        role="user",
+        content=_PROMPT,
+        images=[_PHOTO],
+        audio=[_CLIP],
+        files=[_REPORT],
+        videos=[Video(content=b"clip")],
+    )
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=[Message(role="system", content="Inspect the input."), message], tools=[tool])
+
+    assert (await complete(provider, request)).content == "ok"
+    assert (await complete(provider, request)).content == "ok"
+
+    assert len(wire.requests) == 3
+    assert all(sent.url.host == "proxy.test" for sent in wire.requests)
+    first, retry, fresh = (wire.body(i) for i in range(3))
+    parts = user_parts(first)
+    assert {part["type"] for part in parts} == {"text", "image_url", "input_audio", "file", "video_url"}
+    assert user_parts(retry)[1:] == [part for part in parts if part["type"] == "image_url"]
+    assert _FALLBACK_MARKER in prompt_text(retry)
+    assert user_parts(fresh) == parts
+    assert first["tools"] == retry["tools"] == fresh["tools"]
 
 
 @pytest.mark.asyncio
