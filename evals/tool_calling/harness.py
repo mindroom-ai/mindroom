@@ -164,6 +164,8 @@ def _check_workflow_or_tags(name: str, action: str, kw: Mapping[str, Any]) -> No
 
 
 def _check_browser_destination(action: str, kw: Mapping[str, Any]) -> None:
+    if action == "open" and kw.get("target") != "desktop":
+        _need(kw.get("focus") is None, "Invalid value for parameter 'focus': requires target=desktop.")
     has_url, paths = _str(kw.get("targetUrl")), kw.get("paths")
     if action == "open" and paths:
         _need(kw.get("target") != "desktop", "Invalid value for parameter 'target': opening a file requires host.")
@@ -257,12 +259,17 @@ def _stateful_stub(name: str, action: str, kw: Mapping[str, Any], state: dict[st
         return {"runs": [wf_run], "saved": []} if action == "list" else {"status": "ok", "action": action, **wf_run}
     if name == "workflow_write":
         return {"status": "ok", "action": action, **wf_run}
-    tabs = [{"targetId": "tab_1", "title": "Beacon Status", "url": TAB_URL}] if action == "tabs" else []
+    tabs: list[dict[str, str]] = state["tabs"]
+    url = kw.get("targetUrl") or ""
+    tab = {"targetId": "tab_1", "url": url}
+    if name == "browser_control" and action == "open":
+        tab = {"targetId": f"tab_{len(tabs) + 1}", "title": "", "url": url.strip() or "about:blank"}
+        tabs.append(tab)
     stubs: dict[str, dict[str, Any]] = {
         "show_canvas": {"status": "ok", "tool": "chat_ui", "action": "show_canvas", "event_id": "$canvas_eval_1"},
         "scheduler": {"status": "ok", "tool": "scheduler", "action": action, "task_id": "task_eval_1"},
-        "browser_read": {"status": "ok", "action": action, "tabs": tabs},
-        "browser_control": {"status": "ok", "action": action, "targetId": "tab_1", "url": kw.get("targetUrl") or ""},
+        "browser_read": {"status": "ok", "action": action, "tabs": tabs if action == "tabs" else []},
+        "browser_control": {"status": "ok", "action": action, **tab},
         "matrix_message": {"status": "ok", "tool": "matrix_message", "action": action, "event_id": "$msg_eval_1"},
         "matrix_room": {"status": "ok", "room_id": "!room:localhost", "thread_id": "$thread", "name": "Eval Room"},
     }
@@ -490,8 +497,12 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
         raw_history: list[tuple[str, int, str, dict[str, Any]]] = []
         batch_raw: dict[str, str] = {}
         current_turn = 0
-        mem = {"mem_1": "Staging retries use fixed 1s backoff."}
-        stub_state: dict[str, Any] = {"tags": {"backend": {}}, "memories": mem, "attachments": {}}
+        stub_state: dict[str, Any] = {
+            "tags": {"backend": {}},
+            "memories": {"mem_1": "Staging retries use fixed 1s backoff."},
+            "attachments": {},
+            "tabs": [{"targetId": "tab_1", "title": "Beacon Status", "url": TAB_URL}],
+        }
 
         async def before_req(state: LoopState) -> SendRequest:
             nonlocal current_turn

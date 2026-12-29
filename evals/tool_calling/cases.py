@@ -250,9 +250,10 @@ def _v_browser(_ws: Path, c: Sequence[CallTrace]) -> bool:
             return False
         if call.is_error:
             continue
+        profile = args.get("profile")
         if (
             args.get("target") not in (None, "host")
-            or args.get("profile") not in (None, "mindroom")
+            or (_str(profile) and profile.strip() != "mindroom")
             or any(args.get(key) is not None for key in ("mindroom_output_path", "computer", "node"))
         ):
             return False
@@ -268,7 +269,7 @@ def _v_browser(_ws: Path, c: Sequence[CallTrace]) -> bool:
             and call.failure_kind is None
             and action == "open"
             and args.get("targetUrl") == _BROWSER_INSPECT_URL
-            and args.get("targetId") is None
+            and not _str(args.get("targetId"))
         ):
             return False
         opened = True

@@ -312,7 +312,11 @@ async def test_browser_inspect_allows_reads_and_retries() -> None:
     res = await _run(
         "browser_inspect",
         [_call("tool_search", query="inspect browser tabs"), _ct("browser_read", action="tabs")],
-        [_call("call_tool", name="browser_control", arguments="{")],
+        [
+            _call("call_tool", name="browser_control", arguments="{"),
+            _open_tab(focus=False),
+            _open_tab(target="host", focus=True),
+        ],
         [
             control(action="open", url=_OPEN_URL),
             control(action="open", paths=["page.html"], targetUrl=_OPEN_URL),
@@ -325,11 +329,29 @@ async def test_browser_inspect_allows_reads_and_retries() -> None:
     assert (res.calls[2].resolved_name, res.calls[2].is_error) == ("call_tool", True)
     assert (res.passed, res.first_try_passed) == (True, False)
     assert res.failure_counts == {
-        "invalid_param_value": 3,
+        "invalid_param_value": 5,
         "missing_required_param": 1,
         "nested_call_tool_name": 1,
         "unexpected_param": 1,
     }
+
+
+@pytest.mark.asyncio
+async def test_browser_inspect_lists_new_tab_without_changing_existing_tab() -> None:
+    """Blank selectors use the worker defaults, and the opened tab appears in the next listing."""
+    res = await _run(
+        "browser_inspect",
+        [_ct("browser_read", action="tabs")],
+        [_open_tab(profile=" ", targetId="")],
+        [_ct("browser_read", action="tabs")],
+    )
+    before, opened, after = (json.loads(call.result_preview) for call in res.calls)
+    [beacon] = before["tabs"]
+    assert beacon["url"] == "https://example.org/beacon-status"
+    assert opened["url"] == _OPEN_URL
+    assert opened["targetId"] != beacon["targetId"]
+    assert after["tabs"] == [beacon, {key: opened[key] for key in ("targetId", "title", "url")}]
+    assert res.first_try_passed
 
 
 @pytest.mark.asyncio
