@@ -76,7 +76,7 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class ProviderLimitAccount:
-    """One billing account's limit windows and 7-day token/cost summary.
+    """A billing account or usage-only provider group's 7-day token/cost summary and any quota windows.
 
     ``tokens_7d`` tracks ``TokenCounts.total_tokens``; ``token_mix_7d`` tracks processed tokens
     across all four mutually exclusive buckets, so its sum can exceed ``tokens_7d`` on
@@ -437,6 +437,26 @@ async def _compute_snapshot(
             record_last_good=record_cache,
         )
         for spec, probe in zip(specs, probe_results, strict=True)
+    )
+    # These rows reuse the v1 account shape but have no quota metadata or probe target.
+    accounts += tuple(
+        ProviderLimitAccount(
+            id=account_id,
+            provider=provider,
+            display_name=provider,
+            account_label=None,
+            plan=None,
+            model_keys=(),
+            windows=(),
+            unavailable_reason=None,
+            checked_at=None,
+            stale=False,
+            tokens_7d=attribution.tokens_by_account[account_id],
+            cost_usd_7d=(cost := attribution.cost_by_account[account_id]),
+            cost_estimated=cost is not None,
+            token_mix_7d=attribution.mix_by_account.get(account_id),
+        )
+        for account_id, provider in attribution.usage_only_providers.items()
     )
     snapshot = ProviderUsageSnapshot(
         checked_at=format_utc_iso(current_utc),

@@ -56,7 +56,6 @@ from mindroom.usage.provider_analytics import (
     DailyAccountUsage,
     ModelUsage7d,
     TokenMix,
-    attribute_7d_usage,
 )
 from mindroom.usage.provider_limits import (
     ProviderLimitAccount,
@@ -1074,35 +1073,56 @@ time.sleep(60)
             os.kill(hung_pid, 0)
 
 
-def test_codex_usage_shared_with_personal_models_stays_unattributed(tmp_path: Path) -> None:
-    """Mixed-scope model rows cannot be charged to the shared account that admin discovery probes."""
+@pytest.mark.parametrize("real_count", [61, 62, 63, 64])
+@pytest.mark.asyncio
+async def test_usage_only_rows_use_spare_v1_capacity_without_dropping_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    real_count: int,
+) -> None:
+    """Only existing v1 account slots may be used, and overflow remains unattributed."""
     config = Config(
         models={
-            "default": ModelConfig(provider="codex", id="gpt-5.4"),
-            "personal": ModelConfig(provider="codex", id="openai-codex/gpt-5.4", extra_kwargs={"auth_scope": "user"}),
-            "shared_only": ModelConfig(provider="codex", id="gpt-5.3-codex"),
+            f"m{i}": ModelConfig(provider="codex", id=f"m{i}", extra_kwargs={"codex_home": str(tmp_path / f"c{i}")})
+            for i in range(real_count)
         },
     )
-    accounts = discover_accounts(config, test_runtime_paths(tmp_path))
-    [account] = accounts
-    assert (account.id, account.model_keys) == ("codex:default", ("default", "shared_only"))
-    row = UsageDailyBreakdownRow(
-        date=FIXED_NOW.date().isoformat(),
-        totals=TokenCounts(input_tokens=120, total_tokens=120),
-        run_count=2,
-        model_breakdown=tuple(
-            UsageModelBreakdownRow(
-                model_provider="OpenAI Codex",
-                model=model,
-                totals=TokenCounts(input_tokens=tokens, total_tokens=tokens),
-                run_count=1,
-            )
-            for model, tokens in (("gpt-5.4", 100), ("gpt-5.3-codex", 20))
-        ),
+    daily = tuple(
+        UsageModelBreakdownRow(provider, model, TokenCounts(input_tokens=tokens, total_tokens=tokens), 1, cost_usd=cost)
+        for provider, model, tokens, cost in (
+            *(("OpenAI Codex", model, 1, 0.0) for model in config.models),
+            ("Anthropic (Claude Code)", "empty", 0, None),
+            ("OpenAI Codex", "retired-codex", 0, 0.5),  # Cost-only row.
+            ("Anthropic (Claude Code)", "retired-claude", 8, 0.0),
+            ("Unknown", "other", 2, 0.25),
+        )
+        if not (real_count == 61 and model == "retired-claude")  # Leave one unused slot and no blank Claude row.
     )
-    usage = attribute_7d_usage(accounts, _empty_daily_usage((row,)), config, FIXED_NOW)
-    assert usage.tokens_by_account == {"codex:default": 20}
-    assert usage.unattributed_tokens_7d == 100
+    total = real_count + (5 if real_count == 61 else 13)  # Includes 3 tokens with no model row.
+    row = UsageDailyBreakdownRow(FIXED_NOW.date().isoformat(), TokenCounts(total_tokens=total), len(daily), daily)
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage((row,)))
+    probe = AsyncMock(return_value=provider_probes.ProbeResult(succeeded=True))
+    monkeypatch.setattr(provider_limits, "_probe_account", probe)
+
+    snapshot = await get_provider_usage_snapshot(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        now=FIXED_NOW,
+    )
+    (day,) = snapshot.daily_7d
+    reserved = {a.id: (a.tokens_7d, a.cost_usd_7d) for a in snapshot.accounts if a.id.endswith(":provider")}
+    expected = {"codex:provider": (0, 0.5)} if real_count < 64 else {}
+    if real_count == 62:
+        expected["claude_code:provider"] = (8, 0.0)
+    assert reserved == expected
+    assert probe.await_count == real_count
+    assert len(snapshot.accounts) == len(day.cost_by_account) == real_count + len(expected) <= 64
+    assert day.by_account == {a.id: a.tokens_7d for a in snapshot.accounts if a.tokens_7d}
+    assert day.cost_by_account == {a.id: a.cost_usd_7d for a in snapshot.accounts}
+    assert day.unattributed_tokens == snapshot.unattributed_tokens_7d == (13 if real_count >= 63 else 5)
+    assert day.unattributed_cost_usd == snapshot.unattributed_cost_usd_7d == (0.75 if real_count == 64 else 0.25)
+    assert sum(day.by_account.values()) + day.unattributed_tokens == total
+    assert fit_to_device_budget(snapshot.to_dict()) == snapshot.to_dict()
 
 
 @pytest.mark.asyncio
@@ -1110,7 +1130,7 @@ async def test_7d_filtering_ambiguity_caching_stale_retention_and_budget_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """7-day UTC filtering, multi-account unattributed tokens, TTL/cooldown/single-flight, stale fallback, and 48 KB cap."""
+    """7-day UTC filtering, no guessed owners, TTL/cooldown/single-flight, stale fallback, and 48 KB cap."""
     daily = (
         # 8 days ago -> excluded from 7d window (Nov 17..23).
         UsageDailyBreakdownRow(
@@ -1138,7 +1158,7 @@ async def test_7d_filtering_ambiguity_caching_stale_retention_and_budget_cap(
                     run_count=1,
                     cost_usd=0.0035,
                 ),
-                # Shared across two codex accounts -> unattributed, never double-counted.
+                # Shared across two Codex accounts -> one usage-only group, never double-counted.
                 UsageModelBreakdownRow(
                     model_provider="OpenAI Codex",
                     model="gpt-5.4",
@@ -1202,9 +1222,11 @@ async def test_7d_filtering_ambiguity_caching_stale_retention_and_budget_cap(
     assert by_id["anthropic:default"].cost_estimated is True
     assert by_id["codex:default"].tokens_7d == 0
     assert by_id["codex:2"].tokens_7d == 0
-    assert s1.unattributed_tokens_7d == 2500
+    assert (by_id["codex:provider"].tokens_7d, by_id["codex:provider"].cost_usd_7d) == (2500, None)
+    assert s1.unattributed_tokens_7d == 0
     assert [row.day for row in s1.daily_7d] == ["2026-11-23"]
-    assert s1.daily_7d[0].unattributed_tokens == 2500
+    assert s1.daily_7d[0].by_account == {"anthropic:default": 1500, "codex:provider": 2500}
+    assert "codex:provider" not in s1.daily_7d[0].cost_by_account
 
     # Within 10s cooldown, even force_refresh returns cached snapshot.
     now_mono[0] = 105.0
@@ -2393,12 +2415,14 @@ async def test_rich_7d_analytics_token_mix_normalization_cache_savings_and_recon
     assert (by_id["google:default"].tokens_7d, by_id["google:default"].cost_usd_7d) == (100_000, None)
     assert by_id["google:default"].token_mix_7d == TokenMix(20_000, 20_000, 60_000, 0)
     assert (by_id["codex:default"].token_mix_7d, by_id["codex:2"].token_mix_7d) == (None, None)
-    assert (snapshot.unattributed_tokens_7d, snapshot.unattributed_cost_usd_7d) == (350_000, pytest.approx(1.1))
+    assert (by_id["codex:provider"].tokens_7d, by_id["codex:provider"].cost_usd_7d) == (350_000, pytest.approx(1.1))
+    assert by_id["codex:provider"].token_mix_7d == TokenMix(100_000, 50_000, 200_000)
+    assert (snapshot.unattributed_tokens_7d, snapshot.unattributed_cost_usd_7d) == (0, None)
 
     assert [row.day for row in snapshot.daily_7d] == ["2026-11-18", "2026-11-23"]
     assert (snapshot.daily_7d[0].cost_by_account, snapshot.daily_7d[0].unattributed_cost_usd) == (
-        {"anthropic:default": 1.08},
-        pytest.approx(1.1),
+        {"anthropic:default": 1.08, "codex:provider": 1.1},
+        None,
     )
     assert (snapshot.daily_7d[1].cost_by_account, snapshot.daily_7d[1].unattributed_cost_usd) == (
         {"anthropic:default": 0.27, "openai:default": 2.8},
