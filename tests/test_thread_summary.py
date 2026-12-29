@@ -59,11 +59,16 @@ from mindroom.matrix_content_keys import (
     UI_ACTION_CONTENT_KEY,
 )
 from mindroom.message_target import MessageTarget
-from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
+from mindroom.post_response_effects import (
+    PostResponseEffectsDeps,
+    PostResponseEffectsSupport,
+    ResponseOutcome,
+    apply_post_response_effects,
+)
 from mindroom.prompts import THREAD_SUMMARY_INSTRUCTIONS, THREAD_SUMMARY_KEEP_INSTRUCTIONS
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.openai.schema import strict_response_schema
-from mindroom.thread_summary import automatic, schedule
+from mindroom.thread_summary import automatic, generation, schedule
 from mindroom.thread_summary.automatic import maybe_generate_thread_summary
 from mindroom.thread_summary.generation import (
     _CLIP_SEPARATOR,
@@ -103,14 +108,14 @@ from mindroom.thread_tag_vocabulary import (
 )
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
-from mindroom.turn_policy import DispatchPlan, PreparedDispatch
+from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedTextDispatch
 from mindroom.turns.facts import IngressFacts
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import record_room_history_recovery
-from tests.providers.golden_support import SentRequest, httpx2_transport
+from tests.providers.golden_support import SentRequest, Wire, httpx2_transport, streamed_reply
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.support.delivery import serve_conversation_reader, summarized_lines
 from tests.support.turn_inputs import fresh_thread_summary_baselines
@@ -1026,6 +1031,7 @@ class TestMaybeGenerateThreadSummary:
         self.room_state = _RoomState(user_id=self.client.user_id)
         self.room_state.serve(self.client)
         self.models: dict[str, ModelProvider] = {}
+        self.build_model_provider = generation.provider_registry.build_model_provider
         install_model_providers(monkeypatch, self.models)
         self.monkeypatch = monkeypatch
 
@@ -1059,6 +1065,182 @@ class TestMaybeGenerateThreadSummary:
 
     def _count(self) -> int:
         return self.baselines.count(_ROOM, _THREAD)
+
+    @pytest.mark.parametrize("kind", ["prompt", "passive", "after-reply"])
+    @pytest.mark.parametrize("veto", [False, True], ids=["inherits", "opted-out"])
+    async def test_queued_summary_uses_live_payload_logging(self, kind: str, *, veto: bool) -> None:
+        """A summary queued before reload keeps its input and output but uses the edited logging setting."""
+        config = _mock_config(first_threshold=2)
+        config.agents["helper"] = AgentConfig(display_name="Helper")
+        config.debug.log_llm_requests = True
+        config.defaults.thread_summary_passive = True
+        persist_entity_accounts(config, self.rp)
+        model = ModelConfig(provider="openai", api="chat_completions", id="test-model", api_key="test-key")
+        config.models["default"] = model
+        self.monkeypatch.setattr(generation.provider_registry, "build_model_provider", self.build_model_provider)
+        wire = Wire(
+            lambda _: streamed_reply(
+                {
+                    "id": "chatcmpl-test",
+                    "created": 1,
+                    "model": model.id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": _title("Trip plan").model_dump_json()},
+                            "finish_reason": "stop",
+                        },
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17},
+                },
+            ),
+        )
+        self.monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+        history = [replace(_make_thread_history(1)[0], event_id=_THREAD, latest_event_id=_THREAD)]
+        if kind != "prompt":
+            history.append(_make_thread_history(2)[1])
+        self._history(history)
+        runtime = MagicMock(
+            config=config,
+            client=self.client,
+            agent_reply_memberships=AgentReplyMembershipIndex(),
+            orchestrator=MagicMock(agent_bots={}),
+        )
+        dispatcher = TurnDispatcher(
+            MagicMock(
+                spec=TurnDispatchDeps,
+                runtime=runtime,
+                runtime_paths=self.rp,
+                agent_name="helper",
+                resolver=MagicMock(deps=MagicMock(conversation_reader=self.conversation_reader)),
+                turn_policy=MagicMock(responder_candidates_for_room=AsyncMock(return_value=[])),
+            ),
+        )
+        prompt = history[0] if kind == "prompt" else history[1]
+        event = PreparedIngress(
+            prompt.sender,
+            prompt.event_id,
+            prompt.body,
+            {
+                "type": "m.room.message",
+                "content": {"m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD}},
+            },
+        )
+        target = MessageTarget(_ROOM, _THREAD, _THREAD, prompt.event_id, "test")
+        facts = IngressFacts(
+            physical_sender=prompt.sender,
+            lane_requester_id=prompt.sender,
+            source_kind=MESSAGE_SOURCE_KIND,
+        )
+        record = TurnRecord.create([prompt.event_id], source_event_prompts={prompt.event_id: prompt.body})
+        prepared = _PreparedTextDispatch(
+            turn=MagicMock(
+                spec=PreparedTurn,
+                room=nio.MatrixRoom(_ROOM, self.client.user_id),
+                event=event,
+                command=None,
+                facts=facts,
+                payload=DispatchPayloadMetadata(),
+                handled_turn=record,
+            ),
+            handled_turn=record,
+            dispatch=PreparedDispatch(
+                requester_user_id=prompt.sender,
+                context=MessageContext(
+                    am_i_mentioned=False,
+                    is_thread=True,
+                    thread_id=_THREAD,
+                    thread_history=history,
+                    mentioned_agents=[],
+                    has_non_agent_mentions=False,
+                ),
+                target=target,
+                correlation_id=prompt.event_id,
+                envelope=MessageEnvelope(prompt.event_id, target, prompt.body, (), (), "helper", origin=facts.origin),
+            ),
+            dispatch_started_at=0,
+        )
+        async with self.baselines.lock(_ROOM, _THREAD):
+            if kind == "prompt":
+                dispatcher._queue_prompt_summary(prepared, ResponseAction("individual"))
+            elif kind == "passive":
+                await dispatcher._maybe_queue_passive_thread_summary(prepared)
+            else:
+                effects = PostResponseEffectsSupport(
+                    runtime,
+                    MagicMock(),
+                    self.rp,
+                    self.conversation_reader,
+                    MagicMock(),
+                    "helper",
+                )
+                effects._queue_thread_summary(
+                    _ROOM,
+                    _THREAD,
+                    "helper",
+                    DeliveredResponse(event_id=_THREAD, body="Message 0"),
+                )
+            live = config.model_copy(deep=True)
+            if veto:
+                live.agents["helper"].log_llm_requests = False
+            runtime.config = live
+        assert await wait_for_background_tasks(owner=runtime)
+
+        assert len(wire.requests) == 1
+        assert prompt.body in wire.body()["messages"][-1]["content"]
+        assert _sent_summaries(self.client)[0]["summary"] == "Trip plan"
+        records = [
+            json.loads(line)
+            for path in (self.rp.storage_root / "logs" / "llm_requests").glob("*.jsonl")
+            for line in path.read_text().splitlines()
+        ]
+        assert len(records) == (0 if veto else 2)
+        if not veto:
+            request, response = records
+            assert request["body"] == wire.body()
+            assert response["record"] == "response"
+            assert response["request_log_id"] == request["request_log_id"]
+
+    @pytest.mark.parametrize("provisional", [True, False], ids=["prompt", "after-reply"])
+    async def test_summary_failure_logs_only_type_for_opted_out_agent(self, *, provisional: bool) -> None:
+        """The summary exception sink does not log the provider's traceback, even with global logging off."""
+        config = _mock_config(first_threshold=2)
+        config.agents["helper"] = AgentConfig(display_name="Helper", log_llm_requests=False)
+        persist_entity_accounts(config, self.rp)
+        self._history(_make_thread_history(1 if provisional else 2))
+        model = self._summarizer(Await(self._unavailable))
+        membership = AgentReplyMembershipIndex()
+        with capture_logs() as logs:
+            if provisional:
+                await automatic.maybe_generate_prompt_summary(
+                    self.client,
+                    _ROOM,
+                    _THREAD,
+                    config,
+                    self.rp,
+                    prompt_event_ids=("$event0",),
+                    prompt="Test",
+                    entity_name="helper",
+                    conversation_reader=self.conversation_reader,
+                    membership_index=membership,
+                )
+            else:
+                await maybe_generate_thread_summary(
+                    self.client,
+                    _ROOM,
+                    _THREAD,
+                    config,
+                    self.rp,
+                    delivered_response=_DELIVERED_AND_ECHOED,
+                    entity_name="helper",
+                    conversation_reader=self.conversation_reader,
+                    membership_index=membership,
+                )
+        assert len(model.requests) == 1
+        event = "Prompt thread summary failed" if provisional else "Thread summary generation failed"
+        [entry] = [log for log in logs if log["event"] == event]
+        assert entry["error_type"] == "RuntimeError"
+        assert not entry.get("exc_info")
 
     async def test_passive_title_requires_two_countable_messages(self) -> None:
         """At a threshold of one, a missing or uncountable thread reply does not create a thread."""

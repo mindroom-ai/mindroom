@@ -64,6 +64,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
+from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions, extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
@@ -716,8 +717,14 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
             )
             if delivered is not None:
                 baselines.supersede_provisional_title(room_id, thread_id)
-    except Exception:
-        logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)
+    except Exception as error:
+        logger.exception(
+            "Prompt thread summary failed",
+            room_id=room_id,
+            thread_id=thread_id,
+            error_type=type(error).__name__,
+            exc_info=not payload_logging_vetoed(config),
+        )
 
 
 def _record_generation_failure(room_id: str, thread_id: str, state: SummaryState) -> None:
@@ -857,7 +864,13 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             )
         except Exception as exc:
             if not isinstance(exc, AIPolicyError):
-                logger.exception("Thread summary generation failed", room_id=room_id, thread_id=thread_id)
+                logger.exception(
+                    "Thread summary generation failed",
+                    room_id=room_id,
+                    thread_id=thread_id,
+                    error_type=type(exc).__name__,
+                    exc_info=not payload_logging_vetoed(config),
+                )
             _record_generation_failure(room_id, thread_id, state)
             return
 

@@ -97,6 +97,7 @@ from mindroom.timing import (
     get_dispatch_pipeline_timing,
 )
 from mindroom.timing import timing_scope as timing_scope_context
+from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.turn_origin import TurnIntent, TurnTrust
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
 from mindroom.turn_record import (
@@ -693,24 +694,25 @@ class TurnDispatcher:
             prompt = turn.event.body
             if turn.payload.voice_transcript:
                 prompt = prompt.removeprefix(VOICE_PREFIX)
-        create_background_task(
-            maybe_generate_prompt_summary(
-                self._client(),
-                turn.room.room_id,
-                thread_id,
-                self.deps.runtime.config,
-                self.deps.runtime_paths,
-                prompt_event_ids=prompt_event_ids,
-                prompt=prompt,
-                prompt_as_shown=bool(routed_event_ids),
-                conversation_reader=self.deps.resolver.deps.conversation_reader,
-                entity_name=self.deps.agent_name,
-                membership_index=self.deps.runtime.agent_reply_memberships,
-                requester_id=turn.facts.run_requester_id,
-            ),
-            name=f"prompt_summary_{turn.room.room_id}_{thread_id}",
-            owner=self.deps.runtime,
-        )
+        with live_config_context(lambda: self.deps.runtime.config):
+            create_background_task(
+                maybe_generate_prompt_summary(
+                    self._client(),
+                    turn.room.room_id,
+                    thread_id,
+                    self.deps.runtime.config,
+                    self.deps.runtime_paths,
+                    prompt_event_ids=prompt_event_ids,
+                    prompt=prompt,
+                    prompt_as_shown=bool(routed_event_ids),
+                    conversation_reader=self.deps.resolver.deps.conversation_reader,
+                    entity_name=self.deps.agent_name,
+                    membership_index=self.deps.runtime.agent_reply_memberships,
+                    requester_id=turn.facts.run_requester_id,
+                ),
+                name=f"prompt_summary_{turn.room.room_id}_{thread_id}",
+                owner=self.deps.runtime,
+            )
 
     async def _maybe_queue_passive_thread_summary(
         self,
@@ -781,21 +783,22 @@ class TurnDispatcher:
             trusted_sender_ids = current_internal_sender_ids(config, paths)
             count_hint = max(0, thread_summary_message_count_hint(history, trusted_sender_ids=trusted_sender_ids) - 1)
         if should_queue_thread_summary(room_id, thread_id, config, paths, message_count_hint=count_hint):
-            create_background_task(
-                maybe_generate_thread_summary(
-                    self._client(),
-                    room_id,
-                    thread_id,
-                    config,
-                    paths,
-                    conversation_reader=reader,
-                    entity_name=self.deps.agent_name,
-                    membership_index=self.deps.runtime.agent_reply_memberships,
-                    delivered_response=None,
-                ),
-                name=f"passive_thread_summary_{room_id}_{thread_id}",
-                owner=self.deps.runtime,
-            )
+            with live_config_context(lambda: self.deps.runtime.config):
+                create_background_task(
+                    maybe_generate_thread_summary(
+                        self._client(),
+                        room_id,
+                        thread_id,
+                        config,
+                        paths,
+                        conversation_reader=reader,
+                        entity_name=self.deps.agent_name,
+                        membership_index=self.deps.runtime.agent_reply_memberships,
+                        delivered_response=None,
+                    ),
+                    name=f"passive_thread_summary_{room_id}_{thread_id}",
+                    owner=self.deps.runtime,
+                )
 
     async def _with_routed_text(self, turn: PreparedTurn) -> PreparedTurn | None:
         """Return a routed turn with its steward's prompt, the route's text or its long-text file's, or None while unread."""

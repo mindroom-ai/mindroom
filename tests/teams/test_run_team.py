@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, team_ai_policy_scope
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -37,7 +37,7 @@ from mindroom.teams.prompt import TEAM_MEMBER_NOT_FOUND_TEMPLATE, render_members
 from mindroom.teams.runtime import MemberEvent, leader_tool_specs
 from mindroom.teams.spec import MemberBuild, TeamMember, TeamMode
 from mindroom.tool_system.context_scope import current_tool_call
-from mindroom.tool_system.runtime_context import current_execution_identity
+from mindroom.tool_system.runtime_context import current_execution_identity, live_config_context
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.turn import attempt_metrics
 from tests.agent_loop.helpers import add, echo, gated, toolkit
@@ -322,7 +322,9 @@ async def test_a_failing_member_reaches_the_leader_as_its_error_text_and_stores_
     )
     assert store.statuses == [("checker", "ERROR"), ("squad", "COMPLETED")]
     failures = [log for log in logs if log["event"] == "team_member_run_failed"]
-    assert [(log["team_id"], log["member_id"]) for log in failures] == [("squad", "checker")]
+    assert [(log["team_id"], log["member_id"], log["error"]) for log in failures] == [
+        ("squad", "checker", "Checker overloaded"),
+    ]
 
 
 async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() -> None:
@@ -803,6 +805,41 @@ def _counted(member: TeamMember, builds: list[str], *, failures: int = 0) -> Tea
         return member.build()
 
     return TeamMember(id=member.id, name=member.name, role=member.role, build=build)
+
+
+@pytest.mark.parametrize("failure", ["build", "run"])
+async def test_member_failure_log_respects_team_opt_out(failure: str) -> None:
+    leader = scripted(
+        "leader-model",
+        _delegate("call-checker", "checker", "Check the answer", metrics=usage(10, 2)),
+        answer("The checker could not finish."),
+    )
+    team = squad(leader, scripted("writer-model"), scripted("checker-model", [Await(_overloaded)]))
+    if failure == "build":
+        writer, checker = team.members
+        team = replace(team, members=(writer, _counted(checker, [], failures=1)))
+    # The veto is live even when neither global debug logging nor the failing member opted out.
+    config = Config(
+        agents={"writer": AgentConfig(display_name="Writer"), "checker": AgentConfig(display_name="Checker")},
+    )
+    live = config.model_copy(deep=True)
+    live.agents["writer"].log_llm_requests = False
+    store = Store()
+    with team_ai_policy_scope(config, ["writer", "checker"]), live_config_context(lambda: live), capture_logs() as logs:
+        _, record = await collect(start_team(team, prompt("Check it"), ctx=run_context("r", SQUAD), persist=store))
+
+    [member] = store.members
+    assert record.status is RunStatus.completed
+    assert member.status is RunStatus.error
+    assert leader.requests[1].messages[-1].content == member.error
+    [entry] = [log for log in logs if log["event"] == f"team_member_{failure}_failed"]
+    assert (entry["team_id"], entry["member_id"], entry["error_type"]) == (
+        "squad",
+        "checker",
+        "RuntimeError" if failure == "build" else "ProviderError",
+    )
+    assert entry.get("error") is None
+    assert not entry.get("exc_info")
 
 
 @pytest.mark.parametrize(

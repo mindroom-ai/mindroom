@@ -7062,6 +7062,7 @@ visibility = [
 [[modules]]
 path = "mindroom.reply_turn.locked_turn"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.goal_admission",
     "mindroom.ai_policy",
     "mindroom.memory.contracts",
@@ -7280,6 +7281,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_attempt"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.cancellation",
     "mindroom.matrix.presence",
     "mindroom.orchestration.runtime",
@@ -7461,6 +7463,7 @@ visibility = ["mindroom.teams.runtime"]
 [[modules]]
 path = "mindroom.teams.runtime"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.agent_loop",
     "mindroom.history.request_messages",
     "mindroom.history.tool_output_lookup",
@@ -11998,6 +12001,7 @@ visibility = ["mindroom.thread_summary.automatic"]
 [[modules]]
 path = "mindroom.thread_summary.automatic"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.contacts.turns",
     "mindroom.entity_resolution",
@@ -12096,6 +12100,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.post_response_effects"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.final_delivery",
     "mindroom.matrix.conversation_reads",
     "mindroom.runtime_protocols",
@@ -12460,6 +12465,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.dispatch"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.constants",
@@ -13731,7 +13737,17 @@ from = ["mindroom.tool_system.runtime_context"]
 [[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.api.openai_compat", "mindroom.api.run_service", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
+visibility = [
+    "mindroom.api.openai_compat",
+    "mindroom.api.run_service",
+    "mindroom.knowledge_graph.clients",
+    "mindroom.post_response_effects",
+    "mindroom.reply_turn.locked_turn",
+    "mindroom.response_runner",
+    "mindroom.router.relay",
+    "mindroom.teams",
+    "mindroom.turns.dispatch",
+]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]

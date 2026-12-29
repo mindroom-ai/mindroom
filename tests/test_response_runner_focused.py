@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import interactive, response_runner
 from mindroom import reply_lifecycle as rl
@@ -4166,6 +4167,46 @@ async def test_team_approval_continuation_streams_into_its_reply(tmp_path: Path)
         (STREAM_STATUS_STREAMING, body),
         (STREAM_STATUS_COMPLETED, body),
     ]
+
+
+@pytest.mark.asyncio
+async def test_team_approval_resume_failure_logs_respect_reload(tmp_path: Path) -> None:
+    """A logging-only reload while paused protects resume diagnostics, not the reply's error."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    detail = "Synthetic resumed provider failure"
+
+    async def fail_resume(**kwargs: object) -> CompletedApprovalRun:
+        inspect.signature(continue_paused_team_run).bind(**kwargs)
+        raise ProviderUnavailable(detail, provider="openai", status_code=503) from RuntimeError(
+            "Synthetic upstream failure",
+        )
+
+    async with _resumed_streamable_approval(bot, requester_online=False, entity_kind="team") as claimed:
+        live = bot.config.model_copy(deep=True)
+        live.agents["general"].log_llm_requests = False
+        bot.orchestrator.config = live
+        with (
+            patch("mindroom.approval.continuation_runner.continue_paused_team_run", new=fail_resume),
+            patch("mindroom.reply_turn.request.typing_indicator", _noop_typing),
+            capture_logs() as logs,
+        ):
+            ending = await runner.approvals._run_claimed_approval_lifecycle(
+                claimed,
+                target=_target(thread_id="$thread", reply_to_event_id="$source"),
+            )
+
+    assert isinstance(ending, Failed)
+    assert ending.error_info is not None
+    assert ending.error_info["detail"] == detail
+    settled = await runner.deps.approval_store.approval_continuation(claimed.approval_id)
+    assert settled is None or settled.state == "failing"
+    for event in ("Error during response generation", "Error in response delivery", "agent_error"):
+        [entry] = [log for log in logs if log["event"] == event]
+        assert entry["error_type"] == "ProviderUnavailable"
+        assert entry.get("error") is None
+        assert entry.get("failure_reason") is None
+        assert not entry.get("exc_info")
 
 
 @pytest.mark.asyncio
