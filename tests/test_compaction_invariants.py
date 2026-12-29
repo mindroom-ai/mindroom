@@ -1221,12 +1221,29 @@ async def test_cold_wrapper_byte_bound_does_not_drive_a_tighter_retry() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("extra_tokens", [-1, 0, None], ids=["less-than-wrapper", "just-wrapper", "zero-while-cold"])
-async def test_summary_chunk_fails_before_dispatch_when_only_the_replay_wrapper_fits(extra_tokens: int | None) -> None:
-    estimate = (lambda _text: None) if extra_tokens is None else utf8_byte_bound
+@pytest.mark.parametrize(
+    ("extra_tokens", "cold_at_start"),
+    [(-1, False), (0, False), (None, False), (0, True)],
+    ids=["less-than-wrapper", "just-wrapper", "zero-while-cold", "warms-before-xml"],
+)
+async def test_summary_chunk_fails_before_dispatch_when_only_the_replay_wrapper_fits(
+    extra_tokens: int | None,
+    *,
+    cold_at_start: bool,
+) -> None:
+    cold = False
+
+    def estimate(text: str) -> int | None:
+        nonlocal cold
+        if extra_tokens is None or cold:
+            cold = False
+            return None
+        return utf8_byte_bound(text)
+
     primary = summary_model("would fit only without the wrapper", token_counter=TokenCounter(estimate=estimate))
     wrapper = estimate_summary_text_tokens("", primary, upper_bound=True)
     cap = 0 if extra_tokens is None else wrapper + extra_tokens
+    cold = cold_at_start
     with pytest.raises(SummaryBudgetExceededError, match="exceeds the history budget"):
         await summarize_chunk(
             _summarizer(primary),
@@ -1240,21 +1257,23 @@ async def test_summary_chunk_fails_before_dispatch_when_only_the_replay_wrapper_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("warm_on", "primary_replies", "serving_name"),
+    ("warm_on", "primary_replies", "serving_name", "cold_body_room"),
     [
-        pytest.param("summary-model", ("Short handoff",), "summary-model", id="primary-fits"),
+        pytest.param("summary-model", ("Short handoff",), "summary-model", 1, id="primary-fits"),
         pytest.param(
             "summary-model",
-            ("Long draft " * 100, "Short handoff"),
+            ("Long draft " * 2_500, "Short handoff"),
             "summary-model",
+            5_000,
             id="retry-after-warming",
         ),
-        pytest.param("backup", ("Short handoff",), "backup", id="backup-fits"),
-        pytest.param("summary-model", ("Long draft " * 100, TimeoutError()), "backup", id="backup-after-warming"),
+        pytest.param("backup", ("Short handoff",), "backup", -1, id="backup-fits"),
+        pytest.param("summary-model", ("Long draft " * 100, TimeoutError()), "backup", 1, id="backup-after-warming"),
         pytest.param(
             "summary-model",
             (RuntimeError("summary service unavailable"),),
             "backup",
+            1,
             id="backup-after-ordinary-failure",
         ),
     ],
@@ -1263,6 +1282,7 @@ async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(
     warm_on: str,
     primary_replies: tuple[str | Exception, ...],
     serving_name: str,
+    cold_body_room: int,
 ) -> None:
     warm = False
 
@@ -1277,11 +1297,11 @@ async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(
     primary = summary_model(*primary_replies, default=None)
     fallback = summary_model("Backup handoff", default=None)
     summarizer = replace(
-        _summarizer(primary, fallback=SummaryModel(fallback, "backup", 4_000)),
+        _summarizer(primary, 6_000, fallback=SummaryModel(fallback, "backup", 4_000)),
         on_model_attempt=begin_attempt,
     )
     cold_wrapper = estimate_summary_text_tokens("", destination, upper_bound=True)
-    cap = cold_wrapper + (1 if warm_on == "summary-model" else -1)
+    cap = cold_wrapper + cold_body_room
 
     chunk = await summarize_chunk(summarizer, None, [_completed_run("one")], max_summary_tokens=cap, model=destination)
 

@@ -82,7 +82,8 @@ async def test_the_compaction_summary_request_equals_the_golden(tmp_path: Path) 
     )
     recorder = Recorder(responder=scenario.responder)
     destination = ScriptedModel([])
-    wrapper_tokens, _ = estimate_summary_wrapper_tokens(destination)
+    wrapper_tokens = estimate_summary_wrapper_tokens(destination)
+    assert wrapper_tokens is not None
     # The public golden scenario leaves 181,373 body tokens: 183,616 limit - 2,151 static - 92 replay wrapper.
     max_summary_tokens = 181_373 + wrapper_tokens
 

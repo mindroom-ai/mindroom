@@ -516,33 +516,28 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
 ) -> SummaryChunk | None:
     """Try the warm fork once, else summarize an XML prefix unless the caller requires a fork."""
     st = state if state is not None else ChunkState(summarizer.model, summarizer.fallbacks)
-    wrapper_tokens, wrapper_measured = (
+    wrapper_tokens = (
         await asyncio.to_thread(estimate_summary_wrapper_tokens, model)
         if model is not None and max_summary_tokens is not None
-        else (None, False)
+        else None
     )
 
     async def refresh_xml_wrapper() -> None:
-        nonlocal wrapper_tokens, wrapper_measured
-        if xml_budget != "none" and model is not None and wrapper_tokens is not None and not wrapper_measured:
-            wrapper_tokens, wrapper_measured = await asyncio.to_thread(estimate_summary_wrapper_tokens, model)
+        nonlocal wrapper_tokens
+        if xml_budget != "none" and model is not None and max_summary_tokens is not None and wrapper_tokens is None:
+            wrapper_tokens = await asyncio.to_thread(estimate_summary_wrapper_tokens, model)
 
-    def available_body_tokens() -> int | None:
-        if not wrapper_measured or max_summary_tokens is None or wrapper_tokens is None:
-            return None
-        return max(0, max_summary_tokens - wrapper_tokens) or None
-
-    fork_body_tokens = available_body_tokens()
-    # The cold byte bound cannot rule out a draft fitting a positive cap.
-    if (
-        max_summary_tokens is not None
-        and wrapper_tokens is not None
-        and fork_body_tokens is None
-        and (wrapper_measured or max_summary_tokens <= 0)
-    ):
-        if xml_budget != "none" or st.fork_only:
+    def replay_body_tokens(*, ceiling: int | None = None, require_room: bool = True) -> int | None:
+        if max_summary_tokens is None or (max_summary_tokens > 0 and wrapper_tokens is None):
+            return None  # A cold counter cannot rule out a draft fitting a positive cap.
+        room = max(0, max_summary_tokens - (wrapper_tokens or 0))
+        if require_room and room == 0:
             msg = "The summary exceeds the history budget: the replay wrapper leaves no room for text."
             raise SummaryBudgetExceededError(msg, summary_tokens=wrapper_tokens, available_tokens=max_summary_tokens)
+        return room if ceiling is None else min(room, ceiling)
+
+    fork_body_tokens = replay_body_tokens(require_room=xml_budget != "none" or st.fork_only)
+    if fork_body_tokens == 0:
         # The fork enforces the history cap; run-local XML instead checks the rewritten request.
         st.fork = None
     if st.fork is not None and runs:
@@ -641,9 +636,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             covered = len(runs) - len(source.runs)
             folded_count = covered + len(included_runs)
             final_chunk = folded_count == len(runs)
-            body_tokens = available_body_tokens() if xml_budget != "none" else None
-            if body_tokens is not None and (not final_chunk or smaller_route):
-                body_tokens = min(body_tokens, carry_target)
+            ceiling = carry_target if not final_chunk or smaller_route else None
+            body_tokens = replay_body_tokens(ceiling=ceiling) if xml_budget != "none" else None
             directive = tighter_guidance or _fitting_summary_guidance(body_tokens, budget - input_est)
             check_replay_fit = xml_budget == "each_chunk" or (xml_budget == "last_chunk" and final_chunk)
             fields = {
@@ -694,19 +688,20 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 if not tighter_guidance:
                     last_error = exc
                 if (
-                    attempt < retry.max_attempts
+                    check_replay_fit
+                    and attempt < retry.max_attempts
                     and isinstance(exc, SummaryBudgetExceededError)
                     and exc.available_tokens is not None
                 ):
                     await refresh_xml_wrapper()
+                    body_tokens = replay_body_tokens(ceiling=ceiling, require_room=False)
                 decision = retry.retry_budget(
                     attempt=attempt,
                     budget=budget,
                     input_tokens=input_est,
                     minimum_progress_input_tokens=min_tokens,
                     error=exc,
-                    body_tokens=body_tokens if body_tokens is not None else carry_target,
-                    wrapper_tokens=wrapper_tokens if wrapper_measured else None,
+                    body_tokens=body_tokens,
                 )
                 if decision is not None:
                     if decision.kind == "tighter-guidance":

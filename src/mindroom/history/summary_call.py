@@ -176,7 +176,6 @@ class SummaryRetryPolicy:
         minimum_progress_input_tokens: int,
         error: Exception,
         body_tokens: int | None = None,
-        wrapper_tokens: int | None = None,
     ) -> _SummaryRetryDecision | None:
         """Return the next retry action, or None when retries end.
 
@@ -206,12 +205,10 @@ class SummaryRetryPolicy:
             and error.summary_tokens is not None
             and error.available_tokens is not None
             and error.summary_tokens > error.available_tokens
-            and wrapper_tokens is not None
+            and body_tokens is not None
+            and body_tokens > 1
         ):
-            available_body_tokens = error.available_tokens - wrapper_tokens
-            target = min(available_body_tokens, body_tokens) if body_tokens is not None else available_body_tokens
-            if target > 1:
-                return _SummaryRetryDecision(budget=budget, kind="tighter-guidance", body_tokens=target // 2)
+            return _SummaryRetryDecision(budget=budget, kind="tighter-guidance", body_tokens=body_tokens // 2)
         if _is_transient(error):
             return _SummaryRetryDecision(budget=budget, kind="same-budget-transient")
         return None

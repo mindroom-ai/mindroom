@@ -1463,7 +1463,7 @@ async def test_a_summary_is_never_stored_on_a_count_that_undercounts_it_while_th
             storage=storage,
             session=session,
             mode="auto",
-            summarizer=_summarizer(summary_model(summary, summary, default=None), 50_000),
+            summarizer=_summarizer(summary_model(summary, default=None), 50_000),
             available_history_budget=1,
             max_summary_tokens=2_000,
             before_tokens=2,
