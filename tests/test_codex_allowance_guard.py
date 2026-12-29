@@ -1359,7 +1359,17 @@ async def test_verified_exhaustion_skips_probes_until_the_primary_reset(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "source",
-    ["sibling", "wrong-login", "manual", "manual-then-denied", "display", "malformed", "denied-manual", "foreign-echo"],
+    [
+        "sibling",
+        "wrong-login",
+        "manual",
+        "manual-then-denied",
+        "display",
+        "cached-display",
+        "malformed",
+        "denied-manual",
+        "foreign-echo",
+    ],
 )
 async def test_only_verified_live_observations_restore_priority(
     tmp_path: Path,
@@ -1396,15 +1406,18 @@ async def test_only_verified_live_observations_restore_priority(
         }.get(source, _SAFE_PAYLOAD)
         traffic.usage.append(httpx.Response(200, json=payload))
         limit_store._clear()  # Make even an incidental display check due.
+        config = Config(models={"default": _model(_EXTRA)})
         try:
             await reader.probe_quota(
-                Config(models={"default": _model(_EXTRA)}),
+                config,
                 paths,
                 _ALICE,
                 "work",
                 can_probe=lambda: True,
-                force=source != "display",
+                force=source not in {"display", "cached-display"},
             )
+            if source == "cached-display":
+                await reader.probe_quota(config, paths, _ALICE, "work", can_probe=lambda: True, force=True)
         finally:
             await reader.close()
         assert traffic.order == ["usage"]
@@ -1418,6 +1431,69 @@ async def test_only_verified_live_observations_restore_priority(
     else:
         assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
         assert traffic.order == ["openrouter.ai"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["current-owner", "stale-owner", "newer-denial"])
+async def test_manual_refresh_can_join_a_running_display_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    traffic: _Traffic,
+    state: str,
+) -> None:
+    paths = _signed_in_paths(tmp_path)
+    provider = _provider_with_fallbacks(paths)
+    traffic.allow_api = True
+    traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
+    assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
+    limit_store._clear()  # Make the automatic entry check due.
+    traffic.order.clear()
+
+    started, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def delayed() -> httpx.Response:
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json=_SAFE_PAYLOAD)
+
+    traffic.usage.append(_DeferredUsage(delayed))
+    reader = CodexUsageReader()
+    config = Config(models={"default": _model(_EXTRA)})
+    owner_current = True
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(reader.probe_quota(config, paths, _ALICE, "work", can_probe=lambda: True))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                if state == "newer-denial":
+                    traffic.usage.append(httpx.Response(200, json=_WEEKLY_DENIAL))
+                    with pytest.raises(CodexIncludedUsageExhausted):
+                        await complete(_guarded_provider(paths, id="gpt-6.3-astra"), _REQUEST)
+
+                read_storage = reader._read_quota_storage
+
+                async def read_for_join[T](operation: Callable[[], T]) -> T:
+                    result = await read_storage(operation)
+                    joined.set()  # The forced caller finds the flight before it next yields.
+                    return result
+
+                monkeypatch.setattr(reader, "_read_quota_storage", read_for_join)
+                tasks.create_task(
+                    reader.probe_quota(config, paths, _ALICE, "work", can_probe=lambda: owner_current, force=True),
+                )
+                await asyncio.wait_for(joined.wait(), timeout=5)
+                owner_current = state != "stale-owner"
+            finally:
+                release.set()
+    finally:
+        await reader.close()
+    assert traffic.order == ["usage"] * (2 if state == "newer-denial" else 1)
+
+    traffic.order.clear()
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
+    restored = state == "current-owner"
+    assert (await complete(provider, _REQUEST)).message.meta.fallback_model == (None if restored else "api")
+    assert traffic.order == (["usage", "chatgpt.com"] if restored else ["openrouter.ai"])
 
 
 @pytest.mark.asyncio

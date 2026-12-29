@@ -31,11 +31,12 @@ from mindroom.usage.limit_store import (
 from mindroom.usage.provider_probes import probe_codex
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Iterable
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
+    from mindroom.providers.openai.codex_usage import AllowanceRefresh
 
 __all__ = ["CodexQuota", "codex_quota_scope", "probe_codex_quota", "read_codex_quota"]
 
@@ -172,7 +173,7 @@ async def probe_codex_quota(
     now: datetime,
     *,
     expected_scope: str | None = None,
-    can_recover: Callable[[], bool] | None = None,
+    allowance_refresh: AllowanceRefresh | None = None,
 ) -> bool:
     """Fetch display windows only for the login that was admitted to the probe queue."""
     home = user_codex_home(paths.storage_root, user_id, connection)
@@ -190,7 +191,7 @@ async def probe_codex_quota(
         expected_scope=scope,
         expected_owner=generation,
         user_scoped=True,
-        manual_refresh=can_recover is not None,
+        allowance_refresh=allowance_refresh,
     )
     if not result.succeeded and result.unavailable_reason != "not_signed_in":
         return False
@@ -198,7 +199,7 @@ async def probe_codex_quota(
     def publish() -> bool:
         if generation != codex_login_owner(codex_home=home, credentials_manager=manager):
             return False
-        if result.codex_recovery is not None and can_recover is not None and can_recover():
+        if result.codex_recovery is not None:
             result.codex_recovery()
         # A WHAM refusal clears display windows, but isn't a reason to retry the credential borrow.
         record_codex_windows(

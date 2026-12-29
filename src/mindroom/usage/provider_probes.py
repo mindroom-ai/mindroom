@@ -22,7 +22,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.claude_code import launcher as claude_launcher
 from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key, borrow_managed_codex_login
-from mindroom.providers.openai.codex_usage import fetch_codex_usage, fetch_usage_json, refresh_allowance_observation
+from mindroom.providers.openai.codex_usage import fetch_codex_usage, fetch_usage_json
 from mindroom.usage.limit_store import (
     PassiveWindow,
     WindowKind,
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.providers.claude_code.settings import ClaudeCodeTarget
+    from mindroom.providers.openai.codex_usage import AllowanceRefresh
 
 __all__ = [
     "ProbeResult",
@@ -138,7 +139,7 @@ async def probe_codex(
     expected_scope: str | None = None,
     expected_owner: str | None = None,
     user_scoped: bool = False,
-    manual_refresh: bool = False,
+    allowance_refresh: AllowanceRefresh | None = None,
 ) -> ProbeResult:
     """Probe Codex usage for CLI or managed credentials, never for a replacement login."""
     try:
@@ -165,18 +166,16 @@ async def probe_codex(
         return ProbeResult(unavailable_reason=reason)
     except Exception:
         return ProbeResult(unavailable_reason="probe_failed")
-    verify = (
-        refresh_allowance_observation(expected_scope, account_id)
-        if manual_refresh and expected_scope is not None
-        else None
-    )
+    if allowance_refresh is not None and expected_scope is not None:
+        allowance_refresh.start(expected_scope, account_id)
     fetched = await fetch_codex_usage(token, account_id)
+    recover = allowance_refresh.verify(fetched, account_id) if allowance_refresh is not None else None
     if isinstance(fetched, str):
         return ProbeResult(unavailable_reason=fetched)
     if account_id and (reported_id := fetched.get("account_id")) and reported_id != account_id:
         return ProbeResult(unavailable_reason="probe_failed")
     result = _parse_codex_payload(fetched, now)
-    return replace(result, codex_recovery=verify(fetched)) if verify is not None else result
+    return replace(result, codex_recovery=recover) if recover is not None else result
 
 
 async def probe_openrouter(api_key: str | None, now: datetime) -> ProbeResult:

@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import AttemptDeadlineError
 
 __all__ = [
+    "AllowanceRefresh",
     "CodexUsageUnauthorized",
     "codex_allowance_scope_key",
     "fetch_codex_usage",
@@ -45,7 +46,6 @@ __all__ = [
     "invalidate_allowance_observations",
     "invalidate_included_usage",
     "observe_codex_response_headers",
-    "refresh_allowance_observation",
     "require_included_usage",
 ]
 
@@ -122,6 +122,10 @@ class _AllowanceObservation:
     lineage: _AllowanceLineage
     generation: int
 
+    def activate(self) -> None:
+        # The caller holds _LOCK. A late join must not move the check ahead of newer observations.
+        self.lineage.latest = max(self.lineage.latest, self.generation)
+
     def recovered(self) -> bool:
         with _LOCK:
             return self.lineage.retired or self.generation < self.lineage.recovered_through
@@ -140,11 +144,18 @@ _ALLOWANCE_LINEAGES: WeakValueDictionary[tuple[str, str | None], _AllowanceLinea
 _IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ProbeKey, _InFlightProbe]] = WeakKeyDictionary()
 
 
-def _begin_allowance_observation(scope: str, account_id: str | None) -> _AllowanceObservation:
+def _begin_allowance_observation(
+    scope: str,
+    account_id: str | None,
+    *,
+    active: bool = True,
+) -> _AllowanceObservation:
     with _LOCK:
         lineage = _ALLOWANCE_LINEAGES.setdefault((scope, account_id), _AllowanceLineage())
-        lineage.latest = next(_NEXT_GENERATION)
-        return _AllowanceObservation(lineage, lineage.latest)
+        observation = _AllowanceObservation(lineage, next(_NEXT_GENERATION))
+        if active:
+            observation.activate()
+        return observation
 
 
 def invalidate_allowance_observations(home: Path) -> None:
@@ -157,18 +168,38 @@ def invalidate_allowance_observations(home: Path) -> None:
                 _ALLOWANCE_LINEAGES.pop(key, None)
 
 
-def refresh_allowance_observation(scope: str, account_id: str | None) -> Callable[[object], Callable[[], None] | None]:
-    """Bind a live manual check to its start order; hand back recovery only for strict raw approval."""
-    observation = _begin_allowance_observation(scope, account_id)
+class AllowanceRefresh:
+    """Track manual recovery intent for one in-flight Connections check, never for a cached result."""
 
-    def publish() -> None:
-        with _LOCK:
-            observation.publish(allowed=True)
+    def __init__(self, can_recover: Callable[[], bool] | None) -> None:
+        self._can_recover = can_recover
+        self._observation: _AllowanceObservation | None = None
 
-    def verify(payload: object) -> Callable[[], None] | None:
-        return publish if _included_usage_decision(payload, account_id)[0] == "allowed" else None
+    def request(self, can_recover: Callable[[], bool]) -> None:
+        """Register a current manual caller, even if the check has already started."""
+        if can_recover():
+            self._can_recover = can_recover
+            if self._observation is not None:
+                with _LOCK:
+                    self._observation.activate()
 
-    return verify
+    def start(self, scope: str, account_id: str | None) -> None:
+        """Reserve the actual fetch order without letting an automatic-only check supersede a guard."""
+        self._observation = _begin_allowance_observation(scope, account_id, active=self._can_recover is not None)
+
+    def verify(self, payload: object, account_id: str | None) -> Callable[[], None] | None:
+        """Hand back recovery for strict raw approval, subject to the manual caller's owner recheck."""
+        observation, self._observation = self._observation, None
+        can_recover = self._can_recover
+        if observation is None or can_recover is None or _included_usage_decision(payload, account_id)[0] != "allowed":
+            return None
+
+        def publish() -> None:
+            if can_recover():
+                with _LOCK:
+                    observation.publish(allowed=True)
+
+        return publish
 
 
 async def _read_usage(url: str, headers: dict[str, str], *, overall_timeout: float | None = None) -> _UsageAttempt:
