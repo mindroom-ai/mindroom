@@ -908,11 +908,12 @@ class _TaskRunner:
 
     async def _has_pending_wake(self, journal: EventJournalStore) -> bool:
         current_ids = entity_identity_registry(self.runtime.config_provider(), self.runtime.runtime_paths).current_ids
+        owner = current_ids.get(self.owner)
         return await journal.has_pending_scheduled_task(
             room_id=self.room_id,
             task_id=self.execution_id,
             principal_ids=tuple(journal_principal_id(name, user.full_id) for name, user in current_ids.items()),
-            trusted_senders=frozenset(user.full_id for user in current_ids.values()),
+            owner_sender=owner.full_id if owner is not None else None,
         )
 
     async def _execute(

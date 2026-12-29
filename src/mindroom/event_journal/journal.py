@@ -27,7 +27,12 @@ from mindroom.event_journal.history_recovery import (
     RoomHistoryRecovery,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    ROUTE_REVISION_KEY,
+    SCHEDULED_TASK_ID_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+)
 from mindroom.matrix_identifiers import storable_matrix_id
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
@@ -42,7 +47,7 @@ from . import (
     replies,
     turn_rows,
 )
-from .identity import agent_of_principal, decode_thread_id, encode_thread_id
+from .identity import agent_of_principal, decode_thread_id, encode_thread_id, matrix_user_of_principal
 from .membership_state import claim_active_membership_epoch as claim_active
 from .membership_state import claim_membership_epoch, current_membership_epoch, projection_generation
 from .models import (
@@ -1402,48 +1407,54 @@ def has_pending_scheduled_task(
     room_id: str,
     task_id: str,
     principal_ids: tuple[str, ...],
-    trusted_senders: frozenset[str],
+    owner_sender: str | None,
 ) -> bool:
     """Check pending sources directly, including those held by approval continuations."""
-    if not principal_ids or not trusted_senders:
+    if not principal_ids:
         return False
     placeholders = ", ".join("?" for _ in principal_ids)
-    # Use the pending-room index rather than the wider pending-thread index.
+    # Scope the pending indexes by principal and room; the probe does not need receipt order.
     rows = transaction.fetchall(
         f"""
-        SELECT {_EVENT_JOURNAL_COLUMNS} FROM journal_events AS events
+        SELECT events.event_id, events.principal_id, events.kind, events.source_json FROM journal_events AS events
         WHERE events.state = 'pending' AND events.room_id = ? AND events.principal_id IN ({placeholders})
-          AND events.kind IN ('message', 'media', 'schedule_trigger', 'route')
+          AND (events.kind = 'route' OR (events.kind IN ('message', 'media', 'schedule_trigger') AND events.sender = ?))
           AND NOT EXISTS (
               SELECT 1 FROM room_membership AS membership
               WHERE membership.principal_id = events.principal_id AND membership.room_id = events.room_id
                 AND membership.departure_fenced = 1
           )
-        ORDER BY events.principal_id, events.receipt_order
-        """,  # noqa: S608 - only fixed column names and bound parameter markers are interpolated
-        (room_id, *principal_ids),
+        """,  # noqa: S608 - only bound parameter markers are interpolated
+        (room_id, *principal_ids, owner_sender),
     )
-    return any(
-        _is_scheduled_task_wake(event, task_id)
-        for event in _decode_rows(tuple(row for row in rows if row["sender"] in trusted_senders))
-    )
+    return any(_is_scheduled_task_wake(row, task_id) for row in rows)
 
 
-def _is_scheduled_task_wake(event: JournalEvent, task_id: str) -> bool:
-    content = event.source.get("content")
+def _is_scheduled_task_wake(row: Row, task_id: str) -> bool:
+    try:
+        source = json.loads(row["source_json"])
+    except (TypeError, ValueError):
+        logger.exception("journal_event_row_unreadable", event_id=row["event_id"])
+        return False
+    content = source.get("content") if isinstance(source, dict) else None
     if not isinstance(content, dict):
         return False
+    kind = row["kind"]
+    if kind == EventKind.ROUTE:
+        # Ingress authenticated the steward; only the addressed responder owns this route.
+        route = content.get(ROUTE_EVENT_TYPE)
+        if not isinstance(route, dict) or route.get("entity") != matrix_user_of_principal(row["principal_id"]):
+            return False
     origin = source_kind_from_content(content)
     if origin == SILENT_SCHEDULE_SOURCE_KIND:
         run = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
         return (
-            event.kind in (EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE)
+            kind in (EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE)
             and isinstance(run, dict)
             and run.get("task_id") == task_id
         )
     return content.get(SCHEDULED_TASK_ID_KEY) == task_id and (
-        event.kind == EventKind.ROUTE
-        or (event.kind in (EventKind.MESSAGE, EventKind.MEDIA) and origin == SCHEDULED_SOURCE_KIND)
+        kind == EventKind.ROUTE or (kind in (EventKind.MESSAGE, EventKind.MEDIA) and origin == SCHEDULED_SOURCE_KIND)
     )
 
 

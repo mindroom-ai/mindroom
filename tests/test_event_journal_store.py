@@ -98,7 +98,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.interactive_models import InteractivePrompt, InteractiveSelection, interactive_prompt_content
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
-from mindroom.matrix_content_keys import SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
@@ -674,20 +674,23 @@ async def test_pending_schedule_identity(
     silent: bool,
     matches: bool,
 ) -> None:
-    """Only an unfinished schedule wake from a trusted sender counts across the selected principals and threads."""
-    active, removed = "active@shared", "removed@shared"
+    """Only an unfinished schedule wake from its owner or an admitted route counts."""
+    active, removed = "active@@active:example.org", "removed@@removed:example.org"
     store = journal_store.principal(active)
     task_id = "daily"
-    content = {SOURCE_KIND_KEY: source_kind}
+    content: dict[str, object] = {SOURCE_KIND_KEY: source_kind}
+    if kind == EventKind.ROUTE:
+        content[ROUTE_EVENT_TYPE] = {"entity": "@active:example.org", "event_ids": ["$source"]}
     identity = {SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": task_id}} if silent else {SCHEDULED_TASK_ID_KEY: task_id}
     await admit(journal_store.principal(removed), "$removed", kind=kind, sender=BOB, content=content | identity)
     await admit(store, "$wrong-room", kind=kind, room_id=OTHER_ROOM, sender=BOB, content=content | identity)
-    await admit(store, "$spoofed", kind=kind, sender=ALICE, content=content | identity)
+    if kind != EventKind.ROUTE:
+        await admit(store, "$spoofed", kind=kind, sender=ALICE, content=content | identity)
     overlap = partial(
         journal_store.has_pending_scheduled_task,
         room_id=ROOM,
         principal_ids=("steward@shared", active),
-        trusted_senders=frozenset({BOB}),
+        owner_sender=BOB,
     )
     assert not await overlap(task_id=task_id)
     await admit(store, "$fresh-thread", kind=kind, sender=BOB, thread_id=None, content=content | identity)
@@ -714,7 +717,7 @@ async def test_pending_schedule_ignores_fenced_membership(journal_store: EventJo
         room_id=ROOM,
         task_id="daily",
         principal_ids=(principal_id,),
-        trusted_senders=frozenset({BOB}),
+        owner_sender=BOB,
     )
     assert await overlap()
     await journal_store.backend.write(
@@ -6639,7 +6642,7 @@ class TestApprovalContinuations:
             room_id=ROOM,
             task_id="daily",
             principal_ids=(principal_id,),
-            trusted_senders=frozenset({BOB}),
+            owner_sender=BOB,
         )
 
     async def test_every_continuation_fact_round_trips_with_the_previous_wire_format(
@@ -10516,11 +10519,13 @@ class TestHotQueriesAreIndexCovered:
                     room_id=ROOM,
                     task_id="daily",
                     principal_ids=("p1", "p2"),
-                    trusted_senders=frozenset({BOB}),
+                    owner_sender=BOB,
                 ),
             )
         assert len(plans) == 1
-        assert "journal_events_pending_room (principal_id=? AND room_id=?)" in plans[0]
+        assert any(
+            f"journal_events_pending_{index} (principal_id=? AND room_id=?)" in plans[0] for index in ("room", "thread")
+        )
         assert "SCAN " not in plans[0]
         assert "TEMP B-TREE" not in plans[0]
 

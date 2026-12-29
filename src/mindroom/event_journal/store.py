@@ -249,7 +249,7 @@ class EventJournalStore:
         room_id: str,
         task_id: str,
         principal_ids: tuple[str, ...],
-        trusted_senders: frozenset[str],
+        owner_sender: str | None,
     ) -> bool:
         """Check whether an active principal still owes work from this task in the room."""
         return await self.backend.read(
@@ -258,7 +258,7 @@ class EventJournalStore:
                 room_id=room_id,
                 task_id=task_id,
                 principal_ids=principal_ids,
-                trusted_senders=trusted_senders,
+                owner_sender=owner_sender,
             ),
         )
 

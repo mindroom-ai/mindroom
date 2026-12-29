@@ -19,7 +19,11 @@ from structlog.testing import capture_logs
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY
-from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.dispatch_source import (
+    SCHEDULED_SOURCE_KIND,
+    SILENT_SCHEDULE_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+)
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
@@ -28,7 +32,7 @@ from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.matrix import client_delivery
 from mindroom.matrix.large_messages import MatrixEventTooLargeError
-from mindroom.matrix_content_keys import SCHEDULED_TASK_ID_KEY
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
 from mindroom.requester_identity import INTERNAL_USER_ENTITY_NAME
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import recurring_schedule
@@ -226,15 +230,16 @@ def controlled_clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("skip_if_running", [False, True])
+@pytest.mark.parametrize(("skip_if_running", "silent"), [(False, False), (True, False), (True, True)])
 async def test_cron_overlap_uses_pending_responder_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     controlled_clock: Clock,
     skip_if_running: bool,
+    silent: bool,
 ) -> None:
-    """First wakes can queue behind other work; only the same unfinished wake suppresses later ticks."""
-    task = workflow().model_copy(update={"skip_if_running": skip_if_running})
+    """An admitted handoff outlives its steward, but only on the addressed responder."""
+    task = workflow().model_copy(update={"skip_if_running": skip_if_running, "silent": silent})
     client = client_for(task)
     paths = runtime_paths(tmp_path)
     persist_schedule_writer(paths, client.user_id)
@@ -247,15 +252,29 @@ async def test_cron_overlap_uses_pending_responder_handoff(
     assert task.room_id is not None
     config = Config.model_validate(
         {
-            "agents": {"worker": {"display_name": "Worker"}},
+            "agents": {name: {"display_name": name.title()} for name in ("steward", "worker", "observer")},
             "mindroom_user": {"username": "human"},
         },
     )
-    human, retired, worker = "@human:example.org", "@retired:example.org", "@worker:example.org"
-    persist_schedule_writer(paths, human, entity_name=INTERNAL_USER_ENTITY_NAME)
-    persist_schedule_writer(paths, retired, entity_name="retired")
-    persist_schedule_writer(paths, worker, entity_name="worker")
-    runner = task_runner(client, "daily", task.room_id, config, paths, hooks=schedule_hooks(record_fire))
+    human, retired = "@human:example.org", "@retired:example.org"
+    steward, worker, observer = "@steward:example.org", "@worker:example.org", "@observer:example.org"
+    for name, user_id in (
+        (INTERNAL_USER_ENTITY_NAME, human),
+        ("retired", retired),
+        ("steward", steward),
+        ("worker", worker),
+        ("observer", observer),
+    ):
+        persist_schedule_writer(paths, user_id, entity_name=name)
+    runner = task_runner(
+        client,
+        "daily",
+        task.room_id,
+        config,
+        paths,
+        config_provider=lambda: config,
+        hooks=schedule_hooks(record_fire),
+    )
     sent = AsyncMock(return_value=delivered_matrix_event("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
 
@@ -266,38 +285,57 @@ async def test_cron_overlap_uses_pending_responder_handoff(
     journal = EventJournalStore.open_sqlite(tmp_path / "overlap.db")
     runner.runtime.event_journal = lambda: journal
     principal = journal.principal(journal_principal_id("worker", worker))
+    watching = journal.principal(journal_principal_id("observer", observer))
 
-    async def admit(event_id: str, sender: str, task_id: str, kind: EventKind = EventKind.MESSAGE) -> None:
-        await principal.admit(
-            InboundEvent(
-                event_id=event_id,
-                room_id=runner.room_id,
-                thread_id=None,
-                kind=kind,
-                event_class=EventClass.ACTIONABLE,
-                sender=sender,
-                origin_server_ts=1,
-                source={
-                    "content": {
-                        SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-                        if kind == EventKind.ROUTE
-                        else SCHEDULED_SOURCE_KIND,
-                        SCHEDULED_TASK_ID_KEY: task_id,
-                    },
-                },
-            ),
+    def source(event_id: str, sender: str, kind: EventKind, content: dict[str, object]) -> InboundEvent:
+        return InboundEvent(
+            event_id=event_id,
+            room_id=runner.room_id,
+            thread_id=None,
+            kind=kind,
+            event_class=EventClass.ACTIONABLE,
+            sender=sender,
+            origin_server_ts=1,
+            source={"content": content},
         )
 
+    def direct(event_id: str, sender: str, task_id: str) -> InboundEvent:
+        return source(
+            event_id,
+            sender,
+            EventKind.MESSAGE,
+            {
+                SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                SCHEDULED_TASK_ID_KEY: task_id,
+            },
+        )
+
+    identity = (
+        {SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND, SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "daily"}}
+        if silent
+        else {SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND, SCHEDULED_TASK_ID_KEY: "daily"}
+    )
+    handoff = source(
+        "$handoff",
+        steward,
+        EventKind.ROUTE,
+        {
+            **identity,
+            ROUTE_EVENT_TYPE: {"entity": worker, "event_ids": ["$trigger"]},
+        },
+    )
     try:
-        await admit("$human", human, "daily")
-        await admit("$retired", retired, "daily")
-        await admit("$other-schedule", client.user_id, "other")
+        await principal.admit(direct("$human", human, "daily"))
+        await principal.admit(direct("$retired", retired, "daily"))
+        await principal.admit(direct("$other-schedule", client.user_id, "other"))
         await run()
         controlled_clock.now = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
         await run()
         assert sent.await_count == len(fires) == 1
 
-        await admit("$handoff", client.user_id, "daily", EventKind.ROUTE)
+        await principal.admit(handoff)
+        await watching.admit(handoff)
+        config = config.model_copy(update={"agents": {name: config.agents[name] for name in ("worker", "observer")}})
         controlled_clock.now += timedelta(days=1)
         await run()
         assert sent.await_count == len(fires) == (1 if skip_if_running else 2)
