@@ -26,6 +26,7 @@ from mindroom.browser.browser_snapshot_models import (
 from mindroom.browser.cdp_session import (
     WarmCDPSession,
     detach_cdp_session,
+    frame_viewport_offset,
     is_session_detach_error,
     release_remote_object,
 )
@@ -47,14 +48,6 @@ _DOM_SNAPSHOT_PARAMS: dict[str, Any] = {
 _NON_CONTENT_DOM_TAGS = frozenset(
     {"", "#document", "#text", "#comment", "html", "head", "body", "script", "style", "meta", "link", "title"},
 )
-_IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
-  const rect = el.getBoundingClientRect();
-  const cs = window.getComputedStyle(el);
-  return [
-    rect.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
-    rect.top + el.clientTop + (parseFloat(cs.paddingTop) || 0),
-  ];
-}"""
 
 
 class _AXFailureReason(StrEnum):
@@ -132,6 +125,7 @@ class _CollectState:
     main_fid: str | None = None
     allowed_main_bids: set[int] | None = None
     dom_non_empty: bool = True
+    iframes_missing: bool = False
     frames: dict[str, _FrameRecord] = field(default_factory=dict)
     rejected_frames: set[str] = field(default_factory=set)
     frame_refs: dict[str, weakref.ref[Frame]] = field(default_factory=dict)
@@ -374,10 +368,6 @@ async def _collect_session_frames(
     for idx, (frame_id, frame_url, is_main, parent_id) in enumerate(frames):
         if frame_id in state.frames:
             continue
-        if (rem := cfg.deadline - time.monotonic()) <= 0:
-            if is_main:
-                raise _MainFrameAXUnavailableError(_AXFailureReason.TIMEOUT)
-            break
         owner = (
             root_owner
             if is_oopif and idx == 0 and root_owner is not None
@@ -386,6 +376,11 @@ async def _collect_session_frames(
         if not is_main and not (is_oopif and idx == 0) and not _owner_eligible(state, session_dom, owner[0], owner[1]):
             state.rejected_frames.add(frame_id)
             continue
+        if (rem := cfg.deadline - time.monotonic()) <= 0:
+            if is_main:
+                raise _MainFrameAXUnavailableError(_AXFailureReason.TIMEOUT)
+            state.iframes_missing = True
+            break
         owner_parent, owner_bid = owner
         frame_cap = cfg.main_frame_timeout_s if is_main else cfg.per_frame_timeout_s
         ax_res = await _cdp_call(
@@ -397,6 +392,7 @@ async def _collect_session_frames(
             raise_on_timeout=is_main,
         )
         ax_nodes = ax_res.get("nodes") if ax_res else None
+        state.iframes_missing |= not is_main and (not isinstance(ax_nodes, list) or not ax_nodes)
         if not isinstance(ax_nodes, list):
             if is_main:
                 raise _MainFrameAXUnavailableError(_AXFailureReason.ERROR)
@@ -413,44 +409,6 @@ async def _collect_session_frames(
         )
         added.append(frame_id)
     return added, session_dom
-
-
-def _oopif_frame_chain(frame: Frame) -> list[Frame]:
-    """Return ``[frame, parent, ...]`` from ``frame`` up to (excluding) the main frame."""
-    chain: list[Frame] = []
-    seen: set[int] = set()
-    curr: Frame | None = frame
-    while curr is not None and id(curr) not in seen:
-        seen.add(id(curr))
-        parent: Frame | None = getattr(curr, "parent_frame", None)
-        if parent is None and chain:
-            break
-        chain.append(curr)
-        curr = parent
-    return chain
-
-
-async def _frame_viewport_offset(frame: Frame, *, timeout_s: float) -> tuple[float, float]:
-    """Return ``frame``'s main-viewport content-box origin (accounting for borders, padding, and nesting)."""
-    total_x = total_y = 0.0
-    for ancestor in _oopif_frame_chain(frame):
-        with suppress(Exception):
-            fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
-            try:
-                origin: Any = None
-                with suppress(Exception):
-                    origin = await asyncio.wait_for(fe.evaluate(_IFRAME_CONTENT_BOX_ORIGIN_JS), timeout=timeout_s)
-                if isinstance(origin, list | tuple) and len(origin) >= 2:
-                    total_x += float(origin[0])
-                    total_y += float(origin[1])
-                    continue
-                box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
-                if isinstance(box, dict):
-                    return total_x + float(box.get("x", 0.0)), total_y + float(box.get("y", 0.0))
-            finally:
-                with suppress(Exception):
-                    await fe.dispose()
-    return total_x, total_y
 
 
 def _pw_children_by_parent(page: Page) -> dict[int, list[Frame]]:
@@ -479,15 +437,20 @@ async def _collect_one_oopif(
     child_status: _SessionStatus,
 ) -> None:
     sub_frames = await _fetch_frame_tree(child_cdp, state.cfg, is_oopif=True, status=child_status)
-    if not sub_frames or (root_fid := sub_frames[0][0]) in state.frames:
+    if not sub_frames:
+        state.iframes_missing = True
+        return
+    if (root_fid := sub_frames[0][0]) in state.frames:
         return
     owner_bid = await parent.resolve_owner(root_fid)
     owner_parent = _resolve_owner_parent(owner_bid, sub_frames[0][3], parent)
     if not _owner_eligible(state, parent.dom, owner_parent, owner_bid):
+        if owner_bid is None and owner_parent in state.frames:
+            state.iframes_missing = True
         state.rejected_frames.add(root_fid)
         return
 
-    offset = await _frame_viewport_offset(child_pw, timeout_s=state.cfg.budget())
+    offset = await frame_viewport_offset(child_pw, timeout_s=state.cfg.budget())
     added_fids, sub_dom = await _collect_session_frames(
         child_cdp,
         state,
@@ -513,6 +476,7 @@ async def _collect_child_oopifs(parent_pw: Frame, parent: _ParentSession, state:
     children = state.pw_children.get(id(parent_pw), ())
     for start in range(0, len(children), _OOPIF_BATCH_SIZE):
         if time.monotonic() >= state.cfg.deadline:
+            state.iframes_missing = True
             return
         batch = children[start : start + _OOPIF_BATCH_SIZE]
         await asyncio.gather(*(_collect_child_branch(child, parent, state) for child in batch))
@@ -521,14 +485,17 @@ async def _collect_child_oopifs(parent_pw: Frame, parent: _ParentSession, state:
 async def _collect_child_branch(child: Frame, parent: _ParentSession, state: _CollectState) -> None:
     try:
         cdp: CDPSession = await asyncio.wait_for(state.new_cdp_session(child), timeout=state.cfg.budget())
-    except Exception:
+    except Exception as exc:
+        if "does not have a separate cdp session" not in str(exc).lower():
+            state.iframes_missing = True
         # A same-process frame has no separate session, but it can own OOPIFs of its own.
         await _collect_child_oopifs(child, parent, state)
         return
     status = _SessionStatus()
     try:
-        with suppress(Exception):
-            await _collect_one_oopif(child, cdp, parent, state, status)
+        await _collect_one_oopif(child, cdp, parent, state, status)
+    except Exception:
+        state.iframes_missing = True
     finally:
         await detach_cdp_session(cdp, fast=True)
 
@@ -728,6 +695,7 @@ async def capture_cdp_ax_snapshot(
         title=title,
         elements=numbered,
         frame_refs=state.frame_refs,
+        iframes_missing=state.iframes_missing,
     )
 
 

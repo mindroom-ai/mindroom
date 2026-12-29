@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import BotRuntimeState
@@ -493,7 +494,6 @@ async def test_steward_routes_a_digit_when_the_prompt_owner_does_not_admit_the_r
         views = ingestion_timeline_views(
             room_id=room.room_id,
             source=source,
-            self_sender=alpha_id,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None
@@ -637,22 +637,19 @@ async def test_dm_auto_team_with_an_absent_mention(config: Config, *, tags_owner
 
 
 @pytest.mark.asyncio
-async def test_all_graph_dm_auto_team_has_one_visible_rejection(config: Config) -> None:
-    """Even with no eligible Graph members, only the lowest live bot explains the rejection."""
-    agents = ("general", "research")
-    for name in agents:
-        config.agents[name].memory_backend = "graph"
-    room = _room_with_members(_SENDER, *(_entity_id(config, name).full_id for name in agents))
-    room.members_synced = True
+async def test_stopped_reply_keeps_dm_auto_team(config: Config) -> None:
+    """A judge stop in a room-mode DM does not turn the team owner's follow-up into a solo reply."""
+    config.agents["general"].thread_mode = "room"
+    policy = _policy_for(config, "general")
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id, _entity_id(config, "research").full_id)
+    dispatch = replace(_dispatch(_context(), agent_name="general"), stopped_reply=True)
+
     with patch("mindroom.turn_policy.is_dm_room", new=AsyncMock(return_value=True)):
-        owner, other = [
-            await _plan(_policy_for(config, name), room, _dispatch(_context(), agent_name=name)) for name in agents
-        ]
-    assert owner.kind == "respond"
-    assert owner.response_action.kind == "reject"
-    assert owner.response_action.rejection_message is not None
-    assert "Graph memory" in owner.response_action.rejection_message
-    assert other.kind == "ignore"
+        plan = await _plan(policy, room, dispatch)
+
+    assert plan.kind == "respond"
+    assert plan.response_action.kind == "team"
+    assert plan.response_action.form_team.intent is TeamIntent.DM_AUTO_TEAM
 
 
 @pytest.mark.asyncio
@@ -731,9 +728,18 @@ async def test_unavailable_thread_history_skips_with_multiple_responders(config:
     )
     assert context.planning_thread_history_unavailable
 
-    plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
+    with capture_logs() as logs:
+        plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
 
     assert plan.kind == "ignore"
+    assert [entry for entry in logs if "thread history unavailable" in entry["event"]] == [
+        {
+            "event": "Skipping individual response: thread history unavailable, needs a mention",
+            "room_id": room.room_id,
+            "thread_id": "$thread:localhost",
+            "log_level": "info",
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -1408,7 +1414,12 @@ async def test_an_absent_mention_follows_the_rooms_ordinary_reply_rules(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("case", ["timeline", "managed", "degraded-thread", "adaptive-thread", "hidden", "unknown"])
-async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agents(config: Config, case: str) -> None:
+@pytest.mark.parametrize("stopped_reply", [False, True], ids=["normal", "stopped-reply"])
+async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agents(
+    config: Config,
+    case: str,
+    stopped_reply: bool,
+) -> None:
     """Two distinct visible tags remain strict; tagging a hidden agent behaves like an unrecognized ID."""
     config.rooms["grant"] = RoomConfig()
     for name in ("backup", "dev", "hidden"):
@@ -1459,7 +1470,10 @@ async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agen
         )
         if case == "adaptive-thread" and name == "backup":
             assert policy.adaptive_participation(context=context, room=room, requester_user_id=_SENDER) is None
-        dispatch = _dispatch(context, agent_name=name, room_id=room.room_id)
+        dispatch = replace(
+            _dispatch(context, agent_name=name, room_id=room.room_id),
+            stopped_reply=stopped_reply and name == "backup",
+        )
         if name != ROUTER_AGENT_NAME:
             assert policy.not_for_this_agent(room, event.source, dispatch.target, dispatch.envelope) == (
                 rejects and name != "backup"

@@ -19,6 +19,7 @@ from mindroom.ai_policy import is_model_allowed
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import CODEX_BASE_URL
+from mindroom.providers.claude_code.settings import ClaudeCodeTarget
 from mindroom.providers.key_checks import model_uses_probe_endpoint
 from mindroom.providers.openai.codex_auth import codex_login_owner, codex_login_status, shared_codex_home
 from mindroom.usage.limit_store import (
@@ -211,7 +212,7 @@ def _build_account(
     token_mix_7d: TokenMix | None = None,
     record_last_good: bool = True,
 ) -> ProviderLimitAccount:
-    last_good_key = (runtime_key, spec.id, spec.scope_key)
+    last_good_key = (runtime_key, spec.provider if spec.probe_kind == "claude_code" else spec.id, spec.scope_key)
     chosen: ProbeResult | None = None
     if probe.succeeded:
         if record_last_good:
@@ -280,8 +281,10 @@ async def _probe_codex_account(
     *,
     force_refresh: bool,
 ) -> ProbeResult:
+    target = account.target
+    assert target is None or isinstance(target, str)
     if not account.managed_credentials:
-        return await probe_codex(account.target, now)
+        return await probe_codex(target, now)
     try:
         manager = get_runtime_credentials_manager(paths)
     except (OSError, ValueError):
@@ -289,17 +292,17 @@ async def _probe_codex_account(
     current = format_utc_iso(now)
     if (
         not force_refresh
-        and account.target is not None
+        and target is not None
         and (passive := _passive_as_probe(account, fresh_only=True)) is not None
         and passive.windows
         and passive.observed_at is not None
         and timedelta(0) <= now - passive.observed_at < CODEX_PASSIVE_FRESHNESS
         and all(w.resets_at is not None and w.resets_at > current for w in passive.windows)
     ):
-        if await asyncio.to_thread(_codex_login_matches, account.target, account.scope_key, manager):
+        if await asyncio.to_thread(_codex_login_matches, target, account.scope_key, manager):
             return passive
         return ProbeResult(unavailable_reason="not_signed_in")
-    result = await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
+    result = await probe_codex(target, now, credentials_manager=manager, expected_scope=account.scope_key)
     if result.succeeded:
         record_codex_windows(
             account.scope_key,
@@ -334,8 +337,10 @@ async def _probe_account(
     if account.probe_kind == "codex":
         return await _probe_codex_account(account, now, paths, force_refresh=force_refresh)
     if account.probe_kind == "claude_code":
+        assert isinstance(account.target, ClaudeCodeTarget)
         return await probe_claude_code(account.target, now)
     if account.probe_kind == "openrouter":
+        assert account.target is None or isinstance(account.target, str)
         return await probe_openrouter(account.target, now)
     return ProbeResult(plan="Pay-as-you-go", account_label="Pay-as-you-go", observed_at=now, succeeded=True)
 

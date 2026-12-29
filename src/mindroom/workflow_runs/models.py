@@ -213,7 +213,7 @@ class WorkflowNode:
     run_id: str
     key: str
     seq: int = 0
-    """Order of first submission within the run, assigned by the store; the public ID is `n<seq>`."""
+    """Order of first submission within the run, assigned by the store; `public_id` is made from it."""
     kind: str
     lane: str
     idx: int
@@ -246,6 +246,11 @@ class WorkflowNode:
     error: dict[str, object] | None = None
     links: dict[str, str] = field(default_factory=dict)
     """IDs of what the node made (`job_id`, `event_id`, etc.) or a sleep node's UTC `wake_at`."""
+
+    @property
+    def public_id(self) -> str:
+        """The ID the script, its owner and the views name this node by."""
+        return f"n{self.seq}"
 
 
 def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:

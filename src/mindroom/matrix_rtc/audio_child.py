@@ -126,6 +126,7 @@ class _AudioChild:
             if (generation := message.get("generation")) is None:
                 self._bridge.set_screen(identity, share_id, sid, self._sample)
             else:
+                key = message.get("sender_key")
                 self._bridge.set_native_screen(
                     identity,
                     share_id,
@@ -134,6 +135,7 @@ class _AudioChild:
                     lambda: self._send({"type": "ScreenReady", "share_id": share_id, "generation": generation}),
                     lambda share_id, captured: self._sample(share_id, captured, generation=generation),
                     source=message["source"],
+                    sender_key=decode_key(key) if key is not None else None,
                 )
         elif kind == "AdmitScreen":
             self._bridge.admit_native_screen(message["generation"])

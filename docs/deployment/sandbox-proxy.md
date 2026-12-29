@@ -339,7 +339,8 @@ If a configuration change would move a reply awaiting approval onto or off a thr
 Run the primary with a positive `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` and make sure the cleanup loop is running before opting in: thread calls that need to start a worker fail while cleanup is disabled.
 As with ordinary dedicated subagent workers, idle cleanup stops and then retires thread workers without deleting the shared workspaces.
 Budget backend capacity for active threads: the named-worker quota does not limit them.
-Upgrade the primary and worker images together to a release with worker protocol 19 before enabling this option.
+Thread workers were introduced in worker protocol 19.
+Upgrade the primary and worker runners together so they use the same protocol version (20 in this release) before enabling this option.
 
 Before rolling back to a release without thread workers, stop accepting new work and stop plugins from starting workers from saved thread targets; disabling `thread_workers` alone does not stop those plugin starts.
 On the current release, finish or cancel affected paused replies and jobs, including pending approvals, because the older release can resume them on the normal worker even after the thread worker's container has drained.

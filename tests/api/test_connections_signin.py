@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.api import auth, connections_native, connections_session, frontend, main
+from mindroom.api import auth, connections_session, frontend, main
 from mindroom.api.connections_session_cookie import (
     ConnectionsSession,
     connections_session_cookie,
@@ -77,7 +77,6 @@ def signin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enforce_turn_authori
     monkeypatch.setattr(connections_session, "verify_matrix_openid", verifier)
     binds = AsyncMock(return_value=False)
     monkeypatch.setattr(connections_session, "homeserver_binds_openid_audience", binds)
-    monkeypatch.setattr(connections_native, "homeserver_binds_openid_audience", binds)
     monkeypatch.setattr(
         "mindroom.server_fetch_url.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("93.184.216.34", 0))],
@@ -176,6 +175,27 @@ def test_sign_in_sets_portal_session_cookie(signin: dict[str, Any]) -> None:
     assert read_connections_session(token, now=time.time()) == ("@alice:example.org", False, CHAT_ORIGIN)
     assert signin["verifier"].await_args.args[0].access_token == "alice"  # noqa: S105
     assert signin["verifier"].await_args.args[1] == signin["paths"]
+
+
+@pytest.mark.parametrize(("origin", "allowed"), [(PORTAL_ORIGIN, True), ("capacitor://localhost", False)])
+def test_portal_sign_in_cors_allows_only_the_deployment_origin(
+    signin: dict[str, Any],
+    origin: str,
+    *,
+    allowed: bool,
+) -> None:
+    """The deployment's own page may call the cookie sign-in with credentials; the bundled app's origin may not."""
+    response = signin["client"].options(
+        "/api/connections/session",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert response.headers.get("access-control-allow-origin") == (origin if allowed else None)
+    if allowed:
+        assert response.headers["access-control-allow-credentials"] == "true"
 
 
 def _session_of(client: TestClient) -> ConnectionsSession | None:

@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import PersonaSourceKind
+    from mindroom.delegation.state import DelegationChild, PersonaSourceKind
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -52,6 +52,7 @@ __all__ = [
     "render_profile_listing",
     "require_built_persona_tools",
     "resolve_persona_request",
+    "workflow_participant_refusal",
 ]
 
 _MAX_PERSONA_PROMPT_BYTES = 64 << 10
@@ -399,6 +400,13 @@ def require_built_persona_tools(
             raise _PersonaError(msg)
 
 
+def workflow_participant_refusal(persona: SubagentPersona | None) -> str | None:
+    """Keep a legacy participant's tool grants inside its workflow."""
+    if persona is not None and persona.source_kind == "workflow":
+        return "Subagent belongs to a Dynamic Workflow run and cannot be continued outside it; start a new subagent."
+    return None
+
+
 def follow_up_refusal(
     persona: SubagentPersona | None,
     agent_name: str,
@@ -408,9 +416,8 @@ def follow_up_refusal(
     delegation_depth: int,
 ) -> str | None:
     """Refuse a follow-up of a workflow participant, or once the caller lost a tool its subagent names."""
-    if persona is not None and persona.source_kind == "workflow":
-        # A participant's tools are usable only under its workflow's pre-approval.
-        return "Subagent belongs to a Dynamic Workflow run and cannot be continued outside it; start a new subagent."
+    if refusal := workflow_participant_refusal(persona):
+        return refusal
     if persona is None or persona.tools is None:
         return None
     available = caller_toolkit_names(agent_name, config, tools, delegation_depth=delegation_depth)
@@ -437,7 +444,7 @@ class _PersonaRequest:
     agent_mode: AgentMode
 
 
-def resolve_persona_request(  # noqa: PLR0911
+def resolve_persona_request(  # noqa: C901, PLR0911
     *,
     caller_name: str,
     agent_name: str,
@@ -447,12 +454,13 @@ def resolve_persona_request(  # noqa: PLR0911
     knowledge: object,
     profile: object,
     model: str | None,
-    minimal: bool,
+    minimal: bool | None,
     workspace_root: Callable[[], Path],
     available_toolkits: Callable[[], Mapping[str, tuple[str, ...] | None]],
     available_skills: Callable[[], Sequence[str]],
     available_knowledge: Callable[[], Sequence[str]],
     cap: SubagentPersona | None,
+    source: DelegationChild | None = None,
 ) -> _PersonaRequest | str:
     """Resolve ``run_subagent`` authoring arguments, returning a user-facing refusal when they are invalid.
 
@@ -461,12 +469,17 @@ def resolve_persona_request(  # noqa: PLR0911
     ``workspace_root`` returns the caller's workspace, which is resolved only to read a profile.
     """
     mode: AgentMode = "minimal" if minimal else "standard"
+    if minimal is None and source is not None:
+        mode = source.agent_mode
     # Some models fill every optional argument; empty values author nothing.
     system_prompt = system_prompt or None
     profile = profile or None
     if system_prompt is None:
         tools, skills, knowledge = tools or None, skills or None, knowledge or None
-    if system_prompt is None and tools is None and skills is None and knowledge is None and profile is None:
+    inline = (system_prompt, tools, skills, knowledge)
+    authored = profile is not None or any(arg is not None for arg in inline)
+    inherited = source.persona if source is not None and not authored else None
+    if not authored and inherited is None:
         restricted = cap is not None and (cap.tools is not None or cap.skills is not None or cap.knowledge is not None)
         if restricted and agent_name == caller_name:
             return (
@@ -476,11 +489,12 @@ def resolve_persona_request(  # noqa: PLR0911
         return _PersonaRequest(persona=None, model=model, agent_mode=mode)
     if agent_name != caller_name:
         return _self_only_refusal(agent_name)
-    inline = (system_prompt, tools, skills, knowledge)
     if profile is not None and any(value is not None for value in inline):
         return "Cannot delegate: pass either profile or system_prompt, tools, skills, and knowledge, not both."
     try:
-        if profile is None:
+        if inherited is not None:
+            persona = inherited
+        elif profile is None:
             persona = _inline_persona(system_prompt, tools, skills, knowledge)
             if persona.tools is not None:
                 # Only tools this call names may say file or coding; a saved profile or snapshot is read as written.
@@ -490,7 +504,7 @@ def resolve_persona_request(  # noqa: PLR0911
         else:
             loaded = _load_profile(workspace_root(), profile)
             persona, model = loaded.persona, model or loaded.model
-            mode = "minimal" if minimal else loaded.mode or "standard"
+            mode = "minimal" if minimal else loaded.mode or mode
         persona = _capped_persona(persona, available_toolkits(), available_skills, available_knowledge, cap)
         _require_minimal_shell(persona, mode)
     except _PersonaError as exc:

@@ -12,7 +12,11 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from typing import BinaryIO
 
-__all__ = ["atomic_write_bytes_at", "atomic_write_file_at", "existing_file_mode"]
+__all__ = ["AtomicFileCleanupError", "atomic_write_bytes_at", "atomic_write_file_at", "existing_file_mode"]
+
+
+class AtomicFileCleanupError(OSError):
+    """The destination was published, but its temporary hard link could not be removed."""
 
 
 def atomic_write_bytes_at(
@@ -50,6 +54,7 @@ def atomic_write_file_at(
         0o600,
         dir_fd=directory_fd,
     )
+    linked = False
     try:
         with os.fdopen(temp_fd, mode="wb") as temp_file:
             temp_fd = -1
@@ -63,13 +68,20 @@ def atomic_write_file_at(
         else:
             # Never through a link swapped in for the temporary file meanwhile.
             os.link(temp_name, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+            linked = True
         with suppress(OSError):
             os.fsync(directory_fd)
     finally:
         if temp_fd >= 0:
             os.close(temp_fd)
-        with suppress(FileNotFoundError):
+        try:
             os.unlink(temp_name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if linked:
+                raise AtomicFileCleanupError(exc.errno, exc.strerror, exc.filename) from exc
+            raise
 
 
 def existing_file_mode(directory_fd: int, name: str) -> int | None:

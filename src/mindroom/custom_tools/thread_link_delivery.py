@@ -44,8 +44,6 @@ async def link_delivered_thread(
             info = EventInfo.from_event(delivered)
             if not (info.can_be_thread_root if event_id == thread_id else info.thread_id == thread_id):
                 return
-            if not await access.visible(room_id, delivered.get("origin_server_ts"), output_room_id=room_id):
-                return
             restrictions = TurnRestrictions.combine(
                 (context.turn_restrictions, turn_restrictions_from_trusted_content(delivered["content"])),
             )

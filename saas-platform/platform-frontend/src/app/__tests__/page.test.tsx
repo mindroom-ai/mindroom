@@ -1,10 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import LandingPage from '../page'
 
-jest.mock('@/components/landing/HeroParticleBackground', () => ({
-  HeroParticleBackground: () => <div data-testid="hero-particles" />,
-}))
-
 jest.mock('@/components/DarkModeToggle', () => ({
   DarkModeToggle: () => <button type="button">Toggle dark mode</button>,
 }))
@@ -37,6 +33,15 @@ const hero = () => within(document.querySelector('section') as HTMLElement)
 const selfHost = () => within(document.getElementById('self-host') as HTMLElement)
 
 describe('LandingPage', () => {
+  it('credits All Purpose in the footer', () => {
+    render(<LandingPage />)
+
+    const footer = within(document.querySelector('footer')!)
+    const credit = footer.getByRole('link', { name: 'Supported by All Purpose' })
+    expect(credit).toHaveAttribute('href', 'https://allpurpose.com/')
+    expect(within(credit).getByRole('img', { name: 'All Purpose' })).toHaveAttribute('src', '/res/branding/all-purpose-light.svg')
+  })
+
   it('links to the public documentation', () => {
     render(<LandingPage />)
 
@@ -63,12 +68,14 @@ describe('LandingPage', () => {
     expect(screen.getByRole('heading', { name: 'Everything on your servers' })).toBeInTheDocument()
   })
 
-  it('shows the product film with the use cases', () => {
+  it('shows the house film in the hero and the product film with the use cases', () => {
     render(<LandingPage />)
 
-    expect(screen.getByRole('heading', { name: "Your assistant at home, your team's memory at work." })).toBeInTheDocument()
-    expect(screen.getByLabelText('MindRoom product film').tagName).toBe('VIDEO')
-    expect(screen.getByRole('button', { name: 'Play the MindRoom film' })).toBeInTheDocument()
+    expect(hero().getByRole('button', { name: 'Watch the film' })).toBeInTheDocument()
+    const useCases = within(document.getElementById('use-cases') as HTMLElement)
+    expect(useCases.getByRole('heading', { name: "Your assistant at home, your team's memory at work." })).toBeInTheDocument()
+    expect(useCases.getByRole('img', { name: /MindRoom Chat/ })).toBeInTheDocument()
+    expect(useCases.getByRole('button', { name: 'See the app in action' })).toBeInTheDocument()
   })
 
   it('copies the install command from the hero', async () => {
@@ -175,33 +182,39 @@ describe('LandingPage', () => {
     expect(document.getElementById('mobile-menu')).toBeNull()
   })
 
-  it('shows the product preview in the hero', () => {
+  it('shows the painted house in the hero', () => {
     render(<LandingPage />)
 
-    expect(hero().getByRole('img', { name: /MindRoom Chat/ })).toBeInTheDocument()
+    expect(hero().getByRole('img', { name: /A painted house .* in the shape of the M in MindRoom’s logo/ })).toBeInTheDocument()
   })
 
   it('gives every use case a painted agent avatar', () => {
     render(<LandingPage />)
 
-    expect(document.querySelectorAll('#use-cases img[src^="/avatars/"]')).toHaveLength(12)
+    for (const name of ['Personal', 'Work']) {
+      const items = within(screen.getByRole('list', { name })).getAllByRole('listitem')
+      expect(items).toHaveLength(6)
+      for (const item of items) {
+        expect(item.querySelector('img[src^="/avatars/"]')).toBeInTheDocument()
+      }
+    }
   })
 
-  it('gives every reason a painted agent avatar and a docs link', () => {
+  it('links every reason to its docs section', () => {
     render(<LandingPage />)
 
-    const why = document.getElementById('why') as HTMLElement
-    expect(why.querySelectorAll('img[src^="/avatars/"]')).toHaveLength(6)
-    const links = within(why).getAllByRole('link')
-    expect(links).toHaveLength(6)
-    links.forEach((link) => expect(link.getAttribute('href')).toMatch(/^https:\/\/docs\.mindroom\.chat\/#/))
-  })
-
-  it('uses a light focus ring on the violet sections', () => {
-    render(<LandingPage />)
-
-    expect(document.getElementById('why')).toHaveClass('[--focus-ring:var(--color-brand-200)]')
-    expect(screen.getByRole('heading', { name: 'Run MindRoom today.' }).closest('section')).toHaveClass('[--focus-ring:#ffffff]')
+    const reasons = within(within(document.getElementById('why') as HTMLElement).getByRole('list')).getAllByRole('listitem')
+    expect(reasons.map((reason) => {
+      const link = within(reason).getByRole('link')
+      return [link.textContent, link.getAttribute('href')]
+    })).toEqual([
+      ['Memory that keeps improving', 'https://docs.mindroom.chat/#they-remember-and-keep-improving'],
+      ['Connected to your tools and documents', 'https://docs.mindroom.chat/#agents-that-know-you-and-your-work'],
+      ['Works where you already are', 'https://docs.mindroom.chat/#works-where-you-already-are'],
+      ['A chat app built for agents', 'https://docs.mindroom.chat/#a-chat-app-built-for-agents'],
+      ['Safe to give real access', 'https://docs.mindroom.chat/#safe-to-give-real-access'],
+      ['Private where it matters', 'https://docs.mindroom.chat/#private-where-it-matters'],
+    ])
   })
 
   it('loads Plausible analytics', () => {

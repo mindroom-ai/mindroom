@@ -16,7 +16,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.run import resumed_record
-from mindroom.delegation.state import DelegationState
 from mindroom.history.interrupted_replay import build_interrupted_replay_snapshot
 from mindroom.history.replay import current_summary_text
 from mindroom.history.request_messages import scope_history_messages
@@ -174,11 +173,9 @@ class Driver(ABC):
             "end": self._end,
             "crash_after_fold": self._crash_after_fold,
             "checkpoint": self._checkpoint,
-            "cli_delegate": self._cli_delegate,
             "notice": self._notice,
             "scrub": self._scrub,
             "link": self._link,
-            "delegation_state": self._delegation_state,
             "interrupted": self._interrupted,
             "discard": self._discard,
             "stale_save": self._stale_save,
@@ -229,10 +226,6 @@ class Driver(ABC):
     @abstractmethod
     def scrub_notices(self, session: ConversationSession) -> object:
         """Recover crash-left notices of earlier responses in a reply's loaded session, as releases before #3108 did."""
-
-    @abstractmethod
-    def persist_delegation(self, session: ConversationSession, record: AnyRunRecord, state: DelegationState) -> object:
-        """Save delegation state on ``record``, as ``_persist_delegation_state`` does."""
 
     @abstractmethod
     def save_interrupted(
@@ -320,6 +313,23 @@ class Driver(ABC):
         self.determinism.at(self.step)
         self.step += 1
         return self._handlers[action.kind](action)
+
+    def replay_recorded(self, action: Action) -> object:
+        """Replay an old workload without the retired writes to parent-run delegation state."""
+        if action.kind not in {"cli_delegate", "delegation_state"}:
+            return self.apply(action)
+        if action.kind == "cli_delegate" and self.kind == "agent" and self.turn is None:
+            # A delegation from idle first opened a CLI batch. That batch is still a checkpoint.
+            self.apply(replace(action, kind="checkpoint"))
+            return None
+        self.determinism.at(self.step)
+        self.step += 1
+        if action.kind == "cli_delegate":
+            if self.kind == "team":
+                return "agent-only"
+            return "busy" if self.turn is not None and not self.turn.cli else None
+        candidates = self._waiting() if action.index % 2 == 0 else self.resumed
+        return None if candidates else "no-run"
 
     def known_run_ids(self) -> list[str]:
         """Return every run id the driver made, top-level runs first, in creation order."""
@@ -872,20 +882,6 @@ class Driver(ABC):
         self._remember(record)
         return outcome
 
-    def _cli_delegate(self, action: Action) -> object:
-        """A running Bash call delegates: the live record, running and without messages, carries the state."""
-        if self.kind == "team":
-            return "agent-only"
-        if self.turn is None or not self.turn.cli:
-            self._checkpoint(action)
-        turn = self.turn
-        if turn is None or not turn.cli:
-            return "busy"
-        state = DelegationState(gates={f"{turn.record.run_id}.c{turn.batches - 1}": True})
-        outcome = self.persist_delegation(turn.session, turn.record, state)
-        self._remember(turn.record)
-        return outcome
-
     # Writers of stored runs.
 
     def _notice(self, action: Action) -> object:
@@ -904,21 +900,6 @@ class Driver(ABC):
         if event_id not in self.events:
             self.events.append(event_id)
         return self.link_response(run_id, event_id)
-
-    def _delegation_state(self, action: Action) -> object:
-        """Delegation state is saved on a waiting run, or on a run after its continuation completed."""
-        candidates = self._waiting() if action.index % 2 == 0 else self.resumed
-        if not candidates:
-            return "no-run"
-        run_id = candidates[(action.index // 2) % len(candidates)]
-        record = deepcopy(self.records[run_id])
-        outcome = self.persist_delegation(
-            self._loaded_or_stand_in(),
-            record,
-            DelegationState(gates={f"{run_id}:{self.step}": True}),
-        )
-        self._remember(record)
-        return outcome
 
     def _interrupted(self, action: Action) -> object:
         """An interrupted record replaces a stopped run, or a completed one as voice playout and late failures do.

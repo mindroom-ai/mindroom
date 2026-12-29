@@ -16,6 +16,7 @@ from mindroom.delegation.records import (
     DelegationRecordOwner,
 )
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, child_execution_identity
+from mindroom.delegation.storage import delegation_storage_config
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -78,7 +79,8 @@ async def start_child_record(
 ) -> DelegationRecordLocator:
     """Start an audit projection and return its locator to the lifecycle owner."""
     child_identity = child_execution_identity(child)
-    handle = await DelegationRecordOwner(config, runtime_paths).start(
+    owner = DelegationRecordOwner(delegation_storage_config(config, child.storage_bindings), runtime_paths)
+    handle = await owner.start(
         DelegationMetadata(
             caller_agent_name=child.caller_agent_name,
             child_agent_name=child.child_agent_name,
@@ -159,12 +161,13 @@ async def flush_child_audit(audit: ChildAudit) -> DelegationRecordHandle:
 def _steering_event(delegation_id: str, note: SteeringNote, *, delivered: bool) -> DelegationEvent:
     delivery = "delivered" if delivered else "undelivered"
     return DelegationEvent(
-        kind="parent_steering",
+        kind="peer_message" if note.sender_id else "parent_steering",
         event_id=f"steer:{delegation_id}:{note.seq}:{delivery}",
         timestamp=note.created_at,
         data={
             "seq": note.seq,
             "caller_agent_name": note.caller_agent_name,
+            **({"sender_id": note.sender_id, "sender_title": note.sender_title} if note.sender_id else {}),
             "message": note.message,
             "delivered": delivered,
         },
@@ -181,7 +184,7 @@ async def record_child_steering(audit: ChildAudit, notes: Sequence[SteeringNote]
         for note in notes:
             await audit.owner.append_event(handle, _steering_event(delegation_id, note, delivered=delivered))
     except Exception:
-        logger.exception("Could not audit parent steering", delegation_id=delegation_id)
+        logger.exception("Could not audit steering", delegation_id=delegation_id)
 
 
 async def record_undelivered_child_steering(
@@ -367,7 +370,7 @@ async def _open_record(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> tuple[DelegationRecordOwner, DelegationRecordHandle]:
-    owner = DelegationRecordOwner(config, runtime_paths)
+    owner = DelegationRecordOwner(delegation_storage_config(config, child.storage_bindings), runtime_paths)
     return owner, await owner.reopen(_record_locator(child))
 
 

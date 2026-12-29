@@ -10,7 +10,7 @@ from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Protocol, Self, cast
 
-from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.ai_policy import AI_PURPOSES, AIPolicyConfig
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.logging_config import get_logger
 
@@ -34,7 +34,6 @@ __all__ = [
     "intersect_allowlists",
     "is_mem0_extraction_allowed",
     "is_model_allowed",
-    "is_retained_embedder_allowed",
     "model_tags",
     "narrowed_ai_policy",
     "rebind_ai_policy_scope",
@@ -45,6 +44,8 @@ __all__ = [
     "require_tool_allowed",
     "restricted_ai_policy_scope",
     "retained_destination",
+    "subagent_ai_policy_scope",
+    "subagent_widens_ai_policy_scope",
     "team_ai_policy_scope",
     "with_agent_ai_policy_scope",
     "with_ai_policy_scope",
@@ -129,6 +130,42 @@ def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
     if (agent := config.agents.get(agent_name)) is None:
         return rebind_ai_policy_scope(None)
     return _narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
+
+
+@contextmanager
+def _own_agent_ai_policy_scope(config: Config, agent_name: str) -> Iterator[None]:
+    token = _POLICY_SCOPE.set(None)
+    try:
+        with agent_ai_policy_scope(config, agent_name):
+            yield
+    finally:
+        _POLICY_SCOPE.reset(token)
+
+
+def subagent_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> _Scope:
+    """Bind a subagent's own zone in place of its caller's; a copy of the caller stays within the caller's scope.
+
+    Messaging the target directly would start a turn under only its zone, as no taint follows data across turns, so
+    the caller's zone is no boundary for what it hands over and keeping it would only stop delegation to a wider zone.
+    """
+    # An unknown target keeps the active scope; authorization refuses its turn before it runs.
+    if agent_name == caller_name or agent_name not in config.agents:
+        return agent_ai_policy_scope(config, agent_name)
+    return _own_agent_ai_policy_scope(config, agent_name)
+
+
+def subagent_widens_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> bool:
+    """Return whether the child can use a tag for a purpose its caller's live scope does not allow for that purpose."""
+    if agent_name == caller_name or agent_name not in config.agents:
+        return False
+    with refresh_active_ai_policy_scope(config), agent_ai_policy_scope(config, caller_name):
+        caller_caps = tuple(allowed_tags(config.ai_policy, purpose) for purpose in AI_PURPOSES)
+    with _own_agent_ai_policy_scope(config, agent_name):
+        child_caps = tuple(allowed_tags(config.ai_policy, purpose) for purpose in AI_PURPOSES)
+    return any(
+        caller_cap is not None and (child_cap is None or not child_cap <= caller_cap)
+        for caller_cap, child_cap in zip(caller_caps, child_caps, strict=True)
+    )
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:
@@ -320,19 +357,14 @@ def require_mem0_llm_allowed(config: Config) -> None:
     require_tags_allowed(config.ai_policy, purpose="memory", destination="memory.llm", tags=tags)
 
 
-def is_retained_embedder_allowed(config: Config, live: Config) -> bool:
-    """Check the incoming policy against the embedder retained by this turn."""
-    embed = allowed_tags(live.ai_policy, "embedding")
-    return embed is None or not embed.isdisjoint(
-        retained_destination(config.memory.embedder, live.memory.embedder).tags,
-    )
-
-
 def is_mem0_extraction_allowed(config: Config, live: Config) -> bool:
     """Check whether the incoming policy still allows both retained Mem0 extraction destinations."""
-    if not is_retained_embedder_allowed(config, live):
+    policy = live.ai_policy
+    if (embed := allowed_tags(policy, "embedding")) is not None and embed.isdisjoint(
+        retained_destination(config.memory.embedder, live.memory.embedder).tags,
+    ):
         return False
-    if (extract_tags := allowed_tags(live.ai_policy, "memory")) is None:
+    if (extract_tags := allowed_tags(policy, "memory")) is None:
         return True
     llm = config.memory.llm
     return llm is not None and not extract_tags.isdisjoint(retained_destination(llm, live.memory.llm).tags)

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
+import nio
+
 from mindroom.approval.manager import (
     ApprovalActionResult,
     ApprovalManager,
@@ -25,16 +27,35 @@ if TYPE_CHECKING:
     from mindroom.event_journal.views import ApprovalDeliveryView
 
 
+def undecryptable_target(room_id: str, event_id: str) -> nio.RoomGetEventResponse:
+    """Return the single-event response nio leaves encrypted when the session key is missing."""
+    response = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.encrypted",
+            "room_id": room_id,
+            "event_id": event_id,
+            "sender": "@mindroom_code:localhost",
+            "origin_server_ts": 0,
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "ciphertext",
+                "device_id": "DEVICE",
+                "sender_key": "sender-key",
+                "session_id": "session",
+            },
+        },
+    )
+    assert isinstance(response, nio.RoomGetEventResponse)
+    assert isinstance(response.event, nio.MegolmEvent)
+    return response
+
+
 async def _no_approval_event(
     _room_id: str,
     _thread_id: str | None,
     _content: dict[str, Any],
     _sender_entity: str,
 ) -> dict[str, Any] | None:
-    return None
-
-
-async def _no_device(_delivery_id: str | None) -> str | None:
     return None
 
 
@@ -55,7 +76,7 @@ async def _no_sources_to_wake(_entity_name: str, _room_id: str, _source_event_id
 class FakeApprovalTransport:
     """The approval transport an approval manager uses, with the methods a test sets.
 
-    The others prepare and send nothing, find no earlier delivery, find no card's sender in its room, know no device,
+    The others prepare and send nothing, find no earlier delivery, find no card's sender in its room,
     name each entity's principal on one shared account, and wake nothing.
     """
 
@@ -66,13 +87,12 @@ class FakeApprovalTransport:
     resolve_approval_delivery: Callable[[MatrixDelivery], Awaitable[str | None]] = _no_delivered_event
     resolve_approval_action_delivery: Callable[[str, str], Awaitable[str | None]] = _no_delivered_event
     sender_bot: Callable[[str | None, str], object | None] = lambda _sender, _room_id: None
-    sender_device_id: Callable[[str | None], Awaitable[str | None]] = _no_device
     wake_continuation_sources: Callable[[str, str, tuple[str, ...]], Awaitable[None]] = _no_sources_to_wake
     responder_principal_id: Callable[[str], str | None] = lambda entity_name: entity_name + "@shared"
 
-    async def pinned_delivery(self, delivery_id: str | None) -> tuple[Any, Any, str | None]:
-        """Return the send and adoption methods a test set, with the device it named."""
-        return self.send_approval_delivery, self.resolve_approval_delivery, await self.sender_device_id(delivery_id)
+    async def pinned_delivery(self, _delivery_id: str | None) -> tuple[Any, Any]:
+        """Return the send and adoption methods a test set."""
+        return self.send_approval_delivery, self.resolve_approval_delivery
 
 
 def approval_transport_for_test(

@@ -34,7 +34,6 @@ __all__ = [
     "MatrixMediaEvent",
     "MatrixMediaUpstreamError",
     "cached_homeserver_max_upload_size",
-    "caption_from_media_content",
     "carried_media_content",
     "decrypt_media_bytes",
     "download_media_bytes",
@@ -53,6 +52,7 @@ __all__ = [
     "is_retryable_upload_error",
     "is_video_message_event",
     "matrix_profile_avatar_uri",
+    "media_filename",
     "media_mime_type",
     "media_payload_exceeds_limit",
     "media_size_exceeds_limit",
@@ -448,6 +448,16 @@ def _event_id_for_log(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> s
     return event_id if isinstance(event_id, str) else None
 
 
+def media_filename(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> str | None:
+    """Prefer the explicit Matrix media filename over the event body, which may be a caption."""
+    source = event.source
+    content = source.get("content") if isinstance(source, dict) else None
+    filename = content.get("filename") if isinstance(content, dict) else None
+    if isinstance(filename, str) and filename:
+        return filename
+    return event.body if isinstance(event.body, str) and event.body else None
+
+
 def media_mime_type(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> str | None:
     """Extract MIME type from Matrix media events."""
     if isinstance(event, nio.RoomEncryptedMedia):
@@ -503,17 +513,10 @@ def extract_media_caption(
     default: str,
 ) -> str:
     """Extract user caption from Matrix media event content using MSC2530 semantics."""
-    source = event.source
-    content = source.get("content", {}) if isinstance(source, dict) else {}
-    return caption_from_media_content(content, event.body) or default
-
-
-def caption_from_media_content(content: Mapping[str, object], body: object) -> str | None:
-    """Recognize an MSC2530 caption, not a filename sent as the body of an upload."""
-    filename = content.get("filename")
-    if isinstance(filename, str) and filename and isinstance(body, str) and body and filename != body:
+    body = event.body
+    if isinstance(body, str) and body and media_filename(event) != body:
         return body
-    return None
+    return default
 
 
 def carried_media_content(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> dict[str, Any]:

@@ -46,7 +46,6 @@ class ApprovalRecovery:
     # Whether the config starts no owner account, the sender of every card from before cards recorded their sender.
     owner_absent: Callable[[], bool] | None = None
     recover_unavailable_final: Callable[[str, ApprovalContinuation], Awaitable[bool]] | None = None
-    cancel_delegations: Callable[[ApprovalContinuation, str], Awaitable[None]] | None = None
     manager: ApprovalManager | None = None
     _startup_runtime_support_ready_for_cleanup: bool = field(default=False, init=False, repr=False)
     _startup_cleanup_done: bool = field(default=False, init=False, repr=False)
@@ -158,8 +157,6 @@ class ApprovalRecovery:
         )
         if current is None:
             return False
-        if self.cancel_delegations is not None:
-            await self.cancel_delegations(current, reason)
         if not await self.deliver_unavailable_notice(current, reason):
             return False
         # No bot of the gone entity is there to run what the discard's commit left for afterwards; the conversation

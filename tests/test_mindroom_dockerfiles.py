@@ -95,7 +95,7 @@ def test_full_image_exports_locked_dependencies_separately_from_runtime_source()
 def test_runtime_docker_context_excludes_wheel_build_outputs() -> None:
     """Wheels and local dashboards must not seed the image build with stale Bun packages or generated assets."""
     ignore = (_REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
-    assert {"frontend/node_modules", "frontend/dist", ".frontend-build", "dist"} <= set(ignore)
+    assert {"frontend/node_modules", "frontend/dist", "frontend/.vite", ".frontend-build", "dist"} <= set(ignore)
 
 
 def test_full_mindroom_runtime_image_bundles_browser_runtime_packages() -> None:

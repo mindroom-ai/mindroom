@@ -71,7 +71,11 @@ def test_private_scan_exception_is_returned_by_discovery_but_raised_by_the_list_
     assert listing.errors == (error,)
     with pytest.raises(OSError, match="private scan aborted"):
         requester_identity.agent_instances(config, paths, config.agents)
-    assert list(requester_identity.agent_execution_instances(config, paths, config.agents)) == [("shared", None)]
+    on_incomplete = Mock()
+    assert list(
+        requester_identity.agent_execution_instances(config, paths, config.agents, on_incomplete=on_incomplete),
+    ) == [("shared", None)]
+    on_incomplete.assert_called_once_with()
 
 
 def test_managed_entity_check_reads_matrix_state_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

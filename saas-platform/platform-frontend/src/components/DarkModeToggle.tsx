@@ -24,7 +24,7 @@ export function DarkModeToggle() {
     <div className="relative" ref={dropdownRef}>
       <button
         type="button"
-        className="p-2 text-gray-400 hover:text-gray-500 dark:text-gray-500 dark:hover:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg transition-colors"
+        className="rounded-lg p-2 text-current/70 transition hover:bg-current/10 hover:text-current"
         onClick={() => setShowDropdown(!showDropdown)}
         aria-label="Toggle dark mode"
       >
@@ -36,7 +36,7 @@ export function DarkModeToggle() {
       </button>
 
       {showDropdown && (
-        <div className="absolute right-0 mt-2 w-36 rounded-md bg-white dark:bg-gray-800 shadow-lg ring-1 ring-black ring-opacity-5 z-50">
+        <div className="absolute right-0 mt-2 w-36 rounded-md bg-white dark:bg-gray-800 shadow-lg ring-1 ring-black/5 z-50">
           <div className="py-1">
             <button
               onClick={() => {

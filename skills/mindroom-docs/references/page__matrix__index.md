@@ -22,7 +22,8 @@ MindRoom requests localparts such as `mindroom_assistant`, or an agent's [`matri
 - `appservice` registers passwordless accounts inside an exclusive application-service namespace and gives each account its own device token for encryption and sync.
   First register an application service with the homeserver whose exclusive user namespace covers every account MindRoom manages, then supply that registration's `as_token`.
   Provide exactly one of `MATRIX_APPSERVICE_TOKEN` or `MATRIX_APPSERVICE_TOKEN_FILE`; setting either one without `MATRIX_MANAGED_ACCOUNT_AUTH=appservice` stops startup.
-  The application-service token is used only to register accounts and log in new devices; the [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) tool acts as people with the token of a separate application service.
+  The application-service token is used only to register accounts and log in new devices; the [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) tool uses the owner's active [Encrypted rooms](https://docs.mindroom.chat/tools/matrix-and-attachments/#encrypted-rooms) device on a generated personal agent, then the requester’s saved Matrix login, and the token of a separate application service only if no login is saved.
+  MCP gateway calls skip the owner's device and use the saved login or, if none is saved, the separate application service where supported.
   After switching an existing install to `appservice`, stored passwords are removed from `matrix_state.yaml` once each account logs in.
 
 ### Use an Existing Matrix Account
@@ -100,7 +101,9 @@ Enable end-to-end encryption for the current room.
 `!encrypt confirm` enables encryption and is restricted to Matrix room admins.
 A MindRoom account in the room also needs permission to change room state; otherwise the command answers `I need moderator rights in this room to enable encryption.`, and a room admin can enable encryption from their own Matrix client.
 Any other failure asks you to run the command again.
-People joining an encrypted room later cannot read messages sent before they joined.
+People invited to an encrypted room later can read earlier messages if the room's history setting is `shared` or `world_readable`: the inviter's app or MindRoom account passes on the keys.
+Messages sent while the setting was `invited` or `joined` stay hidden from them, and so do messages agents sent before MindRoom supported this.
+People who join without an invite cannot read earlier messages.
 
 ### `!e2ee`
 

@@ -30,9 +30,7 @@ from mindroom.agent_loop.tools import (
     count_tool_refusals,
     decline_planned_call,
     dispatch_tool_calls,
-    failed_answer,
     failing_tool_stop_text,
-    has_memory_write_proposal,
     ignored_refusal,
     media_follow_up,
     plan_tool_batch,
@@ -71,7 +69,6 @@ from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL, RUN_LOOP_STOP_REASON, RunRecord, RunRequirement, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_replay
-from mindroom.tool_system.call_record import record_memory_write_proposal
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE
@@ -156,6 +153,7 @@ class LoopState:
     # Input included in request sizing but not yet observed by a lead request.
     staged_message_ids: set[str] = field(default_factory=set)
     started_monotonic: float | None = None
+    last_request_rewritten: bool = False
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -230,6 +228,7 @@ class StopText:
 type TextContinuation = PassText | ContinueText | StopText
 type RequestDecision = SendRequest | EndRun
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
+type RewriteRequestHook = Callable[[LoopState, ModelRequest], Awaitable[ModelRequest]]
 type OptionalInputHook = Callable[[LoopState], Awaitable[Message | None]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
 type ContinueAfterTextHook = Callable[[LoopState, TurnCompleted], Awaitable[TextContinuation]]
@@ -237,16 +236,10 @@ type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunctio
 type AnswerToolCalls = Callable[[Sequence[Message], StopReason | None], list[Message] | None]
 type RetryEmptyOutput = Callable[[Sequence[Message]], Message | None]
 type PlanToolBatchHook = Callable[[LoopState, ToolBatch], Awaitable[ToolBatch]]
+type AfterPartialDispatchHook = Callable[[LoopState, Sequence[Message]], Awaitable[None]]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
 type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable[bool | None]]
 type TurnProgressHook = Callable[[LoopState], None]
-
-
-class RunStartHook(Protocol):
-    """Observe a run before its tools connect."""
-
-    def __call__(self, record: AnyRunRecord, run: RunContext, /, *, resuming: bool) -> None:
-        """Prepare the run record, including on a resume."""
 
 
 class LoopEndHook(Protocol):
@@ -304,11 +297,10 @@ class TurnLoopControl(Protocol):
 class LoopHooks:
     """The extension points of one loop, each fired at a fixed stage.
 
-    - ``on_run_start``: called with the record and run after restoring the call budget and before connecting tools,
-      with ``resuming`` distinguishing a resume from a new run.
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
+    - ``rewrite_request``: replaces only the outgoing request, never the live transcript.
     - ``optional_input``: after request preparation, load a message for this request only. It enters replay only
       if the answering route included it and produced text or tool calls.
     - ``stream_steer``: resolves the active reply's hook per request; it may end the loop before the stream commits.
@@ -331,6 +323,8 @@ class LoopHooks:
     - ``before_dispatch``: awaited with the loop state, whose messages end with the batch's assistant message and
       whose record holds the batch's executions, and the planned calls before any call of the batch runs (minimal
       mode's checkpoint of the batch); a resume awaits it with each approved call before that call runs.
+    - ``after_partial_dispatch``: awaited with the loop state and results observed so far while peers or later stages
+      remain. Peers can keep updating the live record while the hook waits.
     - ``tool_middleware``: wraps every tool call the loop executes, outermost first (job admission, the hook bridge).
     - ``after_tool_batch``: awaited in order with the live messages and the batch's result messages after the
       results and any media follow-up are appended, before the loop continues; a batch that stops the run, by a
@@ -349,8 +343,8 @@ class LoopHooks:
       messages, record, and run, with flags for pauses, interruptions, and whether trailing results are still unsent.
     """
 
-    on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
+    rewrite_request: RewriteRequestHook | None = None
     optional_input: OptionalInputHook | None = None
     live_vision: LiveVision | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
@@ -361,6 +355,7 @@ class LoopHooks:
     rewrite_tool_calls: RewriteToolCalls | None = None
     plan_tool_batch: PlanToolBatchHook | None = None
     before_dispatch: BeforeDispatchHook | None = None
+    after_partial_dispatch: AfterPartialDispatchHook | None = None
     tool_middleware: tuple[ToolMiddleware, ...] = ()
     after_tool_batch: tuple[AfterToolBatchHook, ...] = ()
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
@@ -479,6 +474,10 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                     stop_reason = decision.reason
                     break
                 request = state.request()
+                if hooks.rewrite_request is not None:
+                    rewritten = await hooks.rewrite_request(state, request)
+                    state.last_request_rewritten = rewritten is not request
+                    request = rewritten
                 # Only the lead request, never sizing, compaction, helpers or a resumed batch.
                 if (
                     hooks.live_vision is not None
@@ -607,6 +606,10 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         completed = True
     finally:
         # Settle before the caller persists the record, even when the stream is cancelled or closed.
+        # A dispatched request can end without appending an assistant message (for example after Steer).
+        results_unsent = record.model_calls == calls_at_last_answer
+        if results_unsent and continuation is not None and continuation.notice is not None:
+            messages[:] = [message for message in messages if message is not continuation.notice]
         if hooks.on_loop_end is not None:
             hooks.on_loop_end(
                 messages,
@@ -614,8 +617,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 run,
                 paused=completed and progress.paused,
                 interrupted=not completed or stop_reason == "interrupted",
-                # A dispatched request can end without appending an assistant message (for example after Steer).
-                results_unsent=record.model_calls == calls_at_last_answer,
+                results_unsent=results_unsent,
             )
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
@@ -859,7 +861,29 @@ async def _run_tool_batch(
     message = turn.message
     assert message.tool_calls
     record = state.record
-    batch = await _prepare_fresh_batch(turn, state, hooks, request)
+    answers = _tool_batch_answers(turn, state, hooks.answer_tool_calls)
+    if answers is not None:
+        batch = answered_tool_batch(answers)
+    else:
+        if hooks.rewrite_tool_calls is not None:
+            message.tool_calls = hooks.rewrite_tool_calls(message.tool_calls, state.offered.functions)
+        batch = plan_tool_batch(
+            message.tool_calls,
+            state.offered.functions,
+            calls_so_far=record.counted_tool_calls,
+            max_tool_calls_per_turn=state.max_tool_calls_per_turn,
+            entity=_entity(record),
+            failing_tools=record.failing_tools,
+            definitions=request.tools,
+        )
+        message.tool_calls = [
+            clear_tool_call_arguments(call)
+            if isinstance(planned_call, RefusedCall) and planned_call.malformed_arguments
+            else call
+            for call, planned_call in zip(message.tool_calls, batch.calls, strict=True)
+        ]
+        if hooks.plan_tool_batch is not None and batch.planned:
+            batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)
     await _after_turn(hooks, state, request, message)
     _notify_usage_updated(hooks, state)
@@ -920,57 +944,17 @@ def _tool_batch_answers(
     raise error
 
 
-async def _prepare_fresh_batch(
-    turn: TurnCompleted,
-    state: LoopState,
-    hooks: LoopHooks,
-    request: ModelRequest,
-) -> ToolBatch:
-    message = turn.message
-    assert message.tool_calls
-    functions = state.offered.functions
-    rewrite = hooks.rewrite_tool_calls
-    resolved_calls = rewrite(message.tool_calls, functions) if rewrite is not None else message.tool_calls
-    batch = None
+async def _plan_with_hook(plan: PlanToolBatchHook, state: LoopState, batch: ToolBatch) -> ToolBatch:
     try:
-        if has_memory_write_proposal(resolved_calls, functions):
-            await record_memory_write_proposal()
-        # Refusals keep the original wire calls, even when inspecting the resolved form found a write.
-        if (answers := _tool_batch_answers(turn, state, hooks.answer_tool_calls)) is not None:
-            return answered_tool_batch(answers)
-        batch = plan_tool_batch(
-            resolved_calls,
-            functions,
-            calls_so_far=state.record.counted_tool_calls,
-            max_tool_calls_per_turn=state.max_tool_calls_per_turn,
-            entity=_entity(state.record),
-            failing_tools=state.record.failing_tools,
-            definitions=request.tools,
-        )
-        message.tool_calls = [
-            clear_tool_call_arguments(call)
-            if isinstance(planned_call, RefusedCall) and planned_call.malformed_arguments
-            else call
-            for call, planned_call in zip(resolved_calls, batch.calls, strict=True)
-        ]
-        plan = hooks.plan_tool_batch
-        return await plan(state, batch) if plan is not None and batch.planned else batch
+        return await plan(state, batch)
     except asyncio.CancelledError:
-        # Keep a refusal per call so recovery cannot mistake an old execution for one never dispatched here.
+        # The assistant message is already in history. Record this batch so recovery cannot match a reused call ID
+        # to an earlier execution or treat a call we never dispatched as potentially having run.
         reason = "Tool call not executed because the run was cancelled during batch planning."
-        if batch is None:
-            batch = answered_tool_batch(
-                [
-                    failed_answer(call.get("id"), (call.get("function") or {}).get("name"), reason)
-                    for call in message.tool_calls
-                ],
-            )
-        else:
-            calls = tuple(
-                decline_planned_call(call, reason) if isinstance(call, PlannedCall) else call for call in batch.calls
-            )
-            batch = replace(batch, calls=calls)
-        _record_batch(state.record, batch)
+        calls = tuple(
+            decline_planned_call(call, reason) if isinstance(call, PlannedCall) else call for call in batch.calls
+        )
+        _record_batch(state.record, replace(batch, calls=calls))
         raise
 
 
@@ -991,6 +975,7 @@ async def _dispatch_waves(
     try:
         for stage, wave in sorted(waves.items()):
             current_stage = stage
+            remaining = sum(not call.execution.is_paused for call in wave)
             finished = dispatch_tool_calls(wave, run=state.run, middleware=hooks.tool_middleware)
             async with closing_async_stream(finished):
                 async for item in finished:
@@ -999,9 +984,13 @@ async def _dispatch_waves(
                         continue
                     call, result = item
                     executed.append(result)
+                    remaining -= 1
                     yield ToolCompleted(call.execution.call)
+                    # Save separately, without changing any messages the provider reads.
+                    if hooks.after_partial_dispatch is not None and (remaining or stage < max(waves)):
+                        await hooks.after_partial_dispatch(state, executed)
             if any(call.execution.is_paused for call in wave) or any(
-                id(req.tool_execution) not in native_gates and not req.is_resolved()
+                id(req.tool_execution) not in native_gates and req.needs_confirmation
                 for req in state.record.requirements
             ):
                 break
@@ -1055,24 +1044,15 @@ async def _answer_resumed(
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer the requirements a resume decided, in order, as the rest of the batch the run paused in.
 
-    Approved calls run from their stored arguments and announce themselves as tool events, unless the resumed turn
-    disables tools, in which case they answer with a refusal without dispatching. Denied calls answer with their note;
-    external results answer as they are. Calls that ran and external results count toward their tools' failures as in
-    any batch; the paused batch counted none of them, since a gate pauses every
-    call of its function. The run then stops, pauses, or continues as after any batch: a member that paused once more
-    leaves the record waiting, so the loop sends no request.
+    Approved calls run from their stored arguments, emit tool events, and count toward the tool failure limit.
+    If the turn disables tools, approved calls report a refusal instead. Denied calls were reported at run start
+    and answer with their denial note.
     """
     results: list[Message] = []
     answered: list[ToolExecution] = []
     for requirement in decided:
         execution = requirement.tool_execution
-        if execution.confirmed is True and state.no_tools:
-            execution.is_error = True
-            execution.counts_as_tool_failure = False
-            execution.requires_confirmation = False
-            execution.result = NO_TOOLS_DENIAL_MESSAGE
-            results.append(tool_result_message(execution))
-        elif execution.confirmed is True:
+        if execution.confirmed and not state.no_tools:
             # The decision has been taken and covers the call whatever gate its function has now, so the dispatcher
             # runs it without asking again.
             function = replace(state.offered.functions[execution.tool_name], gate=None)
@@ -1093,22 +1073,13 @@ async def _answer_resumed(
                         results.append(item[1])
             yield ToolCompleted(execution.call)
             answered.append(execution)
-        elif execution.confirmed is False:
-            execution.is_error = True
+        else:
             execution.requires_confirmation = False
-            results.append(
-                failed_answer(
-                    execution.tool_call_id,
-                    execution.tool_name,
-                    requirement.denial_note,
-                    tool_args=execution.tool_args,
-                    stop_after_tool_call=execution.stop_after_call,
-                ),
-            )
-        if execution.external_execution_required:
+            if execution.confirmed:
+                execution.is_error = True
+                execution.result = NO_TOOLS_DENIAL_MESSAGE
+                yield ToolCompleted(execution.call)
             results.append(tool_result_message(execution))
-            execution.external_execution_required = False
-            answered.append(execution)
     _count_batch_failures(state.record, answered, nested_host)
     progress.paused = _waits_for_decision(state.record)
     async for event in _settle_batch(results, state, progress, hooks.on_resume_entry):
@@ -1132,7 +1103,7 @@ def _entity(record: AnyRunRecord) -> str | None:
 
 
 def _waits_for_decision(record: AnyRunRecord) -> bool:
-    return any(not requirement.is_resolved() for requirement in record.requirements)
+    return any(requirement.needs_confirmation for requirement in record.requirements)
 
 
 async def _answer_batch(
@@ -1418,7 +1389,12 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
             tracker.reported.observe(UsageReported(error.usage))
         raise
     except (ContextWindowExceeded, RequiredInputUnavailableError) as error:
-        if request.optional_tail_id is None or committed or (turn is not None and turn.message.tool_calls):
+        # The fallback chain already rules out committed work for RequiredInputUnavailableError.
+        if (
+            request.optional_tail_id is None
+            or (isinstance(error, ContextWindowExceeded) and committed)
+            or (turn is not None and turn.message.tool_calls)
+        ):
             if isinstance(error, ProviderError):
                 _stamp_answering_model(record, tracker.identity, tracker.model_name)
                 stamped_model = True
@@ -1578,6 +1554,7 @@ def _record_batch(record: AnyRunRecord, batch: ToolBatch) -> None:
 __all__ = [
     "EMPTY_REQUEST",
     "NO_HOOKS",
+    "AfterPartialDispatchHook",
     "AfterToolBatchHook",
     "AfterTurnHook",
     "AnswerToolCalls",
@@ -1598,8 +1575,8 @@ __all__ = [
     "PlanToolBatchHook",
     "RequestDecision",
     "RetryEmptyOutput",
+    "RewriteRequestHook",
     "RewriteToolCalls",
-    "RunStartHook",
     "SendRequest",
     "StopText",
     "StreamSteerHook",

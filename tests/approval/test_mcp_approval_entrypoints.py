@@ -11,9 +11,11 @@ from mindroom._headless_approvals import InlineApprovals
 from mindroom.agent_loop.model_loop import LoopState
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PlannedCall, ToolBatch
+from mindroom.approval.response import plan_approval_calls
 from mindroom.approval.tool_approval import evaluate_tool_approval
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.headless import _headless_mcp_scope
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.manager import MCPServerManager
@@ -32,12 +34,12 @@ if TYPE_CHECKING:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", ["mcp_demo", "local_tools"], ids=["actual-mcp", "non-mcp-collision"])
-async def test_headless_inline_approvals_use_the_owner_with_reachable_server_subset(
+async def test_inline_and_paused_approvals_use_the_owner_with_reachable_server_subset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     owner: str,
 ) -> None:
-    """The inline planner honors the reachable MCP catalog, but never for a colliding local tool."""
+    """Both planners honor the reachable MCP catalog, but never for a colliding local tool."""
     paths = test_runtime_paths(tmp_path)
     config = catalog_config(paths)
     config.mcp_servers["unreachable"] = MCPServerConfig(transport="stdio", command="unreachable")
@@ -74,11 +76,24 @@ async def test_headless_inline_approvals_use_the_owner_with_reachable_server_sub
         assert manager is not None
         assert not manager.is_configured_for(config)
         with mcp_server_manager_scope(manager):
+            pause = await plan_approval_calls(
+                ((execution, "code"),),
+                config=config,
+                runtime_paths=paths,
+                requester_id=requester,
+                toolkit_owners={("code", "demo_inspect"): owner},
+                room_id=None,
+                thread_id=None,
+            )
             planned = await approvals.plan("code", state, batch)
+    needs_human = owner != "mcp_demo"
+    [call] = pause.calls
+    assert call.decision is (None if needs_human else ApprovalDecision.APPROVED)
+    assert call.human_approval_required is needs_human
     assert planned.planned[0].execution.requires_confirmation is False
-    assert execution.human_approved is (owner != "mcp_demo")
+    assert execution.human_approved is needs_human
     assert [(request.toolkit_name, request.requester) for request in asked] == (
-        [(owner, requester)] if owner != "mcp_demo" else []
+        [(owner, requester)] if needs_human else []
     )
 
 

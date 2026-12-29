@@ -26,7 +26,6 @@ from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
-    VOICE_ATTACHMENT_PLACEHOLDER,
     VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
@@ -47,6 +46,7 @@ from mindroom.matrix.media import (
     carried_media_content,
     download_media_bytes,
     extract_media_caption,
+    media_filename,
     media_mime_type,
 )
 from mindroom.matrix.mentions import format_message_with_mentions, resolve_entity_name_for_mention_localpart
@@ -206,7 +206,7 @@ async def _compute_normalized_voice_message(
         thread_id=thread_id,
         sender=event.sender,
         event_timestamp=event.server_timestamp,
-        filename=event.body if isinstance(event.body, str) else None,
+        filename=media_filename(event),
     )
 
     transcribed_message = await _handle_voice_message(
@@ -299,7 +299,7 @@ async def prepare_voice_message(
     attachment_id = normalized.attachment_id
     text = (
         normalized.transcribed_message
-        or f"{VOICE_PREFIX}{extract_media_caption(event, default=VOICE_ATTACHMENT_PLACEHOLDER)}"
+        or f"{VOICE_PREFIX}{extract_media_caption(event, default='[Attached voice message]')}"
     )
     return _build_prepared_voice_message(
         event,
@@ -342,7 +342,7 @@ async def prepare_raw_voice_fallback_message(
                     thread_id=thread_id,
                     sender=event.sender,
                     event_timestamp=event.server_timestamp,
-                    filename=event.body if isinstance(event.body, str) else None,
+                    filename=media_filename(event),
                 )
                 attachment_id = attachment_record.attachment_id if attachment_record is not None else None
     except TimeoutError:
@@ -355,7 +355,7 @@ async def prepare_raw_voice_fallback_message(
         event,
         config,
         runtime_paths,
-        text=f"{VOICE_PREFIX}{extract_media_caption(event, default=VOICE_ATTACHMENT_PLACEHOLDER)}",
+        text=f"{VOICE_PREFIX}{extract_media_caption(event, default='[Attached voice message]')}",
         attachment_id=attachment_id,
         thread_id=thread_id,
         raw_audio_fallback=True,

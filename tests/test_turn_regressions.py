@@ -24,6 +24,7 @@ from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.response_sources import Owned
 from mindroom.run_metadata_keys import (
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
@@ -36,14 +37,14 @@ from tests.streaming_helpers import FakeReplyRecords
 from tests.support.delivery import delivered_matrix_side_effect
 from tests.support.turn_deps import replace_turn_deps, wrap_extracted_collaborators
 from tests.support.turn_inputs import live_turn_claim, make_ingress_facts, make_pending_event, turn_claim_is_live
-from tests.support.turn_mocks import install_generate_response_mock
+from tests.support.turn_mocks import record_turn_answered
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.hooks.context import MessageEnvelope
+    from mindroom.reply_turn.request import ResponseRequest
 
 
 async def _wait_for(condition: Callable[[], bool], *, deadline_seconds: float = 0.5) -> None:
@@ -203,41 +204,23 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
     bot._conversation_resolver.fetch_thread_history = AsyncMock(
         return_value=thread_history_result([], is_full_history=True),
     )
-    wrap_extracted_collaborators(bot, "_delivery_gateway")
+    wrap_extracted_collaborators(bot, "_delivery_gateway", "_response_runner")
     bot._delivery_gateway.send_text = AsyncMock(return_value="$ack:localhost")
     replace_turn_deps(
         bot,
         resolver=bot._conversation_resolver,
         delivery_gateway=bot._delivery_gateway,
+        response_runner=bot._response_runner,
     )
 
-    captured_envelope: MessageEnvelope | None = None
-    captured_metadata: dict[str, object] | None = None
-
-    async def generate_response(
-        prompt: str,
-        thread_history: Sequence[object],
-        existing_event_id: str | None = None,
-        user_id: str | None = None,  # noqa: ARG001
-        media: object | None = None,  # noqa: ARG001
-        attachment_ids: list[str] | None = None,  # noqa: ARG001
-        model_prompt: str | None = None,  # noqa: ARG001
-        transient_enrichment_items: tuple[object, ...] = (),  # noqa: ARG001
-        system_enrichment_items: tuple[object, ...] = (),  # noqa: ARG001
-        response_envelope: MessageEnvelope | None = None,
-        correlation_id: str | None = None,  # noqa: ARG001
-        matrix_run_metadata: dict[str, object] | None = None,
-    ) -> str | None:
-        nonlocal captured_envelope, captured_metadata
-        assert response_envelope is not None
-        captured_envelope = response_envelope
-        captured_metadata = matrix_run_metadata
-        assert prompt == interactive.build_selection_prompt(selection)
-        assert response_envelope.target.room_id == room.room_id
-        assert response_envelope.target.reply_to_event_id == selection.question_event_id
-        assert response_envelope.target.resolved_thread_id == selection.thread_id
-        assert not thread_history
-        assert existing_event_id == "$ack:localhost"
+    async def answer_selection(request: ResponseRequest) -> Owned:
+        target = request.response_envelope.target
+        assert request.prompt == interactive.build_selection_prompt(selection)
+        assert target.room_id == room.room_id
+        assert target.reply_to_event_id == selection.question_event_id
+        assert target.resolved_thread_id == selection.thread_id
+        assert not request.thread_history
+        assert request.existing_event_id == "$ack:localhost"
 
         async def response_stream() -> AsyncIterator[str]:
             yield "Processed selection"
@@ -247,42 +230,42 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
             outcome = await send_streaming_response(
                 provenance=UNRESTRICTED_OUTPUT,
                 client=bot.client,
-                target=response_envelope.target,
+                target=target,
                 config=config,
                 runtime_paths=runtime_paths_for(config),
                 response_stream=response_stream(),
-                existing_event_id=existing_event_id,
+                existing_event_id=request.existing_event_id,
                 adopt_existing_placeholder=True,
                 **FakeReplyRecords().hooks(),
             )
 
         mock_edit.assert_awaited()
         assert outcome.span.text == "Processed selection"
-        return outcome.event_id
+        if outcome.event_id is not None:
+            await record_turn_answered(bot, request)
+        return Owned()
 
-    generate_response_mock = AsyncMock(side_effect=generate_response)
-    install_generate_response_mock(bot, generate_response_mock)
-
-    await bot._interactive_selections._handle_interactive_selection(
-        room,
-        selection=selection,
-        facts=make_ingress_facts("@user:localhost", source_kind=INTERACTIVE_SELECTION_SOURCE_KIND),
-        source_event_id="$selection:localhost",
-        response_target=bot._interactive_selections._interactive_selection_target(room.room_id, selection),
-    )
+    generate_owner_response = AsyncMock(side_effect=answer_selection)
+    with patch.object(bot._response_runner, "generate_owner_response", new=generate_owner_response):
+        await bot._interactive_selections._handle_interactive_selection(
+            room,
+            selection=selection,
+            facts=make_ingress_facts("@user:localhost", source_kind=INTERACTIVE_SELECTION_SOURCE_KIND),
+            source_event_id="$selection:localhost",
+            response_target=bot._interactive_selections._interactive_selection_target(room.room_id, selection),
+        )
 
     bot._delivery_gateway.send_text.assert_awaited_once()
     ack_request = bot._delivery_gateway.send_text.await_args.args[0]
     assert ack_request.target.resolved_thread_id == selection.thread_id
     assert ack_request.target.reply_to_event_id == selection.question_event_id
-    generate_response_mock.assert_awaited_once()
-    assert captured_envelope is not None
-    assert captured_envelope.source_event_id == "$selection:localhost"
-    assert captured_envelope.target.resolved_thread_id == selection.thread_id
-    assert captured_metadata is not None
-    assert captured_metadata[MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] == ["$selection:localhost"]
-    assert captured_metadata[MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] == [selection.question_event_id]
-    request = bot._response_runner.generate_response.await_args.args[0]
+    generate_owner_response.assert_awaited_once()
+    request = generate_owner_response.await_args.args[0]
+    assert request.response_envelope.source_event_id == "$selection:localhost"
+    assert request.response_envelope.target.resolved_thread_id == selection.thread_id
+    assert request.matrix_run_metadata is not None
+    assert request.matrix_run_metadata[MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] == ["$selection:localhost"]
+    assert request.matrix_run_metadata[MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY] == [selection.question_event_id]
     assert request.history_boundary_event_id == "$selection:localhost"
     await _assert_interactive_turn_aliases(bot, selection, "$selection:localhost")
 

@@ -132,7 +132,7 @@ For a session saved without it, `mindroom desktop run --cloudflare-access` enabl
 
 Two environment variables on the MindRoom server change what `!desktop setup` prints:
 
-- `MINDROOM_DESKTOP_MATRIX_HOMESERVER`: the public Matrix URL local Desktop clients should use when the server reaches Matrix through an internal address; server traffic keeps using `MATRIX_HOMESERVER`.
+- [`MATRIX_PUBLIC_HOMESERVER`](https://docs.mindroom.chat/configuration/#matrix) sets the homeserver URL for Desktop pairing when the runtime uses an internal address; `MINDROOM_DESKTOP_MATRIX_HOMESERVER` still works when the new setting is unset.
 - `MINDROOM_DESKTOP_CLOUDFLARE_ACCESS=true`: add `--cloudflare-access` to the printed setup command.
 
 For unattended proxies that issue machine credentials instead, put the exact request headers the proxy requires in a JSON object of string keys and values:
@@ -398,6 +398,8 @@ These checks do not cover all browser traffic and are not a network sandbox.
 
 The Matrix homeserver sees routing metadata, timing, and encrypted media size, but not commands, screenshots, file contents, or output.
 Accessibility state, screenshots, file contents, and command output become model input in the cloud, so your model provider receives them.
+During a turn or on replay, MindRoom drops older screenshots in a batch with a notice once that group exceeds 30 screenshots or 4 MiB, aiming to keep at most 2 screenshots and 1 MiB.
+In-turn pruning is skipped on routes with strict thinking-prefix checks or after a fallback model has answered.
 Accessibility data can include labels, document text, and form values not obvious from the screenshot; macOS secure text fields are suppressed and cannot be changed semantically.
 Accessibility text fields (element names, values, descriptions, placeholders, and window titles) are also redacted locally for common secrets—API keys, AWS access keys, Bearer tokens, Luhn-validated credit card numbers, and inline secret assignments—before leaving the computer, though screenshots can still capture secrets visually.
 Screenshots and other results can remain in agent session storage, tool traces, and automatically saved workspace files, so protect and expire that storage according to the sensitivity of the controlled applications.

@@ -23,8 +23,10 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "can_answer_room_hello",
     "http_room_steward",
     "joined_bot",
+    "matrix_http_bot_client",
     "membership_observers",
     "pending_higher_priority_posters",
     "room_poster",
@@ -74,29 +76,38 @@ def room_steward_from_state(bots: Mapping[str, AgentBot], room: nio.MatrixRoom) 
 
 
 def http_room_steward(bots: Mapping[str, AgentBot], room_id: str, runtime_paths: RuntimePaths) -> AgentBot | None:
-    """Apply the same power election to joined bots that can answer trusted Matrix HTTP probes.
+    """Elect a trusted discovery peer whose hello budget is independent of fallback replies."""
+    return _steward(
+        (user_id, bot, room)
+        for user_id, bot, room in _joined(bots, room_id)
+        if can_answer_room_hello(bot, room_id, runtime_paths)
+    )
+
+
+def can_answer_room_hello(bot: AgentBot, room_id: str, runtime_paths: RuntimePaths) -> bool:
+    """Return whether Chat can discover this joined bot as a Matrix HTTP peer.
 
     Keep the username prefix requirement in sync with mindroom-chat's trust checks for ``io.mindroom.server`` and
     Matrix HTTP peers. Being listed in the room's accounts roster does not confer that trust.
     """
-    return _steward(
-        (user_id, bot, room)
-        for user_id, bot, room in _joined(bots, room_id)
-        if bot.can_receive_matrix_http
-        and has_agent_username(user_id)
-        and is_eligible_local_matrix_user(user_id, runtime_paths)
-        and _has_cross_signed_device(bot.client)
-    )
+    client = matrix_http_bot_client(bot, runtime_paths)
+    return client is not None and room_id in client.rooms and has_agent_username(client.user_id)
 
 
-def _has_cross_signed_device(client: nio.AsyncClient | None) -> bool:
-    # A startup observation is enough for election; Chat still independently verifies the device.
-    return (
-        isinstance(client, MindRoomAsyncClient)
+def matrix_http_bot_client(bot: AgentBot, runtime_paths: RuntimePaths) -> MindRoomAsyncClient | None:
+    """Return the live cross-signed device eligible to act as an Olm HTTP peer."""
+    client = bot.client
+    if (
+        bot.running
+        and isinstance(client, MindRoomAsyncClient)
+        and bot.can_receive_matrix_http
+        and is_eligible_local_matrix_user(client.user_id, runtime_paths)
         and client.olm is not None
-        and bool(client.device_id)
+        and client.device_id
         and client.device_id == client.cross_signed_device_id
-    )
+    ):
+        return client
+    return None
 
 
 def _steward(candidates: Iterable[tuple[str, AgentBot, nio.MatrixRoom]]) -> AgentBot | None:

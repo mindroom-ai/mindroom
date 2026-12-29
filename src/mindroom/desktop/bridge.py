@@ -200,8 +200,8 @@ def _interruption_domain(command: DesktopCommand) -> _ControlDomain | None:
     return "native" if command.action in DESKTOP_CONTROL_ACTIONS else None
 
 
-async def _run_macos_application_events() -> None:
-    """Refresh AppKit's application cache while asyncio owns the main thread."""
+async def _run_macos_application_events() -> None:  # noqa: C901 - keep AppKit setup and pumping under one owner.
+    """Keep macOS application and display caches current while asyncio owns the main thread."""
     if sys.platform != "darwin":
         return
     if threading.current_thread() is not threading.main_thread():
@@ -214,12 +214,50 @@ async def _run_macos_application_events() -> None:
     )
     from objc import autorelease_pool  # noqa: PLC0415
 
+    app = None
+    with autorelease_pool():
+        try:
+            import AppKit  # noqa: PLC0415
+            from Foundation import NSDate, NSDefaultRunLoopMode  # noqa: PLC0415  # ty: ignore[missing-module-member]
+            from Quartz import CGSessionCopyCurrentDictionary  # noqa: PLC0415  # ty: ignore[missing-module-member]
+
+            # Do not connect NSApplication to WindowServer without a Quartz GUI session.
+            if CGSessionCopyCurrentDictionary():
+                prohibited = AppKit.NSApplicationActivationPolicyProhibited  # ty: ignore[missing-attribute]
+                candidate = AppKit.NSApp()  # ty: ignore[missing-attribute]
+                # Account bridges share the helper process. Only configure a singleton we create.
+                if candidate is None:
+                    candidate = AppKit.NSApplication.sharedApplication()  # ty: ignore[missing-attribute]
+                    if candidate.activationPolicy() != prohibited:
+                        candidate.setActivationPolicy_(prohibited)
+                if candidate.activationPolicy() == prohibited and not candidate.isRunning():
+                    # Prime AppKit once per pump; display geometry still comes only from Quartz.
+                    AppKit.NSScreen.screens()  # ty: ignore[missing-attribute]
+                    past = NSDate.distantPast()
+                    app = candidate
+        except Exception:
+            # The original CF pump and shell remain useful even if the optional refresh cannot initialize.
+            logger.warning("desktop_macos_display_refresh_unavailable")
+
     while True:
         # NSWorkspace and NSRunningApplication update only on the main Cocoa
         # run loop. Keep pumping while native worker threads wait for launches
         # and activation; a refresh only before dispatch cannot observe either.
         with autorelease_pool():
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, False)
+            if app is not None:
+                # The hot-add probe used at most eight nonblocking polls per turn; leave time for asyncio workers.
+                for _ in range(8):
+                    event = app.nextEventMatchingMask_untilDate_inMode_dequeue_(
+                        AppKit.NSEventMaskAppKitDefined,  # ty: ignore[missing-attribute]
+                        past,
+                        NSDefaultRunLoopMode,
+                        True,
+                    )
+                    if event is None:
+                        break
+                    if event.subtype() == AppKit.NSEventSubtypeScreenChanged:  # ty: ignore[missing-attribute]
+                        app.sendEvent_(event)
         await asyncio.sleep(0.05)
 
 
@@ -429,7 +467,6 @@ class DesktopBridge:
     monotonic_clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     journal_path: Path | None = None
-    legacy_journal_path: Path | None = None
     preserved_controller_keys: frozenset[str] = frozenset()  # Saved pins excluded for this temporary run.
     display_sleep_assertion: DisplaySleepAssertion = field(default_factory=DisplaySleepAssertion)
     escape_monitor_factory: Callable[[Callable[[], None]], EscapeInterruptMonitor] | None = None
@@ -499,7 +536,6 @@ class DesktopBridge:
         self._journal = DesktopCommandJournal.load(
             self.journal_path,
             controller_key=self._primary_controller_key(),
-            legacy_path=self.legacy_journal_path,
         )
         if self.policy.control_lease_expires_at_ms is not None:
             remaining_seconds = max(0.0, self.policy.control_lease_expires_at_ms / 1000 - self.clock())

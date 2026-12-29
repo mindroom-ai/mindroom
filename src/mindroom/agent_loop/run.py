@@ -25,7 +25,7 @@ from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
-from mindroom.llm.events import RunFinished
+from mindroom.llm.events import RunFinished, ToolCompleted
 from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
@@ -95,6 +95,11 @@ class ApprovedCall(Protocol):
     @property
     def human_approval_required(self) -> bool | None:
         """Whether this approved call required a person's grant; None when its provenance is unavailable."""
+        ...
+
+    @property
+    def approved_worker_digest(self) -> str | None:
+        """The original exact placement binding, if admission must recheck it."""
         ...
 
     def binds_arguments(self, tool_args: Mapping[str, object] | None) -> bool:
@@ -177,7 +182,6 @@ def resume_agent(
     *,
     approved: Sequence[ApprovedCall],
     denied: Mapping[str, str | None],
-    external_results: Mapping[str, str],
     context: Callable[[str], RunContext],
     hooks: LoopHooks,
     persist: Persist[RunRecord] | None,
@@ -188,12 +192,11 @@ def resume_agent(
     ``messages`` is the resume request the history subsystem built from ``paused``, and ``context`` returns the
     context of the run with a given id, which the resume calls with ``paused``'s. Every call the record waits for
     must be covered once: a confirmation by one approved call whose name and argument digest match or by a denial,
-    an external execution by its result; anything else raises ``ValueError`` here, before any call runs, and
-    ``paused`` is left unchanged. Approved calls run from their stored arguments and announce themselves as tool
-    events; denied calls answer with their reason, or the default note when it is None or empty; external results
-    answer as they are. The returned stream ends as ``run_agent``'s does.
+    otherwise this raises ``ValueError`` before any call runs and leaves ``paused`` unchanged. Approved calls run
+    from their stored arguments and announce themselves as tool events; denied calls answer with their reason or the
+    default note. The returned stream ends as ``run_agent``'s does.
     """
-    plan = plan_resume(spec, paused, approved=approved, denied=denied, external_results=external_results)
+    plan = plan_resume(spec, paused, approved=approved, denied=denied)
     return resume_planned(
         spec,
         plan,
@@ -219,7 +222,6 @@ def plan_resume(
     *,
     approved: Sequence[ApprovedCall],
     denied: Mapping[str, str | None],
-    external_results: Mapping[str, str],
 ) -> ResumePlan:
     """Check and record the decisions for a resume of ``paused`` without running anything; see ``resume_agent``.
 
@@ -228,7 +230,7 @@ def plan_resume(
     paused.check_thread_worker_key(spec.thread_worker_key)
     record = resumed_record(paused)
     record.model_calls = paused.model_calls_before_resume
-    decided = decide_requirements(record, approved=approved, denied=denied, external_results=external_results)
+    decided = decide_requirements(record, approved=approved, denied=denied)
     check_approved_tools_offered(spec, approved)
     return ResumePlan(record=record, decided=tuple(decided))
 
@@ -293,7 +295,6 @@ def decide_requirements(
     *,
     approved: Sequence[ApprovedCall],
     denied: Mapping[str, str | None],
-    external_results: Mapping[str, str],
 ) -> list[RunRequirement]:
     """Record the decisions on the calls the record waits for and return their requirements, in record order.
 
@@ -301,15 +302,9 @@ def decide_requirements(
     """
     requirements = {requirement.tool_execution.tool_call_id: requirement for requirement in record.requirements}
     confirmations = {call_id for call_id, item in requirements.items() if item.tool_execution.requires_confirmation}
-    externals = {call_id for call_id, item in requirements.items() if item.tool_execution.external_execution_required}
     approved_ids = [call.tool_call_id for call in approved]
     decided = {*approved_ids, *denied}
-    if (
-        len(approved_ids) != len(set(approved_ids))
-        or set(approved_ids) & set(denied)
-        or decided != confirmations
-        or set(external_results) != externals
-    ):
+    if len(approved_ids) != len(set(approved_ids)) or set(approved_ids) & set(denied) or decided != confirmations:
         msg = f"Decisions do not cover exactly the calls run {record.run_id!r} waits for; retry the request"
         raise ValueError(msg)
     for call in approved:
@@ -318,23 +313,17 @@ def decide_requirements(
             msg = f"Approved call {call.tool_call_id!r} no longer matches the paused call; retry the request"
             raise ValueError(msg)
     for call in approved:
-        requirements[call.tool_call_id].confirm(human_approved=call.human_approval_required is True)
+        requirements[call.tool_call_id].confirm(
+            human_approved=call.human_approval_required is True,
+            approved_worker_digest=call.approved_worker_digest,
+        )
     for call_id, note in denied.items():
         requirements[call_id].reject(note)
-    for call_id, result in external_results.items():
-        requirements[call_id].set_external_execution_result(result)
     return list(requirements.values())
 
 
-def _start_run(
-    spec: AgentSpec,
-    record: AnyRunRecord,
-    ctx: RunContext,
-    hooks: LoopHooks,
-    *,
-    resuming: bool,
-) -> LoopHooks:
-    """Restore the model call budget before notifying the start hook."""
+def _restore_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHooks) -> LoopHooks:
+    """Set up the model call budget and count calls already recorded on the run."""
     budget = hooks.model_call_budget
     if budget is None and spec.max_model_calls_per_turn is not None:
         budget = ModelCallBudget(spec.max_model_calls_per_turn)
@@ -342,8 +331,6 @@ def _start_run(
     if budget is not None:
         budget.started = max(budget.started, record.model_calls or 0)
         record.model_calls = budget.started
-    if hooks.on_run_start is not None:
-        hooks.on_run_start(record, ctx, resuming=resuming)
     return hooks
 
 
@@ -381,7 +368,7 @@ def _settle_interrupted(hooks: LoopHooks, messages: list[Message], record: AnyRu
             logger.exception("interrupted_run_loop_end_failed", run_id=record.run_id)
 
 
-async def drive_run[R: AnyRunRecord](
+async def drive_run[R: AnyRunRecord](  # noqa: C901, PLR0912
     spec: AgentSpec,
     record: R,
     messages: list[Message],
@@ -397,9 +384,9 @@ async def drive_run[R: AnyRunRecord](
 
     ``spec`` supplies the model, the tools (its ``functions``), and the tool-call limit; ``record`` is the agent
     or team run the loop fills; ``entry`` is work the run does before the loop (a team resume's paused members), and
-    ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The spec's
-    toolkits connect and run-bound tools bind before ``entry`` unless tools are disabled for the turn.
-    Both close after ``RunFinished`` or cancellation.
+    ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The denied
+    ones are reported before anything that can take long or fail. The spec's toolkits connect and run-bound tools
+    bind before ``entry`` unless tools are disabled for the turn. Both close after ``RunFinished`` or cancellation.
     """
     # The clock reading the run's duration counts from: a resume continues the paused run's duration, and however this
     # leg ends, once or again after a terminal store fails, its duration is the time since then.
@@ -411,7 +398,9 @@ async def drive_run[R: AnyRunRecord](
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     try:
-        hooks = _start_run(spec, record, ctx, hooks, resuming=resumed is not None)
+        hooks = _restore_model_call_budget(spec, record, hooks)
+        for call in (r.tool_execution.call for r in resumed or () if r.confirmation is False):
+            yield ToolCompleted(call)
         tools, nested_host = await _prepare_run_tools(spec, ctx, record, hooks, closes, run_closes, started=started)
         if entry is not None:
             await entry()
@@ -522,7 +511,6 @@ async def _store_interrupted[R: AnyRunRecord](
         for tool in record.tools or ():
             if tool.is_paused:
                 tool.requires_confirmation = False
-                tool.external_execution_required = False
     else:
         _end(record, messages, started, RunStatus.error)
         record.error = redact_sensitive_text(failure_text(error))

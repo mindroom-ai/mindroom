@@ -9,7 +9,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { breakAfterUnderscores } from "./breakAfterUnderscores";
-import { serviceHosts } from "./egressRowText";
+import { canEdit, type ServiceEditing, serviceHosts } from "./egressRowText";
 import { BROKERED_PLACEHOLDER } from "./egressServiceForm";
 import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import type { EgressCredentialService } from "./types";
@@ -244,6 +244,24 @@ export interface RowAction {
   disabled?: boolean;
   /** Removes something; these come last, apart from the rest. */
   destructive?: boolean;
+}
+
+/** Disable belongs to the service's own row, not the administrator's row a limit also appears on. */
+export function disableServiceAction(
+  service: EgressCredentialService,
+  editing: ServiceEditing,
+  editingKey = false,
+): RowAction[] {
+  const { onDisable } = editing;
+  if (!onDisable || !canEdit(editing, service)) return [];
+  return [
+    {
+      label: "Disable service",
+      ariaLabel: `Disable service for ${service.display_name}`,
+      disabled: editing.disabled || editing.limitDisabled || editingKey,
+      onSelect: () => onDisable(service),
+    },
+  ];
 }
 
 /** A row's actions besides its main one, behind a ⋯ button; nothing without any. */

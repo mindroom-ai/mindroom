@@ -47,6 +47,7 @@ from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.shell.process import ManagedProcess
 from mindroom.shell.registry import BackgroundProcess, ProcessRegistry
 from mindroom.shell.runner import run_foreground
+from mindroom.shell.supervisor import bind_shell_dispatch_context
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -281,23 +282,22 @@ async def test_run_shell_command_accepts_single_item_shell_command_line(tmp_path
 
 
 def test_run_shell_command_schema_accepts_string_or_string_array(tmp_path: Path) -> None:
-    """The tool schema should prefer command strings before argv lists and explain shell syntax."""
-    tool = _get_toolkit(tmp_path)
+    """Even with workers available, the ordinary schema explains command forms without asking where to run."""
+    tool = shell_tools()(runtime_paths=_make_runtime_paths(tmp_path), named_workers=True)
+    assert toolkit_function(tool, "run_worker_command") is not None
     parameters = _get_run_shell_command_function(tool).parameters
     properties = parameters["properties"]
     args_schema = properties["args"]
 
-    assert list(properties)[:4] == ["args", "tail", "kill_after", "workdir"]
+    assert list(properties) == ["args", "tail", "kill_after", "workdir"]
     assert properties["workdir"]["type"] == "string"
     assert parameters["required"] == ["args"]
-    assert "worker" not in properties
+    assert parameters["additionalProperties"] is False
     assert args_schema["anyOf"] == [
         {"type": "string"},
         {"type": "array", "items": {"type": "string"}},
     ]
-    assert args_schema["description"] == (
-        "Shell command string (preferred; cd, &&, pipes, redirects), or argv list (no shell syntax)."
-    )
+    assert all(detail in args_schema["description"] for detail in ("pipes", "redirects", "argv list"))
 
 
 @pytest.mark.asyncio
@@ -728,38 +728,62 @@ async def test_run_shell_command_workdir_uses_final_home(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("workdir", "reason"),
+    ("workdir", "args", "reason"),
     [
-        ("", "non-blank"),
-        (" \t", "non-blank"),
-        ("path\0suffix", "NUL"),
-        ("missing", "cannot use workdir 'missing'"),
-        ("regular-file", "not a directory"),
-        ("unsearchable", "not searchable"),
+        ("", "pwd", "non-blank"),
+        (" \t", "pwd", "non-blank"),
+        ("path\0suffix", "pwd", "NUL"),
+        ("missing", "pwd", "cannot use workdir 'missing'"),
+        ("regular-file", "pwd", "not a directory"),
+        ("unsearchable", "pwd", "not searchable"),
+        (None, '["pwd", 42]', "must be a shell command string or a flat list"),
     ],
 )
-async def test_run_shell_command_refuses_invalid_workdir_before_spawn(
+async def test_invalid_command_launch_does_not_install_launchers_or_spawn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    workdir: str,
+    workdir: str | None,
+    args: str,
     reason: str,
 ) -> None:
-    """Invalid directories produce a not-started tool error, including a directory lacking search permission."""
+    """Neither launch path prepares runner CLI launchers while refusing a call."""
     (tmp_path / "regular-file").touch()
     blocked = tmp_path.resolve() / "unsearchable"
     blocked.mkdir()
     access = os.access
     monkeypatch.setattr(os, "access", lambda path, mode: (path, mode) != (blocked, os.X_OK) and access(path, mode))
-    tool = shell_tools()(base_dir=tmp_path, runtime_paths=_make_runtime_paths(tmp_path), allow_without_worker=True)
+    paths = _make_runtime_paths(tmp_path, process_env={"PATH": os.defpath})
+    tool = shell_tools()(base_dir=tmp_path, runtime_paths=paths, allow_without_worker=True, in_sandbox_request=True)
+    launcher_dir = paths.storage_root / "agent_cli_bin"
 
     with patch.object(type(tool), "_command_runner") as runner, structured_tool_result() as metadata:
-        result = await tool.functions["run_shell_command"](["pwd"], kill_after=5, workdir=workdir)
+        result = await tool.functions["run_shell_command"](args, kill_after=5, workdir=workdir)
 
     assert isinstance(result, ToolOutcome)
     assert result.is_error
     assert result.content.startswith("Error:")
     assert reason in result.content
     assert metadata == {"not_started": True}
+    runner.assert_not_called()
+    assert not launcher_dir.exists()
+    with pytest.raises(ValueError, match=reason):
+        tool.command_launch(args, kill_after=5, workdir=workdir, process_environ=None)
+    assert not launcher_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_worker_shell_reports_launcher_failure(tmp_path: Path) -> None:
+    """A storage path blocked by a regular file prevents spawn and reports not_started."""
+    paths = _make_runtime_paths(tmp_path, process_env={"PATH": os.defpath})
+    paths.storage_root.touch()
+    tool = shell_tools()(base_dir=tmp_path, runtime_paths=paths, allow_without_worker=True, in_sandbox_request=True)
+    with patch.object(type(tool), "_command_runner") as runner, structured_tool_result() as metadata:
+        result = await tool.functions["run_shell_command"]("pwd")
+
+    assert isinstance(result, ToolOutcome)
+    assert result.is_error
+    assert metadata == {"not_started": True}
+    assert "agent_cli_bin" in result.content
     runner.assert_not_called()
 
 
@@ -1150,6 +1174,7 @@ async def test_login_bash_preserves_runtime_path_after_profile_reset(tmp_path: P
         "#!/bin/sh\n"
         'if [ "$1" = "-lc" ]; then\n'
         "  export PATH=/profile/default\n"
+        '  case "$2" in *worker-env*) exit 53 ;; esac\n'
         '  exec /bin/sh -c "$2"\n'
         "fi\n"
         'exec /bin/sh "$@"\n',
@@ -1464,8 +1489,12 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
     log_parent.mkdir(parents=True)
     monkeypatch.setattr("mindroom.tools.shell.tempfile.gettempdir", lambda: str(tmp_path))
     paths = _make_runtime_paths(tmp_path, process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "1"})
-    tool = shell_tools()(base_dir=workspace, runtime_paths=paths, in_sandbox_request=True)
-    mount_read_only = True if read_only == "explicit" else None
+    with bind_shell_dispatch_context(
+        socket_path="",
+        process_environ=None,
+        named_execution="read_only" if read_only == "explicit" else None,
+    ):
+        tool = shell_tools()(base_dir=workspace, runtime_paths=paths, in_sandbox_request=True)
     if read_only in {"permissions", "log-parent"}:
         if os.geteuid() == 0:
             pytest.skip("root ignores directory permissions")
@@ -1481,10 +1510,7 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
     try:
         with patch("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 0.2):
             async with shell_background_scope() as scope:
-                receipt = await tool.functions["run_shell_command"](
-                    "echo before; sleep 0.5; echo after",
-                    mount_read_only=mount_read_only,
-                )
+                receipt = await tool.functions["run_shell_command"]("echo before; sleep 0.5; echo after")
                 assert scope.had_backgrounded
                 assert isinstance(receipt, str)
                 _, log = _parse_background_receipt(receipt)
@@ -1501,7 +1527,6 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
         try:
             foreground = await tool.functions["run_shell_command"](
                 [sys.executable, "-c", f"print('x' * {output_size})"],
-                mount_read_only=mount_read_only,
             )
         finally:
             _active_output_request.reset(token)
@@ -2169,14 +2194,20 @@ async def test_finite_bulk_writer_finishes_quickly_with_intact_tail() -> None:
 async def test_execute_tool_call_shell_outcome_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """execute_tool_call propagates shell is_error/counts_as_tool_failure across signals, refusals, stderr, and bg."""
     paths = _make_runtime_paths(tmp_path, process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"})
-    kit = get_tool_by_name("shell", paths, runs_in_worker=False, worker_target=None, tools=builtin_tool_registry())
-    fn = _get_run_shell_command_function(kit)
+    tools = builtin_tool_registry()
+    fn = _get_run_shell_command_function(
+        get_tool_by_name("shell", paths, runs_in_worker=False, worker_target=None, tools=tools),
+    )
+    with bind_shell_dispatch_context(socket_path="", process_environ=None, named_execution="named"):
+        named_fn = _get_run_shell_command_function(
+            get_tool_by_name("shell", paths, runs_in_worker=False, worker_target=None, tools=tools),
+        )
     refused_fn = _get_run_shell_command_function(_shell_for_config(tmp_path, {"allow_shell_without_worker": False}))
     ctx = ToolCallContext(run_id="r", session_id="s", user_id="@a:t", call_id="c")
 
     for target, args, flags, prefix in (
         (fn, {"args": "kill -KILL $$"}, (True, False), "Exit code -9"),
-        (fn, {"args": ["/definitely-missing-xyz"], "worker": "build"}, (True, False), "Exit code 127\nStderr:\n"),
+        (named_fn, {"args": ["/definitely-missing-xyz"]}, (True, False), "Exit code 127\nStderr:\n"),
         (fn, {"args": "echo hi", "kill_after": 0}, (True, True), "Error: kill_after"),
         (refused_fn, {"args": "echo hi"}, (True, True), "Error: Shell commands run only in a worker"),
         (fn, {"args": "echo ok; echo warn >&2"}, (False, True), "ok\nStderr:\nwarn"),
@@ -2192,7 +2223,7 @@ async def test_execute_tool_call_shell_outcome_boundaries(tmp_path: Path, monkey
 
     monkeypatch.setattr("mindroom.shell.registry.MAX_BACKGROUNDED", 0)
     async with shell_background_scope():
-        rejected = await fn.entrypoint(["bash", "-c", "sleep 30"], worker="build")
+        rejected = await named_fn.entrypoint(["bash", "-c", "sleep 30"])
     assert isinstance(rejected, ToolOutcome)
     assert (rejected.is_error, rejected.counts_as_tool_failure) == (True, True)
     assert rejected.content.startswith("Error: Too many backgrounded")

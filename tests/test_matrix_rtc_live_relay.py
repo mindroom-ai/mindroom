@@ -164,6 +164,10 @@ async def test_loss_fences_desktop_not_voice(room: _Room, loss: str) -> None:
         elif loss == "overflow":
             with pytest.raises(RuntimeError):
                 send("YQ==" * 3001)
+        elif loss == "participant_connected":
+            other = SimpleNamespace(identity="another", track_publications={})
+            room.remote_participants[other.identity] = other
+            room.emit(loss, other)
         else:
             room.emit(loss)
         if loss not in {"roster", "vacate", "overflow"}:

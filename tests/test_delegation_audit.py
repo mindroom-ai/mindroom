@@ -1,4 +1,4 @@
-"""Native delegated-run audit adaptation tests."""
+"""Delegated-run audit adaptation tests."""
 
 from __future__ import annotations
 
@@ -177,7 +177,10 @@ async def test_start_child_record_refuses_an_identity_of_another_child(
     child = replace(_child(), execution_identity=serialize_tool_execution_identity(identity))
     runtime_paths = test_runtime_paths(tmp_path)
 
-    with pytest.raises(RuntimeError, match=r"^Delegation child execution identity does not match its retained wait$"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"^Delegation child execution identity does not match its agent or session$",
+    ):
         await start_child_record(
             child,
             parent_run_id="parent-run",
@@ -580,28 +583,6 @@ async def test_record_child_response_orders_tools_approval_output_usage_and_fini
     assert child.result == "final response"
     assert run["usage"]["input_tokens"] == 8
     assert run["usage"]["output_tokens"] == 4
-
-
-@pytest.mark.asyncio
-async def test_a_child_paused_on_no_approval_records_its_pause_as_a_status(tmp_path: Path) -> None:
-    """A child that paused on something other than an approval, such as its own delegation, records the pause itself."""
-    config = _config()
-    runtime_paths = test_runtime_paths(tmp_path)
-    child = _child()
-    await _start(child, config, runtime_paths)
-    delegation = ToolExecution(
-        tool_call_id="nested",
-        tool_name="run_subagent",
-        tool_args={"agent_name": "code"},
-        external_execution_required=True,
-    )
-    paused = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.paused, tools=[delegation])
-
-    await settle_child_response(child, paused, config=config, runtime_paths=runtime_paths)
-
-    events = _events(await _record_dir(child, config, runtime_paths))
-    assert [event["kind"] for event in events] == ["delegation_started", "tool_call", "status"]
-    assert (events[-1]["status"], events[-1]["data"]) == ("paused", {"status": "paused"})
 
 
 @pytest.mark.asyncio

@@ -193,7 +193,7 @@ class Finish:
 
 @dataclass(frozen=True, slots=True)
 class Settle:
-    """Fence the state unless failing, expire the cards, cancel delegations, and end the paused reply.
+    """Fence the state unless failing, expire the cards, and end the paused reply.
 
     The reply ends without a note when it is gone or its final answer settled,
     and with the failure's note otherwise.
@@ -204,7 +204,7 @@ class Settle:
 
 @dataclass(frozen=True, slots=True)
 class Release:
-    """Fence, expire the cards, cancel delegations, and hand the sources back to replay."""
+    """Fence, expire the cards, and hand the sources back to replay."""
 
     failure: ApprovalFailure
 
@@ -218,7 +218,7 @@ class Fence:
 
 @dataclass(frozen=True, slots=True)
 class DiscardUnavailable:
-    """Fence, expire the cards, cancel delegations, notify through an available principal, then discard."""
+    """Fence, expire the cards, notify through an available principal, then discard."""
 
 
 @dataclass(frozen=True, slots=True)

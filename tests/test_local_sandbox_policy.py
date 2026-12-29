@@ -144,18 +144,27 @@ def test_stored_select_and_effective_combination(tmp_path: Path) -> None:
     )
     assert settings.values["local_sandbox_network"] == "full"
     metadata = tools.entries["shell"]
-    assert offered_functions(metadata, settings.values)[0] == {"run_shell_command", "run_unsandboxed_shell_command"}
+    # Settings predict the configured functions before runtime worker availability is applied.
+    assert offered_functions(metadata, settings.values)[0] == {
+        "run_shell_command",
+        "run_unsandboxed_shell_command",
+        "run_worker_command",
+    }
     assert offered_functions(metadata, {**settings.values, "enable_run_shell_command": False})[0] == set()
-    assert offered_functions(metadata, {})[0] == {"run_shell_command"}
+    assert offered_functions(metadata, {})[0] == {"run_shell_command", "run_worker_command"}
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["workspace_write", "read_only"])
 async def test_tool_ignores_every_untrusted_environment_overlay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: local_sandbox.LocalSandboxMode,
 ) -> None:
     """Exercise environment selection at the toolkit entrypoint, not just the pure helper."""
     policy = _policy(tmp_path)
+    build = policy.workspace / "build"
+    build.mkdir()
     (policy.config_dir / ".env").write_text("EXTRA_DOTENV=not-exported\n")
     bin_dir = tmp_path / "canonical-bin"
     bin_dir.mkdir()
@@ -180,23 +189,31 @@ async def test_tool_ignores_every_untrusted_environment_overlay(
     monkeypatch.setattr(shell, "run_foreground", run)
     toolkit = shell.shell_tools()(
         base_dir=policy.workspace,
-        local_sandbox="workspace_write",
+        local_sandbox=mode,
         runtime_paths=paths,
         extra_env_passthrough="EXTRA_*, MINDROOM_*, HTTP_PROXY",
         allow_without_worker=True,
     )
     function = toolkit_function(toolkit, "run_shell_command")
     assert function is not None
+    with structured_tool_result() as metadata:
+        refused = await function.entrypoint(args="true", workdir="~/missing")
+    assert isinstance(refused, ToolOutcome)
+    assert refused.is_error
+    assert metadata == {"not_started": True}
+    run.assert_not_awaited()
     with (
         collected_tool_environment(ToolEnvironment(values={"PLUGIN": "secret", "GIVEN": "secret"})),
         collected_primary_shell_broker_environment(
             ToolEnvironment(values={"HTTPS_PROXY": "broker", "SSL_CERT_FILE": "private"}),
         ),
     ):
-        assert await function.entrypoint(args="true") == "ok"
+        assert await function.entrypoint(args="true", workdir="~/build") == "ok"
     called = run.await_args.kwargs
     child = called["env"]
-    assert child["HOME"] == child["MINDROOM_AGENT_WORKSPACE"] == str(policy.workspace)
+    assert called["cwd"] == str(build.resolve())
+    assert child["MINDROOM_AGENT_WORKSPACE"] == str(policy.workspace)
+    assert child.get("HOME") == (str(policy.workspace) if mode == "workspace_write" else None)
     assert child["PATH"] == str(bin_dir)
     assert child["EXTRA_URL"] == child["EXTRA_CA"] == "allowed"
     assert not child.keys() & {
@@ -245,7 +262,7 @@ def test_bwrap_order_and_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     linked_bin.symlink_to("usr/bin", target_is_directory=True)
     monkeypatch.setattr(_bwrap, "_SYSTEM", (str(usr), str(linked_bin), str(nix_store)))
     monkeypatch.setattr(_bwrap, "_SYSTEM_LINKS", ())
-    command = _bwrap.command(
+    command, fds = _bwrap.command(
         ("/bin/bwrap", True),
         ["echo", "ok"],
         cwd=policy.workspace,
@@ -259,6 +276,7 @@ def test_bwrap_order_and_masks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         broker_socket=None,
         interpreter="/absolute/python",
     )
+    assert fds == ()
     assert command[command.index("--symlink") + 1 :][:2] == ["usr/bin", str(linked_bin)]
     assert command[command.index(str(nix_store)) - 1 :][:3] == ["--ro-bind", str(nix_store), str(nix_store)]
     assert command.index("--tmpfs") < command.index(str(policy.storage_root)) < command.index(str(policy.workspace))
@@ -356,7 +374,7 @@ async def test_sandbox_wraps_inside_managed_idle_launchers(tmp_path: Path, monke
     monkeypatch.setattr(
         runner,
         "prepare_local_sandbox",
-        lambda *_: local_sandbox.PreparedLocalSandbox(wrapped, {}, None, lambda: cleanup.append(True)),
+        lambda *_: local_sandbox.PreparedLocalSandbox(wrapped, {}, None, lambda: cleanup.append(True), (42,)),
     )
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(process, "_find_program", lambda *_: wrapped[0])
@@ -375,7 +393,8 @@ async def test_sandbox_wraps_inside_managed_idle_launchers(tmp_path: Path, monke
     )
     spawned: list[Sequence[str]] = []
 
-    async def record(*argv: str, **_kwargs: object) -> asyncio.subprocess.Process:
+    async def record(*argv: str, **kwargs: object) -> asyncio.subprocess.Process:
+        assert kwargs["pass_fds"] == (42,)
         spawned.append(argv)
         msg = "sandbox launcher missing"
         raise FileNotFoundError(msg)

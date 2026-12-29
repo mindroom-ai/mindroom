@@ -8,17 +8,17 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 from mindroom.approval import manager as approval_manager
-from mindroom.approval.placement import approval_tool_digest
+from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.tool_approval import (
     evaluate_tool_approval,
     human_gate,
     resolve_tool_approval_approver,
     toolkit_approval_alias,
 )
-from mindroom.delegation.state import member_slot_id, pending_call_slot
-from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.delegation.state import member_slot_id
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.message_target import MessageTarget
-from mindroom.tool_approval_grants import grant_operation
+from mindroom.tool_approval_grants import grant_operation, requires_exact_worker_approval
 from mindroom.tool_system.events import tool_markers_match_trace
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.tool_function import (
@@ -78,18 +78,11 @@ def identify_approval_tools(
         for requirement in paused.requirements
         if requirement.member_agent_id
     }
-    return tuple(
-        (tool, paused.approval_agent_name or owners.get(tool.tool_call_id) or default_agent_name)
-        for tool in paused.tools
-    )
+    return tuple((tool, owners.get(tool.tool_call_id) or default_agent_name) for tool in paused.tools)
 
 
 def require_ordered_pause_presentation(paused: PausedAttempt, *, show_tool_calls: bool) -> None:
-    """Reject a visible approval handoff whose pending tools have no ordered anchors.
-
-    The card of a team member's own delegation call, ``member_id:call_id``, is anchored by that call in the member's
-    slot.
-    """
+    """Reject a visible approval handoff whose pending tools have no ordered anchors."""
     if not show_tool_calls:
         return
     unordered = "Approval suspension requires an ordered presentation for every pending tool"
@@ -98,15 +91,12 @@ def require_ordered_pause_presentation(paused: PausedAttempt, *, show_tool_calls
     requirements_by_call_id = {
         requirement.tool_execution.tool_call_id: requirement for requirement in paused.requirements
     }
-    member_ids = _team_member_ids(paused.response_presentation_state)
     for tool in paused.tools:
         call_id = tool.tool_call_id
         requirement = requirements_by_call_id.get(call_id)
-        member_id, anchor_id = (None, call_id) if requirement is None else pending_call_slot(requirement, member_ids)
+        member_id = requirement.member_agent_id if requirement is not None else None
         matches = [
-            entry
-            for entry in paused.tool_trace
-            if entry.type == "tool_call_started" and entry.tool_call_id == anchor_id
+            entry for entry in paused.tool_trace if entry.type == "tool_call_started" and entry.tool_call_id == call_id
         ]
         if not matches:
             raise RuntimeError(unordered)
@@ -145,18 +135,27 @@ async def plan_approval_calls(
     """Evaluate policy once and normalize exact calls with integer deadlines; ``human_gate`` decides what policy gates."""
     approver_id = resolve_tool_approval_approver(config, runtime_paths, requester_id)
     tools = config_plugins(config, runtime_paths).tools
-    decisions: dict[str, tuple[ApprovalDecision | None, float, bool, str | None]] = {}
+    decisions: dict[str, tuple[ApprovalDecision | None, float, bool, str | None, str]] = {}
     for tool, invoking_agent in identified:
         toolkit_name = toolkit_owners.get((invoking_agent, tool.tool_name))
+        arguments, placement_digest = approval_card_arguments(
+            tool.tool_name,
+            tool.tool_args,
+            runtime_paths,
+            toolkit_name=toolkit_name,
+            agent_name=invoking_agent,
+            worker_options=tool.worker_approval_options,
+        )
         requires_approval, timeout_seconds = await evaluate_tool_approval(
             config,
             runtime_paths,
             tool.tool_name,
-            dict(tool.tool_args or {}),
+            arguments,
             invoking_agent,
             toolkit_approval_alias(config, tools, toolkit_name, tool.tool_name),
             requester_id=requester_id,
             toolkit_name=toolkit_name,
+            arguments_projected=True,
         )
         tool_authored_confirmation = (
             tool.requires_confirmation is True and tool.approval_type != POLICY_CONFIRMATION_APPROVAL_TYPE
@@ -170,14 +169,18 @@ async def plan_approval_calls(
                 approver_id=approver_id,
                 room_id=room_id,
                 thread_id=thread_id,
-                allow_auto_approve_window=tool.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+                allow_auto_approve_window=(
+                    tool.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE
+                    and not requires_exact_worker_approval(tool.tool_name, toolkit_name)
+                ),
             )
             decision, reason = (
                 (None, None)
                 if gate is None
                 else (ApprovalDecision.APPROVED if gate.approved else ApprovalDecision.DENIED, gate.reason)
             )
-        decisions[tool.tool_call_id] = (decision, timeout_seconds, requires_approval, reason)
+        digest = placement_digest or approval_arguments_digest(tool.tool_args)
+        decisions[tool.tool_call_id] = (decision, timeout_seconds, requires_approval, reason, digest)
     now = datetime.now(UTC)
     calls = tuple(
         ApprovalCall(
@@ -185,7 +188,7 @@ async def plan_approval_calls(
             tool_name=tool.tool_name,
             invoking_agent=invoking_agent,
             toolkit_name=toolkit_owners.get((invoking_agent, tool.tool_name)),
-            arguments_digest=approval_tool_digest(tool.tool_name, tool.tool_args, runtime_paths),
+            arguments_digest=decisions[tool.tool_call_id][4],
             expires_at_ns=int(
                 (now + timedelta(seconds=decisions[tool.tool_call_id][1])).timestamp() * 1_000_000_000,
             ),
@@ -266,6 +269,7 @@ async def _publish_cards(
             tool_name=call.tool_name,
             toolkit_name=call.toolkit_name,
             arguments=deepcopy(dict(tool.tool_args or {})),
+            worker_options=tool.worker_approval_options,
             room_id=target.room_id,
             requester_id=continuation.requester_id,
             approver_user_id=approver,
@@ -285,6 +289,12 @@ async def _publish_cards(
         )
         if card is None:
             raise RuntimeError(failure_reason)
+        if (
+            requires_exact_worker_approval(call.tool_name, call.toolkit_name)
+            and card.arguments_digest != call.arguments_digest
+        ):
+            msg = "The named worker placement changed before its approval card was ready; retry the request."
+            raise RuntimeError(msg)
         cards.append(card)
     if cards:
         assert manager is not None

@@ -102,7 +102,7 @@ def _pod_template(
         state_subpath="workers/test",
         startup_annotations={},
         launch=_build_worker_launch_config(Config(), tool_validation_snapshot={}),
-        private_agent_names=None,
+        workspace_mounts=(),
     )
 
 

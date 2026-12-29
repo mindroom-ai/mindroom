@@ -37,7 +37,7 @@ EMBEDDER_EMPTY_VECTOR_DETAIL = "embedder returned an empty vector"
 #: What an embedding failure proves, set where it is raised: ``credentials`` a rejected credential or permission, which
 #: every later request repeats; ``too_large`` a request over the model's input or tokens-per-minute limit, which a
 #: smaller one may pass; ``cardinality`` a multi-input response with a different number of vectors than inputs.
-_EmbedderFailureKind = Literal["credentials", "too_large", "cardinality", "other"]
+_EmbedderFailureKind = Literal["credentials", "too_large", "cardinality", "rate_limit", "other"]
 
 
 class EmbedderRequestError(RuntimeError):

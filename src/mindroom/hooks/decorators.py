@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 from .types import (
     EVENT_AGENT_STARTED,
     EVENT_JUDGMENT_COMPLETED,
+    EVENT_TOOL_BEFORE_CALL,
     EVENT_TURN_RESOLVE_PLAN,
     SERVICE_SCOPE_EVENTS,
     HookCallback,
@@ -55,8 +56,8 @@ def hook(
     # Judgments can be emitted outside a room or agent; omitted scope observes those too.
     if scope is None and event_name != EVENT_JUDGMENT_COMPLETED:
         scope = "agent"
-    if required and event_name != EVENT_AGENT_STARTED:
-        msg = "required hooks are only supported for agent:started"
+    if required and event_name not in (EVENT_AGENT_STARTED, EVENT_TOOL_BEFORE_CALL):
+        msg = "required hooks are only supported for agent:started and tool:before_call"
         raise ValueError(msg)
     normalized_agents = tuple(agent.strip() for agent in agents or () if agent.strip()) or None
     normalized_rooms = tuple(room.strip() for room in rooms or () if room.strip()) or None

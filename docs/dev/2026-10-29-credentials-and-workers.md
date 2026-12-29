@@ -42,4 +42,4 @@ Docker's backend environment names now belong to the runtime environment policy 
 
 ## Static runner lifecycle
 
-Moving the static runner's worker records to the runner was rejected: listing and cleanup through the runner's existing routes would not carry the touches, failures, and in-flight keepalives the primary observes, and new routes for them would cost more than the per-process record they replace.
+Moving the static runner's worker records to the runner was rejected: the runner cannot see the touches, failures, and in-flight keepalives the primary observes, and routes for them would cost more than the per-process record they replace.

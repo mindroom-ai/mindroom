@@ -111,13 +111,13 @@ def expect(condition: bool, message: str) -> None:
 def run_checks(compose: list[str], project_name: str, proxy_token: str) -> None:
     """Check that the runner reaches nothing on the runtime network while the relay still serves MindRoom."""
     wait_for_relay(compose)
-    workers_url = "http://sandbox-relay:8766/api/sandbox-runner/workers"
+    terminals_url = "http://sandbox-relay:8766/api/sandbox-runner/terminal/sessions?owner=smoke"
     expect(
-        exec_python(compose, "mindroom", HTTP_PROBE, workers_url) == "401",
+        exec_python(compose, "mindroom", HTTP_PROBE, terminals_url) == "401",
         "runner rejects relayed calls without the proxy token",
     )
     expect(
-        exec_python(compose, "mindroom", HTTP_PROBE, workers_url, proxy_token) == "200",
+        exec_python(compose, "mindroom", HTTP_PROBE, terminals_url, proxy_token) == "200",
         "runner accepts relayed calls carrying the proxy token",
     )
     relay_forwarding = run_command(

@@ -24,7 +24,6 @@ from structlog.testing import capture_logs
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import computers, config_lifecycle
 from mindroom.api import main as api_main
-from mindroom.api import workers as workers_api
 from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.computers import router
 from mindroom.constants import resolve_runtime_paths
@@ -34,6 +33,7 @@ from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.worker_computer.client import computer_request
 from mindroom.worker_computer.protocol import BrowserSession, ComputerStatus
 from mindroom.worker_computer.sessions import ComputerError, ComputerSession, ComputerSessionStore, ComputerTarget
+from mindroom.workers import in_use
 from mindroom.workers.backend import WorkerBackend
 from mindroom.workers.models import WorkerHandle, WorkerMaintenanceResult
 from tests.computer_helpers import ComputerPeer, authorized_target, computer_app
@@ -590,7 +590,7 @@ def test_worker_maintenance_touches_computer_stream_before_cleanup(
         lambda *_args, **_kwargs: nullcontext(manager),
     )
     monkeypatch.setattr(
-        workers_api,
+        in_use,
         "maintain_workers",
         lambda _manager: actions.append("maintain") or WorkerMaintenanceResult((), ()),
     )
@@ -981,7 +981,7 @@ async def test_background_maintenance_snapshots_computers_on_owning_loop(
             "lease_configured_primary_worker_manager",
             lambda *_args, **_kwargs: nullcontext(manager),
         )
-        monkeypatch.setattr(workers_api, "maintain_workers", maintain)
+        monkeypatch.setattr(in_use, "maintain_workers", maintain)
         await asyncio.wait_for(
             api_main._worker_cleanup_loop(stop, app, touch_live_workers=lambda _manager: None),
             timeout=1,

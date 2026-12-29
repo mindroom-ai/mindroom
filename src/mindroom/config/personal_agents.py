@@ -9,10 +9,22 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
+from mindroom.ai_policy import intersect_allowlists
 from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AITagAllowlist
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import validate_assigned_call_profiles, validate_matrix_localpart
 from mindroom.constants import AGENT_NAME_PATTERN, RESERVED_ENTITY_NAMES, config_relative_path, tracking_dir
@@ -25,12 +37,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "AI_ZONE",
     "CreatedAgentEntry",
     "GeneratedAgentEdits",
     "PersonalAgentInstance",
     "PersonalAgentRoster",
     "PersonalAgentRosterEntry",
     "PersonalAgentTemplateConfig",
+    "apply_user_overrides",
     "expand_personal_agents",
     "is_possible_unexpanded_personal_agent_name",
     "live_generated_agent_owners",
@@ -48,6 +62,7 @@ _PLACEHOLDER_PATTERN = re.compile(r"\{(user|username|user_display_name|user_firs
 _MAX_USERNAME_LENGTH = 40
 _MAX_DISPLAY_NAME_LENGTH = 100
 _PROBE_USER_ID = "@personal_agent_probe:example.invalid"
+AI_ZONE: TypeAdapter[AITagAllowlist | None] = TypeAdapter(AITagAllowlist | None)
 
 
 def _name_pattern(name: str | None, key: str) -> str:
@@ -97,11 +112,13 @@ class PersonalAgentTemplateConfig(BaseModel):
             "unless access admits others, and the owner is always added to access.users and credential_managers"
         ),
     )
-    users: dict[str, dict[str, Any]] = Field(
+    # StrictStr: expansion reads keys as written, so a decoded YAML !!binary ID would never apply.
+    users: dict[StrictStr, dict[str, Any]] = Field(
         default_factory=dict,
         description=(
             "Per-user agent field overrides as YAML, such as model: opus, keyed by concrete Matrix user ID; "
-            "each replaces the template field whole, so a list or object is not merged"
+            "each replaces the template field whole, so a list or object is not merged, "
+            "except allow_ai_tags, which only narrows the template's"
         ),
         json_schema_extra=dashboard_hint(key_placeholder="@alice:example.org"),
     )
@@ -156,9 +173,6 @@ class PersonalAgentTemplateConfig(BaseModel):
         for user_id, overrides in value.items():
             if "desktop_pairing_users" in overrides:
                 msg = "desktop_pairing_users is not supported for personal agents"
-                raise ValueError(msg)
-            if "allow_ai_tags" in overrides:
-                msg = f"users[{user_id!r}]: allow_ai_tags must be set on the personal agent template"
                 raise ValueError(msg)
             if unknown := sorted(set(overrides) - set(AgentConfig.model_fields)):
                 msg = f"users[{user_id!r}] has unknown agent fields: {', '.join(unknown)}"
@@ -321,13 +335,28 @@ def _with_owner(users: object, owner: str) -> object:
     return users
 
 
+def _narrowed_ai_zone(template: object, user: object) -> object:
+    """Intersect two raw allow_ai_tags values, leaving a malformed one for validation to report."""
+    try:
+        zone = intersect_allowlists(AI_ZONE.validate_python(template), AI_ZONE.validate_python(user))
+    except ValidationError:
+        return user
+    return None if zone is None else sorted(zone)
+
+
+def apply_user_overrides(agent: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """Replace the template agent's fields with one user's, except allow_ai_tags, which a user can only narrow."""
+    merged = deepcopy({**agent, **overrides})
+    if "allow_ai_tags" in overrides:
+        merged["allow_ai_tags"] = _narrowed_ai_zone(agent.get("allow_ai_tags"), overrides["allow_ai_tags"])
+    return merged
+
+
 def personal_agent_data(template: Mapping[str, Any], entry: PersonalAgentRosterEntry) -> dict[str, Any]:
     """Build the raw `agents` entry of one generated agent from its raw template."""
-    agent: dict[str, Any] = deepcopy(dict(template["agent"]))
     users = template.get("users")
     overrides = users.get(entry.user_id) if isinstance(users, dict) else None
-    if isinstance(overrides, dict):
-        agent.update(deepcopy(overrides))
+    agent = apply_user_overrides(template["agent"], overrides if isinstance(overrides, dict) else {})
 
     values = {
         "user": entry.user_id,

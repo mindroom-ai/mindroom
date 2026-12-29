@@ -210,7 +210,6 @@ async def test_streamed_final_stays_owed_until_recovery(
     """One foreground send attempts the frozen FINAL; only recovery resends it."""
     principal = journal_store.principal("code@alice")
     gateway = _delivery_gateway(tmp_path, principal)
-    gateway = replace(gateway, deps=replace(gateway.deps, sending_device_id=lambda: "DEVICE"))
     durable_edit = AsyncMock(
         return_value=MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup"),
     )

@@ -13,7 +13,12 @@ from uuid import uuid4
 
 from mindroom.cancellation import request_task_cancel
 from mindroom.logging_config import get_logger
-from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
+from mindroom.reactive_triggers.models import (
+    FAILURE_NOTICE_THRESHOLD,
+    ReactiveTriggerRecord,
+    ScriptCheckCheckpoint,
+    ScriptCheckSourceSpec,
+)
 from mindroom.reactive_triggers.script_check import (
     check_script_check_access,
     normalize_script_check_event,
@@ -35,7 +40,6 @@ logger = get_logger(__name__)
 _MAX_BACKOFF_SECONDS = 3600.0
 _DEFERRED_RETRY_SECONDS = 30.0
 _UNAUTHORIZED_RECHECK_CAP_SECONDS = 300.0
-_FAILURE_NOTICE_THRESHOLD = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,7 +411,7 @@ class ScriptCheckPoller:
             error_message=sanitized,
             expected_rule_uid=rule.rule_uid,
             expected_revision=cp.revision,
-            open_streak=errors >= _FAILURE_NOTICE_THRESHOLD,
+            open_streak=errors >= FAILURE_NOTICE_THRESHOLD,
         )
         if queued and self._on_enqueued is not None:
             self._on_enqueued()

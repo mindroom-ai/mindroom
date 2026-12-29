@@ -746,6 +746,7 @@ def create_first_run_config(
     *,
     provider: str | None,
     interactive: bool,
+    no_matrix: bool = False,
 ) -> None:
     """Write the starter config that `mindroom run` found missing, asking a terminal for what is still open.
 
@@ -758,7 +759,10 @@ def create_first_run_config(
         msg = f"Invalid --provider value. Use: {_PROVIDER_CHOICES_TEXT}."
         raise ValueError(msg)
     wizard_io = _wizard_io()
-    if interactive:
+    if no_matrix:
+        print_literal("\nLet's create your API-only config at ", runtime_paths.config_path, ".")
+        matrix_selection = unconfigured_self_hosted_matrix_selection()
+    elif interactive:
         print_literal(
             "\n[bold]Welcome to MindRoom![/bold] Let's create your config at ",
             runtime_paths.config_path,
@@ -773,7 +777,8 @@ def create_first_run_config(
             " for MindRoom Chat (mindroom.chat).",
         )
         matrix_selection = hosted_matrix_selection()
-    ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
+    if not no_matrix:
+        ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
 
     console.print(section("Model provider"))
     selection, provider_api_key = resolve_interactive_setup(
@@ -793,7 +798,7 @@ def create_first_run_config(
         model_selection=selection,
         ollama_host=((runtime_paths.env_value("OLLAMA_HOST") or "").strip() or None) if interactive else None,
     )
-    print_setup_summary(selection, io=wizard_io, matrix_label=matrix_selection.summary_label)
+    print_setup_summary(selection, io=wizard_io, matrix_label=None if no_matrix else matrix_selection.summary_label)
     if not selection.ready and (setup := _PROVIDER_PRESETS[selection.primary_preset].setup) is not None:
         console.print("\nMindRoom keeps starting; your agents can answer once you:")
         print_literal("  ", selection.setup_hint or setup.first_run.format(env_path=runtime_paths.env_path))
@@ -1534,6 +1539,8 @@ agents:
       - name: thread_resolution
         defer: true
       - name: thread_snooze
+        defer: true
+      - name: personal_status
         defer: true
       - name: compact_context
         defer: true

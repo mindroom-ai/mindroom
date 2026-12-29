@@ -61,6 +61,28 @@
   color: transparent;
 }
 
+.md-typeset .mr-support {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  margin: 20px 0;
+  color: var(--md-default-fg-color--light);
+  font-size: 15px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.mr-support img {
+  display: block;
+  filter: none;
+}
+
+[data-md-color-scheme="slate"] .mr-support .only-light,
+[data-md-color-scheme="default"] .mr-support .only-dark {
+  display: none;
+}
+
 .md-typeset .mr-hero .mr-tagline {
   margin: 0 0 0.6rem;
   font-size: 1.35em;

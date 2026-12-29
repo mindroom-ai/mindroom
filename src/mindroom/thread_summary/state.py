@@ -46,12 +46,12 @@ THREAD_SUMMARY_MAX_LENGTH = 300
 
 
 class TruncatedThreadHistoryError(RuntimeError):
-    """One thread is longer than a single projected page.
+    """The projection cannot certify the thread's complete history.
 
     Summaries record the number of messages they were given as the size of the
     thread, and every later pass compares against that number. A page of a
-    longer conversation is not that number, and no caller can tell by looking,
-    so the loader refuses rather than returning something countable-looking.
+    longer conversation or one with potentially missed redactions cannot
+    establish that number, so the loader refuses it.
     """
 
 
@@ -301,13 +301,12 @@ async def load_complete_thread_history(
 ) -> ThreadHistoryResult:
     """Load complete thread history from the conversation projection.
 
-    Raises ``TruncatedThreadHistoryError`` for a thread longer than one
-    projected page, because summaries write the count they are given down as
-    the size of the thread.
+    Raises ``TruncatedThreadHistoryError`` if the page is incomplete or room
+    recovery may have missed redactions, because summaries record the thread's size.
     """
     history = await complete_thread_history(conversation_reader, room_id, thread_id)
     if not history.is_full_history:
-        msg = f"Thread {room_id}/{thread_id} is longer than one projected page"
+        msg = f"Complete thread history is unavailable for {room_id}/{thread_id}"
         raise TruncatedThreadHistoryError(msg)
     return history
 

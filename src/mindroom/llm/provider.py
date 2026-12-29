@@ -54,7 +54,8 @@ class Capabilities:
     """What a provider route supports, so policy code stops probing adapter classes.
 
     ``url_media`` holds the media kinds whose URLs the route sends for the provider to fetch; the pipeline downloads
-    the URLs of every other kind (``providers/pipeline/remote_media.py``). ``system_updates`` is set on a route that
+    the URLs of every other kind (``providers/pipeline/remote_media.py``). ``media_protocol`` separates learned media
+    restrictions for providers that offer multiple wires at the same endpoint. ``system_updates`` is set on a route that
     sends a system prompt update (``providers/pipeline/prompt_hold.py``) as a system message where it stands in the
     conversation, which its model follows over the earlier system prompt; it tells whether a request caches its system
     prompt, without which an update keeps no prefix. ``sticky_replay_recovery`` returns a copy of a failed request
@@ -70,6 +71,12 @@ class Capabilities:
     structured_output: StructuredOutput = "json_mode"
     omitted_media: frozenset[MediaKind] = frozenset()
     url_media: frozenset[MediaKind] = frozenset()
+    media_protocol: str | None = None
+    # Azure can serve the same model body through different deployments and API versions.
+    media_azure_route: tuple[str | None, str | None] | None = None
+    # Learn against the model sent on the wire, and only if the route pins that model.
+    media_model_id: str | None = None
+    media_learning: bool = True
     live_screen: bool = False
     native_tool_search: bool = False
     native_compaction: bool = False
@@ -90,10 +97,12 @@ class TokenCounter:
 
     ``estimate`` counts locally, never over the network, and returns None while its encoder is still loading.
     ``pdf_page_tokens`` is the most the model charges for a PDF page, when that is less than the media allowance.
+    ``image_patch_size`` is the width and height in pixels of a one-token image tile when the route prices by tiles.
     """
 
     estimate: Callable[[str], int | None]
     pdf_page_tokens: int | None = None
+    image_patch_size: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -266,6 +275,7 @@ class ModelRequest:
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
     live_vision: LiveVision | None = field(default=None, compare=False, repr=False)
+    check_dispatch: Callable[[], None] | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
@@ -279,6 +289,7 @@ class ModelRequest:
     )
     # Only a targeted inline-file retry needs its unchanged dispatch route stamped on success.
     stamp_inline_retry_route: bool = field(default=False, compare=False, repr=False)
+    cache_anchor_id: str | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None

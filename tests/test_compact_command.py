@@ -1513,7 +1513,6 @@ async def test_compaction_requires_current_hydrated_membership(
                     FORK_CONTENT_KEY: {"thread_id": redacted_root, "event_id": redacted_root},
                 },
                 None,
-                None,
             )
             assert await store.install_hydrated_conversation(
                 room_id=ROOM,

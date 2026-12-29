@@ -49,8 +49,8 @@ async def request_child_approvals(
         response,
         toolkit_owners=toolkit_owners,
     )
-    if paused is None or owner.requester_id is None:
-        msg = "Delegated child paused without supported exact approval requirements"
+    if owner.requester_id is None:
+        msg = "Delegated child cannot request approval without a requester"
         raise RuntimeError(msg)
     # A child can pause long after its job started: the policy and approver current when it asks decide, as for a
     # paused reply.
@@ -68,8 +68,8 @@ async def request_child_approvals(
     gated = any(call.decision is None for call in plan.calls)
     if gated:
         report_child_approval_wait(child, awaiting=True)
-    # A provider can reuse an ID across child turns or delegation batches. A persisted pause ID names the same
-    # delegation gate after restart but distinguishes it from the next batch's gate.
+    # A provider can reuse an ID across child turns or batches. The persisted pause ID names the same call after a
+    # restart, so it keeps its card, and a later call with the same ID gets a card of its own.
     cards = [
         replace(
             call,
@@ -99,8 +99,8 @@ async def request_child_approvals(
     return tuple(
         replace(
             call,
-            decision=ApprovalDecision.APPROVED if approved else ApprovalDecision.DENIED,
-            reason=None if approved else reason,
+            decision=ApprovalDecision.APPROVED if decision.status == "approved" else ApprovalDecision.DENIED,
+            reason=None if decision.status == "approved" else decision.reason,
         )
-        for call, (approved, reason) in zip(plan.calls, decided, strict=True)
+        for call, decision in zip(plan.calls, decided, strict=True)
     )

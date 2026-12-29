@@ -3,7 +3,7 @@
 A card is one Matrix event showing one call: a ``request`` that asks for its
 decision, or a receipt that shows a call a timed grant or a scheduled approval
 already decided. Transaction IDs, frozen payloads, membership tenure, attempts,
-devices, and acknowledgements live in ``matrix_delivery_outbox``; a card's
+and acknowledgements live in ``matrix_delivery_outbox``; a card's
 decision is its call's, in ``approval_calls``. Every Matrix event known to show
 a card has a row in ``approval_card_events``, which is how a click finds its
 card, even after the card retired.
@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from html import escape
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, is_tool_approval_notice
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import ApprovalGrantScope
 
@@ -54,8 +55,10 @@ __all__ = [
     "retire_completed_for_departure",
     "retire_receipts",
     "sender_of",
+    "set_card_body",
     "terminal_content",
     "terminal_resolution",
+    "visible_card_text",
 ]
 
 type _CardKind = Literal["request", "grant_receipt", "scheduled_receipt"]
@@ -175,6 +178,41 @@ def decode_object_payload(value: object, *, description: str) -> dict[str, Any]:
     return decoded
 
 
+def visible_card_text(text: str, *, multiline: bool = False) -> str:
+    """Show invisible controls as escapes, preserving only intentional line breaks."""
+    return "".join(c if c.isprintable() or (multiline and c == "\n") else json.dumps(c)[1:-1] for c in text)
+
+
+def set_card_body(content: dict[str, Any], body: str) -> None:
+    """Replace a card's display text without changing a legacy card's format."""
+    if is_tool_approval_notice(content):
+        body = visible_card_text(body)
+        content["formatted_body"] = escape(body, quote=False)
+    content["body"] = body
+
+
+def _terminal_body(
+    content: Mapping[str, Any],
+    status: DecisionStatus,
+    reason: str | None,
+    *,
+    receipt: bool,
+) -> str:
+    tool_name = content.get("tool_name")
+    label = "Auto-approved" if receipt and status == "approved" else status.title()
+    body = f"{label}: {tool_name}" if isinstance(tool_name, str) else f"Approval {status}"
+    if not is_tool_approval_notice(content):
+        return body
+    if receipt and content.get("approval_target") == "scheduled_call":
+        body = f"Approved for scheduled run: {tool_name}"
+    icon = {"approved": "✅", "denied": "❌", "expired": "⌛"}[status]
+    detail = " ".join(reason.split()) if reason else ""
+    # The edit repeats both texts; keep the rendered reason short while preserving resolution_reason verbatim.
+    if len(detail) > 200:
+        detail = detail[:199] + "…"
+    return f"{icon} {body} — {detail}" if detail else f"{icon} {body}"
+
+
 def terminal_content(
     content: Mapping[str, Any],
     *,
@@ -209,9 +247,7 @@ def terminal_content(
             resolution["auto_approval"] = dict(metadata.auto_approval)
         if metadata.scheduled_scope is not None:
             resolution["scheduled_scope"] = metadata.scheduled_scope
-    tool_name = resolution.get("tool_name")
-    label = "Auto-approved" if publication == "receipt" and status == "approved" else status.title()
-    resolution["body"] = f"{label}: {tool_name}" if isinstance(tool_name, str) else f"Approval {status}"
+    set_card_body(resolution, _terminal_body(content, status, reason, receipt=publication == "receipt"))
     return resolution
 
 

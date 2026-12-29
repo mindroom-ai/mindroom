@@ -984,7 +984,7 @@ async def test_setup_publishes_after_agents_join(room_state: RoomState, monkeypa
     snapshot = await read_room_state(client, ROOM_ID)
     assert snapshot is not None
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
     bot = AsyncMock()
     bot.agent_name = "agent2"
     bot.agent_user = MagicMock(user_id=ids["agent2"].full_id)
@@ -1127,7 +1127,7 @@ async def test_existing_state_is_not_resent_on_reconciliation(
     setup = _room_setup(room_state)
     monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value={"room": ROOM_ID}))
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
     await setup.setup([])
     assert not _writes(client, EVENT_TYPE)
 
@@ -1216,7 +1216,7 @@ async def test_setup_defers_reconciliation_until_admission_reopens(
     setup = _room_setup(room_state, publication_allowed=lambda: False)
     monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value={"room": ROOM_ID}))
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
     await setup.setup([])
     client.room_get_state.assert_not_awaited()
     client.room_put_state.assert_not_awaited()
@@ -1312,7 +1312,7 @@ async def test_fresh_setup_repairs_another_writers_mode(
     setup = _room_setup(room_state)
     monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value={"room": ROOM_ID}))
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
     await setup.setup([])
     assert events[EVENT_TYPE, ""] == {"mode": "room"}
     client.room_get_state.assert_not_awaited()
@@ -1612,7 +1612,7 @@ async def test_startup_admission_reopens_during_joins(
     setup = _room_setup(room_state, publication_allowed=lambda: gate_open)
     monkeypatch.setattr(setup, "ensure_rooms_exist", AsyncMock(return_value={"room": ROOM_ID}))
     monkeypatch.setattr(rooms_module, "reconcile_managed_rooms", AsyncMock(return_value={ROOM_ID: snapshot}))
-    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock())
+    monkeypatch.setattr(setup, "_ensure_room_invitations", AsyncMock(return_value={}))
 
     async def join(name: str) -> None:
         events["m.room.member", ids[name].full_id] = {"membership": "join"}

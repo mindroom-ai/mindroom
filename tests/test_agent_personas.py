@@ -327,7 +327,7 @@ def test_persona_tools_are_never_wire_deferred(tmp_path: Path) -> None:
     runtime = _runtime(tmp_path, tools=[{"filesystem": {"defer": True}}])
     runtime.config.models["default"] = ModelConfig(
         provider="anthropic",
-        id="claude-sonnet-5-5",
+        id="claude-sonnet-5-6",
         extra_kwargs={"api_key": "test-key"},
     )
 

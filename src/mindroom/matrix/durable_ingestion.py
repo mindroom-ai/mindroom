@@ -70,6 +70,8 @@ def _record_disposition(
         return models.IngestionRecordAdmission(models.IngestionRecordDisposition.ROOM_LIFECYCLE)
     if record.kind is RecordKind.LOSS:
         return models.IngestionRecordAdmission(models.IngestionRecordDisposition.HISTORY_LOSS, room_id=record.room_id)
+    if record.kind is RecordKind.ROOM_HISTORY:
+        return models.IngestionRecordAdmission(models.IngestionRecordDisposition.ROOM_HISTORY, room_id=record.room_id)
     member_snapshot = record.kind is RecordKind.STATE and record.source.get("type") == "m.room.member"
     if record.kind is RecordKind.TIMELINE or member_snapshot:
         source = record.clear if record.clear is not None else record.source
@@ -82,7 +84,6 @@ def _record_disposition(
             views = ingestion_timeline_views(
                 room_id=record.room_id,
                 source=source,
-                self_sender=account_id,
                 provenance=provenance,
                 sender_is_managed=sender_is_managed,
                 security_metadata=(

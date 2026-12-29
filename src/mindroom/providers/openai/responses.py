@@ -48,6 +48,7 @@ from mindroom.providers.openai.codex_auth import (
     without_codex_auth_headers,
 )
 from mindroom.providers.openai.codex_usage import (
+    CodexUsageUnauthorized,
     codex_allowance_scope_key,
     invalidate_included_usage,
     observe_codex_response_headers,
@@ -138,11 +139,10 @@ async def _handle_codex_rejection(
     from openai import AuthenticationError  # noqa: PLC0415 - keep the SDK out of module import time
 
     home, manager = auth.home, auth.manager
-    if (
-        home is None
-        or manager is None
-        or not isinstance(error, AuthenticationError)
-        or not str(error.request.url).startswith(f"{CODEX_BASE_URL}/")
+    if home is None or manager is None:
+        return
+    if not isinstance(error, CodexUsageUnauthorized) and (
+        not isinstance(error, AuthenticationError) or not str(error.request.url).startswith(f"{CODEX_BASE_URL}/")
     ):
         return
     token = client.api_key
@@ -514,6 +514,7 @@ class ResponsesAdapter:
             chat=False,
             provider=self.identity.provider,
             endpoint=self.identity.endpoint,
+            typed_content=not self.settings.has_body_overrides(("input",)),
         )
 
     def _request_kwargs(
@@ -733,8 +734,11 @@ class ResponsesAdapter:
                 raise failure from (None if managed else error)
             screen_failure = failure
         except ProviderError as failure:
-            # ResponsesStream has already normalized the failure and identified any rejected media.
-            self._record_codex_failure(failure, auth, allowance_scope)
+            if isinstance(failure, CodexUsageUnauthorized) and client is not None and auth is not None:
+                # The usage probe already demoted passive readings for the rejected login.
+                await _handle_codex_rejection(failure, client, auth, refresh_login=refresh_login, user_scoped=personal)
+            else:
+                self._record_codex_failure(failure, auth, allowance_scope)
             self._marked(failure, dashboard=managed and not personal)
             if live_client is None or not live_client.attempted:
                 raise

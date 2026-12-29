@@ -1040,7 +1040,7 @@ def test_build_debug_report_survives_an_unreadable_tracking_directory(tmp_path: 
 
 def _write_config(path: Path) -> None:
     path.write_text(
-        "models:\n  default:\n    provider: anthropic\n    id: claude-sonnet-5-5\n"
+        "models:\n  default:\n    provider: anthropic\n    id: claude-sonnet-5-6\n"
         "agents:\n  general:\n    display_name: General Agent\n    model: default\n"
         "router:\n  model: default\n"
         "matrix_space:\n  enabled: false\n",

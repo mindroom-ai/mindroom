@@ -1,9 +1,7 @@
 """Paused runs earlier releases stored twice, as tool rows and as requirements, folded into one copy at layout 8.
 
-A paused run once kept each paused call twice: its tool row, and an entry of the row's ``requirements`` column that
-copied the call beside the id its delegation child and hooks are kept under. A paused team row also copied each
-paused member call, naming the member, and a delegation answer recorded while a run was loaded reached only the copy.
-The copies are folded into the calls they repeat once, so every reader reads a paused call from its tool row alone.
+A paused run once kept each confirmation twice: its tool row and a copy in the row's ``requirements`` column.
+A paused team row also copied each paused member call, naming the member.
 
 ``fold_run_requirements`` folds every row in the write transaction that moves a database to layout version 8;
 ``fold_requirements`` folds one run dict the same way, for the Agno-layout conversion, whose paused team rows embed
@@ -16,7 +14,6 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.delegation.state import DELEGATION_FUNCTIONS, DELEGATION_STATE_KEY
 from mindroom.llm.runs import RunStatus
 from mindroom.session_storage.codec import decode_json, decoded_mapping
 from mindroom.session_storage.schema import quote_identifier
@@ -29,30 +26,10 @@ if TYPE_CHECKING:
 
 
 # LEGACY_COMPAT: Paused runs that store each paused call a second time, in their ``requirements``.
-# Legacy format: a run row's ``requirements`` column, or a run dict's ``requirements`` key in an Agno-layout row,
-#   listing one entry per paused call: ``tool_execution``, a copy of the call's tool execution; ``id``, which the
-#   delegation child and hooks of a delegation call are kept under (``parent_requirement_id``, ``hooks``); the
-#   decision ``confirmation``, ``confirmation_note``, or ``external_execution_result``; and, on a paused team row,
-#   ``member_agent_id``, ``member_agent_name``, and ``member_run_id`` for a copy of a paused member call. A loaded run
-#   whose delegation calls the driver answered stored the answers, and a failed one's ``tool_call_error``, only on
-#   these copies. A run's delegation state also listed its pending calls as ``pending_requirements`` beside
-#   ``pending_tools``.
-# Last legacy release: v2026.10.752, which wrote them as every earlier release did; replacement: the next release,
-#   which stores each paused call once, as its tool execution, a delegation call with the id as ``pause_id``, and reads
-#   a paused team's member calls from its paused member rows.
-# Handling: in the step to layout version 8, each entry whose copy still waits folds into a paused tool row of the run
-#   it names, the team's own or its paused member's, with the entry's decision on it where the copy has none, and, for a
-#   delegation call, the entry's id as its ``pause_id``: the row its id already took, else the first paused row under
-#   its call id that no entry took. A team row's member entries fold after the member's own, since only they hold the
-#   answers the driver recorded while the team waited. A resolved entry, which earlier releases kept across a resume
-#   beside a later waiting one that may reuse its call id, leaves its call as stored. An entry without an id or a call,
-#   one whose ids are not text, one naming a member but not its run (Agno 2.5.13 through 3.0.9 and v2026.10.499 on wrote
-#   both together, and Agno 2.4.7 neither), one naming a run that is not paused, and one matching no paused call fold
-#   into nothing, as no release is known to write one that a resume could answer. Delegation state drops
-#   ``pending_requirements``, and every row's ``requirements`` column becomes NULL. The Agno-layout conversion folds
-#   each paused row and the members a paused team row embeds the same way as it decodes them. A release at layout
-#   version 7 opens the folded database but cannot resume a run paused before or after the step, a cost accepted instead
-#   of writing both shapes.
+# Legacy format: a `requirements` column or Agno-layout key listing copies of the waiting tool executions.
+# Last legacy release: v2026.10.752; the next release records confirmation on the tool execution alone.
+# Handling: fold each confirmation into its matching paused tool row, including member rows named by the team;
+#   then clear the requirements column. Resolved and unmatched entries do not replace waiting calls.
 # Coverage: tests/session_storage/test_legacy_run_requirements.py::test_a_decision_only_the_requirement_held_reaches_its_call,
 #   tests/session_storage/test_legacy_run_requirements.py::test_the_paused_call_under_the_id_takes_the_requirement_and_a_delegation_call_its_id,
 #   tests/session_storage/test_legacy_run_requirements.py::test_a_resolved_requirement_never_takes_a_later_call_that_reuses_its_id,
@@ -62,7 +39,6 @@ if TYPE_CHECKING:
 #   tests/session_storage/test_legacy_run_requirements.py::test_a_worker_written_entry_with_a_list_for_its_member_run_does_not_stop_the_upgrade,
 #   tests/session_storage/test_legacy_run_requirements.py::test_a_team_row_s_copy_of_a_member_call_folds_over_the_member_s_own,
 #   tests/session_storage/test_legacy_run_requirements.py::test_a_paused_agent_row_keeps_each_call_once,
-#   tests/session_storage/test_legacy_run_requirements.py::test_a_delegation_answered_only_on_its_requirement_stays_answered,
 #   tests/session_storage/test_legacy_run_requirements.py::test_a_paused_team_row_waits_on_its_member_s_call_from_the_member_row,
 #   tests/session_storage/test_legacy_run_requirements.py::test_a_member_row_s_own_requirement_folds_whatever_its_team_row_copied,
 #   tests/agent_loop/test_run.py::test_a_run_an_earlier_release_paused_with_its_call_stored_twice_resumes_after_the_upgrade,
@@ -116,18 +92,13 @@ def _fold_entry(entry: dict[str, Any], call: dict[str, Any], owner: dict[str, An
 
     That is the row the entry's id already took (``claimed``), as a team row's copy follows its member's own entry, else
     the first paused row under its call id that no entry took: a provider may reuse a call id within a run, and a run's
-    entries list its waiting calls in call order. A delegation call keeps the entry's id as its ``pause_id``, which
-    its child and hooks are kept under.
+    entries list its waiting calls in call order.
     """
     folded = dict(call)
     if (confirmation := entry.get("confirmation")) is not None and folded.get("confirmed") is None:
         folded["confirmed"] = confirmation
         if confirmation is False and (note := entry.get("confirmation_note")) is not None:
             folded["confirmation_note"] = note
-    if (answer := entry.get("external_execution_result")) is not None and folded.get("result") is None:
-        folded["result"] = answer
-    if folded.get("tool_name") in DELEGATION_FUNCTIONS and folded.get("external_execution_required"):
-        folded["pause_id"] = entry["id"]
     tools = owner.get("tools")
     if not isinstance(tools, list):
         return
@@ -149,7 +120,7 @@ def _fold_entry(entry: dict[str, Any], call: dict[str, Any], owner: dict[str, An
 
 
 def _paused_call(tool: dict[str, Any]) -> bool:
-    return bool(tool.get("requires_confirmation") or tool.get("external_execution_required"))
+    return bool(tool.get("requires_confirmation"))
 
 
 def fold_run_requirements(connection: sqlite3.Connection, names: TableNames) -> None:
@@ -184,7 +155,6 @@ def fold_run_requirements(connection: sqlite3.Connection, names: TableNames) -> 
                     f"UPDATE {tools} SET data = ? WHERE run_id = ? AND ord = ?",  # noqa: S608
                     (json.dumps(tool), run_id, position),
                 )
-    _drop_pending_requirements(connection, names)
     connection.execute(f"UPDATE {runs} SET requirements = NULL WHERE requirements IS NOT NULL")  # noqa: S608
 
 
@@ -221,25 +191,6 @@ def _load(
             return None
     loaded[run_id] = _StoredRun(run, [data for (data,) in rows])
     return loaded[run_id]
-
-
-def _drop_pending_requirements(connection: sqlite3.Connection, names: TableNames) -> None:
-    """Drop ``pending_requirements`` from each run's delegation state, which lists its pending calls once."""
-    runs = quote_identifier(names.log_runs)
-    candidates = connection.execute(
-        f"SELECT run_id, metadata FROM {runs} WHERE instr(metadata, ?)",  # noqa: S608
-        ('"pending_requirements"',),
-    ).fetchall()
-    for run_id, raw_metadata in candidates:
-        metadata = decoded_mapping(raw_metadata)
-        state = (metadata or {}).get(DELEGATION_STATE_KEY)
-        if metadata is None or not isinstance(state, dict) or "pending_requirements" not in state:
-            continue
-        del state["pending_requirements"]
-        connection.execute(
-            f"UPDATE {runs} SET metadata = ? WHERE run_id = ?",  # noqa: S608
-            (json.dumps(metadata), run_id),
-        )
 
 
 __all__ = ["fold_requirements", "fold_run_requirements"]

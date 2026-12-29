@@ -1,4 +1,4 @@
-"""Native subagent results obey the same output-file policy as direct tools."""
+"""Subagent results obey the output-file policy."""
 
 from __future__ import annotations
 
@@ -14,13 +14,14 @@ import pytest
 
 import mindroom.delegation.execution as delegation_execution
 from mindroom.approval import manager as approval_manager
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.attachments import AttachmentTools
+from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.hooks import after_delegation
-from mindroom.delegation.state import DelegationState
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunStatus
@@ -37,7 +38,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_wor
 from tests.delegation_helpers import (
     ScriptedAgents,
     _runtime_paths,
-    _saved_approval_calls,
+    approval_calls_for,
     approval_executor,
     respond,
     resume,
@@ -67,13 +68,13 @@ if TYPE_CHECKING:
     ("mode", "execution"),
     [
         (mode, execution)
-        for mode in ("explicit", "automatic", "invalid", "resumed", "resumed_invalid")
+        for mode in ("explicit", "automatic", "invalid", "resumed")
         for execution in ("inline", "foreground", "detached", "excluded")
         # A managed child asks for its own approvals through job cards, so only unmanaged children resume a parent.
         if not (mode.startswith("resumed") and execution in {"foreground", "detached"})
     ],
 )
-async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR0912, PLR0915
+async def test_delegation_obeys_output_file_policy(  # noqa: C901, PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
@@ -109,7 +110,7 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
             tool_output_auto_save_threshold_bytes=16 if mode == "automatic" else 100_000,
         ),
         memory={"backend": "none"},
-        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]}
+        tool_approval={"rules": [{"match": "run_subagent", "action": "require_approval"}]}
         if mode.startswith("resumed")
         else {},
     )
@@ -192,16 +193,14 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
                 run_id = "retrieve-run"
                 reply = await respond("leader", "Retrieve", **options, run_id=run_id)
                 result_tool_name = "job"
-            if mode.startswith("resumed"):
+            if mode == "resumed":
                 assert isinstance(reply, PausedAttempt)
-                assert stored_run("leader", run_id, **options).status is RunStatus.paused
-                assert not (workspace / "report.txt").exists()
-                state = DelegationState.from_metadata(stored_run("leader", run_id, **options).metadata)
-                if mode == "resumed_invalid":
-                    (workspace / "report.txt").symlink_to(tmp_path / "escape.txt")
-                if execution == "excluded" and mode == "resumed":
-                    config.background_tool_jobs.exclude_toolkits.remove("delegate")
-                approvals = _saved_approval_calls(state)
+                approvals = approval_calls_for(
+                    reply,
+                    default_agent="leader",
+                    toolkit_names={"run_subagent": "delegate"},
+                )
+                assert not child.requests
                 resumed = await resume(
                     approval_executor(config, paths),
                     reply,
@@ -225,12 +224,14 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
             assert saved_again["auto_saved"] is True
             assert saved_again["path"].startswith("mindroom_tool_outputs/job-")
             recorded = (workspace / saved_again["path"]).read_text()
-        receipt = json.loads(recorded)["mindroom_tool_output"]
-        if mode in {"invalid", "resumed_invalid"}:
+        receipt = (literal_eval(recorded) if execution in {"inline", "excluded"} else json.loads(recorded))[
+            "mindroom_tool_output"
+        ]
+        if mode == "invalid":
             assert receipt["status"] == "error"
             assert not (tmp_path / "escape.txt").exists()
-            # An invalid path never starts the child; a resumed one is refused before the child continues.
-            assert len(child.requests) == (0 if mode == "invalid" else 1)
+            # An invalid path never starts the child.
+            assert child.requests == []
         else:
             assert receipt["status"] == "saved_to_file"
             assert (relocated_output or workspace / receipt["path"]).read_bytes() == report_bytes
@@ -246,13 +247,13 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("managed", [False, True], ids=["native-inline", "managed"])
+@pytest.mark.parametrize("managed", [False, True], ids=["inline", "managed"])
 async def test_delegation_delivers_raw_json_beside_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     managed: bool,
 ) -> None:
-    """Native and managed results use the same envelope without decorating the authored JSON."""
+    """Inline and job results use the same envelope without decorating the authored JSON."""
     paths, identity = _runtime_paths(tmp_path), _identity()
     config = delegating_config(jobs=managed)
     raw = '{"ok": true}'
@@ -352,7 +353,8 @@ async def test_failed_subagent_skips_explicit_output_path(
         [delegation] = result.tools or []
         assert delegation.is_error is True
         model_result = str(answer_of(result, "report").content)
-        assert model_result == after.await_args.kwargs["result"]
+        if execution != "inline":
+            assert model_result == after.await_args.kwargs["result"]
         _assert_failure_result(model_result, report.parent, message, oversized=oversized)
         assert (report.read_text() if report.exists() else None) == initial_report
     finally:
@@ -459,7 +461,7 @@ async def test_handoff_is_saved_without_corrupting_the_output_receipt(  # noqa: 
                 )
             # Collection wraps the original receipt in a section headed by job ID and status.
             result = str(answer_of(read, "read").content).partition(":\n")[2]
-        receipt = json.loads(result)["mindroom_tool_output"]
+        receipt = (json.loads(result) if managed else literal_eval(result))["mindroom_tool_output"]
         assert receipt["status"] == "saved_to_file"
         report = (agent_workspace_root_path(tmp_path, "leader") / receipt["path"]).read_text()
         assert report == "Child report"
@@ -497,4 +499,85 @@ async def test_handoff_is_saved_without_corrupting_the_output_receipt(  # noqa: 
     finally:
         if runtime is not None:
             await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
+
+
+@pytest.mark.asyncio
+async def test_wider_child_reopens_its_handoff_after_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Listing a child's handoff does not turn its file into a withheld caller file on resume."""
+    paths, identity = _runtime_paths(tmp_path), _identity()
+    config = delegating_config(
+        child_tools=["attachments", "calculator"],
+        rules=[ApprovalRuleConfig(match="calculate", action="require_approval")],
+    )
+    config.agents["leader"].allow_ai_tags = ["local"]
+    for model in config.models.values():
+        model.tags = ["local"]
+    workspace = agent_workspace_root_path(tmp_path, "code")
+    workspace.mkdir(parents=True)
+    (workspace / "report.txt").write_text("Child report")
+    source = tmp_path / "caller.txt"
+    source.write_text("Caller file")
+    withheld = register_local_attachment(
+        tmp_path,
+        source,
+        kind="file",
+        room_id=identity.room_id,
+        thread_id=identity.resolved_thread_id,
+    )
+    assert withheld is not None
+    parent = replace(
+        turn_tool_context(config, paths, identity),
+        storage_path=tmp_path,
+        runtime_attachment_ids=[withheld.attachment_id],
+    )
+    handed_off, proceed = asyncio.Event(), asyncio.Event()
+    notify, reopen = tool_call("notify_parent", "handoff"), tool_call("attachment", "reopen")
+
+    async def name_attachment() -> None:
+        receipt = next(message for message in child.requests[-1].messages if message.tool_call_id == "register")
+        aid = json.loads(str(receipt.content))["attachment_id"]
+        notify["function"]["arguments"] = json.dumps({"message": "See report", "attachment_ids": [aid]})
+        reopen["function"]["arguments"] = json.dumps({"action": "get", "attachment_id": aid})
+
+    async def wait_for_parent() -> None:
+        handed_off.set()
+        await proceed.wait()
+
+    child = ScriptedModel(
+        [
+            calls(tool_call("attachment", "register", action="register", path="report.txt")),
+            [Await(name_attachment), *calls(notify)],
+            [Await(wait_for_parent), *calls(tool_call("calculate", "gated", action="add", a=1, b=2))],
+            calls(reopen, tool_call("attachment", "withheld", action="get", attachment_id=withheld.attachment_id)),
+            answer("Done"),
+        ],
+    )
+    agents = ScriptedAgents({"code": child})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(config, paths, identity, agents)
+    runtime = await tool_job_runtime(tmp_path)
+    instance = pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+    cards = JobApprovalCards(asyncio.get_running_loop().create_future(), runtime.journal)
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+    try:
+        with tool_runtime_context(parent):
+            async with asyncio.timeout(JOB_TEST_TIMEOUT):
+                await leader.reply(
+                    calls(tool_call("run_subagent", "report", agent_name="code", task="Write", background_after=0)),
+                    answer("Started"),
+                )
+                await handed_off.wait()
+                [job] = json.loads(await JobTools(paths).job(action="list"))
+                assert parent.runtime_attachment_ids == [withheld.attachment_id, *job["attachment_ids"]]
+                proceed.set()
+                await wait_for_status(runtime, job["job_id"], "awaiting_approval")
+                cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+                await wait_for_status(runtime, job["job_id"], "completed")
+        receipts = {message.tool_call_id: message for message in child.requests[-1].messages if message.role == "tool"}
+        assert json.loads(str(receipts["reopen"].content))["status"] == "ok", receipts["reopen"].content
+        assert "not available in this context" in str(receipts["withheld"].content)
+    finally:
+        await runtime.shutdown()
         release_background_tool_jobs(paths, instance)

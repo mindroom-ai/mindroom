@@ -280,7 +280,6 @@ def test_plan_copies_member_notifications_as_context_without_mentions(marker: ob
             "origin_server_ts": 1000,
             "content": copied,
         },
-        self_sender=HUMAN_ID,
         provenance=nio.TimelineEventProvenance.LIVE,
         sender_is_managed=lambda sender: sender == CODE_ID,
     )

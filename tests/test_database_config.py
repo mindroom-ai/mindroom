@@ -312,7 +312,7 @@ async def test_runtime_pins_at_startup_and_clears_on_failed_start(
     """The real startup path publishes both settings before preparing configured storage."""
     paths.config_path.write_text("workflow_runs:\n  backend: postgres\n", encoding="utf-8")
 
-    async def inspect_pin(runtime_paths: RuntimePaths, startup: Config) -> list[str]:
+    async def inspect_pin(runtime_paths: RuntimePaths, startup: Config, **_kwargs: object) -> tuple[str, ...]:
         pinned = get_pinned_database_settings(runtime_paths)
         assert pinned is not None
         assert pinned.session_storage.backend == "sqlite"

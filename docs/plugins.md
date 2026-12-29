@@ -224,6 +224,14 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
+
+Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
+
+Plugin API 1.73 adds [model request and answer hooks](hooks.md#model-request-and-answer-hooks) and `required=True` for [`tool:before_call`](hooks.md#gate).
+A plugin that uses any of these declares `"mindroom_plugin_api": "1.73"` in its manifest.
+
+Plugin API 1.72 adds [`tool_approval_arguments`](#deciding-approvals-from-a-plugin), [`answer_interactive_question`](#answering-interactive-questions-from-a-plugin), and [`ResponseResult.interactive_prompt` and `revision_event_id`](hooks.md#message-objects).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -294,6 +302,7 @@ Other `mindroom` modules can change in any release.
 | `mindroom_plugin_api` | string | no | Plugin API version the plugin needs, as `"MAJOR.MINOR"`; see [Plugin API versions](#plugin-api-versions) |
 | `tools_module` | string | no | Relative path to the module with `@register_tool_with_metadata` factories |
 | `oauth_module` | string | no | Relative path to the module defining `register_oauth_providers(settings, runtime_paths)` |
+| `model_module` | string | no | Relative path to the module defining `create_model_stage(settings, state_root)`; see [Model stages](#model-stages) |
 | `memory_module` | string | no | Relative path to the module defining async `create_memory_backend(settings, runtime_paths)`; see [Memory backends](#memory-backends) |
 | `hooks_module` | string | no | Relative path to the module with `@hook` functions and `@automation` checks; when omitted, `tools_module` is scanned for them |
 | `routes_module` | string | no | Relative path to the module defining `router`, a FastAPI `APIRouter` served under `/api/plugins/<name>/`; see [HTTP routes](#http-routes) |
@@ -718,7 +727,8 @@ Inside a Matrix-connected agent run, `mindroom.plugin_api.get_tool_runtime_conte
 It carries `room_id`, `thread_id`, `resolved_thread_id`, `requester_id`, `agent_name`, the Matrix client, the active config, and runtime paths.
 `thread_id` is the thread the inbound message named, while `resolved_thread_id` is the conversation thread after plain replies are resolved to their thread.
 `context.execution_identity` names who the call runs for: the agent, inside a team the member that called the tool, the account that answers, the requester, and the conversation.
-`mindroom.plugin_api.current_execution_identity()` returns that identity also for calls without a Matrix conversation, such as OpenAI-compatible API and MCP gateway calls, or `None` outside a tool call.
+`mindroom.plugin_api.current_execution_identity()` also returns the identity in model-loop hooks and in runs without a Matrix conversation, such as headless turns, OpenAI-compatible API calls, and MCP gateway calls.
+It returns `None` when no execution identity is bound.
 `context.hooks` is a `HookBindings` with the turn's hook capabilities, such as `message_sender`, `room_state_querier`, `room_state_putter`, and `matrix_admin`, each `None` when the turn has none.
 `await context.hooks.message_sender(room_id, body, thread_id, source_hook, extra_content, *, trigger_dispatch=False, mentions=None, wake_mentioned=True)` sends a message from the turn's bot, with `source_hook` such as `"my-plugin:my-tool"` naming what sent it; `extra_content`, `trigger_dispatch`, `mentions`, and `wake_mentioned` work as in a hook's [`ctx.send_message`](hooks.md#sending-messages), but the message does not carry the turn's requester.
 `context.turn_id` names the agent turn the call belongs to, which that turn's hooks carry as `ctx.turn_id`, or is `None` for a call outside a turn, such as a background script's; in a delegated subagent's turn, `context.parent_turn_id` names the turn that delegated it.
@@ -755,6 +765,9 @@ async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
 ```
 
 ### Redacting credentials
+
+The built-in `shell.run_worker_command` appears as `run_shell_command` to [tool hooks](hooks.md#gate), so existing shell policies continue to apply.
+Check `ctx.arguments.get("worker")` when your policy needs to distinguish a named-worker call.
 
 To keep or show text from a tool call, such as a shell command or a search query, without the credentials it may carry, pass it through `redact_sensitive_text` from `mindroom.plugin_api`, which needs plugin API 1.17:
 
@@ -1350,8 +1363,9 @@ An `AgentWorkspace` holds the agent's `name`, `user_id`, `display_name`, whether
 `agents()` and `agent()` read the room's power levels for `files` and `terminal` as `power()` does, with its answers.
 MindRoom resolves `root` itself, never from the request; a route that opens files there uses `resolve_agent_file` and `write_agent_file` (see [Agent files](#agent-files)) with `file_access="workspace"`, which refuse a path or link that leaves it, since code the agent runs can plant links in its workspace.
 
-`await client_rooms(request, candidates)` returns those of the room IDs in `candidates` that the session's user is joined to now, in their order.
-It checks each room as `require_room_member` does and leaves out a room whose check fails, and it answers 401 without a live session and 503 with `Room membership is unavailable.` outside `mindroom run`.
+`await client_rooms(request, candidates)` returns the room IDs the session's user is joined to, in candidate order, for listings answered over HTTP and not for routes that post to a room.
+A user who leaves during the membership read may still appear in that one answer.
+It leaves out a room whose check fails, answers 401 without a live session, and answers 503 with `Room membership is unavailable.` outside `mindroom run`.
 A plugin that uses `require_room_reader` or `client_rooms` states `"mindroom_plugin_api": "1.7"` in its manifest, one that uses `modes()` or `set_modes()` states `"1.9"`, one that calls `history()` states `"1.11"`, one that uses `agents()` or `agent()` states `"1.13"`, one that relies on `terminal` being `none` for a shell in the primary process, or `watch` for a `static_runner` that does not mount the agents' storage, states `"1.18"`, and one that relies on `files` being `read` for writing toolkits on such a `static_runner` states `"1.19"`.
 A plugin that calls `human_members()` states `"mindroom_plugin_api": "1.65"`.
 
@@ -1705,6 +1719,34 @@ A lifecycle module that fails to import or defines no `lifespan` logs `Plugin li
 Either failure costs the plugin only its lifespan, and its tools, hooks, and routes keep working, except that a lifecycle module that fails to import also fails a module that imports it: MindRoom then skips the plugin when that is its tools or hooks module, and serves no routes when it is its routes module.
 A plugin with a lifecycle module states `"mindroom_plugin_api": "1.8"` in its manifest, so an older MindRoom skips it with a clear reason.
 
+## Model stages
+
+Set top-level `model_stage` to `plugin:<manifest name>` to enable one model stage for configured model calls, including helper calls and fallback models.
+The default is `null` (no stage).
+The selected plugin must be enabled and loadable; configuration validation, startup, and reload refuse a missing or broken selection.
+A model call in a process that has not loaded the selected plugin also fails instead of bypassing it.
+A knowledge refresh child that is already running may finish with the model stage it started with.
+
+The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(settings, state_root)`.
+At runtime, MindRoom loads a model module only for the selected stage unless another plugin capability uses the same module.
+`mindroom plugins check` imports the declared model module and validates the factory signature without calling it.
+The factory receives plugin settings and its private state directory once when preparing a publication, and returns a synchronous binder taking the configured model name, provider, and model identity.
+Use string mapping keys in plugin settings, since a knowledge refresh child receives them as JSON.
+Invalid settings fail preparation without replacing the published generation; plain configuration validation does not initialize plugin state.
+The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
+A model with a bound stage exposes no native history route, so MindRoom uses its ordinary history and compaction instead of planning or replaying provider checkpoints.
+A bound stage also defaults Responses requests to `store: false` for explicit replay when `store` is not set.
+The stage is responsible for projecting the history it passes to the adapter.
+A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values from `inner.stream(request)` with any stage-specific changes.
+`RequestProjection(rewrite, inputs=None)` applies the same deterministic request rewrite for sizing and identity without performing network I/O.
+Pass `inputs` when state affects the rewrite.
+A rewrite of an earlier message must not depend on later messages unless `inputs` returns those dependencies, because usage anchors can reuse the earlier prefix without rechecking its rewritten text.
+The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.
+Only `ModelStageError` guarantees refusal without retry or failover.
+Convert only the stage's own unexpected failures in its stream and `on_send` to `ModelStageError` with safe text; let errors from `inner.stream(request)` through unchanged so provider retries and failover still work.
+Import these types and the `Message`, `TextDelta`, `ReasoningDelta`, `ReasoningReset`, `StreamProgress`, `ToolCallReady`, and `TurnCompleted` values from `mindroom.plugin_api`.
+The same module exports `arguments_object(value)` to parse tool arguments, `is_text_mime_type(mime_type)` to recognize text attachments, and `file_text(data)` to decode text file bytes.
+
 ## Memory backends
 
 A plugin can supply one provider for automatic recall, the existing `memory` tool, and eligible completed conversations.
@@ -1927,7 +1969,7 @@ For an entrypoint, record a reference to the entire reusable source on each turn
 A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
 Exposure records are provenance, not permission to publish.
 Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
-Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
+Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots and approval retention.
 
 ## Event sources
 
@@ -2612,7 +2654,9 @@ async def on_button(approval_id: str, user_id: str, choice: str) -> None:
 ```
 
 Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
-If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
+If the preview is truncated but the card is approvable, show the requester the full arguments before they approve: `await tool_approval_arguments(approval_id, *, acting_user_id)` returns them as the card shows them, or you can link to the Matrix card.
+Reading uses the same access rules as deciding and raises `ToolApprovalDecisionRefusedError` if access is refused or the card is not approvable.
+It raises `LookupError` for an unknown or finished approval and `RuntimeError` when MindRoom is not running, the card cannot be read, or it is called during a tool call.
 If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
 
 `await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
@@ -2628,7 +2672,35 @@ A timed approval also raises `ToolApprovalDecisionRefusedError` if the card does
 It raises `RuntimeError` if MindRoom is not running, if the agent that posted the card is not in its room, if the homeserver's current membership could not be verified, or if called during a tool call.
 MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
-A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
+Declare `"mindroom_plugin_api": "1.47"` or higher to use `decide_tool_approval`, and `"mindroom_plugin_api": "1.72"` or higher to use `tool_approval_arguments`.
+
+## Answering interactive questions from a plugin
+
+A plugin can offer the options of an agent's [interactive question](interactive.md) somewhere else, such as buttons in a chat app, by calling `answer_interactive_question` from `mindroom.plugin_api` when someone picks one:
+
+```python
+from mindroom.plugin_api import InteractiveAnswerRefusedError, answer_interactive_question
+
+
+async def on_button(question_event_id: str, revision_event_id: str, user_id: str, option: int) -> None:
+    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
+    try:
+        await answer_interactive_question(
+            question_event_id, revision_event_id=revision_event_id, option=option, acting_user_id=user_id,
+        )
+    except InteractiveAnswerRefusedError as error:
+        ...  # Show the person str(error).
+```
+
+Use the [after-response hook](hooks.md#message-objects) to build the buttons from `interactive_prompt`: keep `response_event_id` as `question_event_id` and `revision_event_id` with them.
+The numeric keys `"1"` through `"n"` of `options` and `option_labels` give the button order; pass the selected number as an `int`.
+MindRoom posts the answer on the person's behalf as "<name> chose <number>: <label>", targeting only that question revision even if older questions are still open.
+The result's `status` is `"submitted"` when Matrix accepted the message, not necessarily when it won the selection.
+It is `"already_answered"` if the revision was already answered or `"not_found"` if it is no longer visible, is unknown, or its agent is not running.
+It raises `InteractiveAnswerRefusedError` if the person cannot send messages or use the agent in that room, the room is a contact room, or the option does not exist.
+It raises `TypeError` if `option` is not an `int`, and `RuntimeError` if MindRoom is not running, no MindRoom account is in the room, the room's membership could not be verified, the answer could not be sent, or it is called during a tool call.
+MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered before answering for them.
+A plugin that uses it declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators
 

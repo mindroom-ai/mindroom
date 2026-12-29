@@ -29,7 +29,6 @@ import pytest
 from mindroom import interactive, response_runner
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli import cli_approval_waits
-from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
 from mindroom.agent_cli.session import CliAuthenticationError, CliTurnOwner, TurnToolRegistry
 from mindroom.ai_runtime import queued_message_signal_context
@@ -134,7 +133,7 @@ from mindroom.reply_presentation import (
     Segment,
     encode_presentation,
 )
-from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt, prepare_memory_and_model_context
+from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest, response_typing_indicator
@@ -185,6 +184,7 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.approval_exemptions import register_tool_approval_exemption
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
     StreamingPresentation,
@@ -253,7 +253,6 @@ from tests.support.turn_mocks import install_model_providers, make_visible_messa
 from tests.test_agent_tool_calls import _catalog
 from tests.test_response_attempt import _Span
 from tests.test_response_turn import (
-    _continuation,
     _ctx,
     _model_switch_execution,
     _streaming_adapter,
@@ -344,7 +343,6 @@ async def test_process_shutdown_refuses_new_response_owners_for_good() -> None:
             accidentally_owned = runner.inbox.track_inbox_response(
                 refused_response,
                 name="test_late_process_shutdown_response",
-                recovery_proof_ready=lambda: True,
                 room_id=_target().room_id,
             )
     finally:
@@ -361,7 +359,6 @@ async def test_process_shutdown_refuses_new_response_owners_for_good() -> None:
         runner.inbox.track_inbox_response(
             late_response,
             name="test_response_after_resume_attempt",
-            recovery_proof_ready=lambda: True,
             room_id=_target().room_id,
         )
     assert late_response.cr_frame is None
@@ -370,26 +367,20 @@ async def test_process_shutdown_refuses_new_response_owners_for_good() -> None:
 
 @pytest.mark.asyncio
 async def test_process_shutdown_releases_claim_when_response_never_starts() -> None:
-    """Task-lifetime cleanup must release a claim before recovery proof."""
+    """Task-lifetime cleanup must release a claim even when the task never ran."""
     inbox = _inbox()
     response_started = False
     claim = live_turn_claim("$source")
-    proof_claim_states: list[bool] = []
 
     async def never_started_response() -> None:
         nonlocal response_started
         response_started = True
-
-    def recovery_proof_ready() -> bool:
-        proof_claim_states.append(turn_claim_is_live(claim))
-        return not turn_claim_is_live(claim)
 
     response = never_started_response()
     try:
         response_task = inbox.track_inbox_response(
             response,
             name="test_never_started_claimed_response",
-            recovery_proof_ready=recovery_proof_ready,
             claim=claim,
             room_id=_target().room_id,
         )
@@ -406,7 +397,6 @@ async def test_process_shutdown_releases_claim_when_response_never_starts() -> N
 
     assert response_started is False
     assert not turn_claim_is_live(claim)
-    assert proof_claim_states == [False]
     assert inbox.pending_inbox_response_count == 0
 
 
@@ -435,7 +425,6 @@ async def test_inbox_response_releases_its_claim_before_its_sources_return_to_th
     task = inbox.track_inbox_response(
         response(),
         name="inbox_response:$source",
-        recovery_proof_ready=lambda: True,
         claim=claim,
         source_event_ids=("$source",),
         room_id=_target().room_id,
@@ -474,7 +463,6 @@ async def test_inbox_waits_for_terminal_source_cleanup(
     retry_sources = Mock()
     inbox = _inbox(replies=replies, retry_approval_sources=retry_sources)
     claim = live_turn_claim("$source")
-    proof = Mock(return_value=False)
     finishing = asyncio.Event()
 
     async def response() -> None:
@@ -485,7 +473,6 @@ async def test_inbox_waits_for_terminal_source_cleanup(
     task = inbox.track_inbox_response(
         response(),
         name="inbox_response:$source",
-        recovery_proof_ready=proof,
         claim=claim,
         source_event_ids=("$source",),
         room_id=_target().room_id,
@@ -509,7 +496,6 @@ async def test_inbox_waits_for_terminal_source_cleanup(
 
     assert not turn_claim_is_live(claim)
     retry_sources.assert_called_once_with(_target().room_id, ("$source",))
-    proof.assert_not_called()
     assert inbox.pending_inbox_response_count == 0
 
 
@@ -526,7 +512,6 @@ async def test_inbox_response_refused_at_shutdown_releases_its_claim() -> None:
         inbox.track_inbox_response(
             response,
             name="inbox_response:$source",
-            recovery_proof_ready=lambda: True,
             claim=claim,
             room_id=_target().room_id,
         )
@@ -657,7 +642,6 @@ async def _admit_approval_source(store: PrincipalStore, *, event_id: str = "$sou
             sender="@user:localhost",
             origin_server_ts=1,
             content={"body": "run it"},
-            replaces_event_id=None,
             redacts_event_id=None,
         ),
     )
@@ -676,57 +660,10 @@ def _ordered_pause(paused: PausedAttempt) -> PausedAttempt:
 
 
 @pytest.mark.asyncio
-async def test_repeated_inbox_drains_keep_failed_recovery_proof_fail_closed() -> None:
-    """Later recoverable and empty drains must not erase an earlier unsafe cancellation."""
+async def test_process_shutdown_holds_an_ended_response_until_its_drain() -> None:
+    """A response the shutdown signal ended stays owned until the drain has seen it end."""
     inbox = _inbox()
     response_started = asyncio.Event()
-
-    async def interrupted_response() -> None:
-        response_started.set()
-        await asyncio.Event().wait()
-
-    response_task = inbox.track_inbox_response(
-        interrupted_response(),
-        name="test_unrecoverable_interrupted_response",
-        recovery_proof_ready=lambda: False,
-        room_id=_target().room_id,
-    )
-    await response_started.wait()
-
-    assert await inbox.drain_inbox_responses(cancel_after_seconds=0) is False
-    assert inbox.incomplete_inbox_responses_recoverable is False
-    await asyncio.gather(response_task, return_exceptions=True)
-    await asyncio.sleep(0)
-
-    recoverable_response_started = asyncio.Event()
-
-    async def recoverable_interrupted_response() -> None:
-        recoverable_response_started.set()
-        await asyncio.Event().wait()
-
-    recoverable_response_task = inbox.track_inbox_response(
-        recoverable_interrupted_response(),
-        name="test_recoverable_interrupted_response",
-        recovery_proof_ready=lambda: True,
-        room_id=_target().room_id,
-    )
-    await recoverable_response_started.wait()
-
-    assert await inbox.drain_inbox_responses(cancel_after_seconds=0.01) is False
-    assert inbox.incomplete_inbox_responses_recoverable is False
-    await asyncio.gather(recoverable_response_task, return_exceptions=True)
-    await asyncio.sleep(0)
-
-    assert await inbox.drain_inbox_responses(cancel_after_seconds=0) is True
-    assert inbox.incomplete_inbox_responses_recoverable is False
-
-
-@pytest.mark.asyncio
-async def test_process_shutdown_accepts_clean_response_without_recovery_proof() -> None:
-    """A clean terminal response has completed its contract without recovery."""
-    inbox = _inbox()
-    response_started = asyncio.Event()
-    recovery_proof_checked = False
 
     async def response_finishes_cleanly() -> None:
         response_started.set()
@@ -735,21 +672,15 @@ async def test_process_shutdown_accepts_clean_response_without_recovery_proof() 
         except asyncio.CancelledError:
             return
 
-    def invalid_recovery_proof() -> bool:
-        nonlocal recovery_proof_checked
-        recovery_proof_checked = True
-        msg = "clean completion must not consult recovery"
-        raise RuntimeError(msg)
-
     response_task = inbox.track_inbox_response(
         response_finishes_cleanly(),
         name="test_clean_process_shutdown_response",
-        recovery_proof_ready=invalid_recovery_proof,
         room_id=_target().room_id,
     )
     await response_started.wait()
     inbox.begin_process_shutdown()
     await response_task
+    assert inbox.pending_response_phase_counts == {"ended": 1}
 
     assert (
         await inbox.drain_inbox_responses(
@@ -758,28 +689,22 @@ async def test_process_shutdown_accepts_clean_response_without_recovery_proof() 
         )
         is True
     )
-    assert recovery_proof_checked is False
+    assert inbox.pending_inbox_response_count == 0
 
 
 @pytest.mark.asyncio
-async def test_process_shutdown_reports_terminal_durable_response_as_drained() -> None:
-    """A terminal process-cancelled response with durable recovery proof is drained."""
+async def test_process_shutdown_reports_a_cancelled_response_as_drained() -> None:
+    """An orderly drain that had to cancel a response succeeds once it ended."""
     inbox = _inbox()
     response_started = asyncio.Event()
-    recovery_proof_checked = asyncio.Event()
 
     async def interrupted_response() -> None:
         response_started.set()
         await asyncio.Event().wait()
 
-    async def durable_recovery_ready() -> bool:
-        recovery_proof_checked.set()
-        return True
-
     response_task = inbox.track_inbox_response(
         interrupted_response(),
-        name="test_durable_process_shutdown_response",
-        recovery_proof_ready=durable_recovery_ready,
+        name="test_cancelled_process_shutdown_response",
         room_id=_target().room_id,
     )
     await response_started.wait()
@@ -792,44 +717,8 @@ async def test_process_shutdown_reports_terminal_durable_response_as_drained() -
         )
         is True
     )
-    assert recovery_proof_checked.is_set()
-    assert inbox.incomplete_inbox_responses_recoverable is True
-    assert response_task.done()
-
-
-@pytest.mark.asyncio
-async def test_process_shutdown_waits_for_durable_proof_to_become_ready() -> None:
-    """A terminal task may commit its recovery handoff just after cancellation."""
-    inbox = _inbox()
-    response_started = asyncio.Event()
-    proof_attempts = 0
-
-    async def interrupted_response() -> None:
-        response_started.set()
-        await asyncio.Event().wait()
-
-    async def eventually_durable_recovery() -> bool:
-        nonlocal proof_attempts
-        proof_attempts += 1
-        await asyncio.sleep(0)
-        return proof_attempts >= 3
-
-    response_task = inbox.track_inbox_response(
-        interrupted_response(),
-        name="test_eventually_durable_process_response",
-        recovery_proof_ready=eventually_durable_recovery,
-        room_id=_target().room_id,
-    )
-    await response_started.wait()
-    inbox.begin_process_shutdown()
-
-    assert await inbox.drain_inbox_responses(
-        cancel_after_seconds=0.05,
-        shutdown_intent=ORDERLY_SHUTDOWN,
-    )
-    assert proof_attempts == 3
-    assert inbox.incomplete_inbox_responses_recoverable
-    assert response_task.done()
+    assert response_task.cancelled()
+    assert inbox.pending_inbox_response_count == 0
 
 
 @pytest.mark.asyncio
@@ -852,7 +741,6 @@ async def test_process_shutdown_retries_cancellation_within_bounded_cleanup() ->
     response_task = inbox.track_inbox_response(
         layered_cleanup(),
         name="test_layered_process_shutdown_cleanup",
-        recovery_proof_ready=lambda: True,
         room_id=_target().room_id,
     )
     await response_started.wait()
@@ -902,7 +790,6 @@ async def test_a_successor_runtime_inherits_cancelled_responses(
     inbox.track_inbox_response(
         response(),
         name="test_inherited_response",
-        recovery_proof_ready=lambda: True,
         room_id=_target().room_id,
     )
     await response_started.wait()
@@ -934,7 +821,6 @@ async def test_process_shutdown_keeps_indefinitely_resistant_response_owned() ->
     response_task = inbox.track_inbox_response(
         indefinitely_resistant_response(),
         name="test_indefinitely_resistant_process_response",
-        recovery_proof_ready=lambda: True,
         room_id=_target().room_id,
     )
     await response_started.wait()
@@ -957,221 +843,6 @@ async def test_process_shutdown_keeps_indefinitely_resistant_response_owned() ->
         if not response_task.done():
             response_task.cancel()
         await asyncio.gather(response_task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_process_shutdown_bounds_async_recovery_proof() -> None:
-    """A stuck journal/outbox proof must not outlive the response-drain budget."""
-    inbox = _inbox()
-    response_started = asyncio.Event()
-    proof_started = asyncio.Event()
-    proof_cancelled = asyncio.Event()
-    release_proof = asyncio.Event()
-
-    async def interrupted_response() -> None:
-        response_started.set()
-        await asyncio.Event().wait()
-
-    async def stuck_recovery_proof() -> bool:
-        proof_started.set()
-        try:
-            await release_proof.wait()
-        except asyncio.CancelledError:
-            proof_cancelled.set()
-            raise
-        return True
-
-    response_task = inbox.track_inbox_response(
-        interrupted_response(),
-        name="test_stuck_process_shutdown_recovery_proof",
-        recovery_proof_ready=stuck_recovery_proof,
-        room_id=_target().room_id,
-    )
-    await response_started.wait()
-    inbox.begin_process_shutdown()
-
-    try:
-        with pytest.raises(
-            ResponseShutdownTimeoutError,
-            match="recovery proof",
-        ):
-            await asyncio.wait_for(
-                inbox.drain_inbox_responses(
-                    cancel_after_seconds=0.02,
-                    shutdown_intent=ORDERLY_SHUTDOWN,
-                ),
-                timeout=0.2,
-            )
-        assert proof_started.is_set()
-        await asyncio.wait_for(proof_cancelled.wait(), timeout=0.02)
-        await asyncio.sleep(0)
-        assert response_task.done()
-        assert inbox.pending_inbox_response_count == 1
-        assert inbox.pending_response_phase_counts == {"recovery_proof": 1}
-    finally:
-        release_proof.set()
-        await asyncio.gather(response_task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_process_shutdown_retains_cancellation_resistant_recovery_proof_owner() -> None:
-    """The proof deadline returns while its still-live store reader stays owned."""
-    inbox = _inbox()
-    response_started = asyncio.Event()
-    proof_cancelled = asyncio.Event()
-    release_proof = asyncio.Event()
-    proof_finished = asyncio.Event()
-    drain_done_when_proof_cancelled: list[bool] = []
-
-    async def interrupted_response() -> None:
-        response_started.set()
-        await asyncio.Event().wait()
-
-    async def cancellation_resistant_proof() -> bool:
-        try:
-            while not release_proof.is_set():
-                try:
-                    await release_proof.wait()
-                except asyncio.CancelledError:
-                    drain_done_when_proof_cancelled.append(drain.done())
-                    proof_cancelled.set()
-            return True
-        finally:
-            proof_finished.set()
-
-    response_task = inbox.track_inbox_response(
-        interrupted_response(),
-        name="test_resistant_process_shutdown_recovery_proof",
-        recovery_proof_ready=cancellation_resistant_proof,
-        room_id=_target().room_id,
-    )
-    await response_started.wait()
-    inbox.begin_process_shutdown()
-    drain = asyncio.create_task(
-        inbox.drain_inbox_responses(
-            cancel_after_seconds=0.01,
-            shutdown_intent=ORDERLY_SHUTDOWN,
-        ),
-    )
-
-    try:
-        await asyncio.wait_for(proof_cancelled.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-        # Only a drain that waited, however briefly, lets the cancellation reach the proof before it returns.
-        assert drain_done_when_proof_cancelled[:1] == [True], "the drain waited for its recovery proof"
-        with pytest.raises(ResponseShutdownTimeoutError, match="recovery proof"):
-            drain.result()
-        assert inbox.pending_inbox_response_count == 1
-    finally:
-        release_proof.set()
-        await asyncio.wait_for(proof_finished.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-        await asyncio.gather(drain, return_exceptions=True)
-        await asyncio.sleep(0)
-        await asyncio.gather(response_task, return_exceptions=True)
-
-    assert await inbox.finish_process_shutdown_recovery(timeout_seconds=0)
-    assert inbox.pending_inbox_response_count == 0
-
-
-@pytest.mark.asyncio
-async def test_process_shutdown_reuses_late_recovery_proof_on_cleanup_retry() -> None:
-    """A proof finishing after its deadline remains the one retry consumes."""
-    inbox = _inbox()
-    response_started = asyncio.Event()
-    proof_started = asyncio.Event()
-    release_proof = asyncio.Event()
-    proof_finished = asyncio.Event()
-    proof_calls = 0
-
-    async def interrupted_response() -> None:
-        response_started.set()
-        await asyncio.Event().wait()
-
-    async def cancellation_resistant_proof() -> bool:
-        nonlocal proof_calls
-        proof_calls += 1
-        proof_started.set()
-        try:
-            while not release_proof.is_set():
-                with suppress(asyncio.CancelledError):
-                    await release_proof.wait()
-            return True
-        finally:
-            proof_finished.set()
-
-    response_task = inbox.track_inbox_response(
-        interrupted_response(),
-        name="test_late_recovery_proof_reuse",
-        recovery_proof_ready=cancellation_resistant_proof,
-        room_id=_target().room_id,
-    )
-    await response_started.wait()
-    inbox.begin_process_shutdown()
-
-    with pytest.raises(
-        ResponseShutdownTimeoutError,
-        match="recovery proof",
-    ):
-        await inbox.drain_inbox_responses(
-            cancel_after_seconds=0.01,
-            shutdown_intent=ORDERLY_SHUTDOWN,
-        )
-
-    assert proof_started.is_set()
-    assert inbox.pending_inbox_response_count == 1
-    release_proof.set()
-    await asyncio.wait_for(proof_finished.wait(), timeout=0.1)
-    await asyncio.sleep(0)
-
-    assert await inbox.drain_inbox_responses(
-        cancel_after_seconds=0,
-        shutdown_intent=ORDERLY_SHUTDOWN,
-    )
-    assert inbox.incomplete_inbox_responses_recoverable
-    assert inbox.pending_inbox_response_count == 0
-    assert proof_calls == 1
-    await asyncio.gather(response_task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_recovery_proofs_wait_until_every_response_is_terminal() -> None:
-    """A live response must fail the gate before any durable proof can block."""
-    inbox = _inbox()
-    proof_started = asyncio.Event()
-    release_proof = asyncio.Event()
-
-    async def finished_response() -> None:
-        return
-
-    async def live_response() -> None:
-        await asyncio.Event().wait()
-
-    async def stuck_recovery_proof() -> bool:
-        proof_started.set()
-        await release_proof.wait()
-        return True
-
-    finished_task = asyncio.create_task(finished_response())
-    live_task = inbox.track_inbox_response(
-        live_response(),
-        name="terminal_gate",
-        recovery_proof_ready=stuck_recovery_proof,
-        room_id=_target().room_id,
-    )
-    await finished_task
-
-    try:
-        assert (
-            await inbox._recovery_proofs_are_ready(
-                dict(inbox._inbox_response_tasks),
-                deadline=asyncio.get_running_loop().time() + 0.02,
-            )
-            is False
-        )
-        assert not proof_started.is_set()
-    finally:
-        release_proof.set()
-        live_task.cancel()
-        await asyncio.gather(live_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1220,7 +891,6 @@ async def test_process_shutdown_drains_four_owned_response_lifecycles(
             coordinator.inbox.track_inbox_response(
                 owned_response(index),
                 name=f"test_process_shutdown_response_{index}",
-                recovery_proof_ready=lambda: True,
                 room_id=_target().room_id,
             )
             for index in range(4)
@@ -1251,69 +921,6 @@ async def test_process_shutdown_drains_four_owned_response_lifecycles(
 
 
 @pytest.mark.asyncio
-async def test_process_shutdown_starts_terminal_proof_while_peer_unwinds() -> None:
-    """A terminal response uses the shared cleanup window to prove its handoff."""
-    inbox = _inbox()
-    fast_started = asyncio.Event()
-    slow_started = asyncio.Event()
-    slow_cancelled = asyncio.Event()
-    release_slow = asyncio.Event()
-    proof_started = asyncio.Event()
-    release_proof = asyncio.Event()
-
-    async def fast_response() -> None:
-        fast_started.set()
-        await asyncio.Event().wait()
-
-    async def slow_response() -> None:
-        slow_started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            slow_cancelled.set()
-            await release_slow.wait()
-            raise
-
-    async def fast_proof() -> bool:
-        proof_started.set()
-        await release_proof.wait()
-        return True
-
-    tasks = [
-        inbox.track_inbox_response(
-            fast_response(),
-            name="test_fast_terminal_response",
-            recovery_proof_ready=fast_proof,
-            room_id=_target().room_id,
-        ),
-        inbox.track_inbox_response(
-            slow_response(),
-            name="test_slow_unwinding_response",
-            recovery_proof_ready=lambda: True,
-            room_id=_target().room_id,
-        ),
-    ]
-    await fast_started.wait()
-    await slow_started.wait()
-    inbox.begin_process_shutdown()
-    draining = asyncio.create_task(
-        inbox.drain_inbox_responses(
-            cancel_after_seconds=0.1,
-            shutdown_intent=ORDERLY_SHUTDOWN,
-        ),
-    )
-
-    await slow_cancelled.wait()
-    await asyncio.wait_for(proof_started.wait(), timeout=0.02)
-    assert not draining.done()
-
-    release_proof.set()
-    release_slow.set()
-    assert await draining
-    await asyncio.gather(*tasks, return_exceptions=True)
-
-
-@pytest.mark.asyncio
 async def test_failed_detached_inbox_response_returns_sources_to_retry_owner() -> None:
     """A post-handoff failure hands the task's sources straight back to their retry owner."""
     retry_sources = MagicMock()
@@ -1328,7 +935,6 @@ async def test_failed_detached_inbox_response_returns_sources_to_retry_owner() -
     response_task = inbox.track_inbox_response(
         fail_after_handoff(),
         name="test_failed_detached_inbox_response",
-        recovery_proof_ready=lambda: False,
         room_id=_target().room_id,
         source_event_ids=("$event",),
     )
@@ -1356,7 +962,6 @@ async def test_detached_inbox_response_owns_source_until_task_finishes() -> None
     response_task = inbox.track_inbox_response(
         parked_response(),
         name="test_source_owned_inbox_response",
-        recovery_proof_ready=lambda: False,
         source_event_ids=("$reaction",),
         room_id=_target().room_id,
     )
@@ -1385,7 +990,6 @@ async def test_an_inbox_response_whose_claim_waits_does_not_retry_its_sources_as
     response_task = inbox.track_inbox_response(
         deferred_response(),
         name="test_deferred_inbox_response",
-        recovery_proof_ready=lambda: True,
         source_event_ids=("$edit",),
         room_id=_target().room_id,
     )
@@ -3337,14 +2941,13 @@ async def test_approval_collaborators_read_live_config_after_hot_reload(tmp_path
         raise RuntimeError(msg)
 
     with (
-        patch("mindroom.approval.execution.create_agent", side_effect=create_from_live_config),
+        patch("mindroom.ai.create_agent", side_effect=create_from_live_config),
         pytest.raises(RuntimeError, match="live config observed"),
     ):
         await runner.approvals._approval_execution.continue_run(
             continuation,
             paused_answer=PausedAnswer(),
             tool_context=turn_tool_context(runner.deps.runtime.config, runner.deps.runtime_paths, identity),
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -4139,11 +3742,9 @@ async def test_completed_approval_continuation_delivers_canonical_ordered_body_u
 
     async def continue_call(
         *_args: object,
-        tool_trace_collector: list[ToolTraceEntry],
         **_kwargs: object,
     ) -> CompletedApprovalRun:
-        tool_trace_collector.extend(trace)
-        return CompletedApprovalRun(response_text=ordered_body, metadata_content={})
+        return CompletedApprovalRun(response_text=ordered_body, metadata_content={}, tool_trace=tuple(trace))
 
     deliver_final = AsyncMock(
         return_value=FinalDeliveryOutcome(
@@ -4236,15 +3837,13 @@ async def test_approval_continuation_streams_into_its_reply_only_for_streaming_r
     async def continue_call(
         _continuation: ApprovalContinuation,
         *,
-        tool_trace_collector: list[ToolTraceEntry],
         progress: ProgressPublisher | None,
         **_kwargs: object,
     ) -> CompletedApprovalRun:
         assert (progress is not None) is requester_online
         if progress is not None:
             await progress(StructuredStreamChunk(content=body, tool_trace=[completed]))
-        tool_trace_collector.append(completed)
-        return CompletedApprovalRun(response_text=body, metadata_content={})
+        return CompletedApprovalRun(response_text=body, metadata_content={}, tool_trace=(completed,))
 
     with patch.object(runner.approvals, "_continue_entity_call", new=continue_call):
         async with _resumed_streamable_approval(bot, requester_online=requester_online) as claimed:
@@ -5463,7 +5062,6 @@ async def test_team_approval_resume_reuses_persisted_member_models(tmp_path: Pat
                 claimed,
                 request=_plain_request(target, source_event_id="$source"),
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -5589,8 +5187,8 @@ async def test_continuation_tool_context_preserves_original_correlation_id(tmp_p
         receipt = approval_receipt._context.get()
         assert receipt is not None
         # The paused run the continuation names reads the receipt.
-        assert set(receipt.readers) == {continuation.run_id}
-        receipts.append(_build_approval_receipt(receipt.readers[continuation.run_id]))
+        assert receipt.readers == {continuation.run_id}
+        receipts.append(_build_approval_receipt(receipt.calls))
         return CompletedApprovalRun(response_text="done", metadata_content={})
 
     with (
@@ -5605,7 +5203,6 @@ async def test_continuation_tool_context_preserves_original_correlation_id(tmp_p
                 claimed,
                 request=request,
                 target=request.response_envelope.target,
-                tool_trace_collector=[],
                 progress=progress,
             )
 
@@ -5705,7 +5302,6 @@ async def test_a_chained_approval_s_receipt_records_every_call_the_run_s_approva
                 resumed,
                 request=request,
                 target=request.response_envelope.target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -5801,20 +5397,11 @@ async def test_scheduled_history_limit_keeps_refreshed_history_for_payload_and_s
         scheduled_history_budget=ScheduledHistoryBudget(limit=2, source_event_id="$event1"),
     )
     prepared_request = await coordinator._prepare_request_after_lock(request)
-    _memory_prompt, memory_history, _model_prompt, _model_history = prepare_memory_and_model_context(
-        prepared_request.prompt,
-        prepared_request.thread_history,
-        config=coordinator.deps.runtime.config,
-        runtime_paths=coordinator.deps.runtime_paths,
-        timezone="UTC",
-        model_prompt=prepared_request.model_prompt,
-    )
 
     assert len(prepared_histories) == 1
     assert prepared_histories == [refreshed]
     assert prepared_request.thread_history is refreshed
     assert prepared_request.scheduled_history_budget is request.scheduled_history_budget
-    assert memory_history is refreshed
     assert (
         thread_summary_message_count_hint(
             prepared_request.thread_history,
@@ -6139,7 +5726,6 @@ async def test_non_streaming_final_delivery_exposes_fixed_shutdown_phase(tmp_pat
         response_task = coordinator.inbox.track_inbox_response(
             coordinator.generate_response(_plain_request(_target())),
             name="test_non_streaming_final_delivery_phase",
-            recovery_proof_ready=lambda: True,
             room_id=_target().room_id,
         )
         await finalization_started.wait()
@@ -6337,7 +5923,6 @@ async def test_agent_turn_finds_its_rooms_redactions_in_the_journal(tmp_path: Pa
             sender="@user:localhost",
             origin_server_ts=2,
             content={},
-            replaces_event_id=None,
             redacts_event_id="$older",
         ),
     )
@@ -6629,7 +6214,6 @@ async def test_process_shutdown_exposes_retained_streaming_response_phase(
         response_task = coordinator.inbox.track_inbox_response(
             coordinator.generate_response(_plain_request(_target())),
             name="test_retained_streaming_response_phase",
-            recovery_proof_ready=lambda: True,
             room_id=_target().room_id,
         )
         await generation_started.wait()
@@ -6684,7 +6268,6 @@ async def test_process_shutdown_exposes_retained_final_delivery_phase(
         response_task = coordinator.inbox.track_inbox_response(
             coordinator.generate_response(_plain_request(_target())),
             name="test_retained_final_delivery_phase",
-            recovery_proof_ready=lambda: True,
             room_id=_target().room_id,
         )
         await finalization_started.wait()
@@ -7981,146 +7564,73 @@ async def test_apply_post_response_effects_gates_success_only_side_effects() -> 
 
 
 @pytest.mark.asyncio
-async def test_generic_retry_reuses_cancelled_offloaded_proof() -> None:
-    """A retry retains the cancelling store read until it can safely be replaced."""
+async def test_cancelled_generic_drain_keeps_its_response_owned() -> None:
+    """Cancelling a drain cannot orphan a response that is still unwinding on shared resources."""
     inbox = _inbox()
     started = asyncio.Event()
-    proof_started = asyncio.Event()
-    proof_cancelled = asyncio.Event()
-    release_proof = asyncio.Event()
-    proof_calls = 0
+    unwinding = asyncio.Event()
+    release = asyncio.Event()
 
     async def response() -> None:
         started.set()
-        await asyncio.Event().wait()
-
-    async def proof() -> bool:
-        nonlocal proof_calls
-        proof_calls += 1
-        proof_started.set()
         try:
-            await release_proof.wait()
-        except asyncio.CancelledError:
-            proof_cancelled.set()
-            await release_proof.wait()
-            raise
-        return True
-
-    task = inbox.track_inbox_response(
-        response(),
-        name="generic_offloaded",
-        recovery_proof_ready=proof,
-        source_event_ids=("$source",),
-        room_id=_target().room_id,
-    )
-    await started.wait()
-    with pytest.raises(ResponseShutdownTimeoutError):
-        await inbox.drain_inbox_responses(cancel_after_seconds=0.01)
-    await proof_started.wait()
-    await proof_cancelled.wait()
-    assert inbox.pending_inbox_response_count == 1
-    assert not inbox.has_live_inbox_response("$source")
-    second = asyncio.create_task(inbox.drain_inbox_responses(cancel_after_seconds=0.1))
-    await asyncio.sleep(0)
-    assert proof_calls == 1
-    assert inbox.pending_inbox_response_count == 1
-    assert not inbox.has_live_inbox_response("$source")
-    release_proof.set()
-    assert await second
-    assert proof_calls == 2
-    assert inbox.pending_inbox_response_count == 0
-    await asyncio.gather(task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_cancelled_generic_drain_keeps_proof_owner() -> None:
-    """Cancelling a drain cannot orphan a proof that still uses shared resources."""
-    inbox = _inbox()
-    started = asyncio.Event()
-    proof_started = asyncio.Event()
-    release_proof = asyncio.Event()
-    proof_calls = 0
-
-    async def response() -> None:
-        started.set()
-        await asyncio.Event().wait()
-
-    async def proof() -> bool:
-        nonlocal proof_calls
-        proof_calls += 1
-        proof_started.set()
-        while not release_proof.is_set():
-            with suppress(asyncio.CancelledError):
-                await release_proof.wait()
-        return True
+            await asyncio.Event().wait()
+        finally:
+            unwinding.set()
+            await release.wait()
 
     task = inbox.track_inbox_response(
         response(),
         name="cancelled_generic",
-        recovery_proof_ready=proof,
         source_event_ids=("$source",),
         room_id=_target().room_id,
     )
     await started.wait()
     draining = asyncio.create_task(inbox.drain_inbox_responses(cancel_after_seconds=0.1))
-    await proof_started.wait()
+    await unwinding.wait()
     draining.cancel()
     with pytest.raises(asyncio.CancelledError):
         await draining
+    assert inbox.has_live_inbox_response("$source")
+    release.set()
+    await asyncio.gather(task, return_exceptions=True)
     assert inbox.pending_inbox_response_count == 1
     assert not inbox.has_live_inbox_response("$source")
-    release_proof.set()
     assert await inbox.drain_inbox_responses(cancel_after_seconds=0.1)
-    assert proof_calls == 1
     assert inbox.pending_inbox_response_count == 0
-    await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("completed_before_promotion", [False, True])
-async def test_generic_to_process_proof_promotion_retries_false_result(completed_before_promotion: bool) -> None:
-    """Orderly shutdown keeps checking a generic proof promoted while its read is pending."""
+@pytest.mark.parametrize("ended_before_promotion", [False, True])
+async def test_process_shutdown_takes_over_a_response_a_generic_drain_left_live(ended_before_promotion: bool) -> None:
+    """A response that outlived a generic drain stays owned until the orderly drain has seen it end."""
     inbox = _inbox()
     started = asyncio.Event()
-    proof_started = asyncio.Event()
-    release_proof = asyncio.Event()
-    proof_calls = 0
+    release = asyncio.Event()
 
     async def response() -> None:
         started.set()
-        await asyncio.Event().wait()
-
-    async def proof() -> bool:
-        nonlocal proof_calls
-        proof_calls += 1
-        if proof_calls > 1:
-            return True
-        proof_started.set()
-        while not release_proof.is_set():
+        while not release.is_set():
             with suppress(asyncio.CancelledError):
-                await release_proof.wait()
-        return False
+                await release.wait()
 
     task = inbox.track_inbox_response(
         response(),
         name="promoted_generic",
-        recovery_proof_ready=proof,
         source_event_ids=("$source",),
         room_id=_target().room_id,
     )
     await started.wait()
     with pytest.raises(ResponseShutdownTimeoutError):
         await inbox.drain_inbox_responses(cancel_after_seconds=0.01)
-    await proof_started.wait()
-    if completed_before_promotion:
-        release_proof.set()
-        await asyncio.sleep(0)
+    if ended_before_promotion:
+        release.set()
+        await task
+    assert inbox.pending_inbox_response_count == 1
     inbox.begin_process_shutdown()
-    release_proof.set()
+    release.set()
     assert await inbox.drain_inbox_responses(cancel_after_seconds=0.1, shutdown_intent=ORDERLY_SHUTDOWN)
-    assert proof_calls == 2
     assert inbox.pending_inbox_response_count == 0
-    await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -8142,7 +7652,6 @@ async def test_overlapping_drains_keep_snapshot_ownership() -> None:
     first = inbox.track_inbox_response(
         first_response(),
         name="first_snapshot",
-        recovery_proof_ready=lambda: True,
         room_id="!room:example.org",
     )
     await first_started.wait()
@@ -8151,7 +7660,6 @@ async def test_overlapping_drains_keep_snapshot_ownership() -> None:
     second = inbox.track_inbox_response(
         second_response(),
         name="second_snapshot",
-        recovery_proof_ready=lambda: True,
         room_id="!room:example.org",
     )
     await second_started.wait()
@@ -8742,11 +8250,6 @@ async def test_expired_cli_grant_hands_exact_approval_to_native_resume(  # noqa:
                 ),
             )
             assert await store.claim_matrix_delivery(delivery_id="expiry-card", stage=DeliveryStage.INITIAL) is not None
-            await store.record_matrix_delivery_device(
-                delivery_id="expiry-card",
-                stage=DeliveryStage.INITIAL,
-                device_id="device",
-            )
             await store.acknowledge_matrix_delivery(
                 delivery_id="expiry-card",
                 stage=DeliveryStage.INITIAL,
@@ -8957,7 +8460,6 @@ async def test_cli_pause_after_control_rebuild_persists_spent_continuation_budge
             _ctx(),
             _streaming_adapter(streamed_attempt),
             TurnSinks(),
-            continuation=_continuation(),
         ):
             pass
 
@@ -9080,7 +8582,6 @@ async def test_claimed_cli_recovery_owns_chained_approval_scope(tmp_path: Path, 
                 recover_owned(),
                 name="approval_recovery_chain",
                 room_id=target.room_id,
-                recovery_proof_ready=lambda: True,
                 source_event_ids=claimed.source_event_ids,
             )
             await asyncio.wait_for(recovery, timeout=2)
@@ -10019,7 +9520,6 @@ async def test_approval_resume_restores_vetted_cross_room_fork_parent_scopes_for
                 claimed,
                 request=request,
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -10179,7 +9679,6 @@ async def test_approval_resume_filters_foreign_parent_pdf_attachment_when_reauth
                 claimed,
                 request=request,
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 

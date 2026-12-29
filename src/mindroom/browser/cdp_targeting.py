@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 from mindroom.browser.cdp_session import (
     WarmCDPSession,
     detach_cdp_session,
+    frame_viewport_offset,
     is_session_detach_error,
+    oopif_frame_chain,
     release_remote_object,
 )
 from mindroom.browser.input_authority import (
@@ -47,15 +49,6 @@ if TYPE_CHECKING:
 _OOPIF_PAINT_SYNC_TIMEOUT_SECONDS = 0.25
 _CDP_MODIFIER_BITS: dict[str, int] = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 _CDP_MOUSE_BUTTONS: dict[Literal["left", "middle", "right"], int] = {"left": 1, "right": 2, "middle": 4}
-
-_IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
-  const rect = el.getBoundingClientRect();
-  const cs = window.getComputedStyle(el);
-  return [
-    rect.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
-    rect.top + el.clientTop + (parseFloat(cs.paddingTop) || 0),
-  ];
-}"""
 
 _SYNC_PAINT_FRAME_JS = """() => new Promise(resolve => {
   if (document.hidden || !document.hasFocus()) { resolve(); return; }
@@ -355,28 +348,13 @@ def _find_live_oopif_frame(page: Page, target: ResolvedRef) -> Frame | None:
     return None
 
 
-def _oopif_frame_chain(frame: Frame) -> list[Frame]:
-    """Return ``[frame, parent, ...]`` from ``frame`` up to (excluding) the main frame."""
-    chain: list[Frame] = []
-    seen: set[int] = set()
-    curr: Frame | None = frame
-    while curr is not None and id(curr) not in seen:
-        seen.add(id(curr))
-        parent: Frame | None = getattr(curr, "parent_frame", None)
-        if parent is None and chain:
-            break
-        chain.append(curr)
-        curr = parent
-    return chain
-
-
 async def _scroll_node_into_view(
     cdp: CDPSession,
     backend_node_id: int,
     oopif_frame: Frame | None,
 ) -> None:
     if oopif_frame is not None:
-        for ancestor in reversed(_oopif_frame_chain(oopif_frame)):
+        for ancestor in reversed(oopif_frame_chain(oopif_frame)):
             with suppress_pointer_preparation_errors():
                 fe = await asyncio.wait_for(ancestor.frame_element(), timeout=CDP_ACTION_TIMEOUT_SECONDS)
                 try:
@@ -393,32 +371,6 @@ async def _sync_oopif_paint(page: Page) -> None:
     if hasattr(page, "evaluate"):
         with suppress(Exception):
             await asyncio.wait_for(page.evaluate(_SYNC_PAINT_FRAME_JS), timeout=_OOPIF_PAINT_SYNC_TIMEOUT_SECONDS)
-
-
-async def _oopif_offset(frame: Frame) -> tuple[float, float]:
-    """Return ``frame``'s live main-viewport content-box origin (accounting for borders, padding, and nesting)."""
-    total_x = total_y = 0.0
-    for ancestor in _oopif_frame_chain(frame):
-        with suppress(Exception):
-            fe = await asyncio.wait_for(ancestor.frame_element(), timeout=CDP_ACTION_TIMEOUT_SECONDS)
-            try:
-                origin: Any = None
-                with suppress(Exception):
-                    origin = await asyncio.wait_for(
-                        fe.evaluate(_IFRAME_CONTENT_BOX_ORIGIN_JS),
-                        timeout=CDP_ACTION_TIMEOUT_SECONDS,
-                    )
-                if isinstance(origin, list | tuple) and len(origin) >= 2:
-                    total_x += float(origin[0])
-                    total_y += float(origin[1])
-                    continue
-                box = await asyncio.wait_for(fe.bounding_box(), timeout=CDP_ACTION_TIMEOUT_SECONDS)
-                if isinstance(box, dict):
-                    return total_x + float(box.get("x", 0.0)), total_y + float(box.get("y", 0.0))
-            finally:
-                with suppress(Exception):
-                    await fe.dispose()
-    return total_x, total_y
 
 
 @asynccontextmanager
@@ -608,7 +560,7 @@ async def _resolve_oopif_owner_bid(
             owner_bid, _ = await _get_frame_owner(main_cdp, fid)
             if owner_bid is not None:
                 return owner_bid
-    for ancestor in _oopif_frame_chain(oopif_frame)[1:]:
+    for ancestor in oopif_frame_chain(oopif_frame)[1:]:
         with suppress(Exception):
             async with _open_cdp_session(page, ancestor, label="ancestor iframe") as anc_cdp:
                 for fid in await _get_frame_tree_ids(anc_cdp):
@@ -810,7 +762,7 @@ async def _cdp_scroll_and_box(
         await _scroll_node_into_view(cdp, backend_node_id, oopif_frame)
         if oopif_frame is not None:
             await _sync_oopif_paint(page)
-            offset = await _oopif_offset(oopif_frame)
+            offset = await frame_viewport_offset(oopif_frame, timeout_s=CDP_ACTION_TIMEOUT_SECONDS)
         else:
             offset = (0.0, 0.0)
         return _select_element_box(await _fetch_cdp_quads(cdp, backend_node_id), offset=offset)
@@ -1021,7 +973,7 @@ async def _probe_click_target(
     if oopif_frame is not None:
         hints = [*([] if not target.frame_id else [target.frame_id]), *root_ids]
         oopif_metrics = await _get_layout_metrics(cdp) if hidden_local is None else None
-        offset = await _oopif_offset(oopif_frame)
+        offset = await frame_viewport_offset(oopif_frame, timeout_s=CDP_ACTION_TIMEOUT_SECONDS)
         coords = await _run_with_main_cdp(
             page,
             warm_cdp,
@@ -1129,7 +1081,8 @@ async def _cdp_click(
     )
 
 
-async def _cdp_fill(page: Page, target: ResolvedRef, value: str, *, warm_cdp: WarmCDPSession | None = None) -> None:
+async def cdp_fill(page: Page, target: ResolvedRef, value: str, *, warm_cdp: WarmCDPSession | None = None) -> None:
+    """Fill a CDP-addressed form field without auto-retrying side effects."""
     await _call_target_js(
         page,
         target,
@@ -1248,7 +1201,7 @@ async def dispatch_click(
     await resilient_click(page, _require_selector(target), click_kwargs=click_kwargs)
 
 
-async def dispatch_type(
+async def cdp_type(
     page: Page,
     target: ResolvedRef,
     *,
@@ -1257,17 +1210,7 @@ async def dispatch_type(
     submit: bool,
     warm_cdp: WarmCDPSession | None = None,
 ) -> None:
-    """Type or fill into a resolved target using Playwright locators or CDP targeting."""
-    if not target.needs_cdp_targeting:
-        locator = page.locator(_require_selector(target)).first
-        await (
-            dispatch_browser_input(locator.type, text, delay=75)
-            if slowly
-            else dispatch_browser_input(locator.fill, text)
-        )
-        if submit:
-            await dispatch_browser_input(locator.press, "Enter")
-        return
+    """Type or fill text into a CDP-addressed element, then press Enter when ``submit`` is set."""
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
     if slowly:
@@ -1286,7 +1229,7 @@ async def dispatch_type(
         await _run_with_target_cdp(page, target, warm_cdp, _focus_node, retry_on_detach=True)
         await dispatch_browser_input(page.keyboard.type, text, delay=75)
     else:
-        await _cdp_fill(page, target, text, warm_cdp=warm_cdp)
+        await cdp_fill(page, target, text, warm_cdp=warm_cdp)
     if submit:
         await dispatch_browser_input(page.keyboard.press, "Enter")
 
@@ -1348,17 +1291,14 @@ async def dispatch_drag(
     await dispatch_atomic_browser_gesture(drag, timeout=CDP_ACTION_TIMEOUT_SECONDS)
 
 
-async def dispatch_select(
+async def cdp_select(
     page: Page,
     target: ResolvedRef,
     values: list[str],
     *,
     warm_cdp: WarmCDPSession | None = None,
 ) -> None:
-    """Select options on a resolved target using Playwright select_option or CDP targeting."""
-    if not target.needs_cdp_targeting:
-        await dispatch_browser_input(page.select_option, _require_selector(target), values)
-        return
+    """Select options on a CDP-addressed ``<select>`` element without auto-retrying side effects."""
     matched = await _call_target_js(
         page,
         target,
@@ -1370,20 +1310,6 @@ async def dispatch_select(
     if not matched:
         msg = f"No matching <option> found for values {values!r}"
         raise ValueError(msg)
-
-
-async def dispatch_fill(
-    page: Page,
-    target: ResolvedRef,
-    value: str,
-    *,
-    warm_cdp: WarmCDPSession | None = None,
-) -> None:
-    """Fill a single form field using Playwright locators or CDP targeting."""
-    if target.needs_cdp_targeting:
-        await _cdp_fill(page, target, value, warm_cdp=warm_cdp)
-        return
-    await dispatch_browser_input(page.locator(_require_selector(target)).first.fill, value)
 
 
 async def dispatch_scroll(
@@ -1423,13 +1349,13 @@ async def dispatch_scroll(
 __all__ = [
     "ResolvedRef",
     "cdp_evaluate",
+    "cdp_fill",
     "cdp_screenshot",
+    "cdp_select",
     "cdp_set_input_files",
+    "cdp_type",
     "dispatch_click",
     "dispatch_drag",
-    "dispatch_fill",
     "dispatch_hover",
     "dispatch_scroll",
-    "dispatch_select",
-    "dispatch_type",
 ]

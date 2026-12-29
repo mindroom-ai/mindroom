@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 
 from mindroom.postgres_utils import default_keepalive_kwargs
 
@@ -76,6 +76,12 @@ class _PostgresTransaction:
         self.cursor.execute(_statement(sql), tuple(params))
         return tuple(self.cursor.fetchall())
 
+    def fetchset(self, sql: str, params: Sequence[Any] = ()) -> frozenset[tuple[Any, ...]]:
+        """Use the same transaction with a tuple cursor for the duration of this query."""
+        with self.cursor.connection.cursor(row_factory=tuple_row) as cursor:
+            cursor.execute(_statement(sql), tuple(params))
+            return frozenset(cursor)
+
     def signal(self, value: object) -> None:
         """Record what this operation's commit tells in-process listeners."""
         self.signals.append(value)
@@ -112,7 +118,6 @@ class PostgresBackend:
     # repr reaches logs and tracebacks without anyone choosing to print it.
     database_url: str = field(repr=False)
     _writer: psycopg.Connection[tuple[Any, ...]] = field(init=False, repr=False)
-    _recovery_reader: psycopg.Connection[tuple[Any, ...]] = field(init=False, repr=False)
     _writes: WriteQueue = field(init=False, repr=False)
     _readers: asyncio.Queue[psycopg.Connection[tuple[Any, ...]]] | None = field(default=None, init=False, repr=False)
     _pool: list[psycopg.Connection[tuple[Any, ...]]] = field(default_factory=list, init=False, repr=False)
@@ -121,13 +126,6 @@ class PostgresBackend:
     # the server releases the lock when the session ends.
     _hold: psycopg.Connection[tuple[Any, ...]] | None = field(default=None, init=False, repr=False)
     _offload: ThreadOffload = field(default_factory=ThreadOffload, init=False, repr=False)
-    _recovery_offload: ThreadOffload = field(
-        default_factory=lambda: ThreadOffload.serial(
-            thread_name_prefix="mindroom-event-journal-recovery",
-        ),
-        init=False,
-        repr=False,
-    )
 
     @classmethod
     def open(cls, database_url: str, *, publish: PublishSignals) -> PostgresBackend:
@@ -144,7 +142,6 @@ class PostgresBackend:
             backend._writer.close()
             raise
         backend._pool = [backend._connect(read_only=True) for _ in range(_POOL_SIZE)]
-        backend._recovery_reader = backend._connect(read_only=True)
         backend._writes = WriteQueue(
             apply=backend._apply_write,
             offload=backend._offload,
@@ -263,16 +260,6 @@ class PostgresBackend:
         finally:
             self._readers_queue().put_nowait(connection)
 
-    async def recovery_read[T](self, operation: Operation[T]) -> T:
-        """Run a committed-state handoff proof on its reserved reader."""
-        if self._writes.closed:
-            raise RuntimeError(CLOSED_MESSAGE)
-
-        def apply() -> T:
-            return self._apply_read(self._recovery_reader, operation)
-
-        return await self._recovery_offload.run(apply)
-
     @staticmethod
     def _apply_read[T](
         connection: psycopg.Connection[tuple[Any, ...]],
@@ -341,9 +328,7 @@ class PostgresBackend:
         readers could, but a lost connection is rare enough that the one restart path serves both.
         """
         session = self._hold
-        if session is None or any(
-            connection.broken for connection in (self._writer, self._recovery_reader, *self._pool)
-        ):
+        if session is None or any(connection.broken for connection in (self._writer, *self._pool)):
             return False
 
         def probe() -> bool:
@@ -359,17 +344,12 @@ class PostgresBackend:
         """Finish the teardown every close waiter shares; the hold goes last, once nothing can write."""
         await self._writes.stop()
         try:
-            await asyncio.gather(
-                self._offload.drain(),
-                self._recovery_offload.drain(),
-            )
+            await self._offload.drain()
             for connection in (self._writer, *self._pool):
                 await self._offload.run(connection.close)
-            await self._recovery_offload.run(self._recovery_reader.close)
             self._pool.clear()
         finally:
             self._offload.shutdown()
-            self._recovery_offload.shutdown()
             hold, self._hold = self._hold, None
             if hold is not None:
                 await asyncio.to_thread(hold.close)

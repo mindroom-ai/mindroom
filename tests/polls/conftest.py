@@ -72,13 +72,12 @@ def build_poll_response_content(
     return content
 
 
-async def admit_live(store: PrincipalStore, *sources: dict[str, Any], room_id: str, self_sender: str) -> None:
+async def admit_live(store: PrincipalStore, *sources: dict[str, Any], room_id: str) -> None:
     """Admit timeline events that must all be accepted by live ingestion."""
     for source in sources:
         views = ingestion_timeline_views(
             room_id=room_id,
             source=source,
-            self_sender=self_sender,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None

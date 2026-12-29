@@ -4,6 +4,14 @@
 
 # MindRoom
 
+<p class="mr-support">
+  Supported by
+  <a href="https://allpurpose.com/">
+    <img class="only-light" src="https://allpurpose.com/brand/wordmark-primary-green-xtrabold.svg" alt="All Purpose" width="144" height="20" referrerpolicy="no-referrer" />
+    <img class="only-dark" src="https://allpurpose.com/brand/wordmark-light.svg" alt="All Purpose" width="144" height="20" referrerpolicy="no-referrer" />
+  </a>
+</p>
+
 <p class="mr-tagline">AI agents that know you and your work, in a chat app anyone can use.</p>
 
 <p class="mr-lede">

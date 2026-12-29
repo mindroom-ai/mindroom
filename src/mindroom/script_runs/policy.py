@@ -140,6 +140,7 @@ def resolve_workflow_function_key(
         if (
             agent_tools.config.is_tool_preset(toolkit)
             or (toolkit == "delegate" and name != RUN_SUBAGENT)
+            or (toolkit, name) == ("shell", "run_worker_command")
             or (persona_tools is not None and not persona_allows(persona_tools, toolkit, name))
             or (not room_tools and not offered_without_room(toolkit, name))
         ):
@@ -262,6 +263,7 @@ def _grantable(context: ToolExecutionContext, function: ToolFunction) -> bool:
             turn_keeps_room_tools(context.execution_identity)
             or offered_without_room(function.registered_toolkit or "", function.name)
         )
+        and (function.registered_toolkit, function.name) != ("shell", "run_worker_command")
         and not (function.requires_native_run or function.direct_only)
         and not (function.controls_run or function.require_explicit_approval or function.reviews_in_job)
         and (run_filter is None or run_filter(function))

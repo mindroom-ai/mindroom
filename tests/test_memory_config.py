@@ -342,7 +342,7 @@ class TestMemoryConfig:
         ("provider", "authored_config", "expected_reasoning_model"),
         [
             ("openrouter", {"model": "openai/gpt-6-luna"}, True),
-            ("openrouter", {"model": "anthropic/claude-sonnet-5.5"}, None),
+            ("openrouter", {"model": "anthropic/claude-sonnet-5.6"}, None),
             ("openai", {"model": _OPENAI_GPT_LUNA, "is_reasoning_model": False}, False),
         ],
         ids=["openrouter-gpt-6", "openrouter-claude", "authored-false"],
@@ -383,19 +383,19 @@ class TestMemoryConfig:
     @pytest.mark.parametrize(
         "authored_config",
         [
-            {"model": "claude-sonnet-5-5"},
-            {"model": "claude-opus-5-5", "temperature": 0.3},
+            {"model": "claude-sonnet-5-6"},
+            {"model": "claude-opus-5-6", "temperature": 0.3},
             {"model": "claude-fable-5-1", "top_p": 0.8},
-            {"model": "claude-sonnet-5-5", "temperature": 0.3, "top_p": 0.8, "top_k": 5},
+            {"model": "claude-sonnet-5-6", "temperature": 0.3, "top_p": 0.8, "top_k": 5},
             {"model": "claude-sonnet-4-5"},
             {"model": "claude-sonnet-4-5", "temperature": None, "top_p": 0.8},
             {},
         ],
         ids=[
-            "sonnet-5.5-default",
-            "opus-5.5-temperature",
+            "sonnet-5.6-default",
+            "opus-5.6-temperature",
             "fable-5.1-top-p",
-            "sonnet-5.5-all-three",
+            "sonnet-5.6-all-three",
             "sonnet-4.5-default",
             "sonnet-4.5-top-p",
             "mem0-default-model",
@@ -470,7 +470,7 @@ class TestMemoryConfig:
 
     def test_mem0_openai_memory_llm_keeps_its_authored_sampling_for_claude_models(self, tmp_path: Path) -> None:
         """Only Mem0's Anthropic LLM omits a sampling value set to None; its OpenAI LLM would send it as null."""
-        authored_config = {"model": "anthropic/claude-sonnet-5.5", "temperature": 0.3}
+        authored_config = {"model": "anthropic/claude-sonnet-5.6", "temperature": 0.3}
         config = Config(
             memory={"llm": {"provider": "openrouter", "config": authored_config}},
             router=RouterConfig(model="default"),

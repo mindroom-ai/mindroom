@@ -17,6 +17,7 @@ from mindroom import ai
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.parent_updates import (
     PARENT_CHANNEL_KEY,
     ParentChannelState,
@@ -30,10 +31,16 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
-from mindroom.response_turn import TurnContinuationRunState
+from mindroom.response_turn import TurnContinuationRunState, TurnRunState, TurnSinks
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import utf8_byte_bound
-from mindroom.tool_jobs.consumption import set_consumption_storage
+from mindroom.tool_jobs import runtime as job_runtime
+from mindroom.tool_jobs.consumption import (
+    ConsumptionOwner,
+    consumption_context,
+    finalize_consumption,
+    set_consumption_storage,
+)
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
@@ -45,6 +52,7 @@ from mindroom.tool_jobs.notices import (
     job_notice_hook,
     turn_start_job_context_messages,
 )
+from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -60,6 +68,7 @@ from tests.tool_job_helpers import (
     run_job_turn,
     start_job,
     tool_job_runtime,
+    toolkit_job_tools,
     wait_for_status,
 )
 
@@ -85,7 +94,15 @@ class _Conversation:
         self.owner = context.execution_identity
         self._releases: dict[str, asyncio.Event] = {}
 
-    async def start(self, job_id: str, *, owner: ToolExecutionIdentity | None = None) -> None:
+    async def start(
+        self,
+        job_id: str,
+        *,
+        owner: ToolExecutionIdentity | None = None,
+        silent: bool = False,
+        kind: str = "tool",
+        adapter: dict[str, object] | None = None,
+    ) -> None:
         """Start a job that runs until `end` completes it."""
         release = self._releases[job_id] = asyncio.Event()
 
@@ -98,9 +115,11 @@ class _Conversation:
             job_id,
             tool_name=f"tool_{job_id}",
             depth=0,
-            adapter={},
-            owner=owner or self.owner,
+            adapter=adapter or {},
+            owner=owner or self.context.execution_identity,
             operation=operation,
+            silent=silent,
+            kind=kind,
         )
 
     async def end(self, *job_ids: str) -> str:
@@ -133,6 +152,7 @@ async def _run(
     notices: bool = True,
     entity_name: str = "leader",
     with_lookup: bool = False,
+    team: bool = False,
 ) -> RunRecord:
     """Run one model of the reply, the leader's unless `entity_name` names a team member, whose tools can end jobs."""
 
@@ -149,13 +169,126 @@ async def _run(
     if with_lookup:
         generated += tool_output_offer().project().functions
     model = ScriptedModel(list(turns))
-    with tool_runtime_context(conversation.context), job_notice_context(JobNotices()) if notices else nullcontext():
-        actor = job_actor(name=entity_name)
-        return await run_job_turn(actor, model, "work", generated=generated, tool_output_reader=reader)
+    async with execution_resources():
+        with (
+            tool_runtime_context(conversation.context),
+            job_notice_context(JobNotices()) if notices else nullcontext(),
+            consumption_context(ConsumptionOwner()),
+        ):
+            tools = toolkit_job_tools(JobTools(conversation.context.runtime_paths), authored_name="job")
+            actor = job_actor(*tools.values(), name=entity_name, team=team)
+            try:
+                return await run_job_turn(actor, model, "work", generated=generated, tool_output_reader=reader)
+            finally:
+                await finalize_consumption()
 
 
 def _tool_results(record: RunRecord) -> list[str]:
     return [str(message.content) for message in record.messages or [] if message.role == "tool"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["during", "before", "team", "together"])
+async def test_wait_wakes_for_an_unnoticed_ending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """The reply learns which job ended once, without losing an awaited result that is also ready."""
+    conversation = await _conversation(tmp_path)
+    parked, settled = asyncio.Event(), asyncio.Event()
+    original_wait = job_runtime._changed_or_released
+
+    async def park(
+        changed: asyncio.Event,
+        message: asyncio.Future[None] | None,
+        *,
+        timeout: float | None,  # noqa: ASYNC109 - Match the wrapped function.
+        endings: asyncio.Event | None = None,
+        release: asyncio.Event | None = None,
+    ) -> bool:
+        parked.set()
+        if case == "together":
+            await settled.wait()
+        return await original_wait(changed, message, timeout=timeout, endings=endings, release=release)
+
+    monkeypatch.setattr(job_runtime, "_changed_or_released", park)
+    owner = replace(conversation.owner, agent_name="member") if case == "team" else conversation.owner
+    try:
+        await conversation.start("wanted")
+        await conversation.start("other", owner=owner)
+        if case in {"before", "team"}:
+            await conversation.end("other")
+        steps = [calls(tool_call("job", "wait", action="wait", job_id="wanted"))]
+        if case != "together":
+            steps.append(calls(tool_call("job", "again", action="wait", job_id="wanted", wait_timeout=0)))
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            reply = group.create_task(_run(conversation, [*steps, answer("done")], team=case == "team"))
+            if case in {"during", "together"}:
+                await parked.wait()
+                await conversation.end(*(("other", "wanted") if case == "together" else ("other",)))
+                settled.set()
+        first, *rest = _tool_results(reply.result())
+        if case == "together":
+            assert first.startswith("result of wanted")
+            notice = first
+        else:
+            raw, _, notice = first.partition("\n\n")
+            handle = json.loads(raw)
+            assert (handle.get("wake_reason"), handle["job_id"], handle["status"]) == (
+                "jobs_ended",
+                "wanted",
+                "running",
+            )
+            [again] = map(json.loads, rest)
+            assert again["status"] == "running"
+            assert {"wake_reason", "notices"}.isdisjoint(again)
+        assert "`other` (tool_other) completed" in notice
+        assert BACKGROUND_JOBS_ENDED_NOTICE in notice
+        assert "`wanted`" not in notice
+        assert not (await lookup(conversation.runtime, "other", owner=owner, depth=0)).consumed
+    finally:
+        await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hidden", ["silent", "service", "workflow_node", "claimed", "other_requester", "team_member"])
+async def test_wait_does_not_wake_for_jobs_its_model_will_not_hear_about(tmp_path: Path, hidden: str) -> None:
+    """A reply must not wake repeatedly for a result the notice cannot name."""
+    conversation = await _conversation(tmp_path)
+    adapter: dict[str, object] = {}
+    if hidden == "service":
+        adapter = {"service": True}
+    if hidden == "workflow_node":
+        adapter = {"child": {"workflow_run_id": "workflow"}}
+    owners = {
+        "other_requester": replace(conversation.owner, requester_id="@bob:example.org"),
+        "team_member": replace(conversation.owner, agent_name="member"),
+    }
+    try:
+        if hidden == "team_member":
+            conversation.context = replace(conversation.context, agent_name="member", transport_agent_name="leader")
+        await conversation.start("wanted")
+        await conversation.start(
+            "other",
+            owner=owners.get(hidden),
+            silent=hidden == "silent",
+            kind="delegation" if hidden == "workflow_node" else "tool",
+            adapter=adapter,
+        )
+        await conversation.end("other")
+        if hidden == "claimed":
+            assert (await conversation.runtime.wait("other", owner=conversation.owner, depth=0)).claim is not None
+        response = await _run(
+            conversation,
+            [calls(tool_call("job", "wait", action="wait", job_id="wanted", wait_timeout=0)), answer("done")],
+            entity_name="member" if hidden == "team_member" else "leader",
+        )
+        [handle] = map(json.loads, _tool_results(response))
+        assert handle["status"] == "running"
+        assert {"wake_reason", "notices"}.isdisjoint(handle)
+    finally:
+        await conversation.runtime.shutdown()
 
 
 async def _after_tool_batch_notice(context: ToolRuntimeContext) -> str:
@@ -669,20 +802,12 @@ async def test_only_a_standard_reply_opens_with_the_job_note(
         ):
             await ai._prepare_agent_run_context(
                 replace(make_turn_context("leader"), agent_mode=agent_mode),
-                TurnContinuationRunState.initial(
-                    prompt="hello",
-                    model_prompt=None,
-                    current_timestamp_ms=None,
-                    current_prompt_is_structured=False,
-                    current_event_id=None,
-                    run_id=None,
-                    continuation_model_prompt_tail="",
-                ),
+                TurnRunState(record=TurnRecorder()),
+                TurnSinks(),
+                TurnContinuationRunState(active_run_id=None),
                 session_id=conversation.context.session_id,
                 runtime_paths=conversation.context.runtime_paths,
                 config=conversation.context.config,
-                scope_context=None,
-                turn_recorder=TurnRecorder(),
             )
         assert [msg.meta.runtime_event for msg in seen[0]] == (["handoff"] if agent_mode == "standard" else [])
     finally:

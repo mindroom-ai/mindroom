@@ -28,9 +28,11 @@ __all__ = [
     "ScriptResourceProfile",
     "ScriptResourceProfileName",
     "ScriptResourceProfiles",
+    "WorkerEnvironment",
     "WorkerHandle",
     "WorkerLaunchConfig",
     "WorkerMaintenanceResult",
+    "WorkerOperation",
     "WorkerReadyPhase",
     "WorkerReadyProgress",
     "WorkerSandboxConfig",
@@ -39,12 +41,23 @@ __all__ = [
     "WorkerStatus",
     "normalize_sandbox_runner_api_root",
     "process_worker_key",
+    "runner_operation_url",
     "worker_api_endpoint",
     "worker_api_root",
 ]
 
 WorkerStatus = Literal["starting", "ready", "idle", "failed"]
 WorkerReadyPhase = Literal["cold_start", "waiting", "preparing", "ready", "failed"]
+WorkerOperation = Literal[
+    "execute",
+    "leases",
+    "save-attachment",
+    "view-file",
+    "script-run",
+    "scripts",
+    "execute-cancel",
+    "shell-scope-kill",
+]
 ScriptResourceProfileName = Literal["small", "standard", "large"]
 SCRIPT_RESOURCE_PROFILE_NAMES: frozenset[ScriptResourceProfileName] = frozenset(get_args(ScriptResourceProfileName))
 # The port a worker's sshd listens on, and the label on a container whose launch passed the tailnet SSH rule.
@@ -97,6 +110,14 @@ class WorkerSandboxConfig:
 
     mount_dir: str | None = None
     mount_read_only: bool = False
+    network: bool | None = None  # None keeps the Kubernetes sandbox format.
+
+    def to_stored_dict(self) -> dict[str, str | bool | None]:
+        """Encode the local-only field only for local sandboxes."""
+        stored: dict[str, str | bool | None] = {"mount_dir": self.mount_dir, "mount_read_only": self.mount_read_only}
+        if self.network is not None:
+            stored["network"] = self.network
+        return stored
 
     def workspace_description(self) -> str:
         """Return one prompt line describing the workspace mounted in this sandbox."""
@@ -117,21 +138,27 @@ class WorkerSandboxConfig:
             return None
         if allow_instance and isinstance(data, cls):
             return data
-        if not isinstance(data, dict) or set(data) != {"mount_dir", "mount_read_only"}:
-            msg = "Invalid stored worker sandbox specification."
+        msg = "Invalid stored worker sandbox specification."
+        if not isinstance(data, dict) or set(data) - {"network"} != {"mount_dir", "mount_read_only"}:
             raise ValueError(msg)
-        mount_dir, mount_read_only = data["mount_dir"], data["mount_read_only"]
-        if type(mount_read_only) is not bool:
-            msg = "Invalid stored worker sandbox specification."
+        mount, read_only, network = data["mount_dir"], data["mount_read_only"], data.get("network")
+        if type(read_only) is not bool or ("network" in data and type(network) is not bool):
             raise ValueError(msg)
-        if mount_dir is None:
-            if mount_read_only:
-                msg = "Invalid stored worker sandbox specification."
+        if mount is None:
+            if read_only or network is not None:
                 raise ValueError(msg)
-        elif not isinstance(mount_dir, str) or not mount_dir or "\x00" in mount_dir:
-            msg = "Invalid stored worker sandbox specification."
+        elif not isinstance(mount, str) or not mount or "\x00" in mount:
             raise ValueError(msg)
-        return cls(mount_dir=mount_dir, mount_read_only=mount_read_only)
+        return cls(mount, read_only, network)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerEnvironment:
+    """An operator-selected runner image, locked at named-worker admission."""
+
+    alias: str
+    image: str
+    description: str = field(compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +180,7 @@ class WorkerSpec:
     wait_for_setup: bool = field(default=True, compare=False)
     # The authorized self-copy agent when mount_dir needs to narrow a shared user scope.
     sandbox_agent_name: str | None = None
+    environment: WorkerEnvironment | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,23 +274,16 @@ def normalize_sandbox_runner_api_root(url: str) -> str:
     return f"{normalized}{SANDBOX_RUNNER_API_ROOT}"
 
 
-def worker_api_endpoint(
-    handle: WorkerHandle,
-    operation: Literal[
-        "execute",
-        "leases",
-        "save-attachment",
-        "view-file",
-        "script-run",
-        "scripts",
-        "execute-cancel",
-        "shell-scope-kill",
-    ],
-) -> str:
+def runner_operation_url(api_root: str, operation: WorkerOperation) -> str:
+    """Return the URL of one operation under a sandbox runner's API root."""
+    return f"{api_root}/{_API_ROUTES.get(operation, operation)}"
+
+
+def worker_api_endpoint(handle: WorkerHandle, operation: WorkerOperation) -> str:
     """Return the API endpoint for one worker operation."""
     if operation == "execute":
         return handle.endpoint
-    return f"{worker_api_root(handle)}/{_API_ROUTES.get(operation, operation)}"
+    return runner_operation_url(worker_api_root(handle), operation)
 
 
 def worker_api_root(handle: WorkerHandle) -> str:

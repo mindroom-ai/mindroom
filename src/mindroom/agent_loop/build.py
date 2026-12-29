@@ -51,11 +51,11 @@ class AgentSurface:
     """
 
     mode: AgentMode
-    cli_shell: bool
-    deferred: tuple[DeferredAgentToolkit, ...]
-    context_documents: tuple[str, ...]
-    context_files: tuple[str, ...]
-    knowledge_sources: tuple[KnowledgeSourceDescription, ...]
+    cli_shell: bool = False
+    deferred: tuple[DeferredAgentToolkit, ...] = ()
+    context_documents: tuple[str, ...] = ()
+    context_files: tuple[str, ...] = ()
+    knowledge_sources: tuple[KnowledgeSourceDescription, ...] = ()
     identity: str | None = None
     subagent_context: str = ""
     toolkit_names: tuple[str, ...] = ()
@@ -65,7 +65,7 @@ class AgentSurface:
     minimal_instructions: tuple[str, ...] = ()
     interactive_prompt: str = ""
     skill_toolkit: SkillsToolkit | None = None
-    output_file_policy: ToolOutputFilePolicy | None
+    output_file_policy: ToolOutputFilePolicy | None = None
     worker_sandbox: WorkerSandboxConfig | None = None
 
 
@@ -99,6 +99,20 @@ class AgentBuild:
     model_name: str | None = None
     inline_tool_approval: InlineToolApproval | None = None
 
+    @property
+    def has_compact_context(self) -> bool:
+        """Whether this build offers the compaction tool to the model, via search or the CLI if needed.
+
+        A tool filter can remove portable search's ``call_tool`` while ``compact_context`` stays in ``model_functions``
+        as a deferred function. Its schema is hidden from the model, so without the wrapper it cannot be called.
+        """
+        if self.surface.mode == "minimal":
+            return self.surface.worker_sandbox is None and "compact_context" in self.surface.toolkit_names
+        tools, deferred = self.spec.model_functions, self.request_template.deferred_tools
+        return "compact_context" in tools and (
+            not deferred.portable or "compact_context" not in deferred.names or "call_tool" in tools
+        )
+
 
 def tool_owners_by_agent(build: AgentBuild) -> dict[tuple[str, str], str]:
     """Return the authored toolkit of each function the build offers, keyed ``(agent id, function)`` as approvals look it up.
@@ -112,7 +126,7 @@ def tool_owners_by_agent(build: AgentBuild) -> dict[tuple[str, str], str]:
     }
 
 
-def prompt_for_turn(build: AgentBuild, *context: str, meter_enabled: bool = False) -> tuple[Message, ...]:
+def prompt_for_turn(build: AgentBuild, *context: str, meter_instructions: str | None = None) -> tuple[Message, ...]:
     """Render the system messages of one turn: the build's prompt with the turn's context blocks appended in order.
 
     The blocks join the turn part, so the stable part stays the build's own. Each block follows the context so far
@@ -121,7 +135,8 @@ def prompt_for_turn(build: AgentBuild, *context: str, meter_enabled: bool = Fals
     turn_context = build.prompt.turn_context
     for block in context:
         turn_context = appended_context(turn_context, block)
-    return render_system_messages(replace(build.prompt, turn_context=turn_context, meter_enabled=meter_enabled))
+    prompt = replace(build.prompt, turn_context=turn_context, meter_instructions=meter_instructions)
+    return render_system_messages(prompt)
 
 
 def appended_context[Context: (str, str | None)](existing: Context, block: str) -> Context:

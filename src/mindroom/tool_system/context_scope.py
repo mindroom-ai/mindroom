@@ -25,6 +25,7 @@ __all__ = [
     "detached_requester_context",
     "get_detached_requester_context",
     "get_tool_runtime_context",
+    "require_outside_tool_call",
     "tool_runtime_context",
     "turn_disallows_tools",
 ]
@@ -92,6 +93,13 @@ def current_call() -> CurrentCall | None:
 def get_tool_runtime_context() -> ToolRuntimeContext | None:
     """Get the current shared tool runtime context."""
     return _TOOL_RUNTIME_CONTEXT.get()
+
+
+def require_outside_tool_call(api_name: str) -> None:
+    """Refuse a plugin API operation from an active tool call or tool runtime."""
+    if get_tool_runtime_context() is not None or current_tool_call() is not None:
+        msg = f"{api_name}() cannot be called from a tool call"
+        raise RuntimeError(msg)
 
 
 def get_detached_requester_context() -> DetachedRequesterContext | None:

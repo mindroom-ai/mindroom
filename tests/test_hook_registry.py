@@ -12,7 +12,7 @@ from mindroom.automations.builtins import resolve_automation_definition
 from mindroom.automations.registry import automation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.config.plugin import HookOverrideConfig, PluginEntryConfig
+from mindroom.config.plugin import HookOverrideConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.hooks.context import MessageEnvelope, MessageReceivedContext
 from mindroom.hooks.decorators import hook
@@ -26,6 +26,7 @@ from mindroom.hooks.types import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
+from tests.bot_helpers import _hook_plugin as _plugin
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.turn_inputs import message_origin
 
@@ -44,27 +45,6 @@ def _config(tmp_path: Path) -> Config:
             },
         ),
         runtime_paths,
-    )
-
-
-def _plugin(
-    name: str,
-    callbacks: list[Any],
-    *,
-    plugin_order: int = 0,
-    settings: dict[str, Any] | None = None,
-    hooks: dict[str, HookOverrideConfig] | None = None,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        name=name,
-        discovered_hooks=tuple(callbacks),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(
-            path=f"./plugins/{name}",
-            settings=settings or {},
-            hooks=hooks or {},
-        ),
-        plugin_order=plugin_order,
     )
 
 
@@ -96,9 +76,9 @@ def _message_received_context(
 
 
 @pytest.mark.parametrize("event_name", [EVENT_MESSAGE_RECEIVED, "agent:stopped", "custom:test"])
-def test_required_hooks_are_limited_to_startup(event_name: str) -> None:
+def test_required_hooks_reject_observers(event_name: str) -> None:
     """Required initialization must not change ordinary observer fault isolation."""
-    with pytest.raises(ValueError, match="required hooks are only supported for agent:started"):
+    with pytest.raises(ValueError, match="required hooks are only supported for agent:started and tool:before_call"):
         hook(event_name, required=True)
 
 

@@ -13,7 +13,7 @@ from nio import AuthenticatedToDeviceEvent
 from mindroom.access_policy import resolve_responder_access
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import is_sender_allowed_for_responder
-from mindroom.constants import runtime_matrix_homeserver
+from mindroom.constants import runtime_matrix_homeserver, runtime_matrix_public_homeserver
 from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.desktop.configuration import (
     DESKTOP_PAIRING_LINK_REQUIRED,
@@ -355,7 +355,7 @@ class _DesktopPairingReceiver:
             await self._reply_setup_error(target, request.nonce, _UNAVAILABLE_ERROR)
             return
 
-        homeserver = self.runtime_paths.env_value("MINDROOM_DESKTOP_MATRIX_HOMESERVER") or runtime_matrix_homeserver(
+        homeserver = runtime_matrix_public_homeserver(self.runtime_paths) or runtime_matrix_homeserver(
             self.runtime_paths,
         )
         offer = DesktopSetupOffer(

@@ -1,4 +1,4 @@
-"""The date and session context, which opens the turn part of an agent's system prompt (``agent_loop.prompt``)."""
+"""Render the date and session context an agent reads every turn."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ __all__ = ["render_session_context"]
 
 
 def render_session_context(config: Config, timezone: str) -> str:
-    """Return the session context that opens the turn part of the system prompt.
+    """Return the session context for the system prompt, or the transient context in minimal mode.
 
     It names the current date in ``timezone`` and that timezone, never a clock time, so it changes only once a day.
     """

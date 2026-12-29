@@ -93,14 +93,14 @@ def minimal_system_message(
     if named_worker_mode == "scratch":
         guidance.append(
             "Named workers: `mindroom-agent workers run NAME -- COMMAND` runs a command in empty Kubernetes scratch "
-            "on first use; ordinary Bash commands stay local. Reuse the name in this reply. "
-            "Supply inputs explicitly. Mounts are unavailable.",
+            "on first use; ordinary Bash commands stay local. Reuse the name in this run. "
+            "Use `--input` for files and `--env` for exported variables. Mounts are unavailable.",
         )
     elif named_worker_mode == "workspace":
         guidance.append(
             "Named workers: `mindroom-agent workers run NAME -- COMMAND` runs a command in a separate worker of its "
             "own on the same workspace (add `--sandbox` or `--mount-dir DIR [--mount-read-only]` to isolate it); "
-            "`mindroom-agent tools describe shell.run_shell_command` explains them.",
+            "`mindroom-agent tools describe shell.run_worker_command` explains them.",
         )
     return _prompt_lines(
         [

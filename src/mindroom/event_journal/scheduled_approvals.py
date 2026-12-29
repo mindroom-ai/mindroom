@@ -93,6 +93,7 @@ class ScheduledCallClaim:
     tool_name: str
     arguments_json: str
     provenance: dict[str, object]
+    placement_digest: str | None = None
 
 
 def scheduled_call_run_id(task_id: str) -> str:
@@ -383,6 +384,7 @@ def claim(
         tool_name=call.tool_name,
         arguments_json=arguments_json,
         provenance=provenance,
+        placement_digest=receipt.arguments_digest,
     )
 
 

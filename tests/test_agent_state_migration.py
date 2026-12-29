@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom import storage_format
 from mindroom.config.main import Config
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools, _profile_dir
@@ -137,10 +138,10 @@ async def test_upgrade_moves_bytes_before_open_and_seals_worker_trees(  # noqa: 
         pending: list[str] | None,
         *,
         defer: bool,
-    ) -> None:
+    ) -> bool:
         assert path.is_relative_to(root / "agent_state")
         opened.append(path)
-        original_prepare(path, names, owner, pending, defer=defer)
+        return original_prepare(path, names, owner, pending, defer=defer)
 
     monkeypatch.setattr(legacy_agno3_conversion, "_prepare_at_startup", prepare)
 
@@ -371,6 +372,18 @@ def test_bridge_refuses_bind_mounted_teams_before_moving_state(tmp_path: Path, m
 
     assert store.path.read_bytes() == alias_database.read_bytes() == original
     assert not (root / "agent_state").exists()
+
+
+def test_v2_agent_state_relocation_stays_closed_at_future_format_versions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later format bump must not reopen the legacy agent-state namespace, even without a receipt."""
+    paths, _ = _setup(tmp_path)
+    _write(paths.storage_root / "tracking/storage_format.json", b'{"format_version": 2}')
+    monkeypatch.setattr(storage_format, "CURRENT_STORAGE_FORMAT_VERSION", 3)
+    assert check_storage_format(paths)[0].status == "older_supported"
+    assert not agent_state_migration.needs_agent_state_migration(paths)
 
 
 @pytest.mark.asyncio

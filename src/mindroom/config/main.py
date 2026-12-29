@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
 
 import yaml
 from pydantic import (
@@ -14,7 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
-    TypeAdapter,
+    StrictStr,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -57,6 +57,7 @@ from mindroom.config.matrix import (
     EventJournalConfig,
     MatrixSpaceConfig,
     MatrixSyncConfig,
+    MatrixUserConfig,
     MindRoomUserConfig,
     ServerEmojiConfig,
 )
@@ -81,6 +82,7 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.personal_rooms import PersonalRoomsConfig  # noqa: TC001
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
+from mindroom.config.recall import RecallConfig
 from mindroom.config.resolution import (
     ResolvedAgent,
     ResolvedScope,
@@ -95,8 +97,6 @@ from mindroom.config.resolution import (
     resolve_agent,
     resolve_scope,
     team_memory_backend,
-    uses_graph_memory,
-    uses_graph_store,
     uses_knowledge_graph,
 )
 from mindroom.config.resolution import cheap_model as agent_cheap_model
@@ -369,6 +369,7 @@ class Config(BaseModel):
     # use mindroom.config.runtime.load_config or validate_config_with_runtime.
     # Config carries API keys, so rendered validation errors must never echo input values.
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    _headless_model_stage: object = PrivateAttr(default=None)
     _source_files: frozenset[Path] = PrivateAttr(default=frozenset())
     _source_fingerprint: str | None = PrivateAttr(default=None)
     _uses_includes: bool = PrivateAttr(default=False)
@@ -413,6 +414,10 @@ class Config(BaseModel):
         description="Room-specific model overrides for automatic thread summaries",
         json_schema_extra=dashboard_hint(key_reference="room", reference="model"),
     )
+    model_stage: Annotated[str, Field(pattern=r"^plugin:[a-z0-9_-]+$")] | None = Field(
+        default=None,
+        description="Plugin model stage to apply to configured model requests",
+    )
     plugins: list[PluginEntryConfig] = Field(default_factory=list, description="Plugin entries")
     debug: DebugConfig = Field(default_factory=DebugConfig, description="Debug and diagnostic settings")
     prompts: dict[str, str] = Field(
@@ -422,6 +427,7 @@ class Config(BaseModel):
     )
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig, description="Default values")
     memory: MemoryConfig = Field(default_factory=MemoryConfig, description="Memory configuration")
+    recall: RecallConfig = Field(default_factory=RecallConfig, description="Find anything embedding service")
     knowledge_graph: KnowledgeGraphConfig = Field(
         default_factory=KnowledgeGraphConfig,
         description="Knowledge graph built from graph-enabled agents' conversations",
@@ -466,7 +472,8 @@ class Config(BaseModel):
         json_schema_extra=dashboard_hint(key_placeholder="default"),
     )
     router: RouterConfig = Field(default_factory=RouterConfig, description="Router configuration")
-    personal_agents: dict[str, PersonalAgentTemplateConfig] = Field(
+    # StrictStr: expansion reads keys as written, so a decoded YAML !!binary name would generate no agent.
+    personal_agents: dict[StrictStr, PersonalAgentTemplateConfig] = Field(
         default_factory=dict,
         description=(
             "Templates that give every onboarded user their own agent; "
@@ -498,6 +505,7 @@ class Config(BaseModel):
         default_factory=StoreDatabaseConfig,
         description="Workflow run database settings, pinned at startup",
     )
+    matrix_user: MatrixUserConfig = Field(default_factory=MatrixUserConfig, description="Matrix access as an owner")
     matrix_sync: MatrixSyncConfig = Field(
         default_factory=MatrixSyncConfig,
         description="Matrix event sync transport configuration",
@@ -1620,8 +1628,6 @@ class Config(BaseModel):
             allow_direct_private_agents=allow_direct_private_agents,
         )
         if not unsupported_agents:
-            if any(uses_graph_memory(self, name) for name in agent_names):
-                team_memory_backend(self, agent_names, team_name=team_name)
             return
         first_unsupported_agent, private_targets = next(iter(unsupported_agents.items()))
         raise ValueError(
@@ -1671,9 +1677,9 @@ class Config(BaseModel):
                     raise ValueError(msg)
         return self
 
-    def graph_store_agents(self) -> list[str]:
-        """Return active agents that use the graph store for either feature."""
-        return [name for name in self.agents if uses_graph_store(self, name)]
+    def knowledge_graph_agents(self) -> list[str]:
+        """Return the agents that build a knowledge graph."""
+        return [agent_name for agent_name in self.agents if uses_knowledge_graph(self, agent_name)]
 
     def uses_file_memory(self) -> bool:
         """Return whether any configured agent uses file-backed memory."""
@@ -1880,47 +1886,17 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_knowledge_graph(self) -> Config:  # noqa: C901 - effective agents and unmaterialized templates
-        """Validate effective graph selections, including templates not yet expanded against a roster."""
-        needs_model = self.memory.backend == "graph"
-
-        def selects_graph(backend: object) -> bool:
-            return (self.memory.backend if backend is None else backend) == "graph"
-
-        def legacy_enabled(flag: bool | None) -> bool:
-            return self.defaults.knowledge_graph if flag is None else flag
-
-        def check(name: str, legacy: bool, graph: bool, *, edits: bool = False) -> None:
-            if legacy and graph:
-                msg = (
-                    f"Agent {name!r} would ingest into the graph twice with knowledge_graph: true and "
-                    "memory_backend: graph. Set knowledge_graph: false for this agent or select another memory backend."
-                )
+    def validate_knowledge_graph(self) -> Config:
+        """Validate that agents allowing graph edits have a graph, and the graph's model once any agent enables it."""
+        for agent_name, agent in self.agents.items():
+            if agent.knowledge_graph_edits and not uses_knowledge_graph(self, agent_name):
+                msg = f"Agent {agent_name!r} knowledge_graph_edits needs knowledge_graph: true"
                 raise ValueError(msg)
-            if edits and not legacy:
-                msg = f"Agent {name!r} knowledge_graph_edits needs knowledge_graph: true"
-                raise ValueError(msg)
-
-        for name, agent in self.agents.items():
-            legacy, graph = uses_knowledge_graph(self, name), uses_graph_memory(self, name)
-            check(name, legacy, graph, edits=bool(agent.knowledge_graph_edits))
-            needs_model |= legacy or graph
-        flag = TypeAdapter(bool | None)
-        for name, template in self.personal_agents.items():
-            agent = template.agent
-            graph = selects_graph(agent.memory_backend)
-            check(f"personal_agents.{name}.agent", legacy_enabled(agent.knowledge_graph), graph)
-            needs_model |= graph
-            for user, overrides in template.users.items():
-                if selects_graph(overrides.get("memory_backend", agent.memory_backend)):
-                    enabled = flag.validate_python(overrides.get("knowledge_graph", agent.knowledge_graph))
-                    check(f"personal_agents.{name}.users[{user}]", legacy_enabled(enabled), graph=True)
-                    needs_model = True
         settings = self.knowledge_graph
-        if not needs_model:
+        if not self.knowledge_graph_agents():
             return self
         if settings.model is None:
-            msg = "knowledge_graph.model is required when using memory_backend: graph or knowledge_graph: true"
+            msg = "knowledge_graph.model is required when an agent enables knowledge_graph"
             raise ValueError(msg)
         if settings.model not in self.models:
             msg = self._unknown_model_message("knowledge_graph model", settings.model)

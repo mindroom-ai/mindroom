@@ -51,6 +51,7 @@ from mindroom.hooks.context import HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_RESULT_TRANSFORM
+from mindroom.inline_byte_limits import MAX_MEDIA_BYTES
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.messages import Message, system_text
@@ -77,7 +78,6 @@ from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
-from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.owner_tools import tool_output_offer
@@ -3537,7 +3537,6 @@ async def test_namespace_resets_across_approval_pause_resume_and_never_persists(
             build_resume_request(paused=stored.messages, summary=None, history=[]),
             approved=approved,
             denied={},
-            external_results={},
             context=lambda run_id: replace(context(run_id=run_id), user_id=authority.requester_id, session=session),
             hooks=NO_HOOKS,
             persist=None,

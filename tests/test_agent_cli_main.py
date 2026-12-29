@@ -19,6 +19,7 @@ from mindroom.agent_cli.main import _parse_arguments, _read_call_arguments, main
 from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.shell.output import format_shell_completion
+from mindroom.tool_system.tool_access import ToolKey
 from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
 
@@ -646,7 +647,7 @@ def _completed(outcome: object) -> dict[str, object]:
     return {"status": "completed", "outcome": outcome}
 
 
-def test_workers_run_sends_one_shell_call_that_names_the_worker(capsys, monkeypatch) -> None:
+def test_workers_run_sends_one_explicit_worker_call(capsys, monkeypatch) -> None:
     """Everything after ``--`` is the command, and the call is read however long it takes."""
     sent = _worker_client(
         monkeypatch,
@@ -655,16 +656,19 @@ def test_workers_run_sends_one_shell_call_that_names_the_worker(capsys, monkeypa
         *command_frames(b"shard 3 ok\n", header="[worker: e2e-3, started]"),
     )
 
+    monkeypatch.setenv("WORKER_VAR", "invented-cli-value")
     argv = ["workers", "run", "e2e-3", "--resource-profile", "large", "--timeout", "900", "--tail", "20"]
-    assert main([*argv, "--", "bash", "e2e/shard.sh", "--timeout", "3"]) == 0
+    assert main([*argv, "--env", "WORKER_VAR", "--", "bash", "e2e/shard.sh", "--timeout", "3"]) == 0
 
     [call] = sent
-    assert (call["operation"], call["toolkit"], call["function"]) == ("tools.call", "shell", "run_shell_command")
+    assert (call["operation"], call["toolkit"], call["function"]) == ("tools.call", "shell", "run_worker_command")
+    assert call["worker_env"] == {"WORKER_VAR": "invented-cli-value"}
     # `--tail` stays an argument of the call, so approval, hooks and audit see the call they saw before streaming.
     assert call["arguments"] == {
         "args": ["bash", "e2e/shard.sh", "--timeout", "3"],
         "worker": "e2e-3",
         "resource_profile": "large",
+        "pass_env": ["WORKER_VAR"],
         "kill_after": 900,
         "tail": 20,
     }
@@ -960,7 +964,7 @@ def test_workers_run_prints_the_error_when_output_auto_save_fails(capsys, monkey
 
     result = format_shell_completion("finished", None, return_code=0)
     policy = ToolOutputFilePolicy(tmp_path, max_bytes=1, auto_save_threshold_bytes=1)
-    outcome = project_cli_result(f"[worker: w]\n{result}", policy, "run_shell_command")
+    outcome = project_cli_result(f"[worker: w]\n{result}", policy, ToolKey("shell", "run_worker_command"))
     _worker_client(monkeypatch, _completed(outcome))
 
     assert main(["workers", "run", "w", "--", "true"]) == 255
@@ -970,13 +974,16 @@ def test_workers_run_prints_the_error_when_output_auto_save_fails(capsys, monkey
 
 
 def test_a_background_script_cannot_run_commands_in_named_workers(capsys, monkeypatch, tmp_path) -> None:
-    """Named workers belong to a reply, and a background script outlives the reply that started it."""
+    """Background scripts cannot submit a command to a named worker through the CLI."""
     _in_background_script(monkeypatch, tmp_path)
+    monkeypatch.delenv("WORKER_VAR", raising=False)
+    submitted = _script_gateway(monkeypatch, "completed", result={"output": "unexpected", "exit_code": 0})
 
-    assert main(["workers", "run", "w", "--", "true"]) == 125
+    assert main(["workers", "run", "w", "--env", "WORKER_VAR", "--", "true"]) == 125
+    assert not submitted
     output = capsys.readouterr()
     assert output.out == ""
-    assert "A named worker belongs to a reply in a conversation" in output.err
+    assert "A named worker needs a live reply or job" in output.err
     assert "background script" in output.err
 
 

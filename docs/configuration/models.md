@@ -106,7 +106,7 @@ models:
   # Anthropic Claude
   sonnet:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
     context_window: 1000000
 
   haiku:
@@ -123,13 +123,13 @@ models:
   # Google Gemini (both 'google' and 'gemini' work as provider names)
   gemini:
     provider: google
-    id: gemini-4-hydrogen
+    id: gemini-helium
     context_window: 1048576
 
   # Anthropic Claude on Vertex AI
   vertex_claude:
     provider: vertexai_claude
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
     extra_kwargs:
       project_id: your-gcp-project
       region: global
@@ -147,7 +147,7 @@ models:
   # OpenRouter (access to many model providers)
   openrouter:
     provider: openrouter
-    id: anthropic/claude-sonnet-5.5
+    id: anthropic/claude-sonnet-5.6
 
   # Groq (fast inference; Qwen3.8 is a preview model)
   groq:
@@ -193,21 +193,22 @@ MindRoom checks each destination before passing its hostname to the proxy, but t
 
 Azure, Bedrock, Codex, and Kimi examples are in their own sections below.
 Claude Fable 5.2 uses `claude-fable-5-2` on Anthropic and Vertex AI and `anthropic/claude-fable-5.2` on `provider: openrouter`.
-`bedrock_claude` calls Claude in Amazon Bedrock (the bedrock-mantle endpoint), which does not serve Fable 5.2, so it uses Fable 5.1 as `anthropic.claude-fable-5-1`.
-Claude Opus 5.5 and Sonnet 5.5 use `claude-opus-5-5` and `claude-sonnet-5-5` on Anthropic and Vertex AI, `anthropic.claude-opus-5-5` and `anthropic.claude-sonnet-5-5` on Bedrock, and `anthropic/claude-opus-5.5` and `anthropic/claude-sonnet-5.5` on `provider: openrouter`; [Claude through OpenRouter's Messages endpoint](#claude-through-openrouter) uses the Anthropic ids.
+Claude Opus 5.6 and Sonnet 5.6 use `claude-opus-5-6` and `claude-sonnet-5-6` on Anthropic and Vertex AI and `anthropic/claude-opus-5.6` and `anthropic/claude-sonnet-5.6` on `provider: openrouter`; [Claude through OpenRouter's Messages endpoint](#claude-through-openrouter) uses the Anthropic IDs.
+[Amazon Bedrock Claude](#amazon-bedrock-claude) uses `anthropic.claude-fable-5-1`, `anthropic.claude-opus-5-5`, and `anthropic.claude-sonnet-5-5`.
 For the direct DeepSeek API, use `deepseek-flash` for V4.1 Flash or `deepseek-v4-pro` for Pro; the older `deepseek-v4-flash` name is a [temporary compatibility route to V4.1 Flash](https://api-docs.deepseek.com/updates/#date-2026-09-10).
 OpenRouter serves the current V4.1 Flash release as `deepseek/deepseek-v4.1-flash-1017`.
 [GLM 5.4](https://docs.z.ai/guides/llm/glm-5.4) is available through the GLM Coding Plan endpoint shown above.
 The [Qwen3.8-27B model card](https://huggingface.co/Qwen/Qwen3.8-27B) and each hosting provider document their own context limits.
 
-### Claude 5.5, Fable, and Mythos Limits
+### Claude 5.6, Fable, and Mythos Limits
 
-Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, and Sonnet 5.5 follow the same [tool-choice rules](https://platform.claude.com/docs/en/models/opus-5-5/migration-guide): `auto` and `none` are allowed, while forcing `any` or a named tool returns an error.
-They reject `thinking: {type: disabled}` and manual `budget_tokens`; lower effort with `extra_kwargs.output_config: {effort: low}` instead, or use `extra_kwargs.thinking: {type: between_tools}` on [Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5#turn-off-up-front-thinking).
+Opus and Sonnet (5.5 and 5.6) and Fable and Mythos (5.1 and 5.2) follow the same [tool-choice rules](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide): `auto` and `none` are allowed, while forcing `any` or a named tool returns an error.
+They reject `thinking: {type: disabled}` and manual `budget_tokens`; lower effort with `extra_kwargs.output_config: {effort: low}` instead.
+Opus 5.6 and Sonnet 5.6 always use adaptive thinking, so remove `extra_kwargs.thinking: {type: between_tools}` when switching from Sonnet 5.5.
 With adaptive thinking, the notes these models write between tool calls are hidden, so responses show tool traces without that narration; Sonnet 5.5's `between_tools` setting returns those notes as text.
-Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 reuse their reasoning from an earlier turn only while everything sent before it is unchanged, so after a change they answer without it instead of failing, most often because the date or other content of the system prompt has changed, or a compaction or replay limit rewrote earlier turns.
+These models and Haiku 5.5 reuse their reasoning from an earlier turn only while everything sent before it is unchanged, so after a change they answer without it instead of failing, most often because the date or other content of the system prompt has changed, or a compaction or replay limit rewrote earlier turns.
 With Sonnet 5.5's `between_tools`, or on `bedrock_claude` with any of these models but Mythos 5.1, earlier turns' reasoning is never sent, while the current turn's reasoning between tool calls always is; Haiku 5.5 with `thinking: {type: disabled}` writes no reasoning to send.
-A reply that resumes after a tool approval or a delegation keeps its reasoning, unless its history was trimmed to fit the context window or another reply or a compaction ran in the conversation while it waited; then it answers without that reasoning, and with `between_tools` or on `bedrock_claude`, an account created on or after August 31, 2026 can get a 400 error ``Invalid `signature` in `thinking` block`` on that resume.
+A reply that resumes after a tool approval keeps its reasoning, unless its history was trimmed to fit the context window or another reply or a compaction ran in the conversation while it waited; then it answers without that reasoning, and with `between_tools` or on `bedrock_claude`, an account created on or after August 31, 2026 can get a 400 error ``Invalid `signature` in `thinking` block`` on that resume.
 
 ## Environment Variables
 
@@ -271,7 +272,7 @@ CLOUD_ML_REGION=global
 # ANTHROPIC_VERTEX_BASE_URL=https://...
 ```
 
-For `claude-sonnet-5-5`, use the [global endpoint or a supported multi-region endpoint](https://platform.claude.com/docs/en/build-with-claude/claude-on-vertex-ai#global-multi-region-and-regional-endpoints), with `region` / `CLOUD_ML_REGION` set to `global`, `us`, or `eu`.
+For `claude-sonnet-5-6`, use the [global endpoint or a supported multi-region endpoint](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed#global-multi-region-and-regional-endpoints), with `region` / `CLOUD_ML_REGION` set to `global`, `us`, or `eu`.
 Authenticate with `gcloud auth application-default login` or set `GOOGLE_APPLICATION_CREDENTIALS` to a service account key file.
 
 For Gemini on Vertex AI (`provider: google` with `extra_kwargs.vertexai: true`), authenticate the same way and set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, or pass `extra_kwargs.project_id` and `extra_kwargs.location`.
@@ -460,7 +461,10 @@ The check does not change billing or reserve usage: a single large request or si
 If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
 MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
 An exhausted route stays in cooldown until the earliest relevant reported reset, or for two minutes if there is no reset hint.
-An unverified allowance check, a spend-control denial, or exhaustion of only an additional limit stops the request instead of triggering failover.
+If the allowance check returns `401 Unauthorized`, MindRoom tries to refresh the managed Codex login once and checks the allowance again before sending.
+If the login needs to be reconnected or the fresh check still returns `401`, MindRoom raises `AuthenticationFailed`, which can trigger a configured fallback.
+A temporary refresh outage is handled as provider unavailability and can also trigger a configured fallback.
+HTTP `403`, HTTP `429` rate limits, spend-control denials, exhaustion of only an additional limit, and other unverified allowance results stop the request with `codex_included_usage_blocked` instead of triggering failover.
 Leave `fallbacks` empty to stop on exhaustion rather than sending the conversation to another login or provider.
 
 If upgrading from `extra_kwargs.paid_overflow`, remove that key and list any still-approved aliases in `models.<name>.fallbacks:`.
@@ -504,7 +508,7 @@ Use `provider: claude_code` to run Claude on your own Claude Pro, Max, Team, or 
 MindRoom runs the Claude Code CLI you signed in to, and that CLI talks to Anthropic.
 The agent keeps MindRoom's tools, memory, history, and approvals; Claude Code's own tools, skills, memory files, and your user and project settings and hooks are off.
 Managed settings an administrator installed for Claude Code on the machine, such as `/etc/claude-code/managed-settings.json`, still apply, including any hooks they define.
-Use it for a personal deployment that runs as the subscriber: every reply the agent gives, to anyone who may talk to it, counts toward that one subscription's limits.
+Use it for a personal deployment that runs as the subscriber: every reply the agent gives, to anyone who may talk to it, counts toward the subscription selected by the model alias.
 No reply is billed to an API key, but that does not mean no extra charge: Claude Code follows your Claude account's extra-usage setting.
 With extra usage turned on, replies continue past the plan's included usage and Anthropic charges the account for them; turn it off in your Claude account's usage settings if you want a hard limit.
 
@@ -522,13 +526,13 @@ Set it up as the user that runs MindRoom:
 models:
   default:
     provider: claude_code
-    id: claude-sonnet-5-5
-    display_name: Claude Sonnet 5.5
+    id: claude-sonnet-5-6
+    display_name: Claude Sonnet 5.6
     context_window: 200000
   opus:
     provider: claude_code
-    id: claude-opus-5-5
-    display_name: Claude Opus 5.5
+    id: claude-opus-5-6
+    display_name: Claude Opus 5.6
     context_window: 200000
   haiku:
     provider: claude_code
@@ -543,14 +547,15 @@ defaults:
   thread_summary_model: haiku
 ```
 
-The `id` is any model ID or alias Claude Code takes for `--model`, such as `claude-opus-5-5` or `opus`, within what the plan includes.
+The `id` is any model ID or alias Claude Code takes for `--model`, such as `claude-opus-5-6` or `opus`, within what the plan includes.
 `extra_kwargs` accepts `cli_path`, the `claude` executable to run, and `effort`, one of `low`, `medium`, `high`, `xhigh`, or `max`.
 Without `cli_path`, MindRoom runs the `claude` on its `PATH`; interactive setup (`mindroom run` or `mindroom config init` in a terminal) pins `cli_path` when it detects `claude`, while non-interactive `--provider claude_code` keeps the config portable.
 Set `cli_path` manually when a service's `PATH` does not include it.
 MindRoom's storage directory must allow executing files for this provider.
 MindRoom never reads Claude Code's credentials, ignores an authored `api_key`, and does not accept a token, endpoint, or headers for this provider.
 MindRoom removes inherited `ANTHROPIC_*`, `CLAUDE_CODE_*`, `CLAUDE_BG_AUTH_SNAPSHOT_PATH`, and `CLAUDE_AUTO_BACKGROUND_TASKS` variables from Claude Code's environment (except settings MindRoom explicitly allows), so Claude Code never uses an `ANTHROPIC_API_KEY` exported for other models.
-The provider supports text and image input; the model is told when an audio, video, or file attachment was left out.
+The provider supports text, images, and inline PDF and text documents.
+The model is told when an audio, video, or unsupported file attachment was left out.
 Use [reasoning levels](#reasoning-levels) to select effort with a model reference like `opus@high`.
 These conversations do not appear in Claude Code's own session history.
 MindRoom runs at most 8 Claude Code processes at a time; while all 8 are answering, another reply is retried and fails if none finishes meanwhile.
@@ -559,20 +564,54 @@ MindRoom runs at most 8 Claude Code processes at a time; while all 8 are answeri
 A reply fails with a message that names the fix in these cases:
 
 - Claude Code or the Claude Agent SDK is missing, or Claude Code is older than 2.1.328: install the required dependency or run `claude update`.
-- Claude Code is not signed in to a Pro, Max, Team, or Enterprise plan: run `claude auth login` as the user that runs MindRoom.
+- Claude Code is not signed in to a Pro, Max, Team, or Enterprise plan: sign in again as the user that runs MindRoom, using the same profile as before.
 - `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT` or `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK` is set: unset it in MindRoom's environment because the SDK reads it directly.
 - The plan's usage limit is reached: the message gives the time the limit resets when Claude Code reports it.
+
+### Use more than one Claude subscription
+
+For each additional account you own and are authorized to use, [sign in with the Claude Code CLI](https://code.claude.com/docs/en/authentication#log-in-with-multiple-accounts) as the user that runs MindRoom, using the same executable and exact directory spelling that you configure below.
+
+```bash
+CLAUDE_CONFIG_DIR=/srv/claude/first claude auth login
+CLAUDE_CONFIG_DIR=/srv/claude/second claude auth login
+```
+
+Set `extra_kwargs.config_dir` to a nonblank absolute path for each model alias, or omit it to leave Claude Code's inherited sign-in behavior unchanged.
+A missing directory or signed-out profile fails rather than using the default sign-in; MindRoom does not create the directory or sign in for you.
+Select a model alias as usual, and list a backup in `fallbacks` only if you want that alias to be tried when the primary cannot answer.
+
+```yaml
+models:
+  default:
+    provider: claude_code
+    id: claude-sonnet-5-6
+    extra_kwargs:
+      config_dir: /srv/claude/first
+    fallbacks: [claude-backup]
+  claude-backup:
+    provider: claude_code
+    id: claude-sonnet-5-6
+    extra_kwargs:
+      config_dir: /srv/claude/second
+```
+
+Each profile is an operator-owned sign-in, not a private connection for the person talking to the agent.
+Each account's extra-usage setting still applies, so a request can incur extra charges on the selected account without trying a fallback.
+Usage shows each profile's subscription windows separately.
+With explicit profiles configured, seven-day Claude Code tokens and costs appear as unattributed because history does not identify the account.
+If you return to the inherited login only, totals that include recorded explicit-profile usage stay unattributed until that usage leaves the seven-day window.
 
 ## Models with GitHub Copilot
 
 Use `provider: github_copilot` with the exact model ID available to your Copilot account.
-For example, if your account offers `claude-sonnet-5.5`:
+For example, if your account offers `claude-sonnet-5.6`:
 
 ```yaml
 models:
   default:
     provider: github_copilot
-    id: claude-sonnet-5.5
+    id: claude-sonnet-5.6
 ```
 
 Use `id: auto` for automatic model selection across Copilot plans, including GitHub Copilot Free, where individual named models may not be listed.
@@ -585,7 +624,9 @@ If `COPILOT_GITHUB_TOKEN` or `COPILOT_GITHUB_TOKEN_FILE` is configured but suppl
 A blank model `api_key` is treated as unset, as it is for other MindRoom models.
 A signed-in `gh` may work if its token has Copilot access. MindRoom does not read `GH_TOKEN` or `GITHUB_TOKEN` unless configured explicitly, for example with `api_key: ${GH_TOKEN}`.
 
-The route sends text and images. Tools and approvals stay with MindRoom; Copilot's own tools are not available. All requests count against the selected Copilot account's plan.
+The route sends text and images and tries [native documents](../attachments.md) when the runtime supports their formats.
+Tools and approvals stay with MindRoom; Copilot's own tools are not available.
+All requests count against the selected Copilot account's plan.
 `extra_kwargs.reasoning_effort` defaults to the selected model's setting. You can set `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when the model supports it.
 Leave `extra_kwargs.reasoning_effort` unset with `id: auto`.
 [`mindroom config init --provider github_copilot`](../cli.md#config-init) (alias `copilot`) generates a starter config with `id: auto` for Copilot Free and paid plans.
@@ -643,7 +684,8 @@ models:
     context_window: 1000000
 ```
 
-Bedrock lists Fable 5.1 and Sonnet 5 as open access (Fable 5.2 is served only on the `bedrock-runtime` endpoint, which `bedrock_claude` does not call), while Opus 5.5 and Sonnet 5.5 access can depend on the AWS account and region.
+`bedrock_claude` calls the `bedrock-mantle` endpoint, but Bedrock serves Fable 5.2, Opus 5.6, and Sonnet 5.6 only on [`bedrock-runtime`](https://platform.claude.com/docs/en/models/overview).
+Bedrock lists Fable 5.1 and Sonnet 5 as open access, while Opus 5.5 and Sonnet 5.5 access can depend on the AWS account and region.
 The Bedrock starter config defaults to Opus 5.5 with commented alternatives, so confirm access, or switch to its `fable` alternative or `id: anthropic.claude-sonnet-5`.
 
 ## Ollama Context Size
@@ -692,7 +734,7 @@ Changing `seed` changes the response length, split point, and tool-call choice, 
 ## Claude Through OpenRouter
 
 Use `provider: anthropic` with OpenRouter's Messages endpoint and set `context_window` to enable planning for Claude [native compaction](history.md#native-compaction).
-MindRoom detects the same Claude capabilities from Anthropic's ID (`claude-opus-5-5`) and OpenRouter's slug (`anthropic/claude-opus-5.5`).
+MindRoom detects the same Claude capabilities from Anthropic's ID (`claude-opus-5-6`) and OpenRouter's slug (`anthropic/claude-opus-5.6`).
 Set `base_url` to `https://openrouter.ai/api` without `/v1` because the Anthropic SDK appends it.
 Always set a model-specific OpenRouter `api_key`; without it, MindRoom can send your shared Anthropic key to OpenRouter.
 Any `ANTHROPIC_CUSTOM_HEADERS` are also sent to OpenRouter, even with a model-specific key.
@@ -705,7 +747,7 @@ The default Chat Completions route on `provider: openrouter` keeps text compacti
 models:
   openrouter_claude:
     provider: anthropic
-    id: claude-opus-5-5
+    id: claude-opus-5-6
     context_window: 1000000
     extra_kwargs:
       base_url: https://openrouter.ai/api
@@ -777,7 +819,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
 | `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
-| `claude_code` | `api_key`, `cli_path`, `effort` |
+| `claude_code` | `api_key`, `cli_path`, `config_dir`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
 | `vertexai_claude` | The `anthropic` keys without `auth_token`, plus `project_id` and `region` |
 | `bedrock_claude` | The `anthropic` keys without `auth_token` and `base_url`, plus `aws_access_key`, `aws_profile`, `aws_region`, `aws_secret_key`, and `aws_session_token` |
@@ -789,7 +831,7 @@ The `replay_reasoning_content` boolean sends stored assistant `reasoning_content
 It defaults to `true` on `llama_cpp` and `false` on `openai` Chat Completions; omit it or set it to `null` to use the route's default.
 On `deepseek`, `use_thinking`, a boolean that defaults to `true`, runs requests in DeepSeek's thinking mode, where the model reasons before it answers; set it to `false` to answer without thinking.
 An `ollama` model's `think` turns a thinking model's reasoning on (`true`) or off (`false`), or sets its effort (`low`, `medium`, or `high`) on models that take a level; unset leaves the choice to Ollama.
-A `google` or `gemini` model's `search: true` grounds its answers with Google Search, and search with tools needs a Gemini 3 or later model name on the Gemini API, such as `gemini-4-hydrogen`: there the agent keeps its tools beside search, while other models, aliases such as `gemini-flash-latest`, and every Vertex AI model use search alone, in place of the agent's tools.
+A `google` or `gemini` model's `search: true` grounds its answers with Google Search, and search with tools needs a Gemini 3 or later model name on the Gemini API, such as `gemini-helium`: there the agent keeps its tools beside search, while other models, aliases such as `gemini-flash-latest`, and every Vertex AI model use search alone, in place of the agent's tools.
 On the Gemini API, `google` and `gemini` models and the `gemini` tool send to API version `v1beta`, which serves the `-latest` aliases and preview models; set `extra_kwargs.client_params.http_options.api_version` to choose another version for a model.
 
 When a response reaches the model's output limit (`max_tokens` or the route's equivalent), its text is kept, but none of its tool calls run: the agent is asked to split the work into smaller tool calls, and a third such response ends the reply with an error.
@@ -804,11 +846,12 @@ Some models reject sampling controls:
 
 ## Prompt Caching
 
-An agent's system prompt has a stable part (identity, role, instructions, workspace context files, tool instructions, skills, and knowledge bases) and a turn part (the current date, file memory, and system enrichment); the stable part stays the same across turns and conversations, so providers that cache prompts can reuse it.
+A standard-mode agent's system prompt has a stable part (identity, role, instructions, workspace context files, tool instructions, skills, and knowledge bases) and a turn part (the current date, file memory, and system enrichment); the stable part stays the same across turns and conversations, so providers that cache prompts can reuse it.
+Minimal-mode agents receive the date after the turn's message, so crossing midnight does not change their system prompt.
 Cache reads and writes appear in usage metrics as cached and cache-write input tokens.
 
 The `anthropic`, `bedrock_claude`, and `vertexai_claude` providers enable prompt caching with a one-hour lifetime by default.
-On Chat Completions, the `openrouter` provider caches the same way for model IDs that route to Anthropic, such as `anthropic/claude-sonnet-5.5` and `~anthropic/claude-sonnet-latest`, using OpenRouter [`cache_control` breakpoints](https://openrouter.ai/docs/guides/best-practices/prompt-caching); other OpenRouter model families cache implicitly.
+On Chat Completions, the `openrouter` provider caches the same way for model IDs that route to Anthropic, such as `anthropic/claude-sonnet-5.6` and `~anthropic/claude-sonnet-latest`, using OpenRouter [`cache_control` breakpoints](https://openrouter.ai/docs/guides/best-practices/prompt-caching); other OpenRouter model families cache implicitly.
 Set `extra_kwargs.cache_system_prompt: false` to turn off MindRoom's Claude cache breakpoints, or `extra_kwargs.extended_cache_time: false` to use the five-minute lifetime.
 
 The `openai` and `openrouter` Responses routes and `codex` rely on provider-managed caching; on the public OpenAI API, GPT-5.6 and later also get an explicit cache breakpoint after the stable part of the system prompt.
@@ -932,7 +975,7 @@ models:
 models:
   opus:
     provider: claude_code
-    id: claude-opus-5-5
+    id: claude-opus-5-6
     fallbacks: [sol, bedrock-opus]  # tried in this order
   sol:
     provider: codex
@@ -949,6 +992,7 @@ Thinking can stream live before a switch; the unfinished thinking is cleared, an
 A safeguard refusal does not trigger a retry on the same model within that request and never puts the model on global cooldown.
 On later steps of the same turn, MindRoom tries models that haven't refused first and keeps the refusing models as a last resort, with models on cooldown still tried last.
 A fallback that has `fallbacks` of its own tries them right after itself, and when every model fails the reply reports the last model's error.
+The exception is a safeguard refusal followed only by Codex models that were not tried because their included usage is exhausted: the reply then reports the refusal.
 When a provider says when its limit resets, as Codex and Claude subscriptions do, MindRoom tries that model last until then; an uncommitted unavailability failure without a reset time also moves that model last for 2 minutes.
 If MindRoom stops a stream because the model is repeating itself, the current request can still switch models before any output has been committed, but the next request can try the same model immediately.
 A reply at `name@level` runs each fallback at that level when the fallback lists it, and at the fallback's default level otherwise.
@@ -1083,6 +1127,7 @@ agents:
 - `thread_model(action="get")` returns an `overrides` map from each entity with an active thread override to its model, plus the available model names; an override naming a model since removed from `models` is ignored and reported under `stale_overrides`.
 - `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown names with the available list.
   `when` is `next-turn` (default), which keeps the current response on its model, or `after-toolcall`, which continues the current response with the new model after the tool call.
+  In a team reply resumed after a tool approval, `after-toolcall` acts like `next-turn`.
 - `thread_model(action="reset")` removes the thread override so room-level selection applies again.
 
 All operations except `thread_model(action="list")` require an active thread and return an error outside one.

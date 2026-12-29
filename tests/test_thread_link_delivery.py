@@ -15,6 +15,7 @@ from mindroom.file_locks import file_lock_is_held
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
+from tests.support.thread_links import encrypted_server as encrypted_server  # noqa: PLC0414
 from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
@@ -32,16 +33,20 @@ async def _message(server: ThreadLinksMatrix, **args: Any) -> dict[str, Any]:  #
         return json.loads(await MatrixMessageTools().matrix_message(**args))
 
 
-@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("destination", ["same-room", "different-members", "world-readable"])
 @pytest.mark.parametrize("new_thread", [False, True])
 async def test_successful_sends_share_the_tool_pair_and_can_be_unlinked(
     server: ThreadLinksMatrix,
-    remote: bool,
+    destination: str,
     new_thread: bool,
 ) -> None:
     """A send creates the same silent, deduplicated pair that the tool reads and removes."""
     work, notes = server.rooms
-    dest = notes if remote else work
+    dest = work if destination == "same-room" else notes
+    if dest == notes:
+        server.add_distinct_members()
+    if destination == "world-readable":
+        server.rooms[dest].history_visibility = "world_readable"
     await server.message(work, "$planning")
     await server.message(dest, "$notes")
     server.context = replace(server.context, turn_restrictions=TurnRestrictions(frozenset({"slack_write"})))
@@ -80,7 +85,24 @@ async def test_successful_sends_share_the_tool_pair_and_can_be_unlinked(
     assert (await server.tool())["links"] == []
 
 
-@pytest.mark.parametrize("scenario", ["timeline", "ordinary-reply", "source-timeline", "not-a-root", "privacy"])
+async def test_encrypted_send_automatically_links_threads(encrypted_server: ThreadLinksMatrix) -> None:
+    """Link the encrypted root acknowledged by matrix_message without a separate tool call."""
+    server = encrypted_server
+    work, notes = server.rooms
+    for room in (work, notes):
+        server.encrypt_room(room)
+    await server.message(work, "$planning")
+    result = await _message(server, action="send", room_id=notes, new_thread=True, message="Continue here")
+    assert result["status"] == "ok", result
+    assert [(room, kind) for room, kind, _ in server.attempts] == [
+        (notes, "m.room.encrypted"),
+        (work, "m.room.encrypted"),
+        (notes, "m.room.encrypted"),
+    ]
+    assert (await server.tool())["links"] == [{"room_id": notes, "thread_id": result["event_id"]}]
+
+
+@pytest.mark.parametrize("scenario", ["timeline", "ordinary-reply", "source-timeline", "not-a-root"])
 async def test_sends_without_two_authorized_distinct_roots_do_not_link(
     server: ThreadLinksMatrix,
     scenario: str,
@@ -98,8 +120,6 @@ async def test_sends_without_two_authorized_distinct_roots_do_not_link(
         server.context = replace(server.context, target=MessageTarget.resolve(work, None, None))
     elif scenario == "not-a-root":
         server.context = replace(server.context, target=MessageTarget.resolve(work, "$missing", None))
-    else:
-        server.rooms[notes].add_member("@other:example.org", "Other", None)
     result = await _message(server, action="send", room_id=dest, thread_id=target, message="Allowed message")
     assert result["status"] == "ok", result
     assert [kind for _, kind, _ in server.attempts] == ["m.room.message"]

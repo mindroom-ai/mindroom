@@ -21,6 +21,8 @@ describe('ProductPreview', () => {
     render(<ProductPreview />)
 
     const preview = within(screen.getByRole('img', { name: /MindRoom Chat/ }))
+    expect(preview.getByText('Rooms')).toBeInTheDocument()
+    expect(preview.getByText('Thread view')).toBeInTheDocument()
     expect(preview.getByText('Members')).toBeInTheDocument()
     expect(preview.queryByText('Run trace')).not.toBeInTheDocument()
     expect(preview.queryByText('Agents in this room')).not.toBeInTheDocument()

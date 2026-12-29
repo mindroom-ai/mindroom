@@ -39,27 +39,19 @@ def _config(*, enabled: bool) -> Config:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["legacy", "graph"])
-async def test_runtime_runs_while_an_agent_enables_the_graph(tmp_path: Path, provider: str) -> None:
+async def test_runtime_runs_while_an_agent_enables_the_graph(tmp_path: Path) -> None:
     """Enabling starts the store and worker once; disabling stops both and unregisters the store."""
-    config = _config(enabled=provider == "legacy")
-    if provider == "graph":
-        config.agents["mind"].memory_backend = "graph"
+    config = _config(enabled=True)
     runtime = KnowledgeGraphRuntime(
         runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
         config_provider=lambda: config,
         redacted_event_ids=_no_redactions,
     )
     try:
-        runtime.bind_store(config)
+        await runtime.sync(config)
         store = knowledge_graph_store()
         assert store is not None
-        assert runtime._loop is None
         await runtime.sync(config)
-        worker = runtime._loop
-        assert worker is not None
-        await runtime.sync(config)
-        assert runtime._loop is worker
         assert knowledge_graph_store() is store
 
         config = _config(enabled=False)

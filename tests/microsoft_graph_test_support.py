@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
 from mindroom.custom_tools import microsoft_graph
+from mindroom.oauth.microsoft import microsoft_oauth_provider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.agent_tool_helpers import toolkit_offers
 from tests.oauth_test_utils import publish_oauth_credentials
@@ -139,6 +140,32 @@ class FakeGraph:
     def calls(self) -> list[str]:
         """Return each request as `METHOD host/path`."""
         return [f"{request.method} {request.url.host}{request.url.path}" for request in self.requests]
+
+
+def connected_toolkit[ToolkitT: Toolkit](
+    toolkit_class: Callable[..., ToolkitT],
+    tool_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Handler,
+    *,
+    connected: bool = True,
+    **options: object,
+) -> tuple[ToolkitT, FakeGraph]:
+    """Return a toolkit holding Alice's grant and the fake Graph it calls; `connected=False` leaves the grant out."""
+    graph = FakeGraph(handler).install(monkeypatch)
+    paths = runtime_paths(tmp_path)
+    manager = save_client_config(paths)
+    if connected:
+        publish_grant(microsoft_oauth_provider(tool_name), manager)
+    toolkit = toolkit_class(
+        runtime_paths=paths,
+        credentials_manager=manager,
+        worker_target=worker_target(),
+        runtime_config=None,
+        **options,
+    )
+    return toolkit, graph
 
 
 def assert_refused_by_call_validation(

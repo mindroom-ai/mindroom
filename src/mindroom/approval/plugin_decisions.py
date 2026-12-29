@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.logging_config import get_logger
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS
-from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.context_scope import require_outside_tool_call
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from nio import AsyncClient, MatrixRoom
+
+    from mindroom.approval.manager import ApprovalManager
     from mindroom.event_journal.approval_cards import ApprovalCardView
+    from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 __all__ = [
@@ -20,6 +28,7 @@ __all__ = [
     "ToolApprovalDecisionStatus",
     "bind_tool_approval_decisions",
     "decide_tool_approval",
+    "tool_approval_arguments",
 ]
 
 logger = get_logger(__name__)
@@ -28,7 +37,10 @@ type ToolApprovalDecisionStatus = Literal["decided", "already_decided", "not_fou
 
 _AUTO_APPROVE_MINUTES = tuple(seconds // 60 for seconds in AUTO_APPROVE_OPTIONS)
 _REQUESTER_CANNOT_DECIDE = "The requester can no longer decide this approval in its room"
+_MEMBERSHIP_UNAVAILABLE = "Could not verify room membership for this approval"
+_UNREVIEWABLE_CARD = "This approval cannot be approved because its full arguments could not be shown"
 _STOPPED_MESSAGE = "Tool approvals cannot be decided after MindRoom has stopped"
+_MAX_CARD_ARGUMENTS_BYTES = 2 * 1024 * 1024
 _RUNTIME: OrchestratorRuntime | None = None
 
 
@@ -49,7 +61,7 @@ def bind_tool_approval_decisions(runtime: OrchestratorRuntime | None) -> None:
     _RUNTIME = runtime
 
 
-async def decide_tool_approval(  # noqa: C901, PLR0912, PLR0915 - validate access, then classify the outcome
+async def decide_tool_approval(  # noqa: C901 - validate access, then classify the outcome
     approval_id: str,
     *,
     acting_user_id: str,
@@ -65,14 +77,11 @@ async def decide_tool_approval(  # noqa: C901, PLR0912, PLR0915 - validate acces
     Raises ``ToolApprovalDecisionRefusedError`` when the decision is refused and ``RuntimeError`` when MindRoom cannot
     decide approvals now or the call comes from inside a tool call.
     """
+    require_outside_tool_call("decide_tool_approval")
     _check_request(approve=approve, auto_approve_minutes=auto_approve_minutes, reason=reason)
-    # Imported here so plugin_api stays free of the Matrix client at import.
-    import nio  # noqa: PLC0415
-
     from mindroom.approval.inbound import handle_tool_approval_action  # noqa: PLC0415
     from mindroom.approval.manager import get_approval_store  # noqa: PLC0415
-    from mindroom.matrix.joined_members import read_joined_members  # noqa: PLC0415
-    from mindroom.requester_identity import equivalent_requester_ids, resolve_human_requester_alias  # noqa: PLC0415
+    from mindroom.requester_identity import resolve_human_requester_alias  # noqa: PLC0415
 
     runtime = _RUNTIME
     manager = get_approval_store()
@@ -89,32 +98,15 @@ async def decide_tool_approval(  # noqa: C901, PLR0912, PLR0915 - validate acces
     if _card_is_done(card):
         return ToolApprovalDecisionResult("already_decided")
     if approve and not card.approvable:
-        msg = "This approval cannot be approved because its full arguments could not be shown"
-        raise ToolApprovalDecisionRefusedError(msg)
+        raise ToolApprovalDecisionRefusedError(_UNREVIEWABLE_CARD)
     if auto_approve_minutes is not None and not card.offers_timed_approval:
         msg = "This approval does not offer auto-approval"
         raise ToolApprovalDecisionRefusedError(msg)
-    bot = manager.transport.sender_bot(card.sender_principal_id, card.room_id)
-    client = bot.client if bot is not None else None
-    room = client.rooms.get(card.room_id) if client is not None else None
-    if client is None or room is None:
-        msg = "The agent that posted this approval is not running in its room"
-        raise RuntimeError(msg)
-    membership_unavailable = "Could not verify room membership for this approval"
-    try:
-        members = await read_joined_members(client, card.room_id)
-    except Exception as exc:
-        raise RuntimeError(membership_unavailable) from exc
-    if not isinstance(members, nio.JoinedMembersResponse):
-        raise RuntimeError(membership_unavailable)  # noqa: TRY004 - homeserver lookup failed, not a caller type error
-    requester_ids = equivalent_requester_ids(requester_id, runtime.config, runtime.runtime_paths)
-    if requester_ids.isdisjoint(member.user_id for member in members.members):
-        raise ToolApprovalDecisionRefusedError(_REQUESTER_CANNOT_DECIDE)
+    room, _client = await _joined_approval_room(manager, runtime, card, requester_id)
 
     async def require_live_runtime() -> None:
         # Shutdown unbinds plugin decisions before it releases the manager used by other work.
-        if _RUNTIME is not runtime or get_approval_store() is not manager or manager.cards is None:
-            raise RuntimeError(_STOPPED_MESSAGE)
+        _require_live_cards(runtime, manager, stopped_message=_STOPPED_MESSAGE)
 
     requested_status: Literal["approved", "denied"] = "approved" if approve else "denied"
     result = await handle_tool_approval_action(
@@ -149,15 +141,144 @@ async def decide_tool_approval(  # noqa: C901, PLR0912, PLR0915 - validate acces
     raise ToolApprovalDecisionRefusedError(_REQUESTER_CANNOT_DECIDE)
 
 
+def _require_live_cards(
+    runtime: OrchestratorRuntime,
+    manager: ApprovalManager,
+    *,
+    stopped_message: str,
+) -> ApprovalDeliveryView:
+    from mindroom.approval.manager import get_approval_store  # noqa: PLC0415
+
+    if _RUNTIME is not runtime or get_approval_store() is not manager or manager.cards is None:
+        raise RuntimeError(stopped_message)
+    return manager.cards
+
+
+async def _joined_approval_room(
+    manager: ApprovalManager,
+    runtime: OrchestratorRuntime,
+    card: ApprovalCardView,
+    requester_id: str,
+) -> tuple[MatrixRoom, AsyncClient]:
+    """Verify that the requester's identity is still joined, using the account that posted the card."""
+    # Keep nio off the plugin API import path.
+    from mindroom.matrix.joined_members import require_joined_member_ids  # noqa: PLC0415
+    from mindroom.requester_identity import equivalent_requester_ids  # noqa: PLC0415
+
+    bot = manager.transport.sender_bot(card.sender_principal_id, card.room_id)
+    client = bot.client if bot is not None else None
+    room = client.rooms.get(card.room_id) if client is not None else None
+    if client is None or room is None:
+        msg = "The agent that posted this approval is not running in its room"
+        raise RuntimeError(msg)
+    joined_ids = await require_joined_member_ids(client, card.room_id, error_message=_MEMBERSHIP_UNAVAILABLE)
+    requester_ids = equivalent_requester_ids(requester_id, runtime.config, runtime.runtime_paths)
+    if requester_ids.isdisjoint(joined_ids):
+        raise ToolApprovalDecisionRefusedError(_REQUESTER_CANNOT_DECIDE)
+    return room, client
+
+
+async def tool_approval_arguments(approval_id: str, *, acting_user_id: str) -> dict[str, Any]:
+    """Return the full arguments one pending approval's card shows its requester, for review before deciding.
+
+    Only the requester, while joined and allowed to use the responding agent, may read them.
+    Raises ``ToolApprovalDecisionRefusedError`` when access is refused or the card cannot be approved,
+    ``LookupError`` for an unknown or finished approval, and ``RuntimeError`` when MindRoom cannot read the card now
+    or the call comes from inside a tool call.
+    """
+    require_outside_tool_call("tool_approval_arguments")
+    from mindroom.approval.manager import approval_action_authorized, get_approval_store  # noqa: PLC0415
+    from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder  # noqa: PLC0415
+    from mindroom.requester_identity import resolve_human_requester_alias  # noqa: PLC0415
+
+    runtime = _RUNTIME
+    manager = get_approval_store()
+    if runtime is None or manager is None or manager.cards is None:
+        msg = "Tool approvals cannot be read until MindRoom has started"
+        raise RuntimeError(msg)
+    card = await manager.cards.approvals.approval_card_for_delivery(delivery_id=approval_id)
+    if card is None or card.kind != "request" or card.card_event_id is None or card.approver_user_id is None:
+        msg = "No such pending approval"
+        raise LookupError(msg)
+    requester_id = resolve_human_requester_alias(acting_user_id, runtime.config, runtime.runtime_paths)
+    if requester_id != card.approver_user_id:
+        msg = "Only the person who asked for this approval may read its arguments"
+        raise ToolApprovalDecisionRefusedError(msg)
+    if _card_is_done(card) or not card.current:
+        msg = "This approval is no longer pending"
+        raise LookupError(msg)
+    _room, client = await _joined_approval_room(manager, runtime, card, requester_id)
+    try:
+        allowed = approval_action_authorized(
+            card,
+            lambda entity_name: is_sender_allowed_for_responder(
+                requester_id,
+                entity_name,
+                card.room_id,
+                runtime.config,
+                runtime.runtime_paths,
+                runtime.agent_reply_memberships,
+                require_resolved_membership=True,
+            ),
+        )
+    except ReplyMembershipPendingError as exc:
+        raise RuntimeError(_MEMBERSHIP_UNAVAILABLE) from exc
+    if not allowed:
+        raise ToolApprovalDecisionRefusedError(_REQUESTER_CANNOT_DECIDE)
+    if not card.approvable:
+        raise ToolApprovalDecisionRefusedError(_UNREVIEWABLE_CARD)
+    cards = _require_live_cards(
+        runtime,
+        manager,
+        stopped_message="Tool approvals cannot be read after MindRoom has stopped",
+    )
+    delivery = await cards.load_matrix_delivery(delivery_id=approval_id, stage=DeliveryStage.INITIAL)
+    if delivery is None or delivery.payload is None:
+        msg = "The approval card could not be read"
+        raise RuntimeError(msg)
+    return await _card_arguments(client, delivery.payload)
+
+
+async def _card_arguments(client: AsyncClient, content: Mapping[str, Any]) -> dict[str, Any]:
+    """The complete arguments a card carries: inline, in its encrypted file, or its untruncated preview."""
+    unreadable = "The approval card's full arguments could not be read"
+    full = content.get("full_arguments")
+    if isinstance(full, dict):
+        return full
+    file_info = content.get("full_arguments_file")
+    if isinstance(file_info, dict) and isinstance(file_info.get("url"), str):
+        from mindroom.matrix.media import (  # noqa: PLC0415 - keep plugin_api slim
+            decrypt_media_bytes,
+            download_mxc_bytes,
+        )
+
+        try:
+            body = await download_mxc_bytes(client, file_info["url"], max_bytes=_MAX_CARD_ARGUMENTS_BYTES)
+            if body is not None:
+                plain = decrypt_media_bytes(
+                    body,
+                    key=file_info["key"]["k"],
+                    sha256=file_info["hashes"]["sha256"],
+                    iv=file_info["iv"],
+                )
+                loaded = json.loads(plain)
+                if isinstance(loaded, dict):
+                    return loaded
+        except Exception as exc:
+            raise RuntimeError(unreadable) from exc
+    else:
+        arguments = content.get("arguments")
+        if not content.get("arguments_truncated") and isinstance(arguments, dict):
+            return arguments
+    raise RuntimeError(unreadable)
+
+
 def _card_is_done(card: ApprovalCardView) -> bool:
     return card.retired or card.decided or (card.expires_at_ns is not None and card.expires_at_ns <= time.time_ns())
 
 
 def _check_request(*, approve: bool, auto_approve_minutes: int | None, reason: str | None) -> None:
-    """Refuse a call from a tool, and a decision whose options contradict each other."""
-    if get_tool_runtime_context() is not None or current_tool_call() is not None:
-        msg = "decide_tool_approval() cannot be called from a tool call"
-        raise RuntimeError(msg)
+    """Refuse a decision whose options contradict each other."""
     if type(approve) is not bool:
         msg = "approve must be a bool"
         raise TypeError(msg)

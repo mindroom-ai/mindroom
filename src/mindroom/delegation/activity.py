@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from bisect import bisect_right
 from contextlib import suppress
 from contextvars import Context
 from dataclasses import dataclass, field, replace
@@ -19,7 +21,12 @@ from mindroom.delegation.state import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
-from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
+from mindroom.tool_system.events import (
+    ToolTraceEntry,
+    escape_tool_marker_name,
+    format_tool_completed_event,
+    format_tool_started_event,
+)
 from mindroom.tool_system.progress import append_bounded_text, shown_progress
 
 if TYPE_CHECKING:
@@ -38,8 +45,12 @@ _MAX_TEXT_CHARACTERS = 6_000
 # carry it are appends.
 _CUT_TEXT_CHARACTERS = 5_000
 _MAX_TOOL_ITEMS = 20
-_MAX_TASK_CHARACTERS = 1_000
+# An encrypted snapshot has 44,687 plaintext bytes; reserve ~34 kB for the result, model, title, caller link,
+# tool rows with their markers, and the rest of the envelope after previews and transcript text are dropped.
+_MAX_TASK_JSON_BYTES = 10_000
 _MAX_RESULT_CHARACTERS = 1_000
+# The JSON string contents of a displayed tool name, including its Markdown marker escapes.
+_MAX_TOOL_NAME_JSON_BYTES = 64
 _MAX_PREVIEW_CHARACTERS = 300
 # Extra context in the bounded head scanned by _clip before it cuts the redacted text.
 _REDACTION_MARGIN = 4_000
@@ -83,7 +94,7 @@ class SubagentSnapshot:
     # The configured model key the child runs on, which a mid-run switch updates.
     model_name: str
     source: Literal["delegate", "workflow"]
-    # Redacted, at most 1,000 characters.
+    # Redacted once at the start, capped at 10,000 bytes as an ASCII-escaped JSON string, with a visible marker if cut.
     task: str
     thread_id: str | None
     status: _SubagentStatus
@@ -117,6 +128,21 @@ def _clip(text: str, limit: int) -> str:
     return redact_sensitive_text(text[: limit + _REDACTION_MARGIN])[:limit]
 
 
+def _clip_json(text: str, limit: int, *, suffix: str = "", encode: Callable[[str], str] = json.dumps) -> str:
+    """Fit a string to its serialized size limit without cutting partway through an escape."""
+    if len(encode(text)) <= limit:
+        return text
+    end = bisect_right(range(len(text)), limit, key=lambda n: len(encode(text[:n] + suffix)))
+    return text[: end - 1] + suffix
+
+
+def _clip_task(text: str) -> str:
+    """Redact a bounded head of the prompt, then fit its nio JSON string, including quotes and any ellipsis."""
+    # Leave room for the redactor's own truncation marker beyond the usual JSON cut.
+    redacted = redact_sensitive_text(text, max_length=2 * _MAX_TASK_JSON_BYTES)
+    return _clip_json(redacted, _MAX_TASK_JSON_BYTES, suffix="…")
+
+
 def _cut_preview(preview: str | None) -> tuple[str | None, bool]:
     """Return the redacted ``preview`` cut to the entry cap, and whether the cut removed anything."""
     if preview is None:
@@ -148,13 +174,18 @@ def _cut_oldest_text(items: list[_SubagentItem], excess: int) -> int:
 
 
 def _public_entry(entry: ToolTraceEntry) -> ToolTraceEntry:
-    """Return a new entry with only the public fields a shown tool trace carries, with previews cut to 300 characters."""
+    """Project a sub-agent tool row with bounded public name and previews."""
     args, result = entry.public_previews()
     args_preview, args_cut = _cut_preview(args)
     result_preview, result_cut = _cut_preview(result)
     return ToolTraceEntry(
         type=entry.type,
-        tool_name=entry.tool_name,
+        # Count the wider marker form, which neutralizes mentions and escapes backticks.
+        tool_name=_clip_json(
+            entry.tool_name[:_MAX_TOOL_NAME_JSON_BYTES],
+            _MAX_TOOL_NAME_JSON_BYTES + 2,  # JSON quotes
+            encode=lambda name: json.dumps(escape_tool_marker_name(name)),
+        ),
         args_preview=args_preview,
         result_preview=result_preview,
         truncated=entry.truncated or args_cut or result_cut,
@@ -224,7 +255,7 @@ class _SubagentActivity:
             agent_name=child.child_agent_name,
             model_name=child.model_name,
             source="workflow" if is_workflow else "delegate",
-            task=_clip(child.task, _MAX_TASK_CHARACTERS),
+            task=_clip_task(child.task),
             # The child may come from stored metadata a worker could write, so its title is sanitized here.
             title=display_title(child.title),
             caller_tool_call_id=caller_tool_call_id(child.parent_tool_call_id),

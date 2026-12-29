@@ -233,6 +233,16 @@ def _fresh_recorded_error(error: MCPError) -> MCPError:
     return fresh
 
 
+async def _cleanup_error(step: Awaitable[None], event: str, state: MCPServerState) -> BaseException | None:
+    """Run one teardown step, logging and returning its failure so that later steps still run."""
+    try:
+        await step
+    except (asyncio.CancelledError, Exception) as exc:
+        logger.warning(event, server_id=state.server_id, error_type=type(exc).__name__)
+        return exc
+    return None
+
+
 @dataclass(frozen=True)
 class _MCPOAuthScopeKey:
     """Provider and credential scope shared across server config generations."""
@@ -546,22 +556,8 @@ class MCPServerManager:
         """Drain every captured state before publishing terminal manager shutdown."""
 
         async def _drain_state(state: MCPServerState) -> None:
-            try:
-                await self._cancel_refresh_task(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                logger.warning(
-                    "MCP shutdown refresh cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
-            try:
-                await self._disconnect_state_when_idle(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                logger.warning(
-                    "MCP shutdown session cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
+            await _cleanup_error(self._cancel_refresh_task(state), "MCP shutdown refresh cleanup failed", state)
+            await _cleanup_error(self._disconnect_state_when_idle(state), "MCP shutdown session cleanup failed", state)
 
         try:
             async with asyncio.TaskGroup() as shutdown_group:
@@ -1098,36 +1094,25 @@ class MCPServerManager:
             if self._scoped_states.get(key) is state:
                 self._scoped_states.pop(key)
             self._retiring_states[id(state)] = state
-        drained = False
-        try:
-            async with state.call_lock.write():
-                try:
-                    await self._disconnect_state(state)
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    if current_task is not None and current_task.cancelling():
-                        raise
-                    logger.warning(
-                        "MCP OAuth rejected-session disconnect failed",
-                        server_id=state.server_id,
-                        error_type="CancelledError",
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "MCP OAuth rejected-session disconnect failed",
-                        server_id=state.server_id,
-                        error_type=type(exc).__name__,
-                    )
-                finally:
-                    state.catalog = None
-                    state.last_error = None
-                    state.stale = True
-                    state.oauth_lease_version = None
-            drained = True
-        finally:
-            if drained:
-                async with self._state_lifecycle_lock:
-                    self._retiring_states.pop(id(state), None)
+        async with state.call_lock.write():
+            try:
+                await self._disconnect_state(state)
+            except (asyncio.CancelledError, Exception) as exc:
+                current_task = asyncio.current_task()
+                if isinstance(exc, asyncio.CancelledError) and current_task is not None and current_task.cancelling():
+                    raise
+                logger.warning(
+                    "MCP OAuth rejected-session disconnect failed",
+                    server_id=state.server_id,
+                    error_type=type(exc).__name__,
+                )
+            finally:
+                state.catalog = None
+                state.last_error = None
+                state.stale = True
+                state.oauth_lease_version = None
+        async with self._state_lifecycle_lock:
+            self._retiring_states.pop(id(state), None)
 
     async def _call_tool_once_or_reconnect(
         self,
@@ -1866,64 +1851,41 @@ class MCPServerManager:
     async def _drain_retired_states(self, states: tuple[MCPServerState, ...]) -> None:
         """Close atomically detached config generations outside the lifecycle mutex."""
         for state in states:
-            try:
-                await self._cancel_refresh_task(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                logger.warning(
-                    "MCP retired-state refresh cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
-            try:
-                async with state.lock:
-                    await self._disconnect_state_when_idle(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                logger.warning(
-                    "MCP retired-state session cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
+            await _cleanup_error(self._cancel_refresh_task(state), "MCP retired-state refresh cleanup failed", state)
+            await _cleanup_error(
+                self._disconnect_retired_state(state),
+                "MCP retired-state session cleanup failed",
+                state,
+            )
             async with self._state_lifecycle_lock:
                 self._retiring_states.pop(id(state), None)
 
     async def _drain_retired_oauth_scope_states(self, states: tuple[MCPServerState, ...]) -> None:
         """Close credential-scoped states before reset, failing closed on teardown errors."""
-        first_error: BaseException | None = None
-        first_error_state: MCPServerState | None = None
+        first_failure: tuple[MCPServerState, BaseException] | None = None
         for state in states:
-            cleanup_failed = False
-            try:
-                await self._cancel_refresh_task(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                cleanup_failed = True
-                first_error = first_error or exc
-                first_error_state = first_error_state or state
-                logger.warning(
-                    "MCP credential-scope refresh cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
-            try:
-                async with state.lock:
-                    await self._disconnect_state_when_idle(state)
-            except (asyncio.CancelledError, Exception) as exc:
-                cleanup_failed = True
-                first_error = first_error or exc
-                first_error_state = first_error_state or state
-                logger.warning(
-                    "MCP credential-scope session cleanup failed",
-                    server_id=state.server_id,
-                    error_type=type(exc).__name__,
-                )
-            if not cleanup_failed:
+            refresh_error = await _cleanup_error(
+                self._cancel_refresh_task(state),
+                "MCP credential-scope refresh cleanup failed",
+                state,
+            )
+            session_error = await _cleanup_error(
+                self._disconnect_retired_state(state),
+                "MCP credential-scope session cleanup failed",
+                state,
+            )
+            error = refresh_error or session_error
+            if error is None:
                 async with self._state_lifecycle_lock:
                     self._retiring_states.pop(id(state), None)
-        if first_error is not None:
+            elif first_failure is None:
+                first_failure = (state, error)
+        if first_failure is not None:
+            failed_state, first_error = first_failure
             if isinstance(first_error, asyncio.CancelledError | MCPError):
                 raise first_error
-            assert first_error_state is not None
-            msg = f"MCP credential-scope session cleanup failed for server '{first_error_state.server_id}'"
-            raise MCPConnectionError(first_error_state.server_id, msg) from first_error
+            msg = f"MCP credential-scope session cleanup failed for server '{failed_state.server_id}'"
+            raise MCPConnectionError(failed_state.server_id, msg) from first_error
 
     @staticmethod
     async def _cancel_refresh_task(state: MCPServerState) -> None:
@@ -1934,6 +1896,10 @@ class MCPServerManager:
         await asyncio.gather(task, return_exceptions=True)
         if state.refresh_task is task:
             state.refresh_task = None
+
+    async def _disconnect_retired_state(self, state: MCPServerState) -> None:
+        async with state.lock:
+            await self._disconnect_state_when_idle(state)
 
     async def _disconnect_state_when_idle(self, state: MCPServerState) -> None:
         async with state.call_lock.write():

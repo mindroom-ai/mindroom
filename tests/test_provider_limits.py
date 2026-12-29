@@ -34,6 +34,7 @@ from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers import registry
 from mindroom.providers.claude_code.bridge import ToolBridge
 from mindroom.providers.claude_code.session import LiveSession
+from mindroom.providers.claude_code.settings import ClaudeCodeTarget
 from mindroom.providers.claude_code.turn import _Step
 from mindroom.providers.openai.adapter_common import SDKClients
 from mindroom.providers.openai.codex_auth import (
@@ -595,7 +596,7 @@ async def test_passive_hooks_codex_stream_and_claude_active_and_parked(tmp_path:
         process=SimpleNamespace(messages=queue),  # type: ignore[arg-type]
         bridge=ToolBridge(names={}),
         provider="Anthropic (Claude Code)",
-        cli_path="/fake/claude",
+        target=ClaudeCodeTarget(cli_path="/fake/claude", scope_key="/fake/claude"),
     )
     active_info = RateLimitInfo(
         status="allowed_warning",
@@ -936,9 +937,12 @@ async def test_policy_checks_the_codex_endpoint_before_probing_limits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("subscription", "plan"), [("Claude Max 20x", "Max 20x"), ("Claude Ultra", "Ultra")])
 async def test_claude_code_fake_cli_isolation_rejection_and_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    subscription: str,
+    plan: str,
 ) -> None:
     """Claude Code probe scrubs env via launcher.py, sends no prompt, rejects API-key auth, and reaps on timeout."""
     record_file = tmp_path / "cli-record.json"
@@ -956,7 +960,7 @@ for line in sys.stdin:
     req_id = msg["request_id"]
     subtype = msg["request"]["subtype"]
     if subtype == "initialize":
-        resp = {{"account": {{"apiProvider": "firstParty", "subscriptionType": "Claude Max 20x", "apiKeySource": "claude.ai"}}}}
+        resp = {{"account": {{"apiProvider": "firstParty", "subscriptionType": {subscription!r}, "apiKeySource": "claude.ai"}}}}
     elif subtype == "get_usage":
         resp = {{"rate_limits": {{
             "five_hour": {{"utilization": 38.0, "resets_at": "2026-11-23T22:24:00Z"}},
@@ -972,6 +976,7 @@ for line in sys.stdin:
     )
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-must-be-scrubbed")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-must-be-scrubbed")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "ambient-profile"))
     _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
 
     config = Config(
@@ -986,7 +991,7 @@ for line in sys.stdin:
     )
 
     acct = snapshot.accounts[0]
-    assert acct.plan == "Max 20x"
+    assert acct.plan == plan
     assert acct.stale is False
     assert [(w.id, w.used_percent) for w in acct.windows] == [
         ("five_hour", 38.0),
@@ -1023,7 +1028,10 @@ for line in sys.stdin:
     Path({str(apikey_log)!r}).write_text(json.dumps(subtypes), encoding="utf-8")
 """,
     )
-    res_unsupported = await provider_probes.probe_claude_code(str(apikey_cli), FIXED_NOW)
+    res_unsupported = await provider_probes.probe_claude_code(
+        ClaudeCodeTarget.resolve({"cli_path": str(apikey_cli)}),
+        FIXED_NOW,
+    )
     assert res_unsupported.unavailable_reason == "unsupported"
     assert json.loads(apikey_log.read_text(encoding="utf-8")) == ["initialize"]
 
@@ -1042,7 +1050,7 @@ time.sleep(60)
     )
     monkeypatch.setattr(provider_probes, "_CLAUDE_PROBE_TIMEOUT_SECONDS", 0.25)
     limit_store.record_claude_rate_limit(
-        str(hung_cli.resolve()),
+        ClaudeCodeTarget.resolve({"cli_path": str(hung_cli)}).scope_key,
         rate_limit_type="five_hour",
         utilization=0.55,
         resets_at=1795472640,
@@ -1367,7 +1375,7 @@ async def test_claude_get_usage_low_percent_display_name_null_limits_and_unrelat
     _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
     mode = ["ok"]
 
-    async def _fake_claude(_cli: str | None, now: datetime) -> provider_probes.ProbeResult:
+    async def _fake_claude(_target: ClaudeCodeTarget, now: datetime) -> provider_probes.ProbeResult:
         if mode[0] == "ok":
             return provider_probes.ProbeResult(
                 windows=parsed,
@@ -1558,7 +1566,7 @@ async def test_snapshot_bounds_usage_scan_since_and_shields_single_flight_from_c
         seen_since.append(since if isinstance(since, float) else None)
         return _empty_daily_usage()
 
-    async def _slow_probe(_cli: str | None, now: datetime) -> provider_probes.ProbeResult:
+    async def _slow_probe(_target: ClaudeCodeTarget, now: datetime) -> provider_probes.ProbeResult:
         nonlocal probe_calls
         probe_calls += 1
         probe_started.set()
@@ -2005,7 +2013,7 @@ def _setup_async_usage_env(
 ) -> tuple[Config, Any, list[float], list[int]]:
     clock, probe_calls = [100.0], [0]
 
-    async def _fast_probe(_cli: str | None, now: datetime) -> provider_probes.ProbeResult:
+    async def _fast_probe(_target: ClaudeCodeTarget, now: datetime) -> provider_probes.ProbeResult:
         probe_calls[0] += 1
         window = build_window(window_id="five_hour", kind="session", label="5-hour window", used_percent=25.0)
         return provider_probes.ProbeResult(

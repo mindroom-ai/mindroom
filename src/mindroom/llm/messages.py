@@ -27,6 +27,8 @@ logger = get_logger(__name__)
 
 COMPACTION_STATUS_KEY = "compaction_status"
 CONTEXT_GAUGE_KEY = "context_budget"
+_TRANSIENT_CONTEXT_OPEN = "<mindroom_transient_context>"
+_TRANSIENT_CONTEXT_CLOSE = "</mindroom_transient_context>"
 
 
 def stable_serialize(value: object) -> str:
@@ -100,7 +102,7 @@ def is_point_in_time_notice(message: Message) -> bool:
 
 def is_consumable_runtime_event(message: Message) -> bool:
     """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
-    return message.meta.runtime_event is not None or is_parent_steering_message(message)
+    return message.meta.runtime_event not in (None, "attempt") or is_parent_steering_message(message)
 
 
 def wake_prompt_event(meta: MessageMeta | None) -> Literal["wake"] | None:
@@ -108,8 +110,25 @@ def wake_prompt_event(meta: MessageMeta | None) -> Literal["wake"] | None:
     return "wake" if meta is not None and meta.runtime_event == "wake" else None
 
 
+def render_transient_context(parts: Sequence[str]) -> str:
+    """Wrap per-turn MindRoom context, such as memory results, transient enrichment, or notes, in one block."""
+    body = "\n\n".join(part for part in parts if part)
+    if not body:
+        return ""
+    return f"{_TRANSIENT_CONTEXT_OPEN}\n{body}\n{_TRANSIENT_CONTEXT_CLOSE}"
+
+
+def is_transient_context(text: object) -> bool:
+    """Return whether text is a block produced by ``render_transient_context``."""
+    return (
+        isinstance(text, str)
+        and text.startswith(f"{_TRANSIENT_CONTEXT_OPEN}\n")
+        and text.endswith(f"\n{_TRANSIENT_CONTEXT_CLOSE}")
+    )
+
+
 def is_standing_turn_context(message: Message) -> bool:
-    """Return whether the context should stay verbatim for the whole turn."""
+    """Return whether the context stays verbatim for the turn or the current attempt."""
     return message.is_turn_context and not is_consumable_runtime_event(message)
 
 
@@ -242,8 +261,11 @@ class Message:
             )
         return self.content or ""
 
-    def to_dict(self) -> dict[str, Any]:
-        """Return the stored dict: None and empty values dropped, media as dicts, ``created_at`` always.
+    def to_dict(self, *, for_identity: bool = False) -> dict[str, Any]:
+        """Return the stored dict, or just the fields that identify the message apart from its media.
+
+        Storage includes ``id``, ``from_history``, metrics, and ``created_at``; the request identity omits
+        these and identifies media by content instead of by their stored references.
 
         A flag is written only when it differs from its default, which ``from_dict`` reads for an absent key:
         ``from_history`` and ``stop_after_tool_call`` only when True, and ``add_to_agent_memory: False`` when
@@ -255,10 +277,10 @@ class Message:
         else:
             provider_data = meta_data or self.provider_data
         values: dict[str, Any] = {
-            "id": self.id,
+            "id": None if for_identity else self.id,
             "content": self.content,
             "reasoning_content": self.reasoning_content,
-            "from_history": self.from_history or None,
+            "from_history": None if for_identity else self.from_history or None,
             "compressed_content": self.compressed_content,
             "stop_after_tool_call": self.stop_after_tool_call or None,
             "role": self.role,
@@ -276,20 +298,22 @@ class Message:
             for key, value in values.items()
             if value is not None and not (isinstance(value, (list, dict)) and len(value) == 0)
         }
-        for key, media in (
-            ("images", self.images),
-            ("audio", self.audio),
-            ("videos", self.videos),
-            ("files", self.files),
-        ):
-            if media:
-                result[key] = [item.to_dict() for item in media]
-        metrics = self.metrics.to_dict()
-        if metrics:
-            result["metrics"] = metrics
+        if not for_identity:
+            for key, media in (
+                ("images", self.images),
+                ("audio", self.audio),
+                ("videos", self.videos),
+                ("files", self.files),
+            ):
+                if media:
+                    result[key] = [item.to_dict() for item in media]
+            metrics = self.metrics.to_dict()
+            if metrics:
+                result["metrics"] = metrics
         if self.is_turn_context:
             result["add_to_agent_memory"] = False
-        result["created_at"] = self.created_at
+        if not for_identity:
+            result["created_at"] = self.created_at
         return result
 
     @classmethod
@@ -491,7 +515,9 @@ __all__ = [
     "is_point_in_time_notice",
     "is_queued_notice_message",
     "is_standing_turn_context",
+    "is_transient_context",
     "media_items",
+    "render_transient_context",
     "stable_serialize",
     "stored_tool_call",
     "system_text",

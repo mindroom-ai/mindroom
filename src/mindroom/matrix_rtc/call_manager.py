@@ -297,18 +297,16 @@ class _LogicalCallState:
     roster_gap_deadline_ms: int | None = None
     #: Mid-call speaking rate override preserved across media-session reconnects.
     speaking_rate: float | None = None
-    # Screen-derived commentary can outlast Stop and media reconnects in the delegate's history.
+    # Keep the sharing device pinned across Stop and media reconnects.
     screen_device_id: str | None = None
-    native_exposed: bool = False
     screen_seen: set[str] = field(default_factory=set)
     screen_stopped: set[tuple[ScreenShare, bool]] = field(default_factory=set)
     # Reconnects keep the same call history, so they also keep its ordinary-Desktop fence.
     screen_call: asyncio.Event = field(default_factory=asyncio.Event)
 
-    def pin_screen(self, device_id: str, *, native: bool = False) -> None:
-        """Restrict this logical call before a still delegation or the first native sample."""
+    def pin_screen(self, device_id: str) -> None:
+        """Pin call membership to the sharing device before admitting native video or a still."""
         self.screen_device_id = device_id
-        self.native_exposed |= native
 
     def update_screen(
         self,
@@ -320,6 +318,7 @@ class _LogicalCallState:
         ready: Callable[[], bool],
         ack: Callable[[bool], None],
         native_ready: Callable[[], None] | None = None,
+        parent_key: bytes | None = None,
     ) -> None:
         """Fence at authenticated intent, independent of which backend can actually receive media."""
         if not allowed():
@@ -342,29 +341,13 @@ class _LogicalCallState:
                 ready=ready,
                 ack=ack,
                 native_ready=native_ready,
+                parent_key=parent_key,
             ):
                 return  # Transient startup, sender key or model rebuild: retry the same Start.
         elif active:
             ack(False)
         if active:
             self.screen_seen.add(share.share_id)
-
-
-def _live_transcript_hooks(
-    call: _LogicalCallState,
-    transcript: CallTranscript,
-) -> tuple[Callable[[str, str, float], None], Callable[[list[str]], None]]:
-    """Apply the logical privacy pin before recording live speech or tool use."""
-
-    def record_turn(speaker: str, text: str, spoken_at: float) -> None:
-        if call.screen_device_id is None:
-            transcript.record(speaker, text, spoken_at)
-
-    def record_tools(names: list[str]) -> None:
-        if not call.native_exposed:
-            transcript.record_tool_use(names)
-
-    return record_turn, record_tools
 
 
 def _effective_starting_speaking_rate(
@@ -384,12 +367,8 @@ def _effective_starting_speaking_rate(
 
 
 def _membership_identities(members: Iterable[CallMember]) -> _MembershipIdentities:
-    """Identify each call membership; a client refresh keeps its identity and a rejoin replaces it.
-
-    A join carries no ``created_ts`` and is timestamped by the server; refreshes repeat
-    that timestamp as ``created_ts``, so both parse to the same creation time.
-    """
-    return frozenset((member.user_id, member.device_id, member.created_ts) for member in members)
+    """Return the membership identities that make up a call roster."""
+    return frozenset(member.membership_identity for member in members)
 
 
 def _rejoined_since_block(logical_call: _LogicalCallState, members: Iterable[CallMember]) -> bool:
@@ -1264,7 +1243,7 @@ class CallManager:
         )
         if parsed is None:
             return
-        share, active, media_e2ee = parsed
+        share, active, media_e2ee, parent_key_index = parsed
         call = self._rooms.get(share.room_id)
         if not call or not call.screen_pair or not call.logical_call or not (session := call.current_session):
             return
@@ -1329,6 +1308,17 @@ class CallManager:
                 room_id=share.room_id,
             )
 
+        sender = event.authenticated_sender
+        admitted = None if parent_key_index is None else session.current_caller_key(remote, sender, parent_key_index)
+        key_token, parent_key = admitted if admitted is not None else (None, None)
+
+        def ready() -> bool:
+            return (
+                call.session is session
+                and (not media_e2ee or session.exclusive_sender_key(remote))
+                and (parent_key_index is None or (key_token is not None and session.caller_key_token is key_token))
+            )
+
         logical.update_screen(
             share,
             bridge=bridge,
@@ -1336,7 +1326,8 @@ class CallManager:
             allowed=allowed,
             ack=acknowledge,
             native_ready=(lambda: acknowledge(True, readiness=True)) if native else None,
-            ready=lambda: call.session is session and (not media_e2ee or session.exclusive_sender_key(remote)),
+            ready=ready,
+            parent_key=parent_key,
         )
 
     async def on_to_device_event(self, event: nio.ToDeviceEvent) -> None:
@@ -1399,7 +1390,7 @@ class CallManager:
         )
         room_call = self._observe(room)
         session = room_call.session
-        if session is not None and session.on_key_received(received):
+        if session is not None and session.on_key_received(received, sender=event.authenticated_sender):
             return
         _queue_pending_key(room_call.pending_keys, received, event)
         self._request_reconcile(room)
@@ -1864,7 +1855,7 @@ class CallManager:
             if (
                 received.received_at_ms < cutoff
                 or not authenticated_sender_is_current(self._client, queued.event)
-                or session.on_key_received(received)
+                or session.on_key_received(received, sender=queued.event.authenticated_sender)
             ):
                 continue
             retained[identity] = queued
@@ -2868,8 +2859,6 @@ class CallManager:
             async def get_live_instructions() -> str:
                 return instructions
 
-            public_turn, public_tools = _live_transcript_hooks(logical_call, transcript)
-
             return LiveVoiceAgentOptions(
                 get_instructions=get_live_instructions,
                 model=live_config.model,
@@ -2880,7 +2869,7 @@ class CallManager:
                 speed=effective_speed,
                 respond=tooling.responder,
                 native_video=native_video,
-                on_native_exposure=partial(logical_call.pin_screen, native=True) if native_video else None,
+                on_native_exposure=logical_call.pin_screen if native_video else None,
                 screen_available=tooling.screen_available,
                 on_screen_delegation=logical_call.pin_screen,
                 record_usage=partial(
@@ -2891,8 +2880,8 @@ class CallManager:
                 ),
                 close_responder=tooling.close,
                 greeting_instructions="Briefly greet the caller and let them know you joined the call.",
-                on_conversation_turn=public_turn,
-                on_tools_executed=public_tools,
+                on_conversation_turn=transcript.record,
+                on_tools_executed=transcript.record_tool_use,
                 on_session_terminated=on_session_terminated,
                 on_session_error=on_session_error,
             )

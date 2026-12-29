@@ -276,10 +276,16 @@ class WorkflowEngine:
         """Bind a newly reserved workflow in its caller's context."""
         self._budgets.bind(run, budget, standalone=standalone)
 
-    async def ensure_run_budget(self, run: WorkflowRun, *, defer_pending: bool = False) -> bool:
-        """Restore missing workflow scopes, returning false if a pending restore was deferred."""
+    async def ensure_run_budget(
+        self,
+        run: WorkflowRun,
+        *,
+        defer_pending: bool = False,
+        defer_busy: bool = False,
+    ) -> bool:
+        """Restore missing scopes, returning false on deferral. Only maintenance opts out of waiting for the lock."""
         try:
-            await self._budgets.ensure(run)
+            await self._budgets.ensure(run, defer_busy=defer_busy)
         except DelegationPendingError:
             if not defer_pending:
                 raise
@@ -924,7 +930,7 @@ class WorkflowEngine:
                 raise
             return False
         if changed:
-            self.wake_node(n.run_id, f"n{n.seq}")
+            self.wake_node(n.run_id, n.public_id)
         return changed
 
     @property
@@ -1847,7 +1853,7 @@ class WorkflowEngine:
             return text
         all_nodes = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
         bad = (WorkflowNodeState.FAILED, WorkflowNodeState.INDETERMINATE)
-        failed = [f"n{node.seq}" for node in all_nodes if node.kind != "group" and node.state in bad]
+        failed = [node.public_id for node in all_nodes if node.kind != "group" and node.state in bad]
         if not failed:
             return text
         named = ", ".join(failed[:_MAX_FAILED_NAMED]) + (", ..." if len(failed) > _MAX_FAILED_NAMED else "")

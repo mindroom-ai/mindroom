@@ -90,6 +90,7 @@ class JudgmentWire:
     encode: Callable[[dict[str, Any]], dict[str, object]]
     decode_probabilities: Callable[[object, tuple[str, ...]], WireAnswer[tuple[float | None, ...]]]
     decode_choice: Callable[[object, str], WireAnswer[WireChoice]]
+    auth_header: Callable[[str], dict[str, str]] = lambda key: {"Authorization": f"Bearer {key}"}
 
 
 def _reject_constant(_value: str) -> object:
@@ -261,7 +262,7 @@ class JudgmentClient:
             outbound = client.build_request(
                 "POST",
                 self._wire.endpoint,
-                headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
+                headers={**self._wire.auth_header(self._api_key), "Content-Type": "application/json"},
                 content=body,
                 timeout=self._timeout_seconds,
             )

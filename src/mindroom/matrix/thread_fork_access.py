@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -34,9 +34,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.matrix.history_visibility import RoomHistory
 
-__all__ = ["RoomAudience", "authorize_cross_room_fork_access", "read_room_audience", "room_audience_has_history"]
+__all__ = ["RoomAudience", "authorize_cross_room_fork_access", "read_room_audience"]
 
 _SAFE_OUTPUT_HISTORY_VISIBILITIES = frozenset({"shared", "invited", "joined"})
 _DENIED = CrossRoomForkAuthorization(CrossRoomForkDecision.DENIED)
@@ -75,7 +74,6 @@ class RoomAudience:
     history: RoomHistoryState
     members: frozenset[str]
     encrypted: bool
-    _link_histories: dict[str, RoomHistory] = field(default_factory=dict, compare=False, repr=False, init=False)
 
 
 async def read_room_audience(client: nio.AsyncClient, room_id: str) -> RoomAudience | None:
@@ -120,7 +118,6 @@ async def _allow_timestamps_for_audience(
     parent_room_id: str,
     parent_state: RoomHistoryState,
     audience_parent_id_groups: set[frozenset[str]],
-    verified_histories: dict[str, RoomHistory] | None = None,
 ) -> CrossRoomForkDecision:
     """Require the current broad policy or every audience member's join to predate the segment."""
     visibility_ts = (
@@ -137,12 +134,7 @@ async def _allow_timestamps_for_audience(
     for accounts in audience_parent_id_groups:
         for member_id in sorted(accounts):
             try:
-                history = await parent_state.history_for(
-                    client,
-                    parent_room_id,
-                    member_id,
-                    _verified_histories=verified_histories,
-                )
+                history = await parent_state.history_for(client, parent_room_id, member_id)
             except Exception:  # noqa: S112 - Another equivalent ID can still prove the join.
                 continue
             since = history.since("joined") if history is not None else None
@@ -206,15 +198,13 @@ def _collect_authorized_destination_audience(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
-    parent_room_id: str,
     parent_state: RoomAudience,
     destination_states: Mapping[str, RoomAudience | None],
-    include_managed: bool = False,
 ) -> set[frozenset[str]] | None:
-    """Validate encryption, visibility, and audience for every destination room."""
+    """Validate visibility and audience for every destination room."""
     parent_joined = parent_state.history.joined_members.keys()
     audience: set[frozenset[str]] = set()
-    for room_id, destination in destination_states.items():
+    for destination in destination_states.values():
         if (
             destination is None
             or client.user_id not in destination.history.joined_members
@@ -222,64 +212,12 @@ def _collect_authorized_destination_audience(
         ):
             return None
         for user_id in destination.members:
-            if include_managed or not is_persisted_managed_entity_id(user_id, config, runtime_paths):
+            if not is_persisted_managed_entity_id(user_id, config, runtime_paths):
                 parent_ids = frozenset(parent_joined & equivalent_requester_ids(user_id, config, runtime_paths))
                 if not parent_ids:
                     return None
                 audience.add(parent_ids)
-        parent_room = cached_room(client, parent_room_id)
-        if parent_state.encrypted or (parent_room is not None and parent_room.encrypted):
-            # Delivery still trusts the nio cache when populated; a stale clear entry is unsafe.
-            dest_room = cached_room(client, room_id)
-            if not destination.encrypted or (dest_room is not None and not dest_room.encrypted):
-                return None
     return audience
-
-
-async def room_audience_has_history(
-    client: nio.AsyncClient,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    *,
-    source: tuple[str, RoomAudience],
-    output: tuple[str, RoomAudience],
-    timestamp: int,
-) -> bool:
-    """Check audience history for a link between rooms already verified as clear."""
-    source_room_id, source_state = source
-    output_room_id, output_state = output
-    if source_room_id == output_room_id:
-        history = source_state.history
-        if history.visibility in ("shared", "world_readable"):
-            # Future joiners (or public readers) need the policy, not today's membership proof.
-            policy = history.visibility_event
-            return history.has_initial_visibility if policy is None else policy["origin_server_ts"] < timestamp
-        groups = {frozenset({member}) for member in output_state.members}
-    else:
-        groups = _collect_authorized_destination_audience(
-            client,
-            config,
-            runtime_paths,
-            parent_room_id=source_room_id,
-            parent_state=source_state,
-            destination_states={output_room_id: output_state},
-            include_managed=True,
-        )
-    if groups is None:
-        return False
-    if source_state.history.has_initial_visibility:
-        return True
-    return (
-        await _allow_timestamps_for_audience(
-            client,
-            timestamp,
-            parent_room_id=source_room_id,
-            parent_state=source_state.history,
-            audience_parent_id_groups=groups,
-            verified_histories=source_state._link_histories,
-        )
-        == CrossRoomForkDecision.ALLOWED
-    )
 
 
 async def authorize_cross_room_fork_access(
@@ -325,11 +263,21 @@ async def authorize_cross_room_fork_access(
         client,
         config,
         runtime_paths,
-        parent_room_id=hop.parent_room_id,
         parent_state=parent_state,
         destination_states={room_id: room_states[room_id] for room_id in destination_room_ids},
     )
-    if destination_audience is None:
+    parent_room = cached_room(client, hop.parent_room_id)
+    encrypted_parent = parent_state.encrypted or (parent_room is not None and parent_room.encrypted)
+    # Delivery still trusts the nio cache when populated; a stale clear entry is unsafe.
+    if destination_audience is None or (
+        encrypted_parent
+        and any(
+            (destination := room_states[room_id]) is None
+            or not destination.encrypted
+            or ((dest_room := cached_room(client, room_id)) is not None and not dest_room.encrypted)
+            for room_id in destination_room_ids
+        )
+    ):
         return _DENIED
     allow_segment = None
     if not parent_state.history.has_initial_visibility:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -12,7 +11,6 @@ import nio
 import pytest
 
 from mindroom import ai as ai_module
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT
@@ -25,6 +23,7 @@ from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_tool_helpers import tool_policy
+from tests.bot_helpers import _hook_plugin
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -225,17 +224,7 @@ async def test_tool_hook_bridge_marks_hook_and_tool_entry() -> None:
     async def before(ctx: ToolBeforeCallContext) -> None:
         assert ctx.tool_name == "echo"
 
-    registry = HookRegistry.from_plugins(
-        [
-            SimpleNamespace(
-                name="tool-policy",
-                discovered_hooks=(before,),
-                discovered_automations=(),
-                entry_config=PluginEntryConfig(path="./plugins/tool-policy", settings={}),
-                plugin_order=0,
-            ),
-        ],
-    )
+    registry = HookRegistry.from_plugins([_hook_plugin("tool-policy", [before])])
     bridge = tool_policy(registry)
 
     async def echo(text: str) -> str:
@@ -327,17 +316,7 @@ async def test_tool_hook_bridge_times_the_environment_hooks() -> None:
     async def environment(ctx: ToolEnvironmentContext) -> None:
         ctx.set_env("PLUGIN_VALUE", "set")
 
-    registry = HookRegistry.from_plugins(
-        [
-            SimpleNamespace(
-                name="tool-environment",
-                discovered_hooks=(environment,),
-                discovered_automations=(),
-                entry_config=PluginEntryConfig(path="./plugins/tool-environment", settings={}),
-                plugin_order=0,
-            ),
-        ],
-    )
+    registry = HookRegistry.from_plugins([_hook_plugin("tool-environment", [environment])])
 
     async def echo(text: str) -> str:
         return text
@@ -369,17 +348,7 @@ async def test_tool_hook_bridge_times_blocked_after_hooks_separately(monkeypatch
     async def after(ctx: ToolAfterCallContext) -> None:
         after_seen.append((ctx.blocked, ctx.result, ctx.duration_ms))
 
-    registry = HookRegistry.from_plugins(
-        [
-            SimpleNamespace(
-                name="tool-policy",
-                discovered_hooks=(before, after),
-                discovered_automations=(),
-                entry_config=PluginEntryConfig(path="./plugins/tool-policy", settings={}),
-                plugin_order=0,
-            ),
-        ],
-    )
+    registry = HookRegistry.from_plugins([_hook_plugin("tool-policy", [before, after])])
     bridge = tool_policy(registry)
     next_func = AsyncMock(return_value="should not run")
     perf_counter = Mock(

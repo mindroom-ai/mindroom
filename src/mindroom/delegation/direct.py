@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.delegation.lifecycle import (
     child_run_context,
     finish_child_turn,
@@ -13,16 +14,17 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import parent_channel_result
+from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.sessions import subagent_liveness
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
-from mindroom.response_turn import ResponsePausedForApproval
+from mindroom.tool_system.runtime_context import call_progress_sink_scope
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationChild, DirectChildResponseRunner
+    from mindroom.delegation.state import ChildResponseRunner, DelegationChild
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -41,6 +43,11 @@ class _DirectChildResult:
     handoff: str
 
 
+async def _settle_cancelled(child: DelegationChild, config: Config, runtime_paths: RuntimePaths) -> None:
+    """Finish settling a stopped child before a repeated cancellation can release its liveness claim."""
+    await run_coroutine_until_complete(interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths))
+
+
 async def run_direct_child_turn(
     child: DelegationChild,
     *,
@@ -49,19 +56,14 @@ async def run_direct_child_turn(
     config: Config,
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
-    run_child: DirectChildResponseRunner,
-    approval_config: Config | None = None,
+    run_child: ChildResponseRunner,
 ) -> _DirectChildResult:
-    """Reserve, run, and settle one child turn.
-
-    A refused reservation raises ``SubagentSessionError`` and an approval pause
-    raises ``ResponsePausedForApproval``; every other outcome is settled here.
-    """
+    """Reserve, run, and settle one child turn without approval-gated tools."""
     async with subagent_liveness(child, runtime_paths):
         try:
             await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
         except asyncio.CancelledError:
-            await _settle_cancelled(child, config=config, runtime_paths=runtime_paths)
+            await _settle_cancelled(child, config, runtime_paths)
             raise
         observation = None
         try:
@@ -73,19 +75,17 @@ async def run_direct_child_turn(
                 caller_execution_identity=owner,
             )
             async with child_run_context(child, config=config, runtime_paths=runtime_paths) as observation:
-                response = await run_child(
-                    child,
-                    prompt=child.task,
-                    config=config,
-                    runtime_paths=runtime_paths,
-                    refresh_scheduler=refresh_scheduler,
-                    supports_native_tool_approval=False,
-                    approval_config=approval_config,
-                )
+                with call_progress_sink_scope(None):
+                    response = await run_child(
+                        child,
+                        prompt=child.task,
+                        config=config,
+                        runtime_paths=runtime_paths,
+                        refresh_scheduler=refresh_scheduler,
+                        supports_native_tool_approval=False,
+                    )
         except asyncio.CancelledError:
-            await _settle_cancelled(child, config=config, runtime_paths=runtime_paths)
-            raise
-        except ResponsePausedForApproval:
+            await _settle_cancelled(child, config, runtime_paths)
             raise
         except Exception as error:
             logger.exception(
@@ -117,13 +117,3 @@ async def run_direct_child_turn(
                 text += f"\n\nPartial text (not a final answer):\n{redact_sensitive_text(response)}"
         handoff = parent_channel_result(observation.parent_channel, "") if observation is not None else ""
         return _DirectChildResult(text, receipt, completed, handoff)
-
-
-async def _settle_cancelled(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> None:
-    await finish_child_turn(
-        child,
-        config=config,
-        runtime_paths=runtime_paths,
-        status="cancelled",
-        reason="Delegation cancelled.",
-    )

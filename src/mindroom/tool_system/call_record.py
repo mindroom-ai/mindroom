@@ -7,18 +7,18 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.events import format_tool_combined
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
 
-    from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.constants import ToolTracePreviewLimits
+    from mindroom.tool_system.events import ToolTraceEntry
 
 __all__ = [
-    "MEMORY_WRITE_ACTIONS",
-    "is_memory_write",
+    "format_recorded_tool_call",
     "record_call",
-    "record_memory_write_proposal",
     "recording_tool_call_summaries",
     "recording_tool_calls",
     "tool_call_summary",
@@ -26,12 +26,23 @@ __all__ = [
 ]
 
 
+def format_recorded_tool_call(
+    tool_name: str,
+    args: Mapping[str, object],
+    result: object,
+    preview_limits: ToolTracePreviewLimits,
+) -> ToolTraceEntry:
+    """Make a record's previews from the tool's arguments and the result the model reads."""
+    failed = isinstance(result, BaseException) or (isinstance(result, ToolOutcome) and result.is_error)
+    if isinstance(result, BaseException):
+        result = f"{type(result).__name__}: {result}"
+    elif isinstance(result, ToolValue):
+        result = result.content
+    return format_tool_combined(tool_name, dict(args), result, is_error=failed, preview_limits=preview_limits)[1]
+
+
 class _ToolCallRecorder(Protocol):
     """Records tool calls where the work that made them keeps its durable state."""
-
-    async def memory_write_proposed(self) -> None:
-        """Record a fresh memory write proposal without its arguments, even when it cannot run."""
-        ...
 
     async def started(self, tool_name: str, args: Mapping[str, object], /) -> str | None:
         """Record a call before the tool runs; return its id, or ``None`` when nothing records it.
@@ -50,24 +61,6 @@ class _ToolCallRecorder(Protocol):
 
 
 _recorder: ContextVar[_ToolCallRecorder | None] = ContextVar("mindroom_tool_call_recorder", default=None)
-
-
-MEMORY_WRITE_ACTIONS = ("add", "update", "delete")
-
-
-def is_memory_write(function: ToolFunction, arguments: Mapping[str, object]) -> bool:
-    """Identify a write action of the canonical memory tool."""
-    return (
-        function.registered_toolkit == "memory"
-        and function.name == "memory"
-        and arguments.get("action") in MEMORY_WRITE_ACTIONS
-    )
-
-
-async def record_memory_write_proposal() -> None:
-    """Notify the reply recorder at fresh proposal admission, not when a call actually starts."""
-    if (recorder := _recorder.get()) is not None:
-        await recorder.memory_write_proposed()
 
 
 @contextmanager
@@ -93,13 +86,9 @@ class _SummaryRecorder:
     recorder: _ToolCallRecorder | None
     label: str = "Nested"
 
-    async def memory_write_proposed(self) -> None:
-        if self.recorder is not None:
-            await self.recorder.memory_write_proposed()
-
     async def started(self, tool_name: str, _args: Mapping[str, object]) -> str | None:
         # Keep the real recorder's Stop check before the call enters its body.
-        return await self.recorder.started(tool_name, {}) if self.recorder is not None else None
+        return None if self.recorder is None else await self.recorder.started(tool_name, {})
 
     async def finished(self, call_id: str, tool_name: str, _args: Mapping[str, object], result: object) -> None:
         assert self.recorder is not None  # Only a recorder that returned a call ID is finished.

@@ -22,7 +22,12 @@ from pydantic import BaseModel
 from mindroom.atomic_file import atomic_write_file_at
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, DEFAULT_TOOL_OUTPUT_MAX_BYTES
 from mindroom.logging_config import get_logger
-from mindroom.path_confinement import is_git_metadata_path, open_directory_within_root, sweep_generated_output
+from mindroom.path_confinement import (
+    is_git_metadata_path,
+    open_directory_within_root,
+    resolve_relative_path_within_root_preserving_leaf,
+    sweep_generated_output,
+)
 from mindroom.tool_system.progress import note_tool_output_write, structured_result_requested
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
@@ -31,7 +36,6 @@ from mindroom.tool_system.tool_function import (
     observe_raw_tool_result,
     read_tool_value,
 )
-from mindroom.workspaces import resolve_relative_path_within_root_preserving_leaf
 
 if TYPE_CHECKING:
     from typing import BinaryIO

@@ -817,7 +817,7 @@ _COMPACTION_USAGE = {
         },
         {
             "type": "message",
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "input_tokens": 2000,
             "output_tokens": 100,
             "cache_read_input_tokens": 30,
@@ -1190,7 +1190,7 @@ async def test_switching_the_claude_model_restores_the_canonical_history(tmp_pat
     wire = Wire(sse_reply([_TEXT]))
     sonnet = route_provider("anthropic", tmp_path, wire)
     reply = await _recorded_reply(sonnet, wire, [_CHECKPOINT, _TEXT])
-    opus = route_provider("anthropic", tmp_path, wire, id="claude-opus-5-5")
+    opus = route_provider("anthropic", tmp_path, wire, id="claude-opus-5-6")
     wire.replies[:] = [sse_reply([_TEXT])]
 
     body = await _sent(
@@ -1327,7 +1327,7 @@ async def test_an_authored_checkpoint_replays_after_a_rebuild_without_a_foreign_
 ) -> None:
     """A model with its own compaction policy replays its checkpoint and never another model's."""
     wire = Wire(sse_reply([_TEXT]))
-    foreign = route_provider(route, tmp_path, wire, id="claude-opus-5-5")
+    foreign = route_provider(route, tmp_path, wire, id="claude-opus-5-6")
     foreign_block = {"type": "compaction", "content": "Foreign model summary"}
     old = await _recorded_reply(foreign, wire, [foreign_block, _TEXT])
     policy_kwargs: dict[str, Any] = (
@@ -1387,7 +1387,7 @@ def test_an_authored_approval_restore_requires_a_compatible_saved_policy(tmp_pat
             "anthropic",
             tmp_path,
             wire,
-            id="claude-opus-5-5" if change == "model" else "claude-sonnet-5-5",
+            id="claude-opus-5-6" if change == "model" else "claude-sonnet-5-6",
             extra_kwargs=authored,
         )
     )

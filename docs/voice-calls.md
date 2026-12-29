@@ -144,7 +144,7 @@ This example uses GPT-Live for speech and the `default` model for delegated turn
 models:
   default:
     provider: anthropic
-    id: claude-opus-5-5
+    id: claude-opus-5-6
 
 agents:
   assistant:
@@ -254,7 +254,7 @@ This example uses OpenAI speech services and the faster `call_fast` model for ca
 models:
   default:
     provider: anthropic
-    id: claude-opus-5-5
+    id: claude-opus-5-6
   call_fast:
     provider: anthropic
     id: claude-haiku-5-5
@@ -370,7 +370,7 @@ It works with all three call profiles; with `live`, the voice model skips it whe
 The agent gets the snapshot only when you are a member of the room the call came from, the agent's `access` admits you there, and the agent has joined it.
 Otherwise, or when reading the conversation takes longer than 5 seconds, the call starts without it.
 
-When you hang up, the agent posts the [eligible transcript](#transcripts-and-memory) back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
+When you hang up, the agent posts the [transcript](#transcripts-and-memory) back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
 For a main-timeline call in [thread mode](configuration/threads.md#thread-mode-resolution), MindRoom automatically titles the thread rooted at the transcript message.
 The message reads `📞 Voice call · N min` with the spoken transcript collapsed underneath, each turn prefixed with its time in the call as `[m:ss]`, so later replies in the thread know what was said.
 The event also carries `io.mindroom.call_transcript`, `{"duration_seconds": <int>, "turns": [{"sender": <Matrix user ID>, "text": <spoken text>, "offset_seconds": <int>}]}`, so clients can show each turn with its speaker's avatar and name.
@@ -378,7 +378,7 @@ The call's clock starts once the agent can hear the caller, so `duration_seconds
 `offset_seconds` is when the speaker started the turn, as the voice provider reports it, in whole seconds on that clock, rounded down; it is never negative and never exceeds `duration_seconds`.
 Turns are listed in the order they were spoken, in the event and in the message text, so `offset_seconds` never decreases from one turn to the next.
 `offset_seconds` is optional; clients show no time without it.
-The message is posted after the call ends, once the transcript is saved and replies are admitted, which a config reload holds back, so the event's time minus `duration_seconds` only approximates when the call started; the call started no later than that.
+The message is posted after the call ends, once the transcript and its memory are saved and replies are admitted, which a config reload holds back, so the event's time minus `duration_seconds` only approximates when the call started; the call started no later than that.
 When the message is too large for one event, that key is only in its sidecar, so clients read it from the full content once they load it.
 Calls shorter than 10 seconds on that clock, calls in which the caller said nothing, calls that started without a conversation snapshot, and calls cut off by a MindRoom restart post nothing.
 The transcript holds only what was said; tool use is left out.
@@ -408,9 +408,10 @@ Write `origin` before each call, because the agent reads it when it joins.
 ## Transcripts and memory
 
 Calls write a markdown transcript as they go.
-MindRoom stops adding speech to the live, saved, and posted transcripts at the first admitted native-video frame from a screen or camera, or at the first delegated request with an admitted screen still.
-This lasts for the rest of the call, even after sharing stops or the agent reconnects, and even if native viewing never leads to a delegated request.
-This keeps later spoken references to the shared view out of the original room or thread.
+MindRoom keeps all speech in the live, saved, and posted transcripts during and after screen or camera sharing, including after a reconnect.
+Shared frames and stills are never added to transcripts.
+Spoken references to the shared screen or camera appear in the transcript posted to the room or thread where the call started, where anyone who can read that room can see them.
+A shared agent with file memory or Mem0 can also recall them later in conversations with other people.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
@@ -420,7 +421,7 @@ The file, and the copy Mem0 stores, keep the order in which speech arrived, each
 | Requester-private, file memory | `calls/` in the requester's workspace |
 | Requester-private, other memory | `calls/` in the requester-scoped state directory |
 
-When the call ends, file memory stores a reference to the transcript, Mem0 stores the transcript as recallable context, and Graph and `memory.backend: none` keep only the transcript file.
+When the call ends, file memory stores a reference to the transcript, Mem0 stores the transcript as recallable context, and `memory: none` keeps only the transcript file.
 
 ## Call transcripts
 

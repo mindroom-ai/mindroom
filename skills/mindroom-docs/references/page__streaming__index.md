@@ -92,7 +92,7 @@ See [Silent Delivery](https://docs.mindroom.chat/scheduling/#silent-delivery) fo
 ## Presence
 
 Running agents appear `online` (or `unavailable` when idle) and `offline` when stopped or disconnected.
-Their presence status message shows the model, role, and tool count, for example `🤖 Model: anthropic/claude-sonnet-5-5 | 💼 Code assistant | 🔧 5 tools available`.
+Their presence status message shows the model, role, and tool count, for example `🤖 Model: anthropic/claude-sonnet-5-6 | 💼 Code assistant | 🔧 5 tools available`.
 
 ## Stream Status
 

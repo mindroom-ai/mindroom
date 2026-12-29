@@ -14,6 +14,7 @@ from mindroom.event_journal.models import SemanticConsumer
 from mindroom.hooks.context import ReactionReceivedContext
 from mindroom.hooks.execution import emit
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED
+from mindroom.interactive_models import reaction_key_appearance
 from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
@@ -134,9 +135,10 @@ class ReactionDispatcher:
         event: nio.ReactionEvent,
         consumer: SemanticConsumer | None,
     ) -> bool:
-        """Route a checkmark only to the approval consumer that claimed it."""
+        """Route a decision reaction only to the approval consumer that claimed it."""
         approval_claimed = consumer is SemanticConsumer.TOOL_APPROVAL_REACTION
-        if event.key != "✅" or (consumer is not None and not approval_claimed):
+        key = reaction_key_appearance(event.key)
+        if key not in {"✅", "❌"} or (consumer is not None and not approval_claimed):
             return False
 
         async def claim_approval_reaction() -> None:
@@ -154,7 +156,7 @@ class ReactionDispatcher:
             orchestrator=self.deps.runtime.orchestrator,
             logger=self.deps.logger,
             approval_event_id=event.reacts_to,
-            status="approved",
+            status="approved" if key == "✅" else "denied",
             reason=None,
             before_consume=None if approval_claimed else claim_approval_reaction,
             membership_index=self.deps.runtime.agent_reply_memberships,

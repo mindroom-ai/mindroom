@@ -112,6 +112,7 @@ On a hosted install, the dashboard becomes available after pairing is approved.
  background at login (see --service).
  MindRoom then creates the agent accounts and rooms from config.yaml, keeps room
  memberships in sync, and starts the dashboard and API (disable with --no-api).
+ Use --no-matrix to skip Matrix setup and run the API without bots or rooms.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
 │ --provider                       TEXT  Model provider preset for the starter config    │
@@ -127,6 +128,8 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 │                                        ERROR)                                          │
 │                                        [env var: LOG_LEVEL]                            │
 │                                        [default: INFO]                                 │
+│ --no-matrix                            Serve the API without Matrix pairing, bots, or  │
+│                                        rooms                                           │
 │ --help       -h                        Show this message and exit.                     │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Paths ────────────────────────────────────────────────────────────────────────────────╮
@@ -162,6 +165,7 @@ On a hosted install, the dashboard becomes available after pairing is approved.
  mindroom run --provider anthropic  Skip the provider question on first run
  mindroom run --service             Run in the background at login
  mindroom run --no-api              Start without the dashboard
+ mindroom run --no-matrix           Serve only API turns, without Matrix
 
 
 
@@ -172,6 +176,12 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 By default, `mindroom run` listens on all interfaces (`0.0.0.0`).
 When it generates a [dashboard API key](configuration/index.md#dashboard-and-api), it prints the path to the `.env` beside `config.yaml` where you can find the key.
 If MindRoom cannot write a required key there, make `.env` writable, supply a key yourself, bind to `--api-host 127.0.0.1`, or explicitly opt out with `MINDROOM_API_KEY=` in `.env`.
+
+### API without Matrix
+
+Run `mindroom run --no-matrix` to serve [the OpenAI-compatible API](configuration/index.md#dashboard-and-api) without pairing, bot accounts, or rooms.
+Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
+This mode requires the API and cannot be installed with `--service`.
 
 ### Debug logging
 
@@ -618,7 +628,7 @@ The snapshot reports these counts:
 | Field | Counts |
 | --- | --- |
 | `active_matrix_operations` | Admitted Matrix work, including planning and waits for a response lock; nested work counts separately, so this is not a count of unique responses. |
-| `active_openai_requests` | OpenAI-compatible chat completion requests until their response body finishes. |
+| `active_openai_requests` | OpenAI-compatible chat completions until their response body finishes, plus active [Run API](run-api.md) tasks. |
 | `active_calls` | [Voice calls](voice-calls.md) an agent has joined or is joining; a restart, or a reload that restarts the call agent, drops the agent from the call. |
 | `interruptible_script_runs` | Unfinished [background script runs](tools/background-scripts.md) that a restart would interrupt. |
 | `recoverable_script_runs` | Script runs that survive a restart; they do not make the runtime busy, but treat them as busy before a change that [interrupts them](tools/background-scripts.md#lifecycle-and-failure-semantics). |

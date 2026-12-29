@@ -5,7 +5,7 @@ Public page: https://docs.mindroom.chat/configuration/models/
 Choose a task or match the URL fragment:
 
 - Providers, model fields & examples: `page__configuration__models__providers-model-fields-examples.md`
-  `#model-configuration` `#supported-providers` `#model-config-fields` `#long-context-pricing` `#configuration-examples` `#claude-55-fable-and-mythos-limits`
+  `#model-configuration` `#supported-providers` `#model-config-fields` `#long-context-pricing` `#configuration-examples` `#claude-56-fable-and-mythos-limits`
 
 - Environment variables & file-based secrets: `page__configuration__models__environment-variables-file-based-secrets.md`
   `#environment-variables` `#file-based-secrets`
@@ -20,7 +20,7 @@ Choose a task or match the URL fragment:
   `#kimi-models-with-kimi-code-login`
 
 - Claude with a subscription: `page__configuration__models__claude-with-a-subscription.md`
-  `#claude-models-with-a-claude-subscription`
+  `#claude-models-with-a-claude-subscription` `#use-more-than-one-claude-subscription`
 
 - GitHub Copilot: `page__configuration__models__github-copilot.md`
   `#models-with-github-copilot`

@@ -7,6 +7,7 @@ import html
 import json
 import shutil
 import sqlite3
+import threading
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -62,7 +63,13 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_continuation_notice, is_media_follow_up
+from mindroom.llm.messages import (
+    CONTEXT_GAUGE_KEY,
+    MEDIA_FOLLOW_UP_TEXT,
+    Message,
+    is_continuation_notice,
+    is_media_follow_up,
+)
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
@@ -71,6 +78,8 @@ from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_r
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.providers.gemini.wire import MediaRoute, format_contents
+from mindroom.providers.openai.responses_wire import ResponsesWire, responses_request_kwargs
+from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
 from mindroom.run_metadata_keys import (
@@ -80,7 +89,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.session_storage.store import persist_to
+from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.tool_function import ToolValue
@@ -88,7 +97,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import add, collect, context, gated, run_loop, spec, toolkit
-from tests.delegation_helpers import ScriptedAgents, _runtime_paths, native_delegation_config, respond
+from tests.delegation_helpers import ScriptedAgents, _runtime_paths, inline_delegation_config, respond
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import compact_runs
 from tests.identity_helpers import entity_ids
@@ -105,7 +114,8 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.store import SaveOutcome
+    from mindroom.session_storage.types import ConversationSession
 
 _SCOPE = HistoryScope(kind="agent", scope_id="general")
 _SESSION = "session-1"
@@ -321,11 +331,13 @@ async def test_only_safe_failures_replay_native_messages(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("message_limit", [6, 3], ids=["intact-window", "cut-at-media"])
 async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_media(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    message_limit: int,
 ) -> None:
-    """The next turn sees both the image call and the approved call answered once, in their original order."""
+    """The next turn replays the mixed batch in order, or omits it if its calls are outside the window."""
 
     def picture() -> ToolValue:
         """Return an image with the tool result."""
@@ -341,6 +353,7 @@ async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_me
         [calls(tool_call("picture", "image"), tool_call("add", "approved", **args)), [Await(fail)], answer("OK.")],
     )
     config = _config(tmp_path)
+    config.agents["general"].num_history_messages = message_limit
     install_model_providers(monkeypatch, {"default": model})
     store = _store(config)
     session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
@@ -374,7 +387,6 @@ async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_me
                 build_resume_request(paused=paused.messages, summary=None, history=[]),
                 approved=(approved,),
                 denied={},
-                external_results={},
                 context=context,
                 hooks=NO_HOOKS,
                 persist=persist,
@@ -387,15 +399,62 @@ async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_me
     assert is_media_follow_up(resumed[-2])
     assert resumed[-1].tool_call_id == "approved"
     assert recover_failed_run(store, session, paused.run_id, "$error-reply")
+    assert [message.role for message in _only_run(config).messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "user",
+        "tool",
+        "assistant",
+    ]
 
     await _respond(config, prompt="Continue", event_id="$next")
 
-    assert [message.tool_call_id for message in model.requests[2].messages if message.role == "tool"] == [
-        "image",
-        "approved",
+    request = model.requests[2]
+    items = responses_request_kwargs(
+        model_id="test-model",
+        request=request,
+        settings=ResponsesSettings(),
+        wire=ResponsesWire(route="openai", store=False, explicit_breakpoint=False, default_instructions=""),
+        provider="openai",
+    )["input"]
+    exchanges = [
+        (item["type"], item["call_id"])
+        for item in items
+        if item.get("type") in {"function_call", "function_call_output"}
     ]
-    sent, replayed = _wire(model.requests[1]), _wire(model.requests[2])
-    assert replayed[: len(sent)] == sent
+    if message_limit == 3:
+        assert exchanges == []
+        assert [message.content for message in request.messages if message.from_history] == [FAILED_TURN_NOTE]
+    else:
+        assert [kind for kind, _ in exchanges] == [
+            "function_call",
+            "function_call",
+            "function_call_output",
+            "function_call_output",
+        ]
+        assert [call_id for _, call_id in exchanges[:2]] == [call_id for _, call_id in exchanges[2:]]
+        assert any(is_media_follow_up(message) for message in request.messages)
+        sent, replayed = _wire(model.requests[1]), _wire(request)
+        assert replayed[: len(sent)] == sent
+
+
+@pytest.mark.asyncio
+async def test_message_window_keeps_user_text_that_quotes_the_tool_media_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching the notice's text does not make a user prompt part of a tool batch."""
+    prompt = f"{MEDIA_FOLLOW_UP_TEXT}\n\nThis notice appeared on an unrelated image."
+    config = _config(tmp_path)
+    config.agents["general"].num_history_messages = 2
+    model = ScriptedModel([answer("Noted."), answer("OK.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    await _respond(config, prompt=prompt)
+    await _respond(config, prompt="Continue", event_id="$next")
+
+    assert [message.content for message in model.requests[1].messages if message.from_history] == [prompt, "Noted."]
 
 
 @pytest.mark.asyncio
@@ -467,6 +526,125 @@ async def test_a_killed_turn_recovers_its_finished_calls_and_answers_the_one_in_
     # A second recovery finds nothing to do, and the turn stays in history.
     assert _recover(crashed) == [checkpoint.run_id]
     assert _only_run(crashed).messages == run.messages
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery keeps the finished call and sends its image after the batch's results."""
+
+    async def read_file(_self: ProbeTools, path: str) -> ToolValue:
+        """Read a picture."""
+        return ToolValue(content=f"contents of {path}", images=(Image(content=b"picture", mime_type="image/png"),))
+
+    monkeypatch.setattr(ProbeTools, "read_file", read_file)
+    config = _config(tmp_path)
+    model = ScriptedModel(
+        [calls(tool_call("read_file", "read", path="a"), tool_call("save_file", "save", file_name="b"))],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    turn = asyncio.create_task(_respond(config))
+    try:
+        store = _store(config)
+        async with asyncio.timeout(10):
+            await ProbeTools.running.wait()
+            while not (session := store.load_session(_SESSION)) or session.runs[0].messages[-1].role != "tool":  # noqa: ASYNC110 - the database commit is the signal
+                await asyncio.sleep(0.01)
+        assert not turn.done()
+        [checkpoint] = session.runs
+        assert checkpoint.status is RunStatus.cancelled
+        assert recover_interrupted_run(store, session, checkpoint)
+        messages = _only_run(config).messages
+        assert [(msg.tool_call_id, msg.content) for msg in messages if msg.role == "tool"] == [
+            ("read", "contents of a"),
+            ("save", INTERRUPTED_CALL_RESULT),
+        ]
+        assert checkpoint.messages[-1].images
+        assert not any(message.images for message in messages if message.role == "tool")
+        assert is_media_follow_up(messages[-1])
+        wire = format_claude_messages(
+            messages,
+            provider="anthropic",
+            append_trailing_user_message=False,
+            earlier_thinking=True,
+        )
+        assert any(block["type"] == "image" for block in wire.messages[-1]["content"])
+    finally:
+        turn.cancel()
+        with suppress(asyncio.CancelledError):
+            await turn
+
+
+@pytest.mark.asyncio
+async def test_parallel_results_keep_separate_checkpoints_during_a_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first write cannot see a sibling result that arrives after its snapshot."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE))
+    assert checkpoint is not None
+    loop = asyncio.get_running_loop()
+    writing, both_saved = asyncio.Event(), asyncio.Event()
+    second_finished = threading.Event()
+    results: list[list[str | None]] = []
+    media: list[Image] = []
+
+    async def read(name: str) -> str | ToolValue:
+        """Return the name when this call is ready."""
+        if name == "second":
+            await writing.wait()
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: second_finished.set())
+        if name == "last":
+            await both_saved.wait()
+        if name == "first":
+            return ToolValue(content=name, images=(Image(content=b"picture", mime_type="image/png"),))
+        return name
+
+    save_run = ConversationStore.save_run
+
+    def hold_write(
+        opened: ConversationStore,
+        session: ConversationSession,
+        run: AnyRunRecord,
+        *,
+        record_usage: bool,
+        state: dict[str, Any] | None = None,
+    ) -> SaveOutcome:
+        if len(results) == 1:
+            loop.call_soon_threadsafe(writing.set)
+            assert second_finished.wait(10)
+        outcome = save_run(opened, session, run, record_usage=record_usage, state=state)
+        stored = opened.get_run(run.run_id)
+        assert stored is not None
+        assert stored.tools is not None
+        results.append([execution.result for execution in stored.tools])
+        if len(results) == 2:
+            media.extend(image for message in stored.messages for image in message.images or ())
+        if len(results) == 3:
+            loop.call_soon_threadsafe(both_saved.set)
+        return outcome
+
+    monkeypatch.setattr(ConversationStore, "save_run", hold_write)
+    model = ScriptedModel(
+        [calls(*(tool_call("read", name, name=name) for name in ("first", "second", "last"))), answer("Done")],
+    )
+    async with asyncio.timeout(15):
+        await run_loop(
+            spec(model, toolkit(read)),
+            [Message(role="user", content="Start")],
+            hooks=LoopHooks(
+                before_dispatch=checkpoint.before_dispatch,
+                after_partial_dispatch=checkpoint.after_partial_dispatch,
+            ),
+        )
+    assert results == [[None, None, None], ["first", None, None], ["first", "second", None]]
+    assert [image.content for image in media] == [b"picture"]
 
 
 @pytest.mark.asyncio
@@ -672,7 +850,7 @@ async def test_a_run_that_continued_after_a_subagent_answered_keeps_checkpointin
     """Without tool jobs a parent pauses for its subagent and continues as a resumed leg, which checkpoints too."""
     paths = _runtime_paths(tmp_path)
     config = with_responder_access(
-        native_delegation_config(
+        inline_delegation_config(
             {
                 "leader": AgentConfig(display_name="Leader", delegate_to=["child"], tools=[PROBE_TOOL]),
                 "child": AgentConfig(display_name="Child"),

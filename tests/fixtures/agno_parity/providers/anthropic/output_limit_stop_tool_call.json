@@ -14,7 +14,7 @@
     ],
     "model_config": {
       "api_key": "parity-test-key",
-      "id": "claude-sonnet-5-5",
+      "id": "claude-sonnet-5-6",
       "provider": "anthropic"
     },
     "output_schema": null,
@@ -86,7 +86,7 @@
           }
         ],
         "mindroom_model": {
-          "id": "claude-sonnet-5-5",
+          "id": "claude-sonnet-5-6",
           "provider": "Anthropic"
         },
         "mindroom_native_compaction": null
@@ -131,7 +131,7 @@
           ]
         }
       ],
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "system": [
         {
           "text": "You are Parity, a concise travel assistant used by the MindRoom provider goldens.",
@@ -219,7 +219,7 @@
           "message": {
             "content": [],
             "id": "msg_parity",
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "role": "assistant",
             "stop_reason": null,
             "stop_sequence": null,

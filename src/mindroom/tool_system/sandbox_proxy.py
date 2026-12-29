@@ -9,6 +9,8 @@ import functools
 import hashlib
 import inspect
 import math
+import os
+import re
 import secrets
 import weakref
 from contextlib import contextmanager, nullcontext, suppress
@@ -35,7 +37,6 @@ from mindroom.constants import (
 )
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import egress_broker_enabled
-from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.runtime_env_policy import (
     KUBERNETES_POD_LIMIT_ENV_NAMES,
     scrub_active_service_venv_env,
@@ -44,15 +45,20 @@ from mindroom.runtime_env_policy import (
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.timing import reply_timing_binding
-from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
-from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
+from mindroom.tool_system.context_scope import (
+    current_tool_call,
+    get_detached_requester_context,
+    get_tool_runtime_context,
+)
+from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement, SupportsPrimaryShellEnvironment
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
-from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config
+from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config, tool_placement
 from mindroom.tool_system.progress import report_tool_metadata, structured_result_requested, structured_tool_result
 from mindroom.tool_system.runtime_context import (
     WorkerProgressEvent,
     WorkerProgressPump,
+    current_execution_identity,
     get_call_output_stream,
     get_call_progress_sink,
     get_worker_progress_pump,
@@ -60,7 +66,8 @@ from mindroom.tool_system.runtime_context import (
     note_call_cancelled_never_ran,
     note_call_refusal,
 )
-from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
+from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment, current_worker_env
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     ToolOutcome,
@@ -81,17 +88,25 @@ from mindroom.tool_system.worker_proxy_client import (
 )
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
+    ToolExecutionIdentity,
     build_agent_toolkit_worker_target,
     normal_worker_key,
     placement_worker_key,
     serialize_tool_execution_identity,
 )
 from mindroom.trafilatura_call_limit import trafilatura_request_budget_seconds
+from mindroom.workers.command_files import (
+    command_workspace,
+    encode_workspace_files,
+    publish_workspace_files,
+    require_new_files,
+)
 from mindroom.workers.models import (
     SANDBOX_ALLOWED_TOOLKITS,
     ProgressSink,
     WorkerHandle,
     WorkerReadyProgress,
+    WorkerSandboxConfig,
     WorkerSpec,
     normalize_sandbox_runner_api_root,
     worker_api_root,
@@ -99,10 +114,10 @@ from mindroom.workers.models import (
 from mindroom.workers.named import (
     NamedWorkerCall,
     NamedWorkerError,
-    auxiliary_scratch_reply,
     ensure_named_worker,
+    named_shell_refusal,
     named_worker_call,
-    named_workers_refusal,
+    require_worker_command_approval,
     sandbox_mount_relative_path,
 )
 from mindroom.workers.placements import (
@@ -119,12 +134,16 @@ from mindroom.workers.protocol import (
     SaveAttachmentResponse,
     ViewFileRequest,
     ViewFileResponse,
+    WorkerFileBatch,
+    WorkerFileRequest,
+    WorkerFileSelection,
     WorkerRoute,
 )
 from mindroom.workers.runtime import idle_worker_cleanup_runs, lease_primary_worker_manager, worker_config_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
+    from contextlib import AbstractAsyncContextManager
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -132,10 +151,8 @@ if TYPE_CHECKING:
     from mindroom.timing import ReplyTimingBinding
     from mindroom.tool_system.placement import SandboxProxyConfig
     from mindroom.tool_system.registry import ToolRegistry
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
-    from mindroom.workers.models import WorkerSandboxConfig
     from mindroom.workers.runtime import PrimaryWorkerManagerLease
 
 INLINE_ATTACHMENT_BYTES_ENV = "MINDROOM_ATTACHMENT_INLINE_SAVE_MAX_BYTES"
@@ -825,19 +842,9 @@ def _authored_arguments(kwargs: dict[str, object]) -> dict[str, object]:
 def _worker_call_arguments(
     args: tuple[object, ...],
     kwargs: dict[str, object],
-    *,
-    scratch_named: bool = False,
 ) -> tuple[list[object], dict[str, object]]:
-    """Serialize one call's arguments for the worker as the call sent them, keeping its shape."""
-    wire_args = [_worker_argument_value(arg) for arg in args]
-    wire_kwargs = cast("dict[str, object]", _worker_argument_value(kwargs))
-    if scratch_named:
-        # Routing already used the name. The runner only needs to know this is a named shell call.
-        if len(wire_args) > 3:  # The fourth positional argument to run_shell_command is worker.
-            wire_args[3] = "scratch"
-        else:
-            wire_kwargs["worker"] = "scratch"
-    return wire_args, wire_kwargs
+    """Serialize execution arguments, without any placement selectors."""
+    return [_worker_argument_value(arg) for arg in args], cast("dict[str, object]", _worker_argument_value(kwargs))
 
 
 def _reject_sandbox_output_path(
@@ -1029,24 +1036,80 @@ def _build_execute_request(
         ),
         extra_env_passthrough=extra_env_passthrough,
         sandbox=sandboxed,
+        named_shell=(
+            None if named is None else "read_only" if admitted_sandbox and admitted_sandbox.mount_read_only else "named"
+        ),
     )
     return request, worker_handle, admitted_sandbox
 
 
 @contextmanager
-def _forward_worker_metadata() -> Iterator[None]:
-    """Forward the worker exchange's facts, except those only the primary can report."""
+def _forward_worker_metadata() -> Iterator[dict[str, object]]:
+    """Capture the worker exchange's facts and forward them to a structured caller."""
     metadata: dict[str, object] = {}
     try:
         with structured_tool_result() as metadata:
-            yield
+            yield metadata
     finally:
         for key in ("worker_wait_ms", "sandbox"):
             metadata.pop(key, None)
         report_tool_metadata(**metadata)
 
 
-def _call_proxy_sync(  # noqa: C901
+def _prepare_command_files(
+    files: WorkerFileSelection,
+    *,
+    allow_write: bool,
+    authorize: Callable[[], None],
+    cancellation: WorkerCallCancellation | None,
+) -> tuple[WorkerFileRequest, Callable[[WorkerFileBatch], None]]:
+    context = get_tool_runtime_context()
+    if context is None or (files.outputs and (not allow_write or context.turn_restrictions.denies_all)):
+        msg = (
+            "Explicit worker files require an authorized agent workspace with permission for the requested operations."
+        )
+        raise NamedWorkerError(msg)
+    try:
+        authorize()
+        live = replace(context, config=context.current_config)
+        root = live.agent_workspace_root(create=bool(files.outputs and not files.inputs))
+        with command_workspace(root) as workspace:
+            info = os.fstat(workspace)
+            require_new_files(workspace, files.outputs)
+            batch = encode_workspace_files(workspace, files.inputs)
+    except (OSError, ValueError) as exc:
+        message = (
+            str(exc) if not isinstance(exc, OSError) else "Cannot open the authorized workspace or transfer paths."
+        )
+        raise NamedWorkerError(message) from exc
+
+    def deliver(returned: WorkerFileBatch) -> None:
+        data = returned.decode()
+        if data.keys() != set(files.outputs):
+            msg = "Worker returned a different file set than requested."
+            raise ValueError(msg)
+        if not data:
+            return
+        try:
+            authorize()
+        except NamedWorkerError as exc:
+            # The command already ran; refusal now is a delivery failure, not a dispatch refusal.
+            raise ValueError(str(exc)) from exc
+        live = replace(context, config=context.current_config)
+        with command_workspace(live.agent_workspace_root()) as workspace:
+            current = os.fstat(workspace)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                msg = "The authorized workspace changed while the command ran."
+                raise ValueError(msg)
+            require_new_files(workspace, files.outputs)
+            if cancellation is not None and cancellation.cancelled:
+                raise asyncio.CancelledError
+            publish_workspace_files(workspace, {path: data[path] for path in files.outputs})
+
+    return WorkerFileRequest(inputs=batch, outputs=files.outputs), deliver
+
+
+def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns execution, including file delivery
     *,
     stand_ins: WorkerStandIns,
     function_name: str,
@@ -1055,6 +1118,8 @@ def _call_proxy_sync(  # noqa: C901
     cancellation: WorkerCallCancellation | None = None,
     named: NamedWorkerCall | None = None,
     required_placement: WorkerPlacement | None = None,
+    files: WorkerFileSelection | None = None,
+    pass_env: object = None,
 ) -> object:
     runtime_paths = stand_ins.runtime_paths
     tool_name = stand_ins.tool_name
@@ -1066,11 +1131,26 @@ def _call_proxy_sync(  # noqa: C901
     proxy_config = sandbox_proxy_config(runtime_paths)
     if auxiliary_scratch:
         proxy_config = replace(proxy_config, proxy_url=None, proxy_token=None)
-    wire_args, wire_kwargs = _worker_call_arguments(
-        args,
-        kwargs,
-        scratch_named=named is not None and (auxiliary_scratch or scratch_workers_enabled(runtime_paths)),
+    authorize_named_shell = functools.partial(
+        _check_live_named_shell,
+        stand_ins,
+        auxiliary_scratch=auxiliary_scratch,
+        require_grant=files is not None or bool(pass_env),
     )
+    if named is not None and files is None:
+        authorize_named_shell()
+    transfer, deliver = (
+        _prepare_command_files(
+            files,
+            allow_write=stand_ins.allow_worker_file_output,
+            authorize=authorize_named_shell,
+            cancellation=cancellation,
+        )
+        if files is not None
+        else (None, None)
+    )
+    env = _named_shell_env(stand_ins, pass_env)
+    wire_args, wire_kwargs = _worker_call_arguments(args, kwargs)
     # A streamed reply shows the worker's warmup; a streamed or collected reply keeps how long the call waited for it.
     pump = get_worker_progress_pump()
     reply_timing = reply_timing_binding()
@@ -1109,24 +1189,39 @@ def _call_proxy_sync(  # noqa: C901
         finally:
             if started_at is not None and (wait_ms := round((monotonic() - started_at) * 1000)) >= 1000:
                 report_tool_metadata(worker_wait_ms=wait_ms)
-        if auxiliary_scratch:
-            _check_live_auxiliary_shell(stand_ins)
+        if named is not None:
+            authorize_named_shell()
+        if transfer is not None:
+            assert admitted_sandbox == WorkerSandboxConfig()
+            request = request.model_copy(update={"files": transfer})
+        if env:
+            assert admitted_sandbox == WorkerSandboxConfig()
+            request = request.model_copy(update={"scratch_exports": env})
         if request.sandbox:
             report_tool_metadata(sandbox=True)
         # A CLI call that asked for its command's raw output (`workers run`) gets it as frames while it runs.
         stream = get_call_output_stream() if tool_name == "shell" else None
         shell_scope = (
             current_shell_background_scope()
-            if (tool_name, function_name) == ("shell", "run_shell_command") and stream is None
+            if (tool_name, function_name) == ("shell", "run_shell_command") and stream is None and transfer is None
             else None
         )
         header = None
         on_frame = None
+        pending_exit: dict[str, object] | None = None
         if stream is not None:
             request = request.model_copy(update={"stream_io": True})
 
             def on_frame(frame: dict[str, object]) -> None:
-                nonlocal header
+                nonlocal header, pending_exit
+                if (
+                    transfer is not None
+                    and frame.get("t") == "exit"
+                    and frame.get("code") == 0
+                    and not frame.get("timed_out")
+                ):
+                    pending_exit = frame
+                    return
                 if frame.get("t") == "started":
                     # The frame that says the command runs also says whether its worker is a new start, as the
                     # result does; asked only now, so a call that fails before its command runs does not use it up.
@@ -1135,7 +1230,8 @@ def _call_proxy_sync(  # noqa: C901
                 stream.put(frame)
 
         scrape_budget = trafilatura_request_budget_seconds(tool_name, function_name, args=wire_args, kwargs=wire_kwargs)
-        with _forward_worker_metadata() if structured else nullcontext():
+        named_transfer = named is not None and transfer is not None
+        with _forward_worker_metadata() if structured or named_transfer else nullcontext() as metadata:
             result = execute_worker_proxy_request(
                 config=worker_proxy_client_config(
                     proxy_config,
@@ -1176,7 +1272,24 @@ def _call_proxy_sync(  # noqa: C901
                 stream=stream,
                 on_frame=on_frame,
                 shell_scope=shell_scope,
+                on_files=deliver,
             )
+        if (
+            named_transfer
+            and metadata is not None
+            and metadata.get("not_started") is True
+            and isinstance(result, ToolOutcome)
+            and result.is_error
+        ):
+            # Keep the result on the policy path without consuming the worker's first-start header.
+            note_call_refusal()
+            return result
+        if (
+            stream is not None
+            and pending_exit is not None
+            and not (isinstance(result, ToolOutcome) and result.is_error)
+        ):
+            stream.put(pending_exit)
         # Deferred: it loads the attachment store and the provider registry, which the slim tool registry must not.
         from mindroom.tool_system.media_attachments import finalize_tool_media  # noqa: PLC0415
 
@@ -1205,85 +1318,188 @@ def _dispatch_proxy_sync(
     required_placement: WorkerPlacement | None,
 ) -> object:
     """Resolve placement after the executor queue, in the calling reply's context."""
-    stand_ins, named = _resolve_named_shell_dispatch(stand_ins, local, args, kwargs)
+    if stand_ins.tool_name == "shell":
+        try:
+            arguments = _bind_call(local, args, kwargs)
+        except TypeError as exc:
+            if function_name != "run_worker_command":
+                raise
+            msg = f"Invalid shell arguments: {exc}"
+            raise NamedWorkerError(msg) from exc
+        if function_name == "run_worker_command":
+            try:
+                selection = WorkerFileSelection.model_validate(
+                    {
+                        key: arguments[key]
+                        for key in ("inputs", "outputs")
+                        if key in arguments and arguments[key] is not None
+                    },
+                )
+            except ValueError:
+                msg = (
+                    "Invalid transfer paths; use up to eight distinct relative file paths per direction "
+                    "(inputs may be hidden; outputs may not)."
+                )
+                raise NamedWorkerError(msg) from None
+            return _dispatch_named_shell_sync(
+                stand_ins,
+                arguments | kwargs,
+                cancellation,
+                required_placement=required_placement,
+                files=selection if selection.inputs or selection.outputs else None,
+            )
     return _call_proxy_sync(
         stand_ins=stand_ins,
         function_name=function_name,
         args=args,
         kwargs=kwargs,
         cancellation=cancellation,
-        named=named,
         required_placement=required_placement,
     )
 
 
-def _check_live_auxiliary_shell(stand_ins: WorkerStandIns) -> None:
-    # Provisioning may have waited on the Kubernetes API; a revoked call must not reach the runner.
-    context, config = _live_auxiliary_shell_reply(stand_ins)
-    if refusal := named_workers_refusal(context.agent_name, config, stand_ins.runtime_paths, auxiliary_scratch=True):
-        raise NamedWorkerError(refusal)
-    _check_auxiliary_shell_authority()
+_SHELL_EXECUTION_ARGUMENTS = frozenset({"args", "workdir", "tail", "kill_after", OUTPUT_PATH_ARGUMENT})
+_SCRIPT_PLACEMENT_ARGUMENTS = frozenset({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"})
 
 
-def _live_auxiliary_shell_reply(stand_ins: WorkerStandIns) -> tuple[ToolRuntimeContext, Config]:
-    agent_name = stand_ins.worker_target.routing_agent_name if stand_ins.worker_target is not None else None
-    context = auxiliary_scratch_reply(agent_name)
-    config = live_runtime_config()
-    if (
-        context is None
-        or context.runtime_paths != stand_ins.runtime_paths
-        or config is None
-        or stand_ins.primary_placement is None
-        or (author := context._interactive_reply_author) is None
-        or canonical_human_requester_id(author[0], config, stand_ins.runtime_paths) != author[1]
+def _named_shell_env(stand_ins: WorkerStandIns, names: object) -> dict[str, str]:
+    if names is None or names == []:
+        return {}
+    if not isinstance(names, list) or not all(
+        isinstance(name, str) and re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name) for name in names
     ):
-        msg = "Auxiliary scratch shells require a live top-level interactive reply with a trusted local shell."
+        msg = "pass_env must be a list of shell variable names."
         raise NamedWorkerError(msg)
-    return context, config
+    primary = stand_ins.primary_placement() if stand_ins.primary_placement is not None else None
+    if not isinstance(primary, SupportsPrimaryShellEnvironment) or not (
+        auxiliary_scratch_selected(stand_ins.runtime_paths) or scratch_workers_enabled(stand_ins.runtime_paths)
+    ):
+        msg = "Passing environment variables requires a trusted local shell and an empty scratch worker."
+        raise NamedWorkerError(msg)
+    source = current_worker_env()
+    if source is None:
+        source = primary.primary_shell_environment()
+    for name in names:
+        if name not in source:
+            msg = f"Shell environment variable {name!r} is not set."
+            raise NamedWorkerError(msg)
+    return {name: source[name] for name in names}
 
 
-def _check_auxiliary_shell_authority() -> None:
+def _dispatch_named_shell_sync(
+    stand_ins: WorkerStandIns,
+    arguments: dict[str, object],
+    cancellation: WorkerCallCancellation,
+    *,
+    required_placement: WorkerPlacement | None = None,
+    files: WorkerFileSelection | None = None,
+) -> object:
+    stand_ins, named = _resolve_named_shell_dispatch(
+        stand_ins,
+        arguments,
+        isolated=files is not None or bool(arguments.get("pass_env")),
+    )
+    return _call_proxy_sync(
+        stand_ins=stand_ins,
+        function_name="run_shell_command",
+        args=(),
+        kwargs={key: value for key, value in arguments.items() if key in _SHELL_EXECUTION_ARGUMENTS},
+        cancellation=cancellation,
+        named=named,
+        required_placement=required_placement,
+        files=files,
+        pass_env=arguments.get("pass_env"),
+    )
+
+
+def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: bool, require_grant: bool) -> None:
+    """Recheck live routing and grants; transfers and auxiliary scratch cannot proceed without an exact grant."""
+    if auxiliary_scratch:
+        _live_auxiliary_shell(stand_ins)
+    else:
+        config = live_runtime_config() or stand_ins.runtime_config
+        agent_name = stand_ins.worker_target.routing_agent_name if stand_ins.worker_target is not None else None
+        paths = stand_ins.runtime_paths
+        routed = (
+            config is not None
+            and agent_name in config.agents
+            and tool_placement(paths, stand_ins.tools).runs_in_worker(
+                "shell",
+                config.resolve_agent(agent_name).tools.worker_tools,
+            )
+        )
+        if refusal := named_shell_refusal(agent_name, config, paths, routed=routed):
+            raise NamedWorkerError(refusal)
+    _check_named_shell_authority(require_live=auxiliary_scratch or require_grant)
+
+
+def _live_auxiliary_shell(stand_ins: WorkerStandIns) -> tuple[ToolExecutionIdentity, Config]:
+    runtime = get_tool_runtime_context() or get_detached_requester_context()
+    identity = current_execution_identity()
+    config = live_runtime_config()
+    primary = stand_ins.primary_placement() if stand_ins.primary_placement is not None else None
+    if identity is not None and (
+        refusal := named_shell_refusal(
+            identity.agent_name,
+            config,
+            stand_ins.runtime_paths,
+            routed=False,
+            identity=identity,
+        )
+    ):
+        raise NamedWorkerError(refusal)
+    if (
+        runtime is None
+        or runtime.runtime_paths != stand_ins.runtime_paths
+        or config is None
+        or identity is None
+        or stand_ins.worker_target is None
+        or identity.agent_name != stand_ins.worker_target.routing_agent_name
+        or primary is None
+        or not primary.runs_on_primary("run_shell_command", {})
+    ):
+        msg = "Auxiliary scratch requires a live run with a trusted local shell."
+        raise NamedWorkerError(msg)
+    return identity, config
+
+
+def _check_named_shell_authority(*, require_live: bool) -> None:
     # Deferred as the tool hook bridge is below: do not eagerly load the tool job runtime.
     from mindroom.tool_jobs.execution_authority import check_current_execution_authority  # noqa: PLC0415
 
     call = current_tool_call()
     reauthorize = call.context.reauthorize if call is not None else None
-    check_current_execution_authority(require_live=reauthorize is None)
+    check_current_execution_authority(require_live=require_live and reauthorize is None)
     if reauthorize is not None:
         reauthorize()
 
 
 def _resolve_named_shell_dispatch(
     stand_ins: WorkerStandIns,
-    local: Callable[..., object],
-    args: tuple[object, ...],
-    kwargs: dict[str, object],
-) -> tuple[WorkerStandIns, NamedWorkerCall | None]:
-    """Resolve the named worker and its routing from a single live reply snapshot before provisioning."""
-    if stand_ins.tool_name != "shell":
-        return stand_ins, None
-    try:
-        arguments = inspect.signature(local).bind(*args, **_authored_arguments(kwargs)).arguments
-    except TypeError as exc:
-        if any(kwargs.get(key) is not None for key in ("worker", "resource_profile", "mount_dir")) or any(
-            flag is not None and flag is not False for flag in (kwargs.get("sandbox"), kwargs.get("mount_read_only"))
-        ):
-            msg = f"Invalid shell arguments: {exc}"
-            raise NamedWorkerError(msg) from exc
-        # The worker's own validation answers malformed calls that don't carry routing options.
-        return stand_ins, None
+    arguments: dict[str, object],
+    *,
+    isolated: bool,
+) -> tuple[WorkerStandIns, NamedWorkerCall]:
+    """Resolve the named worker and its routing from a single live run snapshot before provisioning."""
+    name = arguments.get("worker")
+    if name is None:
+        msg = "run_worker_command requires a worker name."
+        raise NamedWorkerError(msg)
     worker_target = stand_ins.worker_target
     runtime_paths = stand_ins.runtime_paths
-    config = stand_ins.runtime_config
-    name = arguments.get("worker")
-    auxiliary_scratch = name is not None and auxiliary_scratch_selected(runtime_paths)
+    auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
+    context = get_tool_runtime_context()
     if auxiliary_scratch:
-        context, config = _live_auxiliary_shell_reply(stand_ins)
+        identity, config = _live_auxiliary_shell(stand_ins)
     else:
-        context = get_tool_runtime_context()
-        if name is not None and scratch_workers_enabled(runtime_paths):
-            # A retained toolkit can outlive its agent's scratch placement grant.
-            config = live_runtime_config() or config
+        # A retained toolkit can outlive its agent's named worker grant.
+        config = live_runtime_config() or stand_ins.runtime_config
+    call = current_tool_call()
+    if call is not None and call.context.approved_worker_digest is not None and call.context.worker_approval_options:
+        inherited = {
+            key: value for key, value in call.context.worker_approval_options.items() if arguments.get(key) is None
+        }
+        arguments = arguments | inherited
     named = named_worker_call(
         name,
         arguments.get("resource_profile"),
@@ -1293,34 +1509,43 @@ def _resolve_named_shell_dispatch(
         agent_name=worker_target.routing_agent_name if worker_target is not None else None,
         config=config,
         runtime_paths=runtime_paths,
-        turn_id=context.turn_id if context is not None else None,
+        turn_id=context.turn_id if context is not None else call.context.run_id if auxiliary_scratch and call else None,
         auxiliary_scratch=auxiliary_scratch,
+        environment=arguments.get("environment"),
+        isolated=isolated,
     )
 
     if auxiliary_scratch:
-        assert context is not None
-        _check_auxiliary_shell_authority()
-        # Use only this reply's live requester and agent for the scratch key, never changing toolkit placement.
+        # Charge the live requester and agent, regardless of its ordinary worker scope.
         stand_ins = replace(
             stand_ins,
             runtime_config=config,
             worker_target=build_agent_toolkit_worker_target(
                 "user_agent",
-                context.agent_name,
+                identity.agent_name,
                 is_private=False,
-                execution_identity=context.execution_identity,
+                execution_identity=identity,
                 runtime_paths=runtime_paths,
+            ),
+        )
+    if call is not None and (digest := call.context.approved_worker_digest) is not None:
+        named = replace(
+            named,
+            check_approved_placement=functools.partial(
+                require_worker_command_approval,
+                digest,
+                call.arguments,
+                runtime_paths,
             ),
         )
     return stand_ins, named
 
 
-async def _run_sync_tool_call(call: Callable[[], object]) -> object:
-    """Run one call of a synchronous tool function exactly as its sync entrypoint would run, completion owners included."""
-    # Deferred: the tool hook bridge loads OAuth and the job runtime, which the slim tool registry must not import.
-    from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint  # noqa: PLC0415
+def _worker_output_completion() -> AbstractAsyncContextManager[None]:
+    """Ensure a completion owner even when a native call bypasses tool-job admission."""
+    from mindroom.tool_system.tool_hooks import owned_sync_tool_completion  # noqa: PLC0415 - keep the registry slim
 
-    return await run_sync_tool_entrypoint(call)
+    return owned_sync_tool_completion(reuse_existing=True)
 
 
 async def _run_in_worker_proxy_executor(
@@ -1374,6 +1599,7 @@ class WorkerStandIns:
     # The toolkit, when it keeps some calls here; weak, because the toolkit keeps its stand-ins as long as it lives.
     primary_placement: weakref.ref[SupportsPrimaryCallPlacement] | None = None
     sandbox_required: bool = False
+    allow_worker_file_output: bool = True
     expected_sandbox: WorkerSandboxConfig | None = None
 
     @property
@@ -1395,6 +1621,30 @@ class WorkerStandIns:
             msg = "Sandboxed subagent cannot execute tool calls on the primary."
             raise RuntimeError(msg)
 
+    async def run_placed_shell(self, **arguments: object) -> object:
+        """Lower a script shell plan after the broker checks its live and persisted shell grant."""
+        if (
+            self.tool_name != "shell"
+            or "args" not in arguments
+            or arguments.keys() - _SCRIPT_PLACEMENT_ARGUMENTS - _SHELL_EXECUTION_ARGUMENTS
+        ):
+            report_tool_metadata(not_started=True)
+            msg = "Invalid shell arguments for named placement."
+            raise NamedWorkerError(msg)
+        cancellation = WorkerCallCancellation()
+        try:
+            return await _run_in_worker_proxy_executor(
+                functools.partial(_dispatch_named_shell_sync, self, arguments, cancellation),
+            )
+        except NamedWorkerError:
+            report_tool_metadata(not_started=True)
+            note_call_refusal()
+            raise
+        except asyncio.CancelledError:
+            if cancellation.cancel():
+                note_call_cancelled_never_ran()
+            raise
+
     def __call__(self, function_name: str, local: Callable[..., object]) -> Callable[..., object]:
         """Return ``local``'s stand-in sending each call to the worker, except one its toolkit keeps here.
 
@@ -1414,51 +1664,57 @@ class WorkerStandIns:
                 self._forbid_primary_if_sandboxed()
                 if local_is_async:
                     return await cast("Callable[..., Awaitable[object]]", local)(*args, **kwargs)
-                return await _run_sync_tool_call(functools.partial(local, *args, **kwargs))
+                return await run_sync_tool_entrypoint(functools.partial(local, *args, **kwargs))
             # Explicit sandbox requirements fail before interpreting named-worker arguments or offloading.
             required_placement = None
             if self._requires_sandbox:
                 report_tool_metadata(not_started=True)
                 required_placement = self._resolve_placement()
+            named_shell = self.tool_name == "shell" and function_name == "run_worker_command"
+            # Output publication can write after the runner settles, so its owner must retain the full call.
+            publishes_outputs = named_shell and bool(kwargs.get("outputs"))
             separate_runner_completion = (
                 local_is_async
-                and self.tool_name == "shell"
-                and arguments.get("worker") is not None
+                and named_shell
+                and not publishes_outputs
                 and auxiliary_scratch_selected(self.runtime_paths)
             )
             cancellation = WorkerCallCancellation(separate_runner_completion=separate_runner_completion)
-            try:
-                call = functools.partial(
-                    _dispatch_proxy_sync,
-                    self,
-                    function_name,
-                    local,
-                    args,
-                    dict(kwargs),
-                    cancellation,
-                    required_placement,
-                )
-                if not local_is_async:
-                    return await _run_sync_tool_call(call)
-                return await _run_in_worker_proxy_executor(
-                    call,
-                    cancellation_boundary=cancellation.runner_completion_after_cancel
-                    if separate_runner_completion
-                    else None,
-                )
-            except NamedWorkerError:
-                report_tool_metadata(not_started=True)
-                note_call_refusal()
-                raise
-            except asyncio.CancelledError:
-                # The blocking request keeps running after this await is cancelled; stop it at the worker too.
-                if cancellation.cancel():
-                    note_call_cancelled_never_ran()
-                elif self.tool_name == "shell" and (stream := get_call_output_stream()) is not None:
-                    # The exit of a streamed command says its stop took effect, which its caller's cancel reports.
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(stream.ended.wait(), STOP_CONFIRMATION_SECONDS)
-                raise
+            async with _worker_output_completion() if publishes_outputs else nullcontext():
+                try:
+                    call = functools.partial(
+                        _dispatch_proxy_sync,
+                        self,
+                        function_name,
+                        local,
+                        args,
+                        dict(kwargs),
+                        cancellation,
+                        required_placement,
+                    )
+                    if publishes_outputs or not local_is_async:
+                        executor = WORKER_PROXY_CALL_EXECUTOR if publishes_outputs else None
+                        return await run_sync_tool_entrypoint(call, executor=executor)
+                    return await _run_in_worker_proxy_executor(
+                        call,
+                        cancellation_boundary=cancellation.runner_completion_after_cancel
+                        if separate_runner_completion
+                        else None,
+                    )
+                except NamedWorkerError:
+                    report_tool_metadata(not_started=True)
+                    note_call_refusal()
+                    raise
+                except asyncio.CancelledError:
+                    # Fence dispatch and unblock a stream before joining the publisher on scope exit.
+                    if cancellation.cancel():
+                        note_call_cancelled_never_ran()
+                    elif self.tool_name == "shell" and (stream := get_call_output_stream()) is not None:
+                        stream.close()
+                        # The exit of a streamed command says its stop took effect, which its caller's cancel reports.
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(stream.ended.wait(), STOP_CONFIRMATION_SECONDS)
+                    raise
 
         return proxy_entrypoint
 
@@ -1476,6 +1732,7 @@ def worker_stand_ins(
     runtime_config: Config | None = None,
     tools: ToolRegistry,
     sandbox_required: bool = False,
+    allow_worker_file_output: bool = True,
     expected_sandbox: WorkerSandboxConfig | None = None,
     honor_primary_placement: bool = True,
 ) -> WorkerStandIns:
@@ -1500,6 +1757,7 @@ def worker_stand_ins(
             if honor_primary_placement and isinstance(toolkit, SupportsPrimaryCallPlacement)
             else None
         ),
+        allow_worker_file_output=allow_worker_file_output,
         sandbox_required=sandbox_required or expected_sandbox is not None,
         expected_sandbox=expected_sandbox,
     )

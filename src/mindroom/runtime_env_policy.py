@@ -81,7 +81,7 @@ SHARED_CREDENTIALS_PATH_ENV = "MINDROOM_SHARED_CREDENTIALS_PATH"
 MATRIX_MANAGED_ACCOUNT_AUTH_ENV = "MATRIX_MANAGED_ACCOUNT_AUTH"
 MATRIX_APPSERVICE_TOKEN_ENV = "MATRIX_APPSERVICE_TOKEN"  # noqa: S105 - environment variable name
 MATRIX_APPSERVICE_TOKEN_FILE_ENV = "MATRIX_APPSERVICE_TOKEN_FILE"  # noqa: S105 - environment variable name
-# The application-service token that lets an agent act in Matrix as the person it belongs to; only the primary reads it.
+# The fallback application-service token for acting as a local Matrix requester; only the primary reads it.
 MATRIX_USER_APPSERVICE_TOKEN_ENV = "MATRIX_USER_APPSERVICE_TOKEN"  # noqa: S105 - environment variable name
 MATRIX_USER_APPSERVICE_TOKEN_FILE_ENV = "MATRIX_USER_APPSERVICE_TOKEN_FILE"  # noqa: S105 - environment variable name
 # The env names a sandbox runner reads its CA bundle from; the egress broker points them at its combined bundle.
@@ -193,7 +193,9 @@ KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY: Mapping[str, str] = MappingProxyTyp
         "cpu_request": "MINDROOM_KUBERNETES_WORKER_CPU_REQUEST",
         "cpu_limit": "MINDROOM_KUBERNETES_WORKER_CPU_LIMIT",
         "tmp_size_limit": "MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT",
+        "ephemeral_storage_request": "MINDROOM_KUBERNETES_WORKER_EPHEMERAL_STORAGE_REQUEST",
         "user_resources_json": "MINDROOM_KUBERNETES_WORKER_USER_RESOURCES_JSON",
+        "worker_environments_json": "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON",
         "script_resource_profiles_json": "MINDROOM_KUBERNETES_SCRIPT_RESOURCE_PROFILES_JSON",
         "default_script_resource_profile": "MINDROOM_KUBERNETES_DEFAULT_SCRIPT_RESOURCE_PROFILE",
         "enable_service_links": "MINDROOM_KUBERNETES_WORKER_ENABLE_SERVICE_LINKS",
@@ -251,8 +253,6 @@ SANDBOX_RUNTIME_ENV_BY_KEY: Mapping[str, str] = MappingProxyType(
         "runner_subprocess_timeout_seconds": "MINDROOM_SANDBOX_RUNNER_SUBPROCESS_TIMEOUT_SECONDS",
         "shared_storage_root": "MINDROOM_SANDBOX_SHARED_STORAGE_ROOT",
         "unsafe_allow_local_execution_tools": "MINDROOM_UNSAFE_ALLOW_LOCAL_EXECUTION_TOOLS",
-        "worker_endpoint": "MINDROOM_SANDBOX_WORKER_ENDPOINT",
-        "worker_idle_timeout_seconds": "MINDROOM_SANDBOX_WORKER_IDLE_TIMEOUT_SECONDS",
     },
 )
 _SANDBOX_RUNTIME_ENV_PREFIX = "MINDROOM_SANDBOX_"
@@ -334,8 +334,6 @@ _SANDBOX_RUNNER_STARTUP_ENV_NAMES = frozenset(
         SANDBOX_RUNTIME_ENV_BY_KEY["runner_port"],
         SANDBOX_RUNTIME_ENV_BY_KEY["runner_subprocess_timeout_seconds"],
         SANDBOX_RUNTIME_ENV_BY_KEY["shared_storage_root"],
-        SANDBOX_RUNTIME_ENV_BY_KEY["worker_endpoint"],
-        SANDBOX_RUNTIME_ENV_BY_KEY["worker_idle_timeout_seconds"],
     },
 )
 _SANDBOX_RUNNER_RUNTIME_STATE_ENV_NAMES = _SANDBOX_RUNNER_STARTUP_ENV_NAMES | _WORKER_RUNTIME_STATE_ENV_NAMES

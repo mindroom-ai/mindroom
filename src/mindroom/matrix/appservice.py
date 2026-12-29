@@ -180,6 +180,7 @@ async def login_appservice_credentials(
     token: str,
     runtime_paths: RuntimePaths,
     device_id: str | None = None,
+    device_display_name: str = "MindRoom",
 ) -> tuple[str, str, str]:
     """Return direct per-user credentials without constructing a Matrix client."""
     response = await _post(
@@ -189,7 +190,7 @@ async def login_appservice_credentials(
         payload={
             "type": _APPSERVICE_LOGIN_TYPE,
             "identifier": {"type": "m.id.user", "user": user_id},
-            "initial_device_display_name": "MindRoom",
+            "initial_device_display_name": device_display_name,
             **({"device_id": device_id} if device_id is not None else {}),
         },
         runtime_paths=runtime_paths,

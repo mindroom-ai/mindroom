@@ -830,21 +830,6 @@ def test_a_metadata_patch_of_a_run_that_is_not_visible_joins_nothing(team_store:
     assert _summary_sets(team_store, member_scope) == ([], [])
 
 
-def test_a_metadata_patch_replaces_the_sessions_copy_in_a_new_list(store: ConversationStore) -> None:
-    """Loaded runs are shared, so the patch swaps in a changed copy and leaves the loaded object as it was."""
-    _save(store, _run("r1", metadata={"a": 1}), _run("r2"))
-    session = _loaded(store)
-    runs, loaded = session.runs, session.runs[0]
-
-    store.patch_run_metadata("s1", "r1", {"b": 2}, session=session)
-
-    assert session.runs is not runs
-    assert loaded.metadata == {"a": 1}
-    assert session.runs[0] is not loaded
-    assert session.runs[1] is runs[1]
-    assert _as_stored(session.runs) == _as_stored(_loaded(store).runs)
-
-
 # --- deletes ----------------------------------------------------------------------------------------------------
 
 

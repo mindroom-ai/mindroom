@@ -157,7 +157,6 @@ def _bound_owner(
         context_documents={},
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
         delegation_depth=0,
-        refresh_scheduler=None,
         reload_ends_run=reload_ends_run,
     )
 

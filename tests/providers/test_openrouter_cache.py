@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.hooks.enrichment import render_transient_context, runtime_enrichment_message
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, system_text
+from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, render_transient_context, system_text
 from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted, complete
 from mindroom.providers.openai.chat import ChatAdapter
 from tests.providers.openai_family_support import golden_provider

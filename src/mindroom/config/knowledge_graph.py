@@ -90,7 +90,8 @@ class KnowledgeGraphConfig(BaseModel):
         default=0,
         ge=0,
         description=(
-            "Raise to start new graphs; legacy graphs use backfill_days, while graph memory learns only from new turns"
+            "Raise to start every graph over from the conversations within backfill_days; new replies and calls read "
+            "the new graphs"
         ),
     )
     aliases: dict[str, list[str]] = Field(

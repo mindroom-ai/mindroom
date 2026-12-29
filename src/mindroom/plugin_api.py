@@ -16,6 +16,7 @@ from mindroom.approval.plugin_decisions import (
     ToolApprovalDecisionResult,
     ToolApprovalDecisionStatus,
     decide_tool_approval,
+    tool_approval_arguments,
 )
 from mindroom.automations.registry import automation
 from mindroom.automations.steps import Ask, AutomationContext, Done
@@ -45,12 +46,14 @@ from mindroom.event_sources import (
 )
 from mindroom.file_access import resolve_agent_file, write_agent_file
 from mindroom.hooks.context import (
+    AfterAnswerContext,
     AfterResponseContext,
     AgentLifecycleContext,
     ApprovalDecidedContext,
     ApprovalDecisionInfo,
     ApprovalRequestedContext,
     ApprovalRequestInfo,
+    BeforeRequestContext,
     BeforeResponseContext,
     CancelledResponseContext,
     CompactionHookContext,
@@ -66,6 +69,8 @@ from mindroom.hooks.context import (
     MessageEnvelope,
     MessageReceivedContext,
     ReactionReceivedContext,
+    RequestMessage,
+    RequestToolCall,
     ResponseDraft,
     ResponseResult,
     RoomMemberJoinedContext,
@@ -113,6 +118,8 @@ from mindroom.hooks.types import (
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
+    EVENT_TURN_AFTER_ANSWER,
+    EVENT_TURN_BEFORE_REQUEST,
     EVENT_TURN_ENDED,
     EVENT_TURN_PAUSED,
     EVENT_TURN_RESOLVE_PLAN,
@@ -134,9 +141,23 @@ from mindroom.hooks.types import (
     TurnRerunStatus,
     WorkflowPlan,
 )
+from mindroom.interactive_models import InteractivePrompt
 from mindroom.judgment.observation import JudgmentSummary
-from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.provider import ModelProvider
+from mindroom.llm.errors import ModelStageError
+from mindroom.llm.media import Audio, File, Image, Video, file_text, is_text_mime_type
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import (
+    ModelProvider,
+    ModelRequest,
+    ReasoningDelta,
+    ReasoningReset,
+    StreamEvent,
+    StreamProgress,
+    TextDelta,
+    ToolCallReady,
+    TurnCompleted,
+)
+from mindroom.llm.tool_search import arguments_object
 from mindroom.llm.usage import ProviderCall, TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.memory.contracts import (
@@ -171,6 +192,7 @@ from mindroom.plugin_worker_services import (
     ensure_worker_service,
     stop_worker_service,
 )
+from mindroom.providers.pipeline.wrapped import ModelStage, RequestProjection
 from mindroom.providers.registry import build_model_provider
 from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
 from mindroom.redaction import redact_sensitive_text
@@ -227,6 +249,12 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
+from mindroom.turns.interactive_answers import (
+    InteractiveAnswerRefusedError,
+    InteractiveAnswerResult,
+    InteractiveAnswerStatus,
+    answer_interactive_question,
+)
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -257,6 +285,8 @@ __all__ = [
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_AFTER_ANSWER",
+    "EVENT_TURN_BEFORE_REQUEST",
     "EVENT_TURN_ENDED",
     "EVENT_TURN_PAUSED",
     "EVENT_TURN_RESOLVE_PLAN",
@@ -266,6 +296,7 @@ __all__ = [
     "ROUTER_AGENT_NAME",
     "TRUSTED_INTERNAL_RELAY_SOURCE_KIND",
     "VOICE_PREFIX",
+    "AfterAnswerContext",
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalAlias",
@@ -278,6 +309,7 @@ __all__ = [
     "AtlassianConnectionConfig",
     "Audio",
     "AutomationContext",
+    "BeforeRequestContext",
     "BeforeResponseContext",
     "BoundTurnRerunner",
     "CancelledResponseContext",
@@ -319,6 +351,10 @@ __all__ = [
     "HookRoomStateEventsQuerier",
     "HookRoomStateSnapshotQuerier",
     "Image",
+    "InteractiveAnswerRefusedError",
+    "InteractiveAnswerResult",
+    "InteractiveAnswerStatus",
+    "InteractivePrompt",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
@@ -333,13 +369,17 @@ __all__ = [
     "MemoryProvider",
     "MemoryResult",
     "MemorySearchOutcome",
+    "Message",
     "MessageEnrichContext",
     "MessageEnvelope",
     "MessageReceivedContext",
     "MessageTarget",
     "ModelProvider",
+    "ModelRequest",
     "ModelScope",
     "ModelSelectionSource",
+    "ModelStage",
+    "ModelStageError",
     "OAuthAccessVerificationContext",
     "OAuthAccessVerificationResult",
     "OAuthConnectionRequired",
@@ -353,6 +393,11 @@ __all__ = [
     "PublicFetchError",
     "PublicFetchResult",
     "ReactionReceivedContext",
+    "ReasoningDelta",
+    "ReasoningReset",
+    "RequestMessage",
+    "RequestProjection",
+    "RequestToolCall",
     "ResolvedWorkerTarget",
     "ResponseDraft",
     "ResponseResult",
@@ -365,7 +410,10 @@ __all__ = [
     "SenderKind",
     "SessionHookContext",
     "SetupType",
+    "StreamEvent",
+    "StreamProgress",
     "SystemEnrichContext",
+    "TextDelta",
     "TokenCounts",
     "ToolAfterCallContext",
     "ToolApprovalDecisionRefusedError",
@@ -374,6 +422,7 @@ __all__ = [
     "ToolBatchCall",
     "ToolBeforeBatchContext",
     "ToolBeforeCallContext",
+    "ToolCallReady",
     "ToolCategory",
     "ToolEnvironmentContext",
     "ToolExecutionIdentity",
@@ -388,6 +437,7 @@ __all__ = [
     "Toolkit",
     "TranscriptLine",
     "TurnAgentMode",
+    "TurnCompleted",
     "TurnIntent",
     "TurnLifecycleContext",
     "TurnOrigin",
@@ -404,6 +454,8 @@ __all__ = [
     "WorkerServiceError",
     "WorkerServiceState",
     "WorkflowPlan",
+    "answer_interactive_question",
+    "arguments_object",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
@@ -424,6 +476,7 @@ __all__ = [
     "equivalent_requester_ids",
     "fetch_public_url",
     "fetch_public_url_sync",
+    "file_text",
     "get_logger",
     "get_tool_by_name",
     "get_tool_runtime_context",
@@ -433,6 +486,7 @@ __all__ = [
     "is_access_checked_requester_id",
     "is_human_user",
     "is_platform_administrator",
+    "is_text_mime_type",
     "load_worker_target",
     "oauth_connect_url",
     "oauth_runtime_bootstrapper",
@@ -450,6 +504,7 @@ __all__ = [
     "shared_room_ids",
     "stop_worker_service",
     "tool",
+    "tool_approval_arguments",
     "toolkit_functions",
     "write_agent_file",
     "write_file_within_root",

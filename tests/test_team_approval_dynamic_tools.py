@@ -103,7 +103,6 @@ async def test_team_approval_forwards_frozen_invoking_member_functions(tmp_path:
                 claimed,
                 request=_plain_request(target, source_event_id="$source"),
                 target=target,
-                tool_trace_collector=[],
                 progress=progress,
             )
     assert isinstance(result, CompletedApprovalRun)
@@ -312,7 +311,6 @@ async def _exercise_team_member_assembly(
             prior_tool_trace=(),
             prior_presentation_state=None,
             show_tool_calls=True,
-            tool_trace_collector=[],
             system_enrichment_items=(),
             quiet=False,
         )

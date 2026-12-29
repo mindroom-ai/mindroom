@@ -74,12 +74,15 @@ class FakeCli:
         **extra_kwargs: object,
     ) -> ClaudeCodeProvider:
         """Return the route's bare adapter, running this executable."""
-        model_config = ModelConfig(
+        return build_provider(self.model(**extra_kwargs), self.runtime_paths, execution_identity=execution_identity)
+
+    def model(self, **extra_kwargs: object) -> ModelConfig:
+        """Configure a model on this executable."""
+        return ModelConfig(
             provider="claude_code",
             id="claude-invented-1",
             extra_kwargs={"cli_path": str(self.path), **extra_kwargs},
         )
-        return build_provider(model_config, self.runtime_paths, execution_identity=execution_identity)
 
 
 def left_behind(cli: FakeCli) -> list[Path]:
@@ -88,11 +91,15 @@ def left_behind(cli: FakeCli) -> list[Path]:
     return sorted(path for path in home.rglob("*") if path.is_file() and path != home / "exec-claude")
 
 
-def fake_cli(tmp_path: Path, *processes: dict[str, Any]) -> FakeCli:
+def fake_cli(
+    tmp_path: Path,
+    *processes: dict[str, Any],
+    profiles: dict[str, dict[str, Any]] | None = None,
+) -> FakeCli:
     """Write a ``claude`` executable that plays ``processes``, one per start."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     scenario = tmp_path / "scenario.json"
-    scenario.write_text(json.dumps({"processes": list(processes)}))
+    scenario.write_text(json.dumps({"processes": list(processes) or [{}], "profiles": profiles or {}}))
     log = tmp_path / "claude.jsonl"
     path = tmp_path / "claude"
     path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{_FAKE}" "{scenario}" "{log}" "$@"\n')

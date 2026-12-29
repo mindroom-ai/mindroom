@@ -57,8 +57,7 @@ from mindroom.shell.supervisor import ShellSupervisorStartupError
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, worker_root_path
-from mindroom.workers.backend import WorkerBackendShuttingDownError
-from mindroom.workers.backends.local import _LocalWorkerBackend
+from mindroom.workers.backend import WorkerBackendDefaults, WorkerBackendShuttingDownError
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import (
     ScriptResourceProfile,
@@ -203,17 +202,18 @@ class _Broker:
 
 
 @dataclass
-class _WorkerBackend:
+class _NonRetiringWorkerBackend(WorkerBackendDefaults):
+    """Implement every worker backend method except exact retirement."""
+
     store: ScriptRunStore
     runtime_paths: RuntimePaths
     cleanup_locator: str | None = "locator-a"
     backend_name: str = "test"
+    idle_timeout_seconds: float = 10.0
     handles: dict[str, WorkerHandle] = field(default_factory=dict)
     specs: list[WorkerSpec] = field(default_factory=list)
     saw_starting: bool = False
     get_worker_thread_ids: list[int] = field(default_factory=list)
-    retired_worker_keys: list[str] = field(default_factory=list)
-    retire_failures: list[BaseException] = field(default_factory=list)
 
     def ensure_worker(
         self,
@@ -270,14 +270,20 @@ class _WorkerBackend:
         del failure_reason, now
         return self.handles[worker_key]
 
+    def shutdown(self) -> None:
+        return None
+
+
+@dataclass
+class _WorkerBackend(_NonRetiringWorkerBackend):
+    retired_worker_keys: list[str] = field(default_factory=list)
+    retire_failures: list[BaseException] = field(default_factory=list)
+
     def retire_worker(self, worker_key: str) -> None:
         if self.retire_failures:
             raise self.retire_failures.pop(0)
         self.retired_worker_keys.append(worker_key)
         self.handles.pop(worker_key, None)
-
-    def shutdown(self) -> None:
-        return None
 
 
 def _profiles(standard: dict[str, dict[str, str]] | None = None) -> ScriptResourceProfiles:
@@ -925,14 +931,10 @@ async def test_static_worker_backend_rejects_script_before_creating_any_state(tm
     assert client.launched_run_ids == []
 
 
-def test_script_backend_must_actually_support_exact_retirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_script_backend_must_actually_support_exact_retirement(tmp_path: Path) -> None:
     """A cleanup locator is not enough without a real method that can retire a worker."""
-    backend = _LocalWorkerBackend(
-        worker_root=tmp_path / "workers",
-        api_root="/api/sandbox-runner",
-        idle_timeout_seconds=10.0,
-    )
-    monkeypatch.setattr(backend, "cleanup_locator", "cleanup-locator")
+    runtime_paths = _runtime_paths(tmp_path)
+    backend = _NonRetiringWorkerBackend(store=ScriptRunStore(runtime_paths), runtime_paths=runtime_paths)
 
     with pytest.raises(ScriptRunManagerError, match="does not support exact worker retirement"):
         manager_module._require_script_worker_backend(backend)

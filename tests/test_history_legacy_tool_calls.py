@@ -312,7 +312,6 @@ async def test_a_converted_paused_run_resumes_and_is_stored_in_the_current_shape
             build_resume_request(paused=converted.messages, summary=None, history=[]),
             approved=[approved],
             denied={},
-            external_results={},
             context=lambda run_id: context(run_id=run_id),
             hooks=NO_HOOKS,
             persist=None,

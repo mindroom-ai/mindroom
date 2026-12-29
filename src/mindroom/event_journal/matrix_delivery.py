@@ -42,8 +42,8 @@ type SendDelivery = Callable[[MatrixDelivery], Awaitable[str]]
 type ReplyRowEnqueuer = Callable[["ReplyRowRequest", "PreparedReplyRow"], Awaitable["ReplyRowEnqueue | None"]]
 type _ObserveDelivered = Callable[[MatrixDelivery, str], Awaitable[tuple[ProjectedEvent, ...]]]
 
-# Read-only lookup of the Matrix event a previous attempt already produced, when
-# the frozen transaction ID is no longer proof. Returns the event ID on a hit.
+# Read-only lookup of the Matrix event a previous attempt already produced, for an
+# attempt that must not be sent again. Returns the event ID on a hit.
 type ResolveDelivered = Callable[[MatrixDelivery], Awaitable[str | None]]
 
 type RecoveryReason = Literal[
@@ -180,16 +180,8 @@ class MatrixDeliveryWorker:
     send: SendDelivery
     observe_delivered: _ObserveDelivered | None = None
     event_type: str = "m.room.message"
-    resend_after_reconciliation_miss: bool | Callable[[MatrixDelivery], bool] = True
-    # The device this process is logged in as, recorded on every claim. A
-    # Matrix transaction ID is idempotent within one device and meaningless
-    # across a change of one, so the row has to remember which device's
-    # namespace its frozen ID belongs to.
-    sending_device_id: str | None = None
-    # How to find an earlier attempt without resending it blindly.
+    # How to find what an ended membership's attempt left in the room, without sending it again.
     resolve_delivered: ResolveDelivered | None = None
-    # Finish missing writes before ACK, only for a hit in the current membership.
-    repair_delivered: Callable[[MatrixDelivery], Awaitable[None]] | None = None
     # Where a turn stops being the journal's work and becomes the outbox's: a
     # FINAL answer's enqueue settles the turn's journal sources, and this hears
     # their event IDs only after that commit, because an enqueue that rolled
@@ -412,62 +404,11 @@ class MatrixDeliveryWorker:
             return "retry_required"
         return None
 
-    def _transaction_id_still_deduplicates(self, claimed: MatrixDelivery) -> bool:
-        """Return whether resending this row can only collapse onto its own event.
-
-        True in the ordinary case, and the reason recovery can resend without
-        thinking: the homeserver remembers the transaction ID and returns the
-        event the first attempt produced.
-
-        It stops being true when the sending device changes, because a Matrix
-        transaction ID is scoped to the device that used it. A row attempted by
-        a device this process is no longer logged in as carries an ID the
-        homeserver has never seen from *this* device, so the resend is accepted
-        as a new message and the room gets the answer twice.
-
-        What separates the safe rows from the rest is whether anyone has
-        *attempted* this one, not whether a device is recorded. An unattempted
-        row has no device for the uninteresting reason that nothing has sent
-        it, and there is no earlier event for a resend to collide with, so it
-        is exempt and no first delivery pays for this guard.
-
-        Once a row is attempted, an unrecorded device is not "unchanged" -- it
-        is a device nobody can name, which is the case the resend cannot be
-        proven safe in. That covers a row written before the column existed,
-        and a process that cannot name the device it is about to send from.
-        An earlier version of this returned True for both, reasoning that
-        reconciling would put a backward scan in front of every ordinary
-        recovery. That reasoning was wrong twice over: ordinary recovery
-        records its device before sending, so those rows compare equal and
-        scan nothing, and the rows that do reach here are the rare ones --
-        attempted, unacknowledged, and older than the column or sent by a
-        process mid-login. Reconciling them costs one scan and cannot lose an
-        ordinary answer because ordinary workers resend after a miss. Workers
-        for actionable events instead retain the debt when a miss cannot prove
-        the earlier event absent.
-
-        Edits follow the same rule. A delayed duplicate edit can arrive after
-        a newer replacement and overwrite it, so recovery must adopt the first
-        physical edit instead of sending another.
-        """
-        if not claimed.attempted:
-            return True
-        if claimed.sending_device_id is None or self.sending_device_id is None:
-            return False
-        return claimed.sending_device_id == self.sending_device_id
-
     async def flush(self, *, delivery_id: str, stage: DeliveryStage) -> str | None:
         """Send one enqueued delivery, or resend the identical one.
 
         Nothing means the row was retired, or this is an INITIAL a FINAL
         already superseded.
-
-        Between the claim and the send sits the one question the outbox cannot
-        answer from its own state: is the frozen transaction ID still proof
-        that a resend cannot duplicate? When it is not -- when the device that
-        attempted this row is not the device about to retry it -- the room is
-        asked directly, and an answer already there is adopted instead of sent
-        again.
         """
         cancellation = _DeliveryPass(self.process_shutdown_requested)
         async with self._delivery_lock(delivery_id):
@@ -570,7 +511,6 @@ class MatrixDeliveryWorker:
         claimed = await self.store.claim_matrix_delivery(
             delivery_id=delivery_id,
             stage=stage,
-            sending_device_id=self.sending_device_id,
         )
         if claimed is None:
             stored = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
@@ -600,46 +540,29 @@ class MatrixDeliveryWorker:
             return _FlushOutcome(event_id=None)
         if claimed.membership_epoch != await self.store.membership_epoch(claimed.room_id):
             return await self._reconcile_stale_delivery(claimed)
-        return await self._flush_current_delivery(claimed, cancellation)
-
-    async def _flush_current_delivery(
-        self,
-        claimed: MatrixDelivery,
-        cancellation: _DeliveryPass,
-    ) -> _FlushOutcome:
-        """Reconcile or send one delivery owned by the current membership."""
-        if not self._transaction_id_still_deduplicates(claimed):
-            already_delivered = await self._resolve_delivered_event(claimed)
-            if already_delivered is not None:
-                if self.repair_delivered is not None and claimed.membership_epoch == await self.store.membership_epoch(
-                    claimed.room_id,
-                ):
-                    await self.repair_delivered(claimed)
-                return await self._acknowledge(claimed, already_delivered)
-            # An actionable root card must not be duplicated after an
-            # inconclusive bounded scan. Its terminal edit is different: the
-            # exact decision is already durable, so replaying the identical
-            # replacement preserves cleanup liveness without another action.
-            may_resend = (
-                self.resend_after_reconciliation_miss(claimed)
-                if callable(self.resend_after_reconciliation_miss)
-                else self.resend_after_reconciliation_miss
-            )
-            if not may_resend and claimed.edits_event_id is None:
-                return _FlushOutcome(event_id=None, retry_reason="retry_required")
-        # Only advance the device marker after reconciliation. A failed room
-        # scan must not make recovery mistake the previous attempt for its own.
         send = self._send_and_acknowledge(claimed, cancellation)
         # Live delivery already shields the whole claim-to-ACK section. A recovery
-        # send has its own shield so the preceding history lookup stays cancellable.
+        # send has its own shield so everything before it stays cancellable.
         return await send if cancellation.drain_claimed_delivery else await cancellation.finish(send)
 
     async def _reconcile_stale_delivery(self, claimed: MatrixDelivery) -> _FlushOutcome:
         """Adopt or retire an old membership's attempt without sending it now."""
         if self.resolve_delivered is None:
-            await self._resolve_delivered_event(claimed)
+            logger.warning(
+                "matrix_delivery_reconciliation_unavailable",
+                delivery_id=claimed.delivery_id,
+                stage=claimed.stage.value,
+                room_id=claimed.room_id,
+            )
             return _FlushOutcome(event_id=None, retry_reason="retry_required")
-        already_delivered = await self._resolve_delivered_event(claimed)
+        already_delivered = await self.resolve_delivered(claimed)
+        logger.info(
+            "matrix_delivery_attempt_reconciled",
+            delivery_id=claimed.delivery_id,
+            stage=claimed.stage.value,
+            room_id=claimed.room_id,
+            adopted_event_id=already_delivered,
+        )
         if already_delivered is not None:
             return await self._acknowledge(claimed, already_delivered)
         return await self._retire_delivery(claimed)
@@ -660,11 +583,6 @@ class MatrixDeliveryWorker:
         cancellation: _DeliveryPass,
     ) -> _FlushOutcome:
         """Finish an accepted Matrix attempt before propagating local cancellation."""
-        await self.store.record_matrix_delivery_device(
-            delivery_id=claimed.delivery_id,
-            stage=claimed.stage,
-            device_id=self.sending_device_id,
-        )
         if cancellation.stopping():
             return _FlushOutcome(event_id=None)
         try:
@@ -690,10 +608,9 @@ class MatrixDeliveryWorker:
 
         Ownership is the store's answer, never this call's own inference. The
         settled event matching the one just sent looks like proof of winning
-        and is not: two processes resending one frozen transaction ID from the
-        same device are deduplicated by Matrix into the *same* event, so a
-        loser sees its own event on the row while the write that put it there
-        was somebody else's.
+        and is not: two processes resending one frozen transaction ID are
+        deduplicated by Matrix into the *same* event, so a loser sees its own
+        event on the row while the write that put it there was somebody else's.
 
         Returns the event the row actually names, which is not always the one
         just sent. A caller that lost the race must report the winner's event
@@ -748,42 +665,6 @@ class MatrixDeliveryWorker:
             return None
         return delivery.edits_event_id or event_id
 
-    async def _resolve_delivered_event(self, claimed: MatrixDelivery) -> str | None:
-        """Return the event an earlier attempt left in the room, if any.
-
-        Failing to find one is not the same as there not being one, and the
-        difference decides between a duplicate and a lost answer. Both are bad;
-        ordinary-output workers resend after a miss, while actionable-event
-        workers retain the debt rather than risk a duplicate. An unavailable
-        resolver follows that same configured policy.
-
-        A lookup that runs and *raises* is different: it propagates, the row
-        stays unacknowledged, and -- because the device marker has not moved --
-        the next pass asks the room again. That costs a repeated scan while the
-        homeserver is unreachable, which is the right price for not guessing.
-        """
-        if self.resolve_delivered is None:
-            logger.warning(
-                "matrix_delivery_reconciliation_unavailable",
-                delivery_id=claimed.delivery_id,
-                stage=claimed.stage.value,
-                room_id=claimed.room_id,
-                claimed_by_device=claimed.sending_device_id,
-                sending_device=self.sending_device_id,
-            )
-            return None
-        already_delivered = await self.resolve_delivered(claimed)
-        logger.info(
-            "matrix_delivery_attempt_reconciled",
-            delivery_id=claimed.delivery_id,
-            stage=claimed.stage.value,
-            room_id=claimed.room_id,
-            claimed_by_device=claimed.sending_device_id,
-            sending_device=self.sending_device_id,
-            adopted_event_id=already_delivered,
-        )
-        return already_delivered
-
     async def _recover_one(
         self,
         delivery: MatrixDelivery,
@@ -822,9 +703,7 @@ class MatrixDeliveryWorker:
 
         A delivery the homeserver already accepted is resent under the same
         transaction ID and collapses back to the same event, so recovery
-        cannot duplicate a visible message -- as long as the device that made
-        the first attempt is the one retrying. When it is not, ``flush`` asks
-        the room before it sends; see ``_transaction_id_still_deduplicates``.
+        cannot duplicate a visible message.
 
         Every unacknowledged delivery is walked, not one page of them. The
         store reads in bounded batches, but stopping after the first would

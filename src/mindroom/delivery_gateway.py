@@ -35,8 +35,7 @@ from mindroom.event_journal.matrix_delivery import (
     SendDelivery,
     StuckDelivery,
 )
-from mindroom.event_journal.outbox import ANSWERED_RUN_RESULT_KEY, RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
-from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
+from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
 from mindroom.event_journal.replies import (
     AppliedTransition,
     PreparedReplyRow,
@@ -79,11 +78,11 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_message_content, build_reaction_content
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
     find_route_event_id_via_room_messages,
-    missing_outbox_delivery_copy_indices_via_room_messages,
 )
 from mindroom.matrix.segmented_messages import first_segment_target_bytes, segment_matrix_content
 from mindroom.matrix.state_failures import is_transient_homeserver_status
@@ -132,7 +131,6 @@ from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import (
     build_tool_trace_content,
-    tool_markers_in_text,
     tool_markers_match_trace,
     without_terminal_no_report,
 )
@@ -147,6 +145,7 @@ if TYPE_CHECKING:
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.event_journal.matrix_delivery import RecoveryReason
     from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.replies import Decide, PostCommitEffect
     from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.history.reply_compactions import ReplyCompactions
@@ -389,14 +388,34 @@ def _capture_silent_run(request: FinalDeliveryRequest) -> _SilentRunSnapshot:
 
 async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, ...]) -> dict[str, object]:
     """Merge journaled executions with the outcomes and extra calls captured in the presentation."""
-    durable = await handle.runtime.reply_tool_calls(handle.reply_id)
-    known = {
-        (entry.tool_name, entry.tool_call_id): i for i, entry in enumerate(durable) if entry.tool_call_id is not None
-    }
-    trace = list(durable)
-    # A replay's displayed tools no longer spin, but that doesn't mean its interrupted calls completed.
     prior = render_body(handle.base)[1]
-    for position, entry in enumerate((*prior, *captured)):
+    presented = (*prior, *captured)
+    # Handoff rows support replay, but a shown marker belongs with the captured-only calls around it.
+    handoffs = {
+        (entry.background_job_id, entry.tool_call_id)
+        for entry in presented
+        if entry.background_job_id is not None and entry.tool_call_id is not None
+    }
+    trace = [
+        entry
+        for entry in await handle.runtime.reply_tool_calls(handle.reply_id)
+        if (entry.background_job_id, entry.tool_call_id) not in handoffs
+    ]
+    known = {
+        (entry.tool_name, entry.tool_call_id): i
+        for i, entry in enumerate(trace)
+        if entry.background_job_id is None and entry.tool_call_id is not None
+    }
+    # A replay's displayed tools no longer spin, but that doesn't mean its interrupted calls completed.
+    for position, entry in enumerate(presented):
+        if entry.background_job_id is not None:
+            if entry.tool_call_id is not None:
+                handoff = (entry.background_job_id, entry.tool_call_id)
+                if handoff not in handoffs:
+                    continue
+                handoffs.remove(handoff)
+            trace.append(entry)
+            continue
         if entry.tool_call_id is not None:
             key = (entry.tool_name, entry.tool_call_id)
             if (index := known.get(key)) is not None:
@@ -563,8 +582,6 @@ class FinalDeliveryRequest:  # noqa: D101
     empty_reply_text: str = ""
     # The run's outcome must survive a shutdown before the FINAL is acknowledged.
     run_succeeded: bool | None = None
-    completed_run_id: str | None = None
-    memory_input: object = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,6 +602,7 @@ class _DeliveredText:
 
     event_id: str
     body: str
+    revision_event_id: str | None
 
 
 @dataclass(frozen=True)
@@ -667,10 +685,6 @@ class DeliveryGatewayDeps:
     # true. Everything after it is the outbox's to recover. Told the sources the
     # outbox took over, after their commit.
     turn_handoff: Callable[[tuple[str, ...]], None]
-    # The Matrix device this process sends as, asked for rather than held: the
-    # gateway is built before login, and a re-login replaces it. ``None`` means
-    # no login has completed, which the outbox reads as "device unknown".
-    sending_device_id: Callable[[], str | None] = lambda: None
     # Runs what committed reply transitions left for after their commit:
     # cancelling a span a Stop reached, waking an approval source.
     reply_effects: Callable[[tuple[PostCommitEffect, ...]], Awaitable[None]] | None = None
@@ -775,8 +789,11 @@ class DeliveryGateway:
         if row is None:
             return DeliveredMatrixEvent(event_id=event_id, content_sent=fallback)
         assert row.payload is not None, "an acknowledged delivery has a wire payload"
-        content = dict(row.payload)
-        return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
+        return DeliveredMatrixEvent(
+            event_id=event_id,
+            content_sent=dict(row.payload),
+            revision_event_id=row.acknowledged_event_id,
+        )
 
     async def _send_claimed(
         self,
@@ -867,31 +884,9 @@ class DeliveryGateway:
         if not isinstance(timestamp, int) or isinstance(timestamp, bool):
             msg = f"Matrix returned delivered event {event_id!r} without a server timestamp"
             raise _DeliveryObservationError(msg)
-        unsigned = source.get("unsigned") if isinstance(source, dict) else None
-        if isinstance(unsigned, dict) and "redacted_because" in unsigned:
-            return None
-        content = source.get("content") if isinstance(source, dict) else None
-        if not isinstance(content, dict):
-            msg = f"Matrix returned delivered event {event_id!r} without content"
-            raise _DeliveryObservationError(msg)
-        event_type = source.get("type")
-        if not isinstance(event_type, str):
-            msg = f"Matrix returned delivered event {event_id!r} without an event type"
-            raise _DeliveryObservationError(msg)
-        # This account sent the event, and the projection holds its replies with their tool markers in their text.
-        content = tool_markers_in_text(content)
-        return ProjectedEvent(
-            event_id=event_id,
-            room_id=room_id,
-            thread_id=thread_root(content),
-            sender=event.sender,
-            origin_server_ts=timestamp,
-            transaction_id=event.transaction_id if isinstance(event.transaction_id, str) else None,
-            content=content,
-            replaces_event_id=replacement_target(content),
-            redacts_event_id=None,
-            event_type=event_type,
-        )
+        projected = projected_event(room_id, event)
+        # An event deleted since it was sent shows nothing; its redaction event is what removes it.
+        return None if projected is None or projected.redacts_event_id is not None else projected
 
     async def _observe_delivered(self, claimed: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
         """Return the target and result one delivered outbox row made visible."""
@@ -938,9 +933,7 @@ class DeliveryGateway:
             send=send,
             observe_delivered=self._observe_delivered,
             event_type="m.room.message",
-            sending_device_id=self.deps.sending_device_id(),
             resolve_delivered=self._find_delivered_event,
-            repair_delivered=self._deliver_missing_continuations,
             handoff=handoff,
             completes_turns=True,
             process_shutdown_requested=current_task_is_process_shutdown,
@@ -961,7 +954,6 @@ class DeliveryGateway:
             event_type=content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE,
             completes_turns=False,
             observe_delivered=None,
-            repair_delivered=None,
         )
 
     async def _find_delivered_event(self, claimed: MatrixDelivery) -> str | None:
@@ -980,51 +972,6 @@ class DeliveryGateway:
             delivery_event_type=claimed.event_type,
         )
 
-    async def _deliver_missing_continuations(self, claimed: MatrixDelivery) -> None:
-        """Send the continuation events an earlier device never got into the room.
-
-        Adopting a segmented delivery keys on the primary event alone, so a
-        crash between the primary and its continuations would acknowledge the
-        row with most of the answer never sent. Reconciliation counts copies
-        rather than checking existence: long homogeneous responses can repeat
-        a byte-identical continuation payload, and one observed event must not
-        satisfy several positions. Found copies are consumed as credits across
-        the expected positions, so exactly the missing ones are sent -- a
-        blind resend from this device would duplicate them, because
-        transaction IDs are scoped to the device that used them. A failed
-        lookup or send raises, leaving the row unacknowledged so the next
-        recovery pass resumes exactly here.
-        """
-        continuations = _continuation_payloads(claimed.result)
-        if not continuations:
-            return
-        client = self._ready_client()
-        response_sender = client.user_id
-        assert response_sender, "continuation reconciliation requires a logged-in client"
-        missing_indices = await missing_outbox_delivery_copy_indices_via_room_messages(
-            client,
-            claimed.room_id,
-            delivery_sender=response_sender,
-            delivery_contents=continuations,
-            delivery_event_type=claimed.event_type,
-        )
-        for index in missing_indices:
-            if claimed.membership_epoch != await self.deps.outbox.membership_epoch(claimed.room_id):
-                return
-            await self._send_frozen(
-                claimed,
-                continuations[index],
-                transaction_id=_segment_transaction_id(claimed.transaction_id, index + 1),
-                what=f"continuation {index + 1}",
-            )
-        if missing_indices:
-            self.deps.logger.info(
-                "Recovered segmented Matrix response continuations",
-                delivery_id=claimed.delivery_id,
-                stage=claimed.stage.value,
-                continuation_count=len(missing_indices),
-            )
-
     async def recover_deliveries(self) -> RecoveryOutcome:
         """Resend every delivery whose Matrix outcome this process cannot know.
 
@@ -1032,9 +979,6 @@ class DeliveryGateway:
         transaction ID and collapses back onto the same event, so recovery
         cannot duplicate a visible answer -- which is what makes resending
         unconditionally the safe choice over trying to work out what happened.
-        That holds for as long as the device holding the transaction ID's
-        namespace is the one retrying, so this pass carries the current device
-        and the room lookup that covers the case where it is not.
 
         A send that fails again leaves its row unacknowledged and is counted in
         the returned outcome, which is how the caller knows to come back.
@@ -1618,6 +1562,7 @@ class DeliveryGateway:
         error_info: Mapping[str, Any] | None = None,
         turn_restrictions: TurnRestrictions | None = None,
         silent_schedule: Mapping[str, str] | None = None,
+        unapproved: Mapping[tuple[str, str], str] | None = None,
     ) -> bool:
         """Show a failed approval's note on the reply it paused; ``text`` is an error note's.
 
@@ -1627,12 +1572,13 @@ class DeliveryGateway:
         """
 
         async def compose() -> _NoteRow | bool:
+            replies = self.deps.outbox.replies
             while True:
-                reply = await self.deps.outbox.replies.for_event(event_id)
+                reply = await replies.for_event(event_id)
                 assert reply is not None, "a continuation's paused reply exists while the continuation does"
                 if reply.current_span_id is None or not await self._end_span_left_behind(reply, reply.current_span_id):
                     break
-            span = await self.deps.outbox.replies.span(reply.last_span_id)
+            span = await replies.span(reply.last_span_id)
             assert span is not None, "a reply's last span exists"
             final = await self.deps.outbox.load_matrix_delivery(delivery_id=span.delivery_id, stage=DeliveryStage.FINAL)
             if final is not None:
@@ -1655,7 +1601,8 @@ class DeliveryGateway:
             presentation = _shown_before(reply, matching_handle)
             if turn_restrictions is not None:
                 presentation = presentation.with_turn_restrictions(turn_restrictions)
-            shown = await self._note_presentation(reply.reply_id, presentation, approval_note)
+            recorded = await recorded_pending_tool_calls(replies, reply.reply_id, presentation, unapproved=unapproved)
+            shown = _with_note(presentation, approval_note, recorded_by_span=recorded)
             state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
             write = approval_note_write(
                 reply,
@@ -1951,7 +1898,7 @@ class DeliveryGateway:
         outcome = await self._send_content(request, resolved_target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Sent response", event_id=outcome.event_id, **resolved_target.log_context)
-            return _DeliveredText(outcome.event_id, content["body"])
+            return _DeliveredText(outcome.event_id, content["body"], outcome.revision_event_id)
         self._log_delivery_failure(
             outcome,
             durable=request.delivery_turn_id is not None or request.reply_write is not None,
@@ -2035,7 +1982,7 @@ class DeliveryGateway:
         outcome = await self._edit_content(request, target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Edited message", event_id=request.event_id, **target.log_context)
-            return _DeliveredText(request.event_id, content["body"])
+            return _DeliveredText(request.event_id, content["body"], outcome.revision_event_id)
         self._log_delivery_failure(
             outcome,
             durable=request.reply_write is not None,
@@ -2268,11 +2215,6 @@ class DeliveryGateway:
             if request.run_succeeded is None
             else {**(result or {}), RUN_SUCCEEDED_RESULT_KEY: request.run_succeeded}
         )
-        if request.run_succeeded and request.completed_run_id is not None:
-            result = {**(result or {}), ANSWERED_RUN_RESULT_KEY: request.completed_run_id}
-            if isinstance(memory_input := request.memory_input, dict):
-                result["memory_scope"] = memory_input.get("scope")
-                result["memory_sources"] = [event_id for event_id, _ in memory_input.get("sources", ())]
 
         self._add_final_metadata(request, handle, extra_content, edited_existing=edited_event_id is not None)
         try:
@@ -2326,6 +2268,7 @@ class DeliveryGateway:
             tool_trace=answer.trace,
             extra_content={**extra_content, **prompt_content},
             interactive_metadata=metadata,
+            revision_event_id=delivered.revision_event_id,
         )
 
     def _add_final_metadata(

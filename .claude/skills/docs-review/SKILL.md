@@ -67,9 +67,9 @@ Check:
 git ls-files "src/mindroom/**/*.py"
 ```
 
-Check `docs/architecture/`, including the module rows in `docs/architecture/code-map.md`:
-- Listed modules exist and descriptions match what the code does
-- No important source modules are missing from the code map; the other `docs/architecture/` pages record reasons, invariants, and required inventories, not module walkthroughs or data flow
+Check `docs/architecture/` against the source:
+- Referenced modules exist and documented invariants match the code.
+- Pages record reasons, invariants, and required inventories, not module walkthroughs or data flow.
 
 ### 4. Verify Feature Docs Against Implementation
 

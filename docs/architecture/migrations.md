@@ -18,14 +18,19 @@ Paths below are relative to `src/mindroom/` unless they start with `scripts/` or
 
 MindRoom migrates storage automatically at startup, without a CLI step or a dashboard action.
 New migrations converge local formats before their runtime owners start, even when those features are disabled.
-Startup eagerly converges `tracking/memory_auto_flush.json`, `knowledge_graph/ingestion/kg_relate_*.json` (leaving previous-backend cursor files untouched), `tracking/*_responded.json`, `external_triggers/replay.json`, `mcp_gateway/oauth.sqlite3`, `sync_continuity/*.json`, and legacy Spotify OAuth credentials.
+Startup eagerly converges `tracking/memory_auto_flush.json`, `knowledge_graph/ingestion/kg_relate_*.json` (leaving previous-backend cursor files untouched), `tracking/*_responded.json`, `external_triggers/replay.json`, `mcp_gateway/oauth.sqlite3`, and legacy Spotify OAuth credentials.
 It also moves `reminders.sqlite3` into `tracking/`; a failed reminder migration withholds the storage stamp without stopping startup.
 When multiple configured agents share a workspace, startup leaves history-dependent legacy cursors untouched and logs them as unresolved rather than guessing which agent's conversation database they track.
 Startup can still remove stale cursor metadata that does not depend on conversation history.
 Corrupt or unresolvable state is not replaced with a guess.
 Startup also adopts verified local attachments, Slack watches, Git checkouts and Docker worker records without starting their feature services.
+Attachment adoption keeps a path-keyed receipt in `tracking/attachment_records_checked.json` because the storage format stamp cannot detect a moved storage root and rereading every record on network storage slows restarts.
 The script runtime opens and migrates both script store tables during construction, before it can accept calls.
 Chroma conversion is scheduled from existing publications for configured shared bases, verified private bases and file-memory overlays; publication must succeed before legacy vectors are removed. Older private indexes in worker-writable storage are detected without reading their contents and rebuilt from source into primary-owned storage.
+
+New startup migrations and completed startup sweeps must do only O(1) work on converged v2+ restarts, without directory walks, per-record reads, or unindexed full-table scans.
+Gate pre-floor sweeps on `storage_format.json`, use a fixed-path or index/PRAGMA check, or use a path-keyed receipt only when a moved root needs another pass.
+`src/mindroom/orchestration/storage_preparation.py` documents existing exceptions: live SQLite preparation, gateway OAuth selection checks, and Spotify's discovery of stored credential scopes for removed agents.
 
 `src/mindroom/storage_format.py` owns the storage-root compatibility gate. `CURRENT_STORAGE_FORMAT_VERSION` is the stamp written to each primary or dedicated session volume, `MIN_SUPPORTED_STORAGE_FORMAT_VERSION` is the oldest format startup opens, and `BRIDGE_RELEASES` maps older formats to the release and format at the next hop. These are distinct from per-database schema versions and migration receipts.
 
@@ -47,6 +52,7 @@ Immutable Matrix events, unrecoverable compaction provenance, and multi-GB histo
 
 ## Decisions and invariants
 
+- The event journal adds the history-import generation to existing room tenures at startup without changing producer membership positions.
 - An incompatible format is not a locked database, permission failure, missing key, full disk, or corrupt current schema; migration owners reject those failures instead of converting them into deletion, and reset is an explicit owner policy, never a generic exception fallback.
 - Sparse readers may ignore unknown fields or drop malformed records that can be rebuilt, but conversation databases are not rebuildable caches, because they hold the conversation history the models see, so an incompatible one is archived.
 - Conversation databases convert one way from the Agno layout to storage v2, with a byte-for-byte backup beside each that MindRoom never deletes and no supported downgrade, because keeping both layouts readable needed triggers and a reconversion that could not tell which conversations an older release wrote (see `docs/dev/2026-10-25-conversation-storage-rows.md`).

@@ -194,9 +194,8 @@ def note_prepared_history_timing(
     prepared_history: PreparedHistoryState,
 ) -> None:
     """Attach reply-level history metadata to the dispatch timing summary."""
-    if pipeline_timing is None:
+    if pipeline_timing is None or (decision := prepared_history.compaction_decision) is None:
         return
-    decision = prepared_history.compaction_decision
     pipeline_timing.note(
         compaction_decision=decision.mode,
         compaction_reply_outcome=prepared_history.compaction_reply_outcome,
@@ -430,6 +429,8 @@ async def _size_scope_replay(
     )
     if native_route is not None and sizer.model.capabilities.native_compaction_client_triggered:
         trigger = execution_plan.trigger_tokens
+        if trigger is not None:
+            request_size, _ = await _sized_without_held_updates(sizer, probe_request, request_size, decide, trigger)
         # Native gets first use of the original prefix, even if the reply would exceed the limit.
         if defer_client_compaction or trigger is None or request_size.tokens <= trigger:
             return _SizedScopeReplay(

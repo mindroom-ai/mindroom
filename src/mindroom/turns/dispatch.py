@@ -43,7 +43,10 @@ from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
-from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
+from mindroom.matrix.thread_diagnostics import (
+    THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC,
+    is_thread_history_degraded,
+)
 from mindroom.matrix.thread_forks import fork_parent_thread_id, fork_reference
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import (
@@ -200,7 +203,14 @@ def _split_opening_prompt_summary_inputs(
     history = context.thread_history
     if (
         is_thread_history_degraded(history)
-        or (isinstance(history, ThreadHistoryResult) and not history.is_full_history)
+        or (
+            isinstance(history, ThreadHistoryResult)
+            and (
+                not history.is_full_history
+                # A post-gap thread walk cannot certify that cached opening text still exists.
+                or history.diagnostics.get(THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC) is True
+            )
+        )
         or fork_parent_thread_id(history, thread_id) is not None
     ):
         return None
@@ -1055,6 +1065,7 @@ class TurnDispatcher:
                 payload_inputs,
                 dispatch_started_at=prepared.dispatch_started_at,
                 handled_turn=handled_turn,
+                source_event_revisions=turn.handled_turn.source_event_revisions,
                 matrix_run_metadata=matrix_run_metadata,
                 on_lifecycle_reserved=lifecycle_reserved
                 if handoff_on_reservation or claim.replay_preparations
@@ -1062,7 +1073,6 @@ class TurnDispatcher:
                 on_lifecycle_lock_acquired=None if handoff_on_reservation else handed_off.set,
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
                 human_route=turn.facts.human_route,
-                original_human_prompts=turn.original_human_prompts,
                 mention_names=turn.facts.mention_names,
                 on_model_response_selected=on_model_response_selected
                 if routed and response_action.kind in {"individual", "team"}
@@ -1071,7 +1081,6 @@ class TurnDispatcher:
             ),
             name=f"inbox_response:{turn.event.event_id}",
             room_id=turn.room.room_id,
-            recovery_proof_ready=lambda: self.deps.turn_store.response_recovery_ready(handled_turn),
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
             claim=claim,
@@ -1151,6 +1160,7 @@ class TurnDispatcher:
                     handled_turn=prepared.handled_turn,
                     prompt_is_structured=turn.current_prompt_is_structured,
                     mid_turn_mode=prepared.dispatch.mid_turn_mode,
+                    has_unjoined_mentions=bool(prepared.dispatch.context.unjoined_mentioned_agents),
                 )
 
     async def _has_newer_unresponded_in_thread(
@@ -1484,12 +1494,12 @@ class TurnDispatcher:
         *,
         dispatch_started_at: float,
         handled_turn: TurnRecord,
+        source_event_revisions: Mapping[str, SourceEventRevision] | None = None,
         matrix_run_metadata: dict[str, Any] | None = None,
         on_lifecycle_reserved: Callable[[], None] | None = None,
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
         human_route: bool = False,
-        original_human_prompts: tuple[tuple[str, str], ...] = (),
         mention_names: tuple[str, ...] = (),
         on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),
@@ -1545,7 +1555,6 @@ class TurnDispatcher:
                     context_ready_monotonic=context_ready_monotonic,
                     routed_revision=routed_revision,
                     human_route=human_route,
-                    routed_voice_transcripts=event.source.get("content", {}).get(ROUTE_VOICE_TRANSCRIPTS_KEY, {}),
                     commit_routed_edit=commit_routed_edit,
                     on_model_response_selected=on_model_response_selected,
                     select_team_mode=team is not None and team.intent is not TeamIntent.CONFIGURED_TEAM,
@@ -1572,7 +1581,6 @@ class TurnDispatcher:
                 correlation_id=dispatch.correlation_id,
                 turn_id=turn_id,
                 matrix_run_metadata=matrix_run_metadata,
-                original_human_prompts=() if too_large else original_human_prompts,
                 requires_model_history_refresh=dispatch.context.requires_model_history_refresh,
                 scheduled_history_budget=dispatch.scheduled_history_budget,
                 scheduled_model=dispatch.scheduled_model,
@@ -1587,6 +1595,7 @@ class TurnDispatcher:
                 on_lifecycle_reserved=on_lifecycle_reserved,
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
+                source_event_revisions=source_event_revisions,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                     target=dispatch.target,
                     source_event_ids=handled_turn.source_event_ids,

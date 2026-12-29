@@ -5,12 +5,13 @@ from typing import Annotated, Any
 
 from backend.config import logger, stripe
 from backend.deps import ensure_supabase, limiter, verify_user
-from backend.entitlements import PAYMENT_PENDING_STATUSES, decorate_subscription_for_response, is_expired_trial
+from backend.entitlements import PAYMENT_PENDING_STATUSES, decorate_subscription_for_response
 from backend.models import SubscriptionCancelResponse, SubscriptionOut
 from backend.services import provisioner_service
 from backend.services.instance_lifecycle import (
     DELETION_BILLING_MARKER,
     PENDING_DELETION_BILLING_DETAIL,
+    pause_expired_trial,
     verified_subscription,
 )
 from backend.services.subscription_projection import has_paid_subscription_payment
@@ -69,13 +70,9 @@ async def get_user_subscription(request: Request, user: Annotated[dict, Depends(
                 raise HTTPException(status_code=404, detail="No subscription found")
             subscription = refreshed
 
-    if is_expired_trial(subscription):
-        now_iso = datetime.now(UTC).isoformat()
-        sb.table("subscriptions").update({"status": "paused", "updated_at": now_iso}).eq(
-            "id", subscription["id"]
-        ).execute()
-        subscription["status"] = "paused"
-        subscription["updated_at"] = now_iso
+    subscription, _ = pause_expired_trial(sb, subscription)
+    if subscription is None:
+        raise HTTPException(status_code=404, detail="No subscription found")
 
     return decorate_subscription_for_response(subscription)
 

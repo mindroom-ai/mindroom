@@ -15,7 +15,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom import reply_lifecycle as rl
 from mindroom import run_metadata_keys
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
@@ -23,8 +22,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps
 from mindroom.event_journal import journal, turn_rows
-from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.models import ResponseRecoveryState
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.storage import (
     read_scope_seen_event_ids,
@@ -66,8 +63,6 @@ from mindroom.turn_store import (
     TurnClaim,
     TurnStore,
     TurnStoreDeps,
-    _recovery_gap,
-    _RecoveryGap,
 )
 from tests.bot_helpers import make_test_agent_bot
 from tests.history_helpers import compact_runs, stored_run_ids, summary_rows_of
@@ -80,7 +75,6 @@ from tests.support.common import TEST_PASSWORD
 from tests.support.turn_inputs import request_envelope
 from tests.support.turn_mocks import make_visible_message
 from tests.support.turn_preparation import build_unseen_context_messages_for_test
-from tests.test_edit_regenerator import _reply
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -121,14 +115,12 @@ async def _redact(
 
 async def _store(journal_store: EventJournalStore, *, agent_name: str = "agent") -> TurnStore:
     """Return a store over this journal's turn rows, started as a runtime starts it."""
-    principal = journal_store.principal(journal_principal_id(agent_name, "alice"))
     store = TurnStore(
         TurnStoreDeps(
             turn_records=journal_store.turn_records(agent_name),
             legacy_responses_file=None,
             state_writer=MagicMock(),
             tool_runtime=MagicMock(),
-            response_recovery_state=principal.response_recovery_state,
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -173,7 +165,6 @@ def test_a_team_reply_records_the_history_scope_of_the_members_it_formed_with(tm
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=MagicMock(),
-            response_recovery_state=AsyncMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -274,7 +265,6 @@ async def _store_with_storage(
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=MagicMock(),
-            response_recovery_state=AsyncMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -413,27 +403,6 @@ async def test_an_answer_hands_over_every_source_its_turn_indexes(journal_store:
     assert bound.settled_event_ids == turn.indexed_event_ids
     assert unbound is not None
     assert unbound.settled_event_ids == ("$unrecorded",)
-
-
-@pytest.mark.parametrize(
-    ("state", "gap"),
-    [(rl.ReplyState.COMPLETED, None), (rl.ReplyState.ACTIVE, _RecoveryGap("reply_unfinished"))],
-)
-def test_a_reply_alone_decides_whether_the_turn_it_answers_is_recoverable(
-    state: rl.ReplyState,
-    gap: _RecoveryGap | None,
-) -> None:
-    """A finished reply proves its settled turn without an outbox row, and an unfinished one does not."""
-    snapshot = ResponseRecoveryState(
-        pending_sources=(False,),
-        final_delivery=None,
-        sources_settled_by_departure=False,
-        redacted_sources=(False,),
-        turn_records=(None,),
-        reply=_reply(event_id="$answer", state=state),
-    )
-
-    assert _recovery_gap(TurnRecord.create(["$source"]), snapshot) == gap
 
 
 @pytest.mark.asyncio
@@ -1267,7 +1236,6 @@ async def test_each_history_scope_that_read_a_redacted_source_drops_it_when_open
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=MagicMock(),
-            response_recovery_state=AsyncMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -1336,7 +1304,6 @@ async def test_another_requesters_private_scope_drops_a_redacted_source_when_ope
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=tool_runtime,
-            response_recovery_state=AsyncMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )
@@ -2075,7 +2042,6 @@ async def test_router_turn_replay_uses_persisted_turns_across_two_restarts(
                     ),
                 ),
                 tool_runtime=MagicMock(),
-                response_recovery_state=AsyncMock(),
                 retry_dispatch_sources=MagicMock(),
             ),
         )
@@ -3066,7 +3032,6 @@ async def test_another_login_of_the_agent_reads_its_turns_redactions_and_live_cl
     relogin = TurnStore(
         replace(
             first.deps,
-            response_recovery_state=journal_store.principal("agent@bob").response_recovery_state,
         ),
     )
     await relogin.warm()

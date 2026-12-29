@@ -21,8 +21,8 @@ PACKAGES_BY_LAYER = {
     """,
     "execution_runtime": """
         agent_cli agent_loop approval automations browser delegation egress egress_broker history hooks
-        judgment knowledge knowledge_graph listening live_frames mcp_gateway memory reminders room_activity
-        room_tree scheduling script_runs shell teams terminal thread_summary tool_jobs tool_system
+        judgment knowledge knowledge_graph listening live_frames mcp_gateway memory personal_status reminders
+        room_activity room_tree scheduling script_runs shell teams terminal thread_summary tool_jobs tool_system
         worker_computer workers workflow_runs
     """,
     "integrations_and_tools": """
@@ -43,7 +43,6 @@ ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
     {
         ("agent_cli", "approval"),
         ("agent_cli", "config"),
-        ("agent_cli", "delegation"),
         ("agent_cli", "tool_system"),
         ("agent_loop", "tool_system"),
         ("api", "call_transcripts"),
@@ -138,7 +137,6 @@ ALLOWED_UPWARD_LAYER_EDGES = frozenset(
         ("orchestration", "api"),
         ("private_storage", "tool_system"),
         ("private_storage", "workers"),
-        ("providers", "hooks"),
         ("providers", "tool_system"),
         ("room_tree", "custom_tools"),
         ("session_storage", "delegation"),

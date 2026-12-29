@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -11,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import nio
 import pytest
 
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
@@ -21,10 +20,11 @@ from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.conversation_text import is_draft_run
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
-from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
@@ -39,8 +39,6 @@ from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scripted_agent_helpers import stored_runs
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
 from tests.support.turn_inputs import drain_coalescing
-from tests.test_graph_memory_turns import _enable_matrix_graph, _turn_worker
-from tests.test_knowledge_graph_ingestion import _FakeStore, _pass
 from tests.test_reply_endings_characterization import (  # noqa: F401
     _ECHO_TOOL,
     _blocks,
@@ -75,17 +73,8 @@ async def _original(
     goal: str | None = None,
     mention_names: tuple[str, ...] = (),
     restrictions: TurnRestrictions = UNRESTRICTED,
-    statement: str | None = None,
 ) -> str:
     request = _plain_request(_target(thread_id="$root"))
-    if statement is not None:
-        request = replace(
-            request,
-            prompt=statement,
-            original_human_prompts=(("$event", statement),),
-            matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$event"]},
-            response_envelope=replace(request.response_envelope, body=statement),
-        )
     if goal is not None:
         request = replace(
             request,
@@ -239,47 +228,6 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
     assert len(turn.models["other"].requests) == 1
 
 
-async def test_rerun_memory_write_does_not_veto_the_acknowledged_original(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The rerun may call memory, but its discovery dependency is not evidence it owns."""
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        tools=["memory"],
-        scripts={
-            "default": [
-                answer("Original."),
-                calls(tool_call("memory", "save", action="add", content="I work at Orchard")),
-                answer("Rerun."),
-            ],
-        },
-    )
-    _enable_matrix_graph(turn)
-    original = await _original(turn, statement="I work at Orchard")
-    final = await turn.final()
-    assert final is not None
-    assert final.acknowledged_event_id is not None
-
-    @hook(EVENT_REACTION_RECEIVED)
-    async def rerun(ctx: ReactionReceivedContext) -> None:
-        assert (await ctx.request_rerun()).accepted
-
-    _publish_hooks(turn.bot, [rerun])
-    await _emit(turn.bot, original, journal=True)
-    await turn.runner.inbox.wait_for_source_owned_inbox_responses()
-    [_, reran] = stored_runs(turn.bot.config, turn.bot.runtime_paths, _target(thread_id="$root").session_id)
-    [saved] = reran.tools or ()
-    assert saved.tool_name == "memory"
-    assert not saved.is_error
-    assert reran.terminal_answer() == "Rerun."
-    store = _FakeStore()
-    assert await _pass(_turn_worker(turn, store), turn.bot.config, now=time.time() + 5)
-    assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $event"]
-
-
 async def test_draft_reply_rerun_stays_out_of_skill_reviews(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A person may rerun a draft, but its new turn still offers no tools and supplies no learning evidence."""
     turn = await _turn(
@@ -376,7 +324,7 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     if restart:
         await asyncio.wait_for(writing_final.wait(), SETTLE_TIMEOUT_SECONDS)
         inbox.begin_process_shutdown()
-        assert await inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        await inbox.finish_process_shutdown(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
         assert await principal.is_pending(rerun_id)
         _, interrupted = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
         assert_completed(interrupted, rerun_id, "Summarize the report")
@@ -592,7 +540,7 @@ async def test_a_routed_reply_uses_its_visible_source_for_freshness(
     for event in (_room_message("$visible", 10), _room_message("$later", 20)):
         await principal.admit(
             _inbound_event("!room:localhost", event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
-            _projected_event("!room:localhost", event, EventKind.MESSAGE, self_sender=turn.bot.matrix_id.full_id),
+            projected_event("!room:localhost", event),
         )
     seen: list[TurnRerunResult] = []
 
@@ -707,7 +655,7 @@ async def test_deleting_the_original_question_fences_a_published_rerun_approval(
         )
         await principal.admit(
             _inbound_event(target.room_id, redaction, EventKind.REDACTION, EventClass.CONTEXT_ONLY),
-            _projected_event(target.room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+            projected_event(target.room_id, redaction),
         )
         fenced = await principal.approvals.approval_continuation(waiting.approval_id)
         assert fenced is not None

@@ -456,7 +456,7 @@ async def test_bot_observes_room_members_only_while_its_receive_loop_has_caught_
     monkeypatch.setattr("mindroom.orchestration.runtime.retry_delay_seconds", lambda *_args, **_kwargs: 17)
     monkeypatch.setattr("mindroom.orchestration.runtime.asyncio.sleep", retry_sleep)
 
-    await asyncio.wait_for(sync_forever_with_restart(bot, max_retries=2), 5)
+    await asyncio.wait_for(sync_forever_with_restart(bot), 5)
 
     own_id = [bot.matrix_id.full_id]
     assert observers == {
@@ -574,9 +574,12 @@ async def test_shutdown_entry_closes_the_bots_observation_before_any_teardown(
     in_frame, release_frame, in_stop_hook, release_stop_hook = (asyncio.Event() for _ in range(4))
     stopping: asyncio.Task[None] | None = None
 
-    async def held_room_update(_rooms: object) -> None:
+    run_side_effects = bot._run_sync_response_side_effects
+
+    async def held_side_effects(**kwargs: bool) -> None:
         in_frame.set()
         await release_frame.wait()
+        await run_side_effects(**kwargs)
 
     async def held_stop_hook(*_args: object, **_kwargs: object) -> None:
         in_stop_hook.set()
@@ -585,7 +588,7 @@ async def test_shutdown_entry_closes_the_bots_observation_before_any_teardown(
     with patch("mindroom.bot.mark_matrix_sync_success", return_value=datetime.now(UTC)):
         if state == "open":
             await _complete_frame(bot)
-        with patch.object(bot._room_lifecycle, "observe_trusted_sync_rooms", held_room_update):
+        with patch.object(bot, "_run_sync_response_side_effects", held_side_effects):
             frame = asyncio.create_task(_complete_frame(bot))
             try:
                 await asyncio.wait_for(in_frame.wait(), 5)

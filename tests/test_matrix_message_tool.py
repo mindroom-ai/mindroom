@@ -2771,7 +2771,6 @@ async def test_matrix_message_read_thread_is_the_same_for_a_reply_stored_as_matr
                 "origin_server_ts": 1,
                 "content": content,
             },
-            self_sender="@mindroom_other:localhost",
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None

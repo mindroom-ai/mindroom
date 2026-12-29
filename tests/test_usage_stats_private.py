@@ -27,7 +27,8 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_tool_execution_identity, private_instance_scope_root_path
 from mindroom.usage import stats as usage_stats
 from tests.support.sessions import persist_session, seed_session_metrics
-from tests.test_usage_stats import _baseline, _config, _metrics, _model_metrics, _paths, _row, _run, _source, _wire
+from tests.support.usage import usage_paths
+from tests.test_usage_stats import _baseline, _config, _metrics, _model_metrics, _row, _run, _source, _wire
 from tests.test_usage_stats_tool import _context
 
 if TYPE_CHECKING:
@@ -271,7 +272,7 @@ def test_private_rows_share_report_wide_run_deduplication(tmp_path: Path, monkey
         requester_id=ALICE,
     )
     _wire(monkeypatch, (source,), {source.path_label: (row,)})
-    report = usage_stats.collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path)).to_dict()
+    report = usage_stats.collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path)).to_dict()
     rows = report["private_agent_breakdown"]
     assert sum(row["retained_run_totals"]["total_tokens"] for row in rows) == 10
     assert {row["user_id"] for row in rows} == {ALICE}
@@ -302,7 +303,7 @@ def test_combined_private_ownership_differs_from_recorded_requester(
         {private_source.path_label: (private_row,), shared_source.path_label: (shared_row,)},
     )
 
-    report = usage_stats.collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path)).to_dict()
+    report = usage_stats.collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path)).to_dict()
 
     users = {row["user_id"]: row["totals"]["total_tokens"] for row in report["user_breakdown"]}
     assert users == {BOB: 50, shared_only_user: 40}
@@ -340,7 +341,7 @@ def test_unknown_summary_preserves_private_ownership_reconciliation(
     summary = replace(_run(requester_id=None, run_id="summary", total_tokens=110), kind="compaction_summary")
     row = _row(source, _run(requester_id=ALICE), summary)
     _wire(monkeypatch, (source,), {source.path_label: (row,)})
-    report = usage_stats.collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = usage_stats.collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
     users = {row.user_id: row.totals.total_tokens for row in report.user_breakdown}
     assert users == {ALICE: 10, None: 110}
     owned = {row.user_id: row for row in report.private_agent_breakdown}
@@ -392,7 +393,7 @@ def test_private_rows_report_unreadable_run_detail(tmp_path: Path, monkeypatch: 
     source = _source(scope="private_agent", requester_isolated=True)
     row = replace(_row(source, _baseline(_metrics(100)), runs_available=False), requester_id=ALICE)
     _wire(monkeypatch, (source,), {source.path_label: (row,)})
-    report = usage_stats.collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path)).to_dict()
+    report = usage_stats.collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path)).to_dict()
     assert report["private_agent_breakdown"][0]["totals"]["total_tokens"] == 100
     assert report["private_agent_coverage"]["unavailable_sources"] == 1
 

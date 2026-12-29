@@ -318,7 +318,6 @@ class TestAdminEndpoints:
         ("method", "path", "body"),
         [
             ("PUT", "/admin/accounts/5F0B2C1E-8C3D-4F7A-9B21-6E4D3A2C1B0F/status", {"status": "suspended"}),
-            ("PUT", "/admin/accounts/5F0B2C1E-8C3D-4F7A-9B21-6E4D3A2C1B0F", {"status": "suspended"}),
             ("DELETE", "/admin/accounts/5F0B2C1E-8C3D-4F7A-9B21-6E4D3A2C1B0F/complete", None),
         ],
     )
@@ -431,65 +430,6 @@ class TestAdminEndpoints:
         response = TestClient(app, raise_server_exceptions=False).get("/admin/accounts")
 
         assert response.status_code == 500
-
-    def test_admin_get_single_resource(self, client: TestClient, mock_supabase: MagicMock, mock_verify_admin: Mock):
-        """Test admin getting a single resource."""
-        # Setup
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"id": "123", "name": "Test Resource"}
-        )
-
-        # Make request
-        response = client.get("/admin/subscriptions/123")
-
-        # Verify
-        assert response.status_code == 200
-        data = response.json()
-        assert "data" in data
-        assert data["data"]["id"] == "123"
-
-    def test_admin_create_resource(self, client: TestClient, mock_supabase: MagicMock, mock_verify_admin: Mock):
-        """Test admin creating a resource."""
-        # Setup
-        mock_supabase.table().insert().execute.return_value = Mock(data=[{"id": "new_123", "name": "New Resource"}])
-
-        # Make request to an allowed resource
-        response = client.post("/admin/accounts", json={"name": "New Resource"})
-
-        # Verify
-        assert response.status_code == 200
-        data = response.json()
-        assert "data" in data
-        assert data["data"]["id"] == "new_123"
-
-    def test_admin_update_resource(self, client: TestClient, mock_supabase: MagicMock, mock_verify_admin: Mock):
-        """Test admin updating a resource."""
-        # Setup
-        mock_supabase.table().update().eq().execute.return_value = Mock(
-            data=[{"id": "123", "name": "Updated Resource"}]
-        )
-
-        # Make request to an allowed resource
-        response = client.put("/admin/subscriptions/123", json={"name": "Updated Resource"})
-
-        # Verify
-        assert response.status_code == 200
-        data = response.json()
-        assert "data" in data
-        assert data["data"]["name"] == "Updated Resource"
-
-    def test_admin_delete_resource(self, client: TestClient, mock_supabase: MagicMock, mock_verify_admin: Mock):
-        """Test admin deleting a resource."""
-        # Setup
-        mock_supabase.table().delete().eq().execute.return_value = Mock(data=[])
-
-        # Make request to an allowed resource
-        response = client.delete("/admin/instances/123")
-
-        # Verify
-        assert response.status_code == 200
-        data = response.json()
-        assert "data" in data
 
     def test_admin_dashboard_metrics_cover_every_row(
         self, client: TestClient, fake_db: FakeSupabase, mock_verify_admin: Mock

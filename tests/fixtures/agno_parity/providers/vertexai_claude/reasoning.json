@@ -20,7 +20,7 @@
           "type": "adaptive"
         }
       },
-      "id": "claude-sonnet-5-5",
+      "id": "claude-sonnet-5-6",
       "provider": "vertexai_claude"
     },
     "output_schema": null,
@@ -44,7 +44,7 @@
           }
         ],
         "mindroom_model": {
-          "id": "claude-sonnet-5-5",
+          "id": "claude-sonnet-5-6",
           "provider": "VertexAI"
         },
         "mindroom_native_compaction": null
@@ -105,7 +105,7 @@
       "content-type": "application/json"
     },
     "method": "POST",
-    "url": "https://us-east5-aiplatform.googleapis.com/v1/projects/parity-project/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict"
+    "url": "https://us-east5-aiplatform.googleapis.com/v1/projects/parity-project/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-6:streamRawPredict"
   },
   "response_raw": {
     "headers": {
@@ -117,7 +117,7 @@
           "message": {
             "content": [],
             "id": "msg_parity",
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "role": "assistant",
             "stop_reason": null,
             "stop_sequence": null,

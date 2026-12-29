@@ -31,8 +31,8 @@ from mindroom.tool_system.agent_tool_calls import execute_agent_tool_call
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_access import ToolKey
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.toolkit_connections import (
     RetainedToolkitCleanups,
     _shielded_lifecycle,

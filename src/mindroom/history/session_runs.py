@@ -63,9 +63,9 @@ class Cursor(TypedDict):
 
 @dataclass(frozen=True)
 class DueConversation:
-    """A quiet conversation updated since its reader last caught up.
+    """A quiet conversation updated since its reader last caught up: its Matrix turns and what a redaction would cut.
 
-    The whole log, its Matrix turns, and the redaction basis come from one snapshot, so a later cut cannot split them.
+    Both come from one snapshot of the conversation's log, so a cut that lands after it cannot make them disagree.
     """
 
     session_id: str

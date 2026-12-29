@@ -2206,6 +2206,19 @@ async def test_node_inspection_returns_request_result_and_error(stack: WorkflowS
 
 
 @pytest.mark.asyncio
+async def test_node_inspection_keeps_internal_fork_cut_private(stack: WorkflowStack) -> None:
+    """The bounded inline preview and the full export share the public request projection."""
+    await _started(stack)
+    await stack.result("@0", "session", {"name": "root"})
+    await stack.result("@1", "session", {"name": "branch", "fork": "@0", "turn": 0})
+    stored = stack.store.get_node(stack.run_id, "@1")
+    assert stored is not None
+    assert "fork" in stored.request
+    detail = json.loads(await stack.call("workflow_read", action="node", run_id=stack.run_id, node_id="n2"))
+    assert detail["request"] == {"name": "branch", "model": "default"}
+
+
+@pytest.mark.asyncio
 async def test_node_inspection_reads_usage_without_the_run_summary(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -2605,7 +2618,7 @@ async def test_workflow_write_source_offers_models_only_when_configured(models: 
 def test_workflow_write_description_fits_claude_code_with_a_large_model_catalog() -> None:
     """A large catalog stays in a copied source schema, outside Claude Code's 2048-character description limit."""
     models = {
-        f"configured-model-{index:02d}": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
+        f"configured-model-{index:02d}": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")
         for index in range(64)
     }
     base = toolkit_offers(WorkflowTools(), "workflow_write")

@@ -18,7 +18,6 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
-from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
@@ -90,7 +89,6 @@ class _Bot:
                 agent_user=AgentMatrixUser("helper", HELPER, "Helper", TEST_PASSWORD),
                 runtime=self.runtime,
                 runtime_paths=paths,
-                continuity_store=SyncContinuityStore(paths.storage_root, "helper"),
                 get_logger=lambda: get_logger("tests.listed_rooms"),
                 get_configured_rooms=lambda: [PARENT],
                 get_retained_room_ids=set,

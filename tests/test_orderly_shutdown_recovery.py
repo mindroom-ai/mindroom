@@ -15,7 +15,7 @@ from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
-from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.event_journal.opening import OpenEventJournal
 from mindroom.history.types import HistoryScope
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
@@ -289,29 +289,6 @@ async def test_shutdown_closes_callbacks_before_membership_invalidation(  # noqa
 
 
 @pytest.mark.asyncio
-async def test_recovery_proof_rejects_settlement_without_final_output(journal_store: EventJournalStore) -> None:
-    """A completed source row alone cannot certify durable response recovery."""
-    principal = journal_store.principal("agent@alice")
-    store = await _store(journal_store)
-    record = _turn_record(source_event_ids=("$missing-output",), response_event_id=None)
-    await store.record_pending_turn(record)
-    await principal.admit(
-        InboundEvent(
-            event_id="$missing-output",
-            room_id="!room:example.org",
-            thread_id=None,
-            kind=EventKind.MESSAGE,
-            event_class=EventClass.ACTIONABLE,
-            sender=USER_ID,
-            origin_server_ts=1000,
-            source={"event_id": "$missing-output", "content": {"msgtype": "m.text", "body": "request"}},
-        ),
-    )
-    await principal.settle("$missing-output")
-    assert not await store.response_recovery_ready(record)
-
-
-@pytest.mark.asyncio
 async def test_shutdown_preparation_stops_dispatch_before_transport_fence(
     tmp_path: Path,
     journal_store: EventJournalStore,
@@ -577,7 +554,7 @@ async def test_process_shutdown_fence_survives_late_sync_start(  # noqa: C901, P
     monkeypatch.setattr(bot, "invalidate_agent_reply_memberships", lambda *, reason: invalidations.append(reason))
     monkeypatch.setattr("mindroom.orchestration.runtime.retry_delay_seconds", lambda *_args, **_kwargs: 17)
     monkeypatch.setattr("mindroom.orchestration.runtime.asyncio.sleep", retry_sleep)
-    supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=2))
+    supervisor = asyncio.create_task(sync_forever_with_restart(bot))
     await asyncio.wait_for(retry_entered.wait(), timeout=2)
     assert receive_starts == [1]
     before_shutdown_invalidations = list(invalidations)

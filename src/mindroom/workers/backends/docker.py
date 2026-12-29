@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import hmac
 import importlib
@@ -34,6 +33,8 @@ from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES, SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.storage_format import inspect_primary_storage_format
+from mindroom.tls_trust import httpx_ssl_context
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 from mindroom.tool_system.worker_routing import (
     WORKER_SHARED_CREDENTIALS_DIRNAME,
@@ -124,7 +125,6 @@ from mindroom.workers.progress import WorkerStartReporter, WorkerWarmupProgress
 from mindroom.workers.worker_retirement import open_worker_state_root
 
 if TYPE_CHECKING:
-    import ssl
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from mindroom.workers.backends._dedicated_worker_common import ScopedWorkspaceMount, SharedDirectoryMount
@@ -206,33 +206,10 @@ _CONTAINER_LOG_EXCERPT_MAX_CHARS = 4096
 _REAL_HTTPX_CLIENT = httpx.Client
 
 
-@functools.lru_cache(maxsize=4)
-def _cached_default_ssl_context(
-    cache_key: tuple[str, int, int, int, int] | None,
-) -> ssl.SSLContext:
-    del cache_key
-    return httpx.create_ssl_context(verify=True)
-
-
-def _default_ssl_context() -> ssl.SSLContext:
-    if os.environ.get("SSL_CERT_DIR"):
-        return httpx.create_ssl_context(verify=True)
-    ssl_cert_file = os.environ.get("SSL_CERT_FILE")
-    if not ssl_cert_file:
-        return _cached_default_ssl_context(None)
-    try:
-        stat_result = Path(ssl_cert_file).stat()
-    except OSError:
-        return httpx.create_ssl_context(verify=True)
-    return _cached_default_ssl_context(
-        (ssl_cert_file, stat_result.st_dev, stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size),
-    )
-
-
 def _open_health_http_client(*, timeout: float) -> httpx.Client:
     client_factory = httpx.Client
     if client_factory is _REAL_HTTPX_CLIENT:
-        return client_factory(timeout=timeout, verify=_default_ssl_context())
+        return client_factory(timeout=timeout, verify=httpx_ssl_context(os.environ))
     return client_factory(timeout=timeout)
 
 
@@ -416,7 +393,13 @@ def _new_worker_metadata(worker_key: str, container_name: str, now: float) -> _D
     )
 
 
-def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[str] | None = None) -> None:
+def _migrate_worker_metadata(
+    workers_root: Path,
+    *,
+    prefix: str,
+    rewrite_control_records: bool,
+    blockers: list[str] | None = None,
+) -> None:
     def create_idle_record(worker_key: str) -> None:
         paths = _docker_worker_paths(workers_root, worker_dir_name(worker_key))
         if paths.root.is_symlink() or paths.metadata_dir.is_symlink():
@@ -425,13 +408,14 @@ def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[
         name = _container_name_for_worker(worker_key, prefix=prefix, runtime_namespace=namespace)
         metadata = _new_worker_metadata(worker_key, name, time.time())
         metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
-        save_worker_metadata(paths, metadata, ensure_root=True, create_only=True)
+        save_worker_metadata(paths, metadata, create_only=True)
 
     namespace = _runtime_namespace_for_workers_root(workers_root)
     migrate_legacy_docker_worker_records(
         workers_root,
         control_root=workers_root / _WORKER_CONTROL_DIRNAME,
         create_idle_record=create_idle_record,
+        rewrite_control_records=rewrite_control_records,
         blockers=blockers,
     )
 
@@ -439,7 +423,12 @@ def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[
 def migrate_docker_worker_metadata(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
     """Bring preexisting Docker worker metadata up to date without opening a Docker client."""
     workers_root = docker_workers_root(runtime_paths.storage_root)
-    _migrate_worker_metadata(workers_root, prefix=docker_worker_name_prefix(runtime_paths), blockers=blockers)
+    _migrate_worker_metadata(
+        workers_root,
+        prefix=docker_worker_name_prefix(runtime_paths),
+        rewrite_control_records=True,
+        blockers=blockers,
+    )
 
 
 def _set_docker_request_timeout(client: _DockerClient, timeout_seconds: float) -> None:
@@ -639,7 +628,13 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         )
         self._runtime_namespace = _runtime_namespace_for_workers_root(self._workers_root)
         self._workers_root.mkdir(parents=True, exist_ok=True)
-        _migrate_worker_metadata(self._workers_root, prefix=self.config.name_prefix)
+        # Earlier startups could stamp v2 while a mounted record was inaccessible. Only look for
+        # missing control records on v2; normal reads already handle retired fields in existing ones.
+        _migrate_worker_metadata(
+            self._workers_root,
+            prefix=self.config.name_prefix,
+            rewrite_control_records=not inspect_primary_storage_format(self._storage_root).v2_converged,
+        )
 
     def begin_shutdown(self) -> None:
         """Wake in-flight readiness waits before draining leases or worker locks."""
@@ -860,7 +855,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 if not running:
                     self._invalidate_ready_worker(metadata.worker_key)
                 if expired_pinned_worker and not running:
-                    # A subagent's own worker serves no one once it expires: it is stopped first, then removed.
+                    # An expired subagent or thread worker is stopped first, then removed with its state.
                     if retire_pinned_worker(self._retire_worker_locked, metadata.worker_key):
                         cleaned.append(handle)
                 elif running and (handle.status == "idle" or expired_pinned_worker):
@@ -938,8 +933,9 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         now: float | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
-        """Persist a failed worker startup or execution state."""
+        """Record a failed worker startup or execution, optionally leaving the worker running."""
         # A worker's record counts its starts for as long as its key exists, so the count tells them apart.
         del incarnation
         timestamp = time.time() if now is None else now
@@ -952,7 +948,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             if startup_count is not None and metadata.lifecycle.startup_count != startup_count:
                 # The request failed on a container this worker has since replaced.
                 return self._to_handle(metadata, None, now=timestamp, paths=paths)
-            return self._record_failure_locked(paths, metadata, failure_reason, now=timestamp)
+            return self._record_failure_locked(paths, metadata, failure_reason, now=timestamp, stop=stop)
 
     def _worker_paths(self, worker_key: str) -> _DockerWorkerPaths:
         return _docker_worker_paths(self._workers_root, worker_dir_name(worker_key))
@@ -1010,7 +1006,6 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         save_worker_metadata(
             paths,
             metadata,
-            ensure_root=True,
             lock=self._metadata_lock,
         )
 
@@ -1417,12 +1412,14 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         failure_reason: str,
         *,
         now: float,
+        stop: bool = True,
     ) -> WorkerHandle:
         self._invalidate_ready_worker(metadata.worker_key)
         container = self._read_owned_container(metadata.worker_key)
-        self._stop_container(container)
-        metadata.lifecycle = mark_worker_failed(metadata.lifecycle, now=now, failure_reason=failure_reason)
-        self._save_metadata(paths, metadata)
+        if stop:
+            self._stop_container(container)
+            metadata.lifecycle = mark_worker_failed(metadata.lifecycle, now=now, failure_reason=failure_reason)
+            self._save_metadata(paths, metadata)
         return self._to_handle(metadata, container, now=now, paths=paths)
 
     def _control_token(self, worker_key: str) -> str:

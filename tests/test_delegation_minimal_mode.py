@@ -26,7 +26,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import MAX_DELEGATION_DEPTH, resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
-from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.legacy_snapshots import migrate_subagent_sessions
 from mindroom.delegation.lifecycle import prepare_child_turn, reload_stopped_child_result
@@ -39,7 +38,7 @@ from mindroom.runtime_state import clear_api_server_address, set_api_server_addr
 from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import JobSpec
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import get_call_progress_sink, note_call_refusal, tool_runtime_context
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.workers.runtime import idle_worker_cleanup_owner
@@ -143,9 +142,9 @@ async def _delegate(
     leader: ScriptedModel | None,
     **arguments: object,
 ) -> str:
-    """Call a delegate function directly, or, given the ``leader``'s model, through its reply and the native driver.
+    """Call a delegate function directly, or, given the ``leader``'s model, inside its reply's tool call.
 
-    The native call's result is what the leader's next request answers the call with.
+    The inline reply's tool result is what the leader's next request answers the call with.
     """
     if leader is None:
         result = await toolkit.functions[tool_name](**arguments)
@@ -275,7 +274,7 @@ def test_sandbox_only_minimal_guidance_does_not_override_profile(tmp_path: Path)
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 @pytest.mark.parametrize(
     ("target", "approval"),
     [
@@ -291,7 +290,7 @@ async def test_ineligible_minimal_child_fails_with_a_standard_subagent_hint(
     monkeypatch: pytest.MonkeyPatch,
     target: str,
     approval: ToolApprovalConfig | None,
-    native: bool,
+    through_loop: bool,
 ) -> None:
     """A child without usable shell commands fails before any Bash and tells the caller how to recover."""
     config = _config(helper_tools=["shell"], approval=approval)
@@ -314,7 +313,7 @@ async def test_ineligible_minimal_child_fails_with_a_standard_subagent_hint(
             config,
             paths,
             "run_subagent",
-            leader=leader if native else None,
+            leader=leader if through_loop else None,
             task="Report",
             agent_name=target,
             minimal=True,
@@ -326,11 +325,11 @@ async def test_ineligible_minimal_child_fails_with_a_standard_subagent_hint(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    native: bool,
+    through_loop: bool,
 ) -> None:
     """A minimal child sees one Bash tool and a short prompt, never gated tools; its follow-up stays minimal."""
     config = _config(
@@ -378,7 +377,7 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
             config,
             paths,
             "run_subagent",
-            leader=leader if native else None,
+            leader=leader if through_loop else None,
             task="Report",
             agent_name="helper",
             minimal=True,
@@ -394,7 +393,7 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
             config,
             paths,
             "continue_subagent",
-            leader=leader if native else None,
+            leader=leader if through_loop else None,
             subagent_id=saved["subagent_id"],
             message="More detail",
         )
@@ -408,27 +407,19 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
         assert "optional long role" not in system
         assert "mindroom-agent" in system
     assert len(listings) == 2
-    # Native callers support approval, but a minimal child must never pause for it.
+    # Even when the caller can pause for approval, the inline child cannot.
     assert all("calculate" in names and "sleep" not in names for names in listings), listings
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize(
-    ("caller", "bash_runs"),
-    [("direct", True), ("native", True), ("approval_overlay", True), ("stale_approval_overlay", False)],
-)
+@pytest.mark.parametrize("caller", ["direct-tool", "inline-turn"])
 async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caller: str,
-    bash_runs: bool,
 ) -> None:
-    """A reload after the caller's turn began leaves a fresh minimal child its Bash, not the caller's stale snapshot.
-
-    A pre-approval overlay is not part of the config a reload is checked against, but
-    its base is: an overlay built before a reload leaves a child whose tools that reload revokes.
-    """
+    """A fresh minimal child uses the live config, not the caller's stale snapshot."""
     config = _config(helper_tools=["shell"])
     snapshot = config.model_copy(deep=True)
     _add_reranker(snapshot)
@@ -464,57 +455,21 @@ async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
     )
 
     with tool_runtime_context(live):
-        if caller in {"approval_overlay", "stale_approval_overlay"}:
-            base = snapshot if caller == "stale_approval_overlay" else config
-            child_turn = prepare_child_turn(
-                "leader",
-                "helper",
-                "Report",
-                owner=identity,
-                config=config,
-                runtime_paths=paths,
-                depth=0,
-                budget_monitor=None,
-                model=None,
-                agent_mode="minimal",
-                previous=None,
-                persona=None,
-            )
-            overlay = base.model_copy(
-                update={
-                    "tool_approval": ToolApprovalConfig(
-                        rules=[ApprovalRuleConfig(match="sleep", action="require_approval")],
-                    ),
-                },
-            )
-            completed = await run_direct_child_turn(
-                child_turn,
-                owner=identity,
-                parent_run_id=None,
-                config=base,
-                runtime_paths=paths,
-                refresh_scheduler=None,
-                approval_config=overlay,
-                run_child=ai.run_delegated_child_response,
-            )
-            result = completed.text
-        else:
-            result = await _delegate(
-                toolkit,
-                snapshot,
-                paths,
-                "run_subagent",
-                leader=leader if caller == "native" else None,
-                task="Report",
-                agent_name="helper",
-                minimal=True,
-            )
+        result = await _delegate(
+            toolkit,
+            snapshot,
+            paths,
+            "run_subagent",
+            leader=leader if caller == "inline-turn" else None,
+            task="Report",
+            agent_name="helper",
+            minimal=True,
+        )
 
-    assert ("Child answer" in result) is bash_runs, result
-    assert len(listings) == int(bash_runs)
-    # A child whose tools the reload refuses stops at its first call, without another request.
-    assert ("so the turn stopped" in result) is not bash_runs
-    assert len(child.requests) == 1 + int(bash_runs)
+    assert "Child answer" in result
+    assert len(listings) == 1
+    assert "so the turn stopped" not in result
+    assert len(child.requests) == 2
 
 
 def _add_reranker(config: Config) -> None:
@@ -974,10 +929,16 @@ async def test_minimal_delegation_through_cli_records_parents_and_stops_at_depth
         receipts[name] = await settled_receipt(owner, str(call_id))
         return str(receipts[name]["outcome"])
 
+    async def report_child_progress() -> None:
+        assert get_call_progress_sink() is None
+        note_call_refusal()
+
     models = {
         name: ScriptedModel([calls(tool_call("bash", f"{name}-bash", command="delegate")), answer(f"{name} done")])
         for name in chain[:-1]
     }
+    for name in chain[1:-1]:
+        models[name].turns[0].insert(0, Await(report_child_progress))
     install_scripted_shell(monkeypatch, run_shell_command)
     ScriptedAgents(models).install(monkeypatch)
     turn = _leader_turn(identity, agent_mode="minimal")
@@ -993,6 +954,8 @@ async def test_minimal_delegation_through_cli_records_parents_and_stops_at_depth
             assert "delegate" in receipts[name]["outcome"]
         else:
             assert receipts[name]["status"] == "completed", receipts[name]
+            assert receipts[name]["progress"] is None
+            assert receipts[name]["error_kind"] is None
             assert f"{targets[name]} done" in str(model.requests[-1].messages)
 
     parent_id = None
@@ -1031,6 +994,7 @@ async def test_child_snapshot_without_mode_continues_in_standard_mode(
         handle = next((paths.storage_root / "subagent_sessions").glob("*.json"))
         payload = json.loads(handle.read_text())
         del payload["child"]["agent_mode"]
+        payload["child"]["parent_requirement_id"] = "retired-parent-wait"
         handle.write_text(json.dumps(payload))
         await migrate_subagent_sessions(paths)
         assert json.loads(handle.read_text())["child"]["agent_mode"] == "standard"

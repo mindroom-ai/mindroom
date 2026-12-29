@@ -27,7 +27,7 @@ from mindroom.reply_lifecycle import (
 
 from . import approval_continuations, goals, journal, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
-from .membership_state import claim_membership_epoch, current_active_membership_epoch
+from .membership_state import claim_membership_epoch
 from .models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX, EventKind
 from .principal_rows import PrincipalRows
 
@@ -56,6 +56,7 @@ __all__ = [
     "approval_released",
     "claim",
     "decide_on_span",
+    "depart_room",
     "drop_replays",
     "edit_delivery_id",
     "end_entity_replies",
@@ -67,6 +68,7 @@ __all__ = [
     "lock_paused_reply",
     "lock_reply_and_span",
     "retired",
+    "retired_final",
     "settled_event_ids",
     "with_ended_span",
 ]
@@ -156,22 +158,48 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
             reply_id=None if transition.reply is None else transition.reply.reply_id,
             reason=transition.unmodeled,
         )
+    reply = transition.reply
+    terminal_failure = False
+    restored = False
+    if transition.applied and reply is not None:
+        terminal_failure = reply.state is rl.ReplyState.FAILED
+        # An existing terminal reply can still acknowledge or redact writes without ending again.
+        maybe_restored = reply.state is rl.ReplyState.COMPLETED and transition.row is None
+        if maybe_restored or reply.state is rl.ReplyState.GONE:
+            previous = transaction.fetchone(
+                "SELECT state FROM reply_messages WHERE principal_id=? AND reply_id=?",
+                (principal_id, reply.reply_id),
+            )
+            before = None if previous is None else previous["state"]
+            restored = maybe_restored and before == rl.ReplyState.ACTIVE
+            terminal_failure |= reply.state is rl.ReplyState.GONE and before != rl.ReplyState.GONE
     reply_messages.persist(transaction, principal_id, transition)
     post_commit: list[PostCommitEffect] = []
     for effect in transition.effects:
+        if isinstance(effect, rl.SettleGoal) and effect.follow_up_sources is not None:
+            assert reply is not None
+            if restored or reply.state is rl.ReplyState.FAILED:
+                continue
+            terminal_failure = False  # The yield settles even a reply that left no event.
         _run(transaction, principal_id, transition, effect, post_commit)
-    if transition.reply is not None:
-        # Dispatch failures (including preparation after admission) bypass normal turn settlement.
-        if (
-            transition.applied
-            and transition.reply.state is rl.ReplyState.FAILED
-            and transition.reply.owed_write is not None
-            and transition.reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
-        ):
-            goals.pause_bound(transaction, transition.reply, "turn_error")
-        held = reply_messages.held_by(transaction, principal_id, transition.reply.reply_id)
-        if held != transition.reply.approval_id:
-            transition = replace(transition, reply=replace(transition.reply, approval_id=held))
+    if reply is not None:
+        if terminal_failure or restored:
+            # Dispatch errors and permanent delivery failures also pause active goals.
+            pauses_active = (
+                reply.state is rl.ReplyState.FAILED
+                and reply.owed_write is not None
+                and reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
+            )
+            goals.pause_bound(
+                transaction,
+                reply,
+                "turn_error",
+                requester_only=not pauses_active,
+                restored=restored,
+            )
+        held = reply_messages.held_by(transaction, principal_id, reply.reply_id)
+        if held != reply.approval_id:
+            transition = replace(transition, reply=replace(reply, approval_id=held))
     return AppliedTransition(transition=transition, post_commit=tuple(post_commit))
 
 
@@ -301,11 +329,7 @@ def _lost_sources(
     if set(deleted).isdisjoint(sources.discovery_event_ids):
         return False
     # Only reruns depend on every discovered source without owning any of them.
-    return _is_rerun_source(transaction, principal_id, sources.pending_event_ids[0])
-
-
-def _is_rerun_source(transaction: Transaction, principal_id: str, event_id: str) -> bool:
-    event = journal.load(transaction, principal_id, event_id)
+    event = journal.load(transaction, principal_id, sources.pending_event_ids[0])
     return event is not None and event.kind is EventKind.TURN_RERUN
 
 
@@ -352,6 +376,19 @@ def end_replies_of_deleted_source(
             )
 
 
+def depart_room(transaction: Transaction, principal_id: str, room_id: str, *, now_ns: int) -> None:
+    """End the room's replies and drop their owed writes without touching Matrix."""
+    for reply_id in reply_messages.for_departure(transaction, principal_id, room_id):
+        reply = reply_messages.lock(transaction, principal_id, reply_id)
+        assert reply is not None
+        current = (
+            None
+            if reply.current_span_id is None
+            else reply_spans.load(transaction, principal_id, reply.current_span_id)
+        )
+        apply(transaction, principal_id, rl.departed(reply, current, now_ns=now_ns))
+
+
 def approval_finished(
     transaction: Transaction,
     principal_id: str,
@@ -367,10 +404,11 @@ def approval_finished(
     assert reply is not None, "a continuation's paused reply exists while the continuation does"
     assert continuation.span_id is not None
     failure_kind = None if continuation.failure is None else continuation.failure.kind
-    if failure_kind is rl.ApprovalFailureKind.USER_STOP:
-        goals.pause_bound(transaction, reply, "stopped_by_user")
-    elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
-        goals.pause_bound(transaction, reply, "turn_error")
+    if reply.state is not rl.ReplyState.COMPLETED:
+        if failure_kind is rl.ApprovalFailureKind.USER_STOP:
+            goals.pause_bound(transaction, reply, "stopped_by_user")
+        elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
+            goals.pause_bound(transaction, reply, "turn_error")
     return apply(
         transaction,
         principal_id,
@@ -410,88 +448,12 @@ def approval_released(
 # Claims
 
 
-def _memory_answers(
-    transaction: Transaction,
-    principal_id: str,
-    room_id: str,
-    candidates: frozenset[tuple[str, str, str]],
-) -> tuple[set[tuple[str, str]], set[str]]:
-    """Read the ACK and unresolved delivery facts for candidate (event, scope, run) triples in one snapshot."""
-    answers: set[tuple[str, str]] = set()
-    waiting: set[str] = set()
-    scopes = {(event_id, scope) for event_id, scope, _ in candidates}
-    epoch = current_active_membership_epoch(transaction, principal_id, room_id)
-    event_ids = sorted({event_id for event_id, _, _ in candidates})
-    for offset in range(0, len(event_ids), 500):
-        batch = event_ids[offset : offset + 500]
-        placeholders = ", ".join("?" for _ in batch)
-        rows = transaction.fetchall(
-            f"""
-            SELECT event.event_id, event.first_memory_scope, event.memory_answer_run_id,
-              EXISTS (
-                SELECT 1 FROM reply_span_sources AS source
-                JOIN reply_spans AS span ON span.principal_id = source.principal_id AND span.span_id = source.span_id
-                JOIN reply_messages AS reply ON reply.principal_id = span.principal_id AND reply.reply_id = span.reply_id
-                WHERE source.principal_id = event.principal_id AND source.event_id = event.event_id
-                  AND source.role IN ('logical', 'discovery') AND reply.last_span_id = span.span_id
-                  AND event.memory_answer_run_id IS NULL AND reply.membership_epoch = ?
-                  AND span.kind <> 'regeneration'
-                  AND ((reply.state = 'active' AND reply.current_span_id = span.span_id AND span.outcome IS NULL)
-                    OR (reply.state = 'completed' AND EXISTS (
-                        SELECT 1 FROM matrix_delivery_outbox AS delivery
-                        WHERE delivery.principal_id = span.principal_id AND delivery.span_id = span.span_id
-                          AND delivery.reply_sequence = reply.reply_sequence AND delivery.stage = 'final'
-                          AND delivery.acknowledged_event_id IS NULL AND delivery.retired = 0
-                          AND delivery.permanent_failure_reason IS NULL
-                    )))
-              ) AS waiting
-            FROM journal_events AS event
-            WHERE event.principal_id = ? AND event.room_id = ? AND NOT event.memory_mutation
-              AND event.event_id IN ({placeholders})
-            """,  # noqa: S608 - only the count of placeholders is interpolated
-            (epoch, principal_id, room_id, *batch),
-        )
-        for row in rows:
-            event_id, scope, run_id = row["event_id"], row["first_memory_scope"], row["memory_answer_run_id"]
-            if isinstance(run_id, str) and (event_id, scope, run_id) in candidates:
-                answers.add((event_id, run_id))
-            elif run_id is None and row["waiting"] and (event_id, scope) in scopes:
-                waiting.add(event_id)
-    return answers, waiting
-
-
-def _stamp_first_memory_scope(
-    transaction: Transaction,
-    principal_id: str,
-    room_id: str,
-    span: Span,
-    memory_claim: tuple[str, frozenset[str]] | None,
-) -> None:
-    """Record the initial memory disposition of the span's logical and discovery sources."""
-    scope, eligible = memory_claim or ("-", frozenset())
-    for event_id in sorted(set(span.sources.logical_source_event_ids) | set(span.sources.discovery_event_ids)):
-        transaction.execute(
-            """
-            UPDATE journal_events SET first_memory_scope = ?
-            WHERE principal_id = ? AND room_id = ? AND event_id = ? AND first_memory_scope = ''
-              AND kind IN ('message', 'media')
-              AND NOT EXISTS (
-                SELECT 1 FROM reply_span_sources AS prior
-                WHERE prior.principal_id = journal_events.principal_id AND prior.event_id = journal_events.event_id
-                  AND prior.role IN ('logical', 'discovery') AND prior.span_id <> ?
-              )
-            """,
-            (scope if event_id in eligible else "-", principal_id, room_id, event_id, span.span_id),
-        )
-
-
 def claim(
     transaction: Transaction,
     principal_id: str,
     request: rl.ClaimRequest,
     *,
     existing_event_id: str | None = None,
-    memory_claim: tuple[str, frozenset[str]] | None = None,
 ) -> AppliedTransition:
     """Find the reply a span continues and claim it, in one transaction.
 
@@ -554,10 +516,7 @@ def claim(
         admitted = admitted or journal.admitted_membership_owner(transaction, principal_id, source_id)
         if admitted is not None:
             request = replace(request, membership_epoch=admitted[1])
-    applied = apply(transaction, principal_id, rl.claim(request, context))
-    if (span := applied.transition.claimed) is not None:
-        _stamp_first_memory_scope(transaction, principal_id, request.room_id, span, memory_claim)
-    return applied
+    return apply(transaction, principal_id, rl.claim(request, context))
 
 
 # ---------------------------------------------------------------------------
@@ -662,11 +621,13 @@ def _apply_stop(
     """Apply a Stop to a reply, cancelling its span when this bot instance runs it and its jobs that await approval."""
     span_live = _runs_here(transaction, principal_id, reply, span)
     facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live, superseded_by_edit=superseded_by_edit)
-    applied = apply(transaction, principal_id, rl.stop(reply, span, facts, now_ns=now_ns))
-    if not applied.transition.applied:
-        return applied
-    if not superseded_by_edit:
+    transition = rl.stop(reply, span, facts, now_ns=now_ns)
+    if transition.applied and not superseded_by_edit:
+        # Record the user's reason before terminal settlement, even if a claimed Stop reaches a finished reply.
         goals.pause_bound(transaction, reply, "stopped_by_user")
+    applied = apply(transaction, principal_id, transition)
+    if not transition.applied:
+        return applied
     return replace(applied, post_commit=(ReplyStopped(reply.reply_id), *applied.post_commit))
 
 
@@ -937,8 +898,6 @@ def acknowledge_row(
         ),
     )
     bound = applied.transition.reply or reply
-    if membership_current:
-        _acknowledge_memory_answer(transaction, principal_id, delivery, bound, event_id)
     if delivery.edits_event_id is not None:
         return applied
     # A Stop reaction in another room never reaches this reply, whatever event it names.
@@ -958,45 +917,24 @@ def acknowledge_row(
     return AppliedTransition(transition=stopped.transition, post_commit=(*applied.post_commit, *stopped.post_commit))
 
 
-def _acknowledge_memory_answer(
+def retired_final(
     transaction: Transaction,
     principal_id: str,
-    delivery: MatrixDelivery,
-    reply: Reply,
-    event_id: str,
+    reply_id: str | None,
+    span_id: str | None,
+    sequence: int | None,
 ) -> None:
-    result = delivery.result or {}
-    run_id = result.get(outbox.ANSWERED_RUN_RESULT_KEY)
-    scope, sources = result.get("memory_scope"), result.get("memory_sources")
+    """Settle a requester wait whose current completed answer can no longer be sent."""
+    if reply_id is None or span_id is None:
+        return
+    reply = reply_messages.lock(transaction, principal_id, reply_id)
     if (
-        delivery.stage is not rl.WriteStage.FINAL
-        or result.get(outbox.RUN_SUCCEEDED_RESULT_KEY) is not True
-        or not isinstance(run_id, str)
-        or not run_id
-        or not isinstance(scope, str)
-        or len(scope) != 64
-        or not isinstance(sources, list)
-        or reply.state is not rl.ReplyState.COMPLETED
-        or reply.placeholder_only
-        or reply.last_span_id != delivery.span_id
-        or reply.confirmed_seq != reply.reply_sequence
-        or reply.reply_sequence != delivery.reply_sequence
-        or reply.event_id != (delivery.edits_event_id or event_id)
+        reply is not None
+        and reply.state is rl.ReplyState.COMPLETED
+        and reply.last_span_id == span_id
+        and reply.reply_sequence == sequence
     ):
-        return
-    span = reply_spans.load(transaction, principal_id, delivery.span_id)
-    if span is None or span.outcome is not rl.SpanOutcome.COMPLETED or span.kind is rl.SpanKind.REGENERATION:
-        return
-    originals = set(span.sources.logical_source_event_ids) | set(span.sources.discovery_event_ids)
-    for source in sorted(originals.intersection(source for source in sources if isinstance(source, str))):
-        transaction.execute(
-            """
-            UPDATE journal_events SET memory_answer_run_id = ?
-            WHERE principal_id = ? AND room_id = ? AND event_id = ? AND first_memory_scope = ?
-              AND memory_answer_run_id IS NULL AND NOT memory_mutation
-            """,
-            (run_id, principal_id, reply.room_id, source, scope),
-        )
+        goals.pause_bound(transaction, reply, "turn_error", requester_only=True)
 
 
 def fail_row(
@@ -1021,31 +959,6 @@ def fail_row(
     return applied
 
 
-def _veto_memory_proposal(transaction: Transaction, principal_id: str, reply_id: str, span_id: str) -> bool:
-    reply, span = lock_reply_and_span(transaction, principal_id, reply_id, span_id)
-    if not rl.admits_tool_start(reply, span):
-        return False
-    sources = span.sources.discovery_event_ids or span.sources.logical_source_event_ids
-    if len(sources) == 1:
-        source = sources[0]
-        # A routed original is evidence; a reaction rerun only names the original for redaction discovery.
-        if source not in span.sources.logical_source_event_ids and _is_rerun_source(
-            transaction,
-            principal_id,
-            span.sources.pending_event_ids[0],
-        ):
-            return True
-        transaction.execute(
-            """
-            UPDATE journal_events SET memory_mutation = TRUE
-            WHERE principal_id = ? AND event_id = ? AND first_memory_scope NOT IN ('', '-')
-              AND memory_answer_run_id IS NULL AND NOT memory_mutation
-            """,
-            (principal_id, source),
-        )
-    return True
-
-
 def _start_tool_call(
     transaction: Transaction,
     principal_id: str,
@@ -1060,12 +973,11 @@ def _start_tool_call(
     reply = None if span is None else reply_messages.lock(transaction, principal_id, span.reply_id)
     if span is None or reply is None or not rl.admits_tool_start(reply, span):
         return False
-    reply_spans.record_tool_call(
+    reply_spans.record_tool_calls(
         transaction,
         principal_id,
         span_id=span_id,
-        call_id=call_id,
-        entry_json=entry_json,
+        calls=((call_id, entry_json),),
         now_ns=now_ns,
     )
     return True
@@ -1176,26 +1088,7 @@ class ReplyStore(PrincipalRows):
         """Return every span of one reply, oldest first."""
         return await self._read(reply_spans.for_reply, reply_id)
 
-    async def memory_answers(
-        self,
-        room_id: str,
-        candidates: frozenset[tuple[str, str, str]],
-    ) -> tuple[set[tuple[str, str]], set[str]]:
-        """Return the matching acknowledged answers and whether any relevant answer is still unresolved."""
-        return await self._read(_memory_answers, room_id, candidates)
-
-    async def veto_memory_proposal(self, reply_id: str, span_id: str) -> bool:
-        """Veto singleton evidence for a fresh memory write proposal, only while this span is current."""
-        return await self._write(_veto_memory_proposal, reply_id, span_id)
-
-    async def start_tool_call(
-        self,
-        *,
-        span_id: str,
-        call_id: str,
-        entry_json: str,
-        now_ns: int,
-    ) -> bool:
+    async def start_tool_call(self, *, span_id: str, call_id: str, entry_json: str, now_ns: int) -> bool:
         """Record a tool call before the tool runs, when its span may still start one; return whether it may run."""
         return await self._write(
             _start_tool_call,
@@ -1207,13 +1100,11 @@ class ReplyStore(PrincipalRows):
 
     async def record_tool_call(self, *, span_id: str, call_id: str, entry_json: str, now_ns: int) -> None:
         """Record what a started tool call returned, replacing its start."""
-        await self._write(
-            reply_spans.record_tool_call,
-            span_id=span_id,
-            call_id=call_id,
-            entry_json=entry_json,
-            now_ns=now_ns,
-        )
+        await self.record_tool_calls(span_id=span_id, calls=((call_id, entry_json),), now_ns=now_ns)
+
+    async def record_tool_calls(self, *, span_id: str, calls: tuple[tuple[str, str], ...], now_ns: int) -> None:
+        """Record one span's call entries together, including presentation-only handoffs."""
+        await self._write(reply_spans.record_tool_calls, span_id=span_id, calls=calls, now_ns=now_ns)
 
     async def tool_calls(self, span_ids: tuple[str, ...]) -> tuple[str, ...]:
         """Return the recorded tool calls of these spans, in the order they started."""
@@ -1231,15 +1122,9 @@ class ReplyStore(PrincipalRows):
         """Return the bot instance that owns this principal's replies now."""
         return await self._read(reply_messages.active_generation)
 
-    async def claim(
-        self,
-        request: rl.ClaimRequest,
-        *,
-        existing_event_id: str | None = None,
-        memory_claim: tuple[str, frozenset[str]] | None = None,
-    ) -> AppliedTransition:
+    async def claim(self, request: rl.ClaimRequest, *, existing_event_id: str | None = None) -> AppliedTransition:
         """Find and claim the reply one span continues; see ``claim``."""
-        return await self._write(claim, request, existing_event_id=existing_event_id, memory_claim=memory_claim)
+        return await self._write(claim, request, existing_event_id=existing_event_id)
 
     async def decide(
         self,

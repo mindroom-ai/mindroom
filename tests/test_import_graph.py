@@ -22,12 +22,9 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 _PROVIDER_SDK_ROOTS = (
     "anthropic",
@@ -152,7 +149,8 @@ _ALLOWED_THIRD_PARTY_ROOTS: dict[str, frozenset[str]] = {
         {"annotated_types", "dotenv", "pydantic", "pydantic_core", "typing_extensions", "typing_inspection"},
     ),
     "mindroom.tool_system.settings": _CONFIG_LAYER_ROOTS,
-    "mindroom.tool_system.metadata": _REGISTRY_ROOTS,
+    # The sandbox proxy client checks certifi's CA bundle for changes; certifi itself is only a path lookup.
+    "mindroom.tool_system.metadata": _REGISTRY_ROOTS | frozenset({"certifi"}),
     "mindroom.tool_system.registration": _CONFIG_LAYER_ROOTS,
     # Plugins import their entry points without Agno: the registry footprint plus the OAuth helpers' clients
     # (authlib, requests, and the httpx transport tree), toolkit schema generation (docstring_parser),
@@ -231,6 +229,19 @@ print(json.dumps({{"banned": banned, "third_party": third_party}}))
 """
 
 
+def _run_script(probe: str, *, cwd: Path | None = None) -> str:
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
 def _run_probe(probe: str) -> list[str]:
     result = subprocess.run(
         [sys.executable, "-c", probe],
@@ -287,6 +298,106 @@ def test_slim_entry_point_import_contract(module: str) -> None:
     )
 
 
+def test_bare_loop_resumes_sync_tool_without_matrix() -> None:
+    """Neither loading the bare driver nor running a confirmed tool needs the host or Matrix delivery."""
+    probe = """
+import asyncio
+import sys
+import threading
+from dataclasses import replace
+
+blocked_imports = []
+
+class BlockHost:
+    def find_spec(self, fullname, path, target=None):
+        if fullname in (
+            "mindroom.config",
+            "mindroom.credentials",
+            "mindroom.event_journal",
+            "mindroom.matrix",
+            "mindroom.oauth",
+            "mindroom.workers",
+            "nio",
+        ):
+            blocked_imports.append(fullname)
+            raise AssertionError(f"Unexpected import: {fullname}")
+
+sys.meta_path.insert(0, BlockHost())
+from mindroom.agent_loop.run import resume_agent, run_agent
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
+from mindroom.history.request_messages import build_resume_request
+from mindroom.llm.messages import Message
+from mindroom.llm.runs import RunStatus
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from tests.agent_loop.helpers import collect, context, gated, spec
+from tests.fakes.scripted_model import ScriptedModel, answer, calls as request_tools, tool_call
+
+original_arguments = {"text": "hello"}
+
+class Approval:
+    tool_call_id = "c1"
+    tool_name = "echo"
+    human_approval_required = True
+    approved_worker_digest = None
+
+    def binds_arguments(self, arguments):
+        return arguments == original_arguments
+
+async def main():
+    calls = []
+    loop_thread = threading.get_ident()
+    tool_thread = None
+
+    def echo(text: str) -> str:
+        nonlocal tool_thread
+        tool_thread = threading.get_ident()
+        calls.append({"text": text})
+        assert current_tool_call().context.model_name == "configured", "Wrong active model in echo"
+        assert get_tool_runtime_context() is None, "Unexpected ambient runtime in echo"
+        return text.upper()
+
+    model = ScriptedModel([request_tools(tool_call("echo", "c1", **original_arguments)), answer("Done.")])
+    agent = spec(model, gated(echo))
+    ctx = replace(context(), model_name="configured")
+    prompt = [Message(role="user", content="Echo hello.")]
+    _, paused = await collect(run_agent(agent, prompt, ctx=ctx, persist=None, request_template=EMPTY_REQUEST))
+    assert paused.status is RunStatus.paused
+    assert paused.requirements[0].needs_confirmation
+    assert calls == []
+
+    _, finished = await collect(resume_agent(
+        agent, paused, build_resume_request(paused=paused.messages, summary=None, history=[]),
+        approved=(Approval(),),
+        denied={}, context=lambda _: ctx,
+        hooks=NO_HOOKS, persist=None, request_template=EMPTY_REQUEST,
+    ))
+    assert blocked_imports == [], f"Unexpected imports: {blocked_imports!r}"
+    result = model.requests[-1].messages[-1]
+    tool_result = (result.role, result.tool_call_id, result.content)
+    assert tool_result == ("tool", "c1", "HELLO"), f"Unexpected tool result: {tool_result!r}"
+    assert calls == [original_arguments]
+    assert tool_thread != loop_thread
+    assert finished.status is RunStatus.completed
+    assert finished.content == "Done."
+
+asyncio.run(main())
+"""
+    _run_script(probe, cwd=Path(__file__).resolve().parents[1])
+
+
+@pytest.mark.parametrize("module", ["mindroom.providers.openai.chat", "mindroom.providers.anthropic.messages"])
+def test_chat_adapters_import_without_hooks_or_matrix(module: str) -> None:
+    """Recognizing transient context for prompt caching needs neither hooks nor Matrix."""
+    probe = f"""
+import importlib, sys
+
+sys.modules["mindroom.hooks"] = None
+sys.modules["mindroom.matrix"] = None
+importlib.import_module({module!r})
+"""
+    _run_script(probe)
+
+
 def test_plugin_api_defers_memory_storage() -> None:
     """Importing public memory contracts must not import the concrete adapters."""
     _assert_probe_clean(
@@ -301,6 +412,29 @@ def test_participation_state_has_no_framework_dependencies() -> None:
         "mindroom.participation",
         ("agno", "mindroom.providers.tool_policy", "mindroom.hooks"),
     )
+
+
+@pytest.mark.parametrize(
+    ("statement", "extra_blocked"),
+    [
+        ("from mindroom import _headless_approvals", ()),
+        ("from mindroom.approval import policy", ("mindroom.matrix", "mindroom.config.main", "mindroom.constants")),
+    ],
+)
+def test_approval_imports_without_matrix_delivery(statement: str, extra_blocked: tuple[str, ...]) -> None:
+    """Inline approval needs no card manager; matching rules needs no application config or runtime paths either."""
+    probe = f"""
+import sys
+
+class BlockDelivery:
+    def find_spec(self, fullname, path, target=None):
+        if fullname in ("mindroom.approval.manager", "nio", *{extra_blocked!r}):
+            raise AssertionError(f"Unexpected import: {{fullname}}")
+
+sys.meta_path.insert(0, BlockDelivery())
+{statement}
+"""
+    _run_script(probe)
 
 
 @pytest.mark.parametrize(
@@ -372,10 +506,7 @@ def test_desktop_app_observation_imports_without_posix_only_modules() -> None:
     posix_only = ("mindroom.desktop.login_environment", "mindroom.desktop.shell_prompt")
     probe = _WINDOWS_DESKTOP_PROBE.format(commands=commands, modules=app_observation_modules, posix_only=posix_only)
 
-    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False, timeout=120)
-
-    assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
+    payload = json.loads(_run_script(probe))
     assert payload["help"] == {" ".join(command): 0 for command in commands}
     assert payload["posix_only"] == [], "screenshot-only Desktop loaded folder or shell modules"
 
@@ -430,16 +561,7 @@ module = importlib.import_module("mindroom.workers.worker_retirement")
 loaded = sorted(name for name in set(sys.modules) - baseline if name.startswith("mindroom"))
 print(json.dumps({"exports": module.__all__, "loaded": loaded}))
 """
-    result = subprocess.run(
-        [sys.executable, "-c", probe],
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=120,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {
+    assert json.loads(_run_script(probe)) == {
         "exports": [
             "open_worker_state_root",
             "read_worker_identity",

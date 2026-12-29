@@ -903,7 +903,7 @@ def test_exact_audited_rules_require_all_owners(path: str, targets: str) -> None
     assert min(owners) in reason
 
 
-@pytest.mark.parametrize("path", [".pre-commit-config.yaml", "tests/workflow_live/README.md"])
+@pytest.mark.parametrize("path", [".pre-commit-config.yaml", "tests/README.md", "tests/workflow_live/README.md"])
 def test_zero_consumer_audited_rules_skip_without_observed_edges(tmp_path: Path, path: str) -> None:
     """An audited zero-consumer change skips pytest instead of falling back to full."""
     repo = _init_repo(tmp_path)

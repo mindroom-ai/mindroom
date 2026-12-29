@@ -21,6 +21,7 @@ from pydantic import (
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold, reject_disabled_judgment
 
 __all__ = [
+    "FAILURE_NOTICE_THRESHOLD",
     "TRIGGER_ID_PATTERN",
     "DisabledReason",
     "ExternalEventSourceSpec",
@@ -46,6 +47,7 @@ __all__ = [
     "generate_trigger_id",
 ]
 
+FAILURE_NOTICE_THRESHOLD = 2
 TRIGGER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")

@@ -66,7 +66,9 @@ def _decode_model_stamp(raw: object) -> ModelProvenance | InvalidStamp:
     return InvalidStamp(raw)
 
 
-type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation", "workflow_peer"]
+# "attempt" marks standing context that belongs to one attempt: a fold keeps it,
+# and a turn restored from the stored run does not get it again.
+type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation", "workflow_peer", "attempt"]
 _RUNTIME_EVENTS: tuple[str, ...] = get_args(_RuntimeEvent.__value__)
 
 

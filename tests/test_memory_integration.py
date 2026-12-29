@@ -22,7 +22,7 @@ from mindroom.delegation.personas import _inline_persona
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
-from mindroom.hooks.enrichment import render_transient_context
+from mindroom.llm.messages import render_transient_context
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.memory._backend import resolve_memory_backend
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
@@ -120,6 +120,7 @@ class TestMemoryIntegration:
             runtime_paths,
             execution_identity=None,
             conversation=ANY,
+            recall=True,
         )
         conversation = mock_build.call_args.kwargs["conversation"]
         assert isinstance(conversation, ConversationRef)
@@ -203,6 +204,7 @@ class TestMemoryIntegration:
             runtime_paths,
             execution_identity=None,
             conversation=None,
+            recall=True,
         )
 
         # Note: Memory storage now happens at the bot level, not in ai_response
@@ -342,7 +344,7 @@ def test_memory_conversation_skips_turns_without_a_cached_system_prompt_to_keep(
     )
     assert _memory_conversation(ctx, config, paths, scope_context, provider=disabled) is None
     # Claude Code cannot fork a prompt cache, but its live process can reuse a stable system prompt.
-    cli = replace(disabled, identity=model_identity(ModelConfig(provider="claude_code", id="claude-sonnet-5-5")))
+    cli = replace(disabled, identity=model_identity(ModelConfig(provider="claude_code", id="claude-sonnet-5-6")))
     cli_snapshot = _memory_conversation(ctx, config, paths, scope_context, provider=cli)
     assert cli_snapshot is not None
     assert cli_snapshot.cache_policy == PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=1800.0)

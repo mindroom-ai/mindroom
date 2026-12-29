@@ -981,15 +981,31 @@ def retired_action_argument_approval_error(
     enabled_toolkits: Collection[str],
     rules: Sequence[_ApprovalRule],
 ) -> str | None:
-    """Return a migration error when approval rules target moved or renamed action argument values."""
+    """Return a migration error for approval filters on retired arguments or action values."""
     check_matrix_user = "matrix_user" in enabled_toolkits
     check_matrix_room = "matrix_room" in enabled_toolkits
-    if not (check_matrix_user or check_matrix_room):
+    check_chat_ui = "chat_ui" in enabled_toolkits
+    if not (check_matrix_user or check_matrix_room or check_chat_ui):
         return None
     for index, rule in enumerate(rules):
-        if rule.mcp_read_only is True:
+        if rule.mcp_read_only is True or rule.arguments is None:
             continue
-        if rule.arguments is None or "action" not in rule.arguments:
+        # LEGACY_COMPAT: Reject Chat navigation approval filters lost in the move to open_ui.
+        # Legacy format: A rule matching both an old tool and open_ui filters on the old tool's panel or section.
+        # Last legacy release: v2026.12.720 shipped the old tools; open_ui takes destination instead.
+        # Handling: Refuse the rule rather than silently dropping its approval filter.
+        # Coverage: tests/test_dynamic_toolkits.py::test_retired_chat_ui_approval_arguments_require_destination.
+        if check_chat_ui and rule.matches_tool("open_ui"):
+            for old, argument, example in (
+                ("open_panel", "panel", "room/panel/computer"),
+                ("open_settings", "section", "settings/account"),
+            ):
+                if argument in rule.arguments and rule.matches_tool(old):
+                    return (
+                        f"tool_approval.rules[{index}] matches retired {old} with argument '{argument}'; "
+                        f"match open_ui by destination instead (e.g. arguments: {{destination: {example}}})."
+                    )
+        if "action" not in rule.arguments:
             continue
         if (
             check_matrix_user

@@ -12,7 +12,6 @@ from mindroom.dispatch_handoff import (
     DispatchPayloadMetadata,
     MediaDispatchEvent,
     PreparedIngress,
-    authored_prompt_for_event,
     dispatch_prompt_for_event,
     payload_metadata_from_source,
 )
@@ -27,7 +26,7 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, ROUTE_DISPOSITION_KEY, ROUTE_REVISION_KEY
-from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode, mid_turn_mode
+from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_model_choice
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
@@ -156,7 +155,7 @@ class PreparedTurn:
     coalescing_key: CoalescingKey
     # Whether any of the batch's events queued behind its conversation's running response.
     active_follow_up: bool
-    # Whether the mid-turn judge said that response cannot wait for one of the batch's events.
+    # Whether a direct Steer or a mid-turn judgment stopped a reply for this batch.
     stopped_reply: bool
     payload: DispatchPayloadMetadata
     current_prompt_is_structured: bool
@@ -179,7 +178,6 @@ class PreparedTurn:
     detach_notices: Callable[[], None] = field(default=lambda: None, compare=False)
     # Combined composer mid-turn mode of the batch for lock-race notice registration.
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
-    original_human_prompts: tuple[tuple[str, str], ...] = ()
 
 
 _COALESCED_MESSAGES_INTRO = (
@@ -545,26 +543,7 @@ def build_prepared_turn(
         for pending_event in ordered_pending_events:
             pending_event.notice = None
 
-    source_event_revisions = {
-        item.event.event_id: item.event.source["content"][ROUTE_REVISION_KEY]
-        for item in ordered_pending_events
-        if ROUTE_REVISION_KEY in item.event.source.get("content", {})
-    }
-    # A queued edit keeps its original event ID and relation, but no longer carries the original text.
-    human_prompts = tuple(
-        (item.event.event_id, text)
-        for item in ordered_pending_events
-        if item.event.event_id not in source_event_revisions
-        and not EventInfo.from_event(item.event.source).is_edit
-        and (
-            text := item.facts.human_evidence_text(
-                authored_prompt_for_event(item.event, source_event_prompts[item.event.event_id]),
-            )
-        )
-        is not None
-    )
     return PreparedTurn(
-        original_human_prompts=human_prompts,
         room=primary_pending_event.room,
         event=replace(primary_pending_event.event, body=prompt_rendering.prompt),
         facts=facts,
@@ -575,7 +554,11 @@ def build_prepared_turn(
             source_event_ids,
             discovery_event_ids=routed_aliases,
             source_event_prompts=source_event_prompts,
-            source_event_revisions=source_event_revisions,
+            source_event_revisions={
+                pending.event.event_id: pending.event.source["content"][ROUTE_REVISION_KEY]
+                for pending in ordered_pending_events
+                if ROUTE_REVISION_KEY in pending.event.source.get("content", {})
+            },
             source_dispositions={
                 pending.event.event_id: disposition
                 for pending in ordered_pending_events
@@ -605,7 +588,5 @@ def build_prepared_turn(
         queued_follow_up_notices=queued_follow_up_notices,
         queues_other_run=queues_other_run,
         detach_notices=detach_notices,
-        mid_turn_mode=coalesced_mid_turn_mode(
-            tuple(mid_turn_mode(pending_event.event.source.get("content")) for pending_event in ordered_pending_events),
-        ),
+        mid_turn_mode=coalesced_mid_turn_mode(p.facts.mid_turn_mode(p.event) for p in ordered_pending_events),
     )

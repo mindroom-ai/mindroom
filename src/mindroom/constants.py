@@ -62,6 +62,7 @@ __all__ = [
     "FORK_CONTENT_KEY",
     "HOOK_MESSAGE_RECEIVED_DEPTH_KEY",
     "HOOK_SOURCE_KEY",
+    "INTERACTIVE_ANSWER_TARGET_KEY",
     "KNOWLEDGE_FILE_INDEX_CONCURRENCY_ENV",
     "KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_ENV",
     "MAX_ALLOWED_CONCURRENT_KNOWLEDGE_FILE_INDEXES",
@@ -88,9 +89,9 @@ __all__ = [
     "STARTUP_MANIFEST_SANDBOX_MOUNT",
     "SUBMISSION_CONTENT_KEY",
     "TEAM_MEMBERS_CONTENT_KEY",
+    "TEAM_MODEL_PREFIX",
     "TURN_RESTRICTIONS_KEY",
     "VISIBLE_ROUTER_VOICE_ECHO_KEY",
-    "VOICE_ATTACHMENT_PLACEHOLDER",
     "VOICE_PREFIX",
     "VOICE_RAW_AUDIO_FALLBACK_KEY",
     "VOICE_SOURCE_EVENT_ID_KEY",
@@ -136,6 +137,7 @@ __all__ = [
     "runtime_env_path",
     "runtime_env_values",
     "runtime_matrix_homeserver",
+    "runtime_matrix_public_homeserver",
     "runtime_matrix_server_name",
     "runtime_matrix_ssl_verify",
     "runtime_mindroom_namespace",
@@ -163,6 +165,7 @@ __all__ = [
 # Agent names
 ROUTER_AGENT_NAME = "router"
 ROUTER_DISPLAY_NAME = "MindRoom"
+TEAM_MODEL_PREFIX = "team/"
 AGENT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_]+$")
 # "_shared" is the requester-store directory part for `user` scope in CredentialsManager.for_primary_runtime_scope.
 RESERVED_ENTITY_NAMES = frozenset({ROUTER_AGENT_NAME, "user", "_shared"})
@@ -1298,6 +1301,13 @@ def runtime_matrix_homeserver(runtime_paths: RuntimePaths) -> str:
     return homeserver
 
 
+def runtime_matrix_public_homeserver(runtime_paths: RuntimePaths) -> str | None:
+    """Return the optional browser-facing Matrix URL, falling back to the Desktop setting."""
+    return runtime_paths.env_value("MATRIX_PUBLIC_HOMESERVER") or runtime_paths.env_value(
+        "MINDROOM_DESKTOP_MATRIX_HOMESERVER",
+    )
+
+
 def runtime_matrix_ssl_verify(runtime_paths: RuntimePaths) -> bool:
     """Return whether Matrix HTTPS requests should verify certificates."""
     return runtime_paths.env_flag("MATRIX_SSL_VERIFY", default=True)
@@ -1462,9 +1472,10 @@ def find_config_path(*, process_env: Mapping[str, str]) -> Path:
 
 # Other constants
 VOICE_PREFIX = "🎤 "
-VOICE_ATTACHMENT_PLACEHOLDER = "[Attached voice message]"
 VOICE_STT_POLICY_BLOCKED_MESSAGE = "voice.stt is blocked by AI policy (speech)."
 ORIGINAL_SENDER_KEY = "com.mindroom.original_sender"
+# On a plugin answer relay: the exact question and revision it answers.
+INTERACTIVE_ANSWER_TARGET_KEY = "com.mindroom.interactive_answer_target"
 # Says an agent wrote this event, whoever's account sent it: from an account MindRoom does not manage, a message,
 # reaction, approval or job cancel never acts as its sender, and a message stays conversation history. Only the key's
 # presence counts, never its value.

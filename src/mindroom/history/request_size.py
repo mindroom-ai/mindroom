@@ -15,13 +15,8 @@ from typing import TYPE_CHECKING
 
 from mindroom.history.native import with_native_history
 from mindroom.history.request_messages import request_layout
-from mindroom.llm.prompt_cache import (
-    PromptCacheState,
-    PromptCacheStatus,
-    assess_request_prompt_cache,
-    carried_answered_audio,
-)
-from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
+from mindroom.llm.prompt_cache import PromptCacheState, PromptCacheStatus, assess_request_prompt_cache
+from mindroom.llm.request_identity import matching_answer_indices, request_prefixes
 from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_replay
 
@@ -143,20 +138,8 @@ class RequestSizer:
         an answer whose request sent inline audio that later requests omit does not anchor them.
         """
         identity = self.model.identity
-        sends_audio = "audio" not in self.model.capabilities.omitted_media
-        for index in range(len(request.messages) - 1, boundary, -1):
+        for index in matching_answer_indices(self.model, request, prefixes, boundary):
             message = request.messages[index]
-            recorded = message.meta.request_identity
-            if (
-                message.role != "assistant"
-                or recorded is None
-                or recorded != prefixes[index]
-                or (sends_audio and carried_answered_audio(request.messages, index))
-            ):
-                continue
-            routing = message.meta.cache_routing
-            if is_v2_stamp(routing) and routing != self.model.cache_route_key:
-                continue
             context = message_context_tokens(
                 message,
                 provider=identity.provider,

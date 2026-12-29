@@ -21,8 +21,8 @@ from mindroom.ai_run_metadata import (
     model_payload,
     streaming_ai_run_content,
 )
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.response import continuation_target
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.cold_cache import ColdCacheConfig

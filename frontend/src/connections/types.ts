@@ -257,9 +257,9 @@ export interface EgressCredentialService {
 }
 
 /** Why one of the caller's own stored services is not in use. */
-export type EgressInactiveReason = "shadowed" | "invalid";
+export type EgressInactiveReason = "shadowed" | "invalid" | "disabled";
 
-/** An entry in the agent's own store that the broker ignores: an administrator's service has its name, or it no longer validates. */
+/** An entry in the agent's own store that the broker ignores. */
 export interface EgressInactiveService {
   name: string;
   reason: EgressInactiveReason;

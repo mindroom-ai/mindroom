@@ -128,7 +128,7 @@ class RoomReadHistoryWindow:
     _cutoffs: tuple[int | None, int | None] | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _event_allowed: dict[str, bool] = field(default_factory=dict)
-    _readable_event_infos: dict[str, EventInfo | None] = field(default_factory=dict)
+    _authorized_event_sources: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     _replacement_originals: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     _thread_allowed: dict[str, bool] = field(default_factory=dict)
 
@@ -218,15 +218,21 @@ class RoomReadHistoryWindow:
 
     async def readable_event_info(self, event_id: str) -> EventInfo | None:
         """Return relations only after authorizing the event and its source history."""
+        source = await self.authorized_event_source(event_id)
+        return EventInfo.from_event(source) if source is not None else None
+
+    async def authorized_event_source(self, event_id: str) -> dict[str, Any] | None:
+        """Return the decrypted original after checking its history visibility."""
         if self._state is None:
             return None
-        if event_id not in self._readable_event_infos:
+        if event_id not in self._authorized_event_sources:
             source = await self._read_readable_event_source(event_id, allow_redacted=True)
             if source is not None and event_id not in self._event_allowed:
                 self._event_allowed[event_id] = await self.allows_timestamp(source.get("origin_server_ts"))
-            info = EventInfo.from_event(source) if source is not None and await self.allows_raw_event(source) else None
-            self._readable_event_infos[event_id] = info
-        return self._readable_event_infos[event_id]
+            self._authorized_event_sources[event_id] = (
+                source if source is not None and await self.allows_raw_event(source) else None
+            )
+        return self._authorized_event_sources[event_id]
 
     async def allows_raw_event(self, event: object) -> bool:
         """Verify a raw event and the history it depends on."""

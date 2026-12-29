@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 
 from mindroom import run_metadata_keys
 from mindroom.history.mid_turn_compaction import _folded_calls
+from mindroom.history.redacted_messages import blank_redacted_messages
 from mindroom.history.storage import (
     append_compaction_chunk,
     append_fold,
@@ -18,8 +21,10 @@ from mindroom.history.storage import (
     set_force_compaction,
 )
 from mindroom.history.types import HistoryScope
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_state_storage, state_store_key
 from mindroom.session_storage.dialect import array, relation, stamp, table
@@ -1403,3 +1408,53 @@ def test_ordinary_chunk_permits_unrelated_later_append_while_idle_tail_guard_rej
         require_unmodified_tail=True,
     )
     assert _replayed(store) == "S0"
+
+
+@pytest.mark.asyncio
+async def test_blanking_deleted_prompts_preserves_order_and_only_writes_once(store: ConversationStore) -> None:
+    """An untagged answer loses its prompt; a tagged coalesced answer keeps its other source."""
+    tag = render_msg_tag(sender="@ash:x", event_id="$deleted", body="Old words.")
+    note = render_msg_tag(sender="@ash:x", event_id="$deleted", body="[message deleted]")
+    kept = render_msg_tag(sender="@ash:x", event_id="$kept", body="Keep these words.")
+    relay = Message(role="user", content=render_msg_tag(sender="@ash:x", event_id="$other", body="Relay."))
+    model = ModelProvenance("scripted", "Synthetic")
+    answer = Message(role="assistant", content=f"Quoting {tag}", meta=MessageMeta(model=model))
+    coalesced = Message(role="user", content=f"{tag}\n{kept}")
+    assert (
+        _save(
+            store,
+            _run("relay", answered=("$deleted",), messages=[relay, answer]),
+            _run("coalesced", answered=("$deleted", "$kept"), messages=[coalesced, answer]),
+            _run("untouched"),
+            _run("waiting", RunStatus.paused),
+        )
+        == ["written"] * 4
+    )
+    before = store.list_runs("s1")
+    query = "SELECT seq, status FROM code_sessions_log_runs WHERE session_id = ? ORDER BY seq"
+    ordering = _query(store, query, "s1")
+
+    async def redacted(ids: tuple[str, ...]) -> dict[str, str | None]:
+        assert "$deleted" in ids
+        return {"$deleted": None}
+
+    async def blank() -> list[str]:
+        return await blank_redacted_messages(lambda: store, "s1", redacted, waiting_run_id="waiting")
+
+    with patch.object(
+        ConversationStore,
+        "save_interrupted_record",
+        autospec=True,
+        side_effect=ConversationStore.save_interrupted_record,
+    ) as save:
+        assert await blank() == ["$deleted"]
+        assert save.call_count == 2
+        assert await blank() == ["$deleted"]
+        assert save.call_count == 2
+
+    assert _query(store, query, "s1") == ordering
+    assert store.list_runs("s1") == [
+        replace(before[0], messages=[replace(relay, content="[message deleted]"), answer]),
+        replace(before[1], messages=[replace(coalesced, content=f"{note}\n{kept}"), answer]),
+        *before[2:],
+    ]

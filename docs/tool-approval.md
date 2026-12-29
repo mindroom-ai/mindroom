@@ -49,7 +49,7 @@ tool_approval:
 `rules[].arguments` checks the same supplied top-level arguments that `script` rules receive (after call decoding, before tool defaults are filled in, so omitted arguments with defaults do not match).
 String matchers use case-sensitive globs, booleans, numbers, and `null` use strict equality (`true` never matches `1`, and `false` never matches `0`), a list matches if any element matches, and multiple keys combine with AND.
 Prefer fail-closed allowlisting (`auto_approve` specific safe argument values, followed by a fallback `require_approval` rule) over denylisting dangerous values under `default: auto_approve`, because omitted defaults and path or formatting variations (where `*` matches `/`) can bypass a denylist rule.
-An `auto_approve` rule that matches `run_shell_command` by `args` only covers the default working directory unless the rule also matches `workdir`.
+An `auto_approve` rule that matches `args` for the built-in `run_shell_command` or `run_worker_command` only covers the default working directory unless the rule also matches `workdir`.
 Avoid glob allowlists on shell commands or free-text arguments (for example, `command: "git status*"` also matches `git status; rm -rf ~`); use a `script` rule when you need to parse, normalize, or denylist argument values.
 
 [`config_manager`](tools/agent-orchestration.md#config_manager) calls that only read configuration, `manage_config(operation="inspect")` and `manage_agent(operation="validate")`, never ask for approval, even when a rule matches them or `default` is `require_approval`.
@@ -87,14 +87,17 @@ The MCP gateway cannot pause for approval, so it still hides or rejects function
 In MindRoom Chat, open **Activity → Needs you** and choose **Approve** or **Deny** on the pending request, if offered.
 You can also answer the card where the request was posted:
 
-- React to the approval card with `✅` to approve the tool call.
-- Reply to the card to deny the call; the start of the reply is recorded as the denial reason.
+- React to the approval card with `✅` to approve the tool call or `❌` to deny it.
+- Reply to the card to deny the call with a reason; the start of the reply is recorded as the denial reason.
 - Only the original human requester can approve or deny their pending call.
   A plugin can let them answer elsewhere, such as from a chat message; see [Deciding approvals from a plugin](plugins.md#deciding-approvals-from-a-plugin).
   When an agent acts on a request relayed by another agent's reply, the original human is asked.
 - Tool calls requested by agents, the system, or configured bridge bots are denied instead of waiting for approval.
 - An unanswered card expires after its `timeout_days` and the call is denied.
 - A gated call can also be approved once, ahead of time, when an agent schedules it; see [Pre-Approved Tool Calls](scheduling.md#pre-approved-tool-calls).
+
+In Element X, a reply only denies the call from inside the thread view, so use `❌` to deny reliably.
+If the card says the full arguments are too long to show, use MindRoom Chat to review them before approving.
 
 With background jobs on, the default, most gated calls ask from their job instead; see [Background job approvals](tools/agent-orchestration.md#approvals) for how long the reply waits and what Stop does.
 A call that pauses its reply instead, such as a tool that asks for confirmation itself, a subagent call, or any gated call with background jobs off, works as follows.
@@ -140,7 +143,7 @@ Have the agent retry with a smaller payload, such as saving large content to a w
 
 ## Tools That Cannot Pause for Approval
 
-The [OpenAI-compatible API](openai-api.md) has no approval cards, so it hides every tool function that matches a required-approval rule, including script rules.
+[Chat completions](openai-api.md) hide tool functions that could require approval, including under script rules; [runs started by mapped human requesters](run-api.md#approve-a-tool-call) can ask for approval over the API.
 Skill and knowledge-search functions (`skill` and `search_knowledge_base`) cannot pause for approval on any channel, so they are hidden when a required-approval rule or `default: require_approval` applies to them.
 Add an `auto_approve` rule for such a function to keep it available.
 

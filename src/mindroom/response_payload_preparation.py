@@ -15,27 +15,28 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.attachments.ids import merge_attachment_ids
-from mindroom.config.resolution import uses_graph_memory
-from mindroom.constants import VOICE_PREFIX
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
 )
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
-from mindroom.matrix.media import caption_from_media_content, is_matrix_media_msgtype
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
+from mindroom.reply_turn.enrichment import (
+    absent_mentioned_entities_items,
+    personal_status_items,
+    with_silent_schedule_delivery,
+)
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
 from mindroom.thread_utils import unjoined_mentions_in_sources
 from mindroom.timing import elapsed_ms_between, emit_elapsed_timing
 from mindroom.turn_restrictions import TurnRestrictions
-from mindroom.turns.facts import source_disposition_for
+from mindroom.turns.facts import command_for, source_disposition_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -124,7 +125,6 @@ class ResponsePayloadPreparation:
     # A route's ``ROUTE_REVISION_KEY`` as it arrived: which edit of its lone message its prompt is.
     routed_revision: Any = None
     human_route: bool = False
-    routed_voice_transcripts: Mapping[str, str] = field(default_factory=dict)
     commit_routed_edit: _CommitRoutedEdit | None = None
     on_model_response_selected: Callable[[], Awaitable[None]] | None = None
     select_team_mode: bool = False
@@ -162,14 +162,9 @@ class ResponsePayloadPreparer:
                 request, preparation = await self._with_routed_edit(request, preparation, source, revision)
         dispatch = preparation.dispatch
         unjoined = unjoined_mentions_in_sources(sources.values(), preparation.room, runtime.config, deps.runtime_paths)
-        original_human_prompts = (
-            self._routed_human_prompts(request, preparation, sources)
-            if preparation.human_route and uses_graph_memory(runtime.config, self.agent_name)
-            else ()
-        )
         return replace(
             request,
-            original_human_prompts=original_human_prompts,
+            routed_requester_reply=preparation.human_route and self._is_routed_requester_reply(request, sources),
             payload_preparation=replace(
                 preparation,
                 dispatch=replace(
@@ -179,37 +174,27 @@ class ResponsePayloadPreparer:
             ),
         )
 
-    def _routed_human_prompts(
+    def _is_routed_requester_reply(
         self,
         request: ResponseRequest,
-        preparation: ResponsePayloadPreparation,
         sources: Mapping[str, ResolvedVisibleMessage],
-    ) -> tuple[tuple[str, str], ...]:
-        """Resolve evidence from the original events, never from the steward's composed prompt."""
-        if len(request.prompt_source_event_ids) == 1 and preparation.routed_revision:
-            return ()
-        prompts: list[tuple[str, str]] = []
-        for event_id, source in sources.items():
-            if (
-                source.event_type != "m.room.message"
-                or not source.original_content_known
-                or source.latest_event_id != event_id
-                or source.edited_timestamp is not None
-                or carries_agent_authored_marker(source.content)
-            ):
-                continue
+    ) -> bool:
+        # The hidden event authenticates the handoff, not the authorship of its prompt.
+        if not sources or len(sources) != len(request.prompt_source_event_ids):
+            return False
+        for source in sources.values():
+            if carries_agent_authored_marker(source.content):
+                return False
             facts = self.ingress.classify_source(source.sender, {"content": source.content}, room_id=request.room_id)
-            if facts.run_requester_id != request.response_envelope.requester_id:
-                continue
-            msgtype = source.content.get("msgtype")
-            body = source.body if msgtype == "m.text" else None
-            if msgtype == "m.audio" and (transcript := preparation.routed_voice_transcripts.get(event_id)):
-                body = transcript.removeprefix(VOICE_PREFIX)
-            elif is_matrix_media_msgtype(msgtype):
-                body = caption_from_media_content(source.content, source.content.get("body"))
-            if body and (text := facts.human_evidence_text(body)) is not None:
-                prompts.append((event_id, text))
-        return tuple(prompts)
+            if (
+                not facts.origin._human_authored
+                or facts.run_requester_id != request.response_envelope.requester_id
+                or facts.aimed_at_owner
+                or command_for(facts, source.body) is not None
+                or source_disposition_for(facts, source.body) is not None
+            ):
+                return False
+        return True
 
     async def _with_routed_edit(
         self,
@@ -356,6 +341,7 @@ class ResponsePayloadPreparer:
     ) -> ResponseRequest:
         """Return ``request`` with what its ``system:enrich`` hooks and the room's ``agent_instructions`` add.
 
+        It also gets the status of the person who started the turn.
         ``target_member_names`` names a team turn's members and is None for an agent turn.
         """
         hook_coro = self.ingress_hook_runner.apply_system_enrichment(
@@ -365,7 +351,8 @@ class ResponsePayloadPreparer:
             target_member_names=target_member_names,
             turn_id=request.turn_id,
         )
-        runtime = self.ingress_hook_runner.hook_context.runtime
+        hook_context = self.ingress_hook_runner.hook_context
+        runtime = hook_context.runtime
         if runtime.client is not None:
             items, instructions_item = await asyncio.gather(
                 hook_coro,
@@ -373,10 +360,30 @@ class ResponsePayloadPreparer:
             )
         else:
             items, instructions_item = await hook_coro, None
-        filtered = tuple(item for item in (*items, *request.system_enrichment_items) if item.key != "room_instructions")
+        hook_items, caller_items = (
+            tuple(item for item in group if item.key != "room_instructions")
+            for group in (items, request.system_enrichment_items)
+        )
+        volatile = tuple(item for item in hook_items if item.cache_policy == "volatile")
+        system_items = (*(item for item in hook_items if item.cache_policy == "stable"), *caller_items)
         if instructions_item is not None:
-            filtered = (*filtered, instructions_item)
-        return replace(request, system_enrichment_items=filtered)
+            system_items = (*system_items, instructions_item)
+        status_items = personal_status_items(
+            request.response_envelope,
+            entity_name=self.agent_name,
+            config=runtime.config,
+            runtime_paths=hook_context.runtime_paths,
+        )
+        return replace(
+            request,
+            system_enrichment_items=system_items,
+            transient_enrichment_items=(*request.transient_enrichment_items, *status_items, *volatile),
+            member_enrichment_items=(
+                with_silent_schedule_delivery(volatile, request.response_envelope)
+                if target_member_names is not None
+                else ()
+            ),
+        )
 
     async def _build_payload(
         self,

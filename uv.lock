@@ -4241,6 +4241,9 @@ supabase = [
 tavily = [
     { name = "tavily-python" },
 ]
+tinyfish = [
+    { name = "httpx" },
+]
 todoist = [
     { name = "todoist-api-python" },
 ]
@@ -4420,6 +4423,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'serper'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'shopify'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'spotify'", specifier = ">=0.27" },
+    { name = "httpx", marker = "extra == 'tinyfish'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'website'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'whatsapp'", specifier = ">=0.27" },
     { name = "httpx2", specifier = ">=2.15.1" },
@@ -4439,7 +4443,7 @@ requires-dist = [
     { name = "mdit-py-plugins", specifier = ">=0.5" },
     { name = "mem0ai", marker = "extra == 'mem0'", specifier = ">=2.2.1" },
     { name = "microsoft-copilot-sdk", marker = "extra == 'github-copilot'", specifier = "~=2.0.4" },
-    { name = "mindroom-nio", extras = ["e2e"], specifier = "==1.4.13" },
+    { name = "mindroom-nio", extras = ["e2e"], specifier = "==1.5.2" },
     { name = "moviepy", marker = "extra == 'moviepy-video-tools'" },
     { name = "neo4j", marker = "extra == 'neo4j'" },
     { name = "newspaper4k", marker = "extra == 'newspaper'" },
@@ -4532,7 +4536,7 @@ requires-dist = [
     { name = "youtube-transcript-api", marker = "extra == 'youtube'" },
     { name = "zep-cloud", marker = "extra == 'zep'", specifier = ">=3.3,<4" },
 ]
-provides-extras = ["agent-manager", "agentql", "airflow", "apify", "approved-egress", "arxiv", "atlassian", "attachments", "aws-bedrock", "aws-lambda", "aws-ses", "baidusearch", "bitbucket", "boxd", "brandfetch", "brightdata", "browser", "browser-mcp", "browserbase", "cal-com", "calculator", "callback-manager", "cartesia", "chat-ui", "chromadb", "claude-agent", "clickup", "code-mode", "coding", "compact-context", "composio", "config-manager", "contacts", "crawl4ai", "csv", "custom-api", "daytona", "delegate", "desktop", "discord", "docker", "duckdb", "duckduckgo", "dynamic-tools", "dynamic-workflow", "e2b", "egress-credentials", "eleven-labs", "email", "email-invite", "exa", "external-trigger-manager", "fal", "file", "file-generation", "filesystem", "financial-datasets-api", "firecrawl", "gemini", "giphy", "github", "github-copilot", "gmail", "google-bigquery", "google-calendar", "google-docs", "google-drive", "google-maps", "google-scholar", "google-sheets", "google-tasks", "googlesearch", "groq", "hackernews", "homeassistant", "invite-router", "jina", "knowledge-excel", "knowledge-graph", "kubernetes", "linear", "linkup", "lumalabs", "matrix-api", "matrix-calls", "matrix-e2ee", "matrix-live-video", "matrix-message", "matrix-room", "matrix-user", "matrix-voice-message", "mem0", "memory", "microsoft-files", "microsoft-meetings", "microsoft-onenote", "microsoft-people", "microsoft-sharepoint", "microsoft-teams", "microsoft-todo", "modelslabs", "moviepy-video-tools", "neo4j", "newspaper", "notion", "numpy", "oauth-connections", "openai", "openclaw-compat", "openweather", "outlook-calendar", "outlook-mail", "oxylabs", "pandas", "polls", "postgres", "pubmed", "python-sandbox", "react", "reasoning", "reddit", "redshift", "reminders", "replicate", "report-publishing", "resend", "scheduler", "scrapegraph", "script", "searxng", "self-config", "sentence-transformers", "serpapi", "serper", "shared-directories", "shell", "shopify", "skill-manage", "slack", "sleep", "spider", "spotify", "sql", "stop-reply", "supabase", "tavily", "telegram", "temporary-secrets", "terminal", "thread-links", "thread-model", "thread-move", "thread-resolution", "thread-snooze", "thread-summary", "thread-tags", "todo", "todoist", "trafilatura", "trello", "triggers", "twilio", "unsplash", "update-awareness", "usage-stats", "visualization", "webex", "website", "whatsapp", "wikipedia", "workflow", "x", "yfinance", "youtube", "zendesk", "zep", "zoom"]
+provides-extras = ["agent-manager", "agentql", "airflow", "apify", "approved-egress", "arxiv", "atlassian", "attachments", "aws-bedrock", "aws-lambda", "aws-ses", "baidusearch", "bitbucket", "boxd", "brandfetch", "brightdata", "browser", "browser-mcp", "browserbase", "cal-com", "calculator", "callback-manager", "cartesia", "chat-ui", "chromadb", "claude-agent", "clickup", "code-mode", "coding", "compact-context", "composio", "config-manager", "contacts", "crawl4ai", "csv", "custom-api", "daytona", "delegate", "desktop", "discord", "docker", "duckdb", "duckduckgo", "dynamic-tools", "dynamic-workflow", "e2b", "egress-credentials", "eleven-labs", "email", "email-invite", "exa", "external-trigger-manager", "fal", "file", "file-generation", "filesystem", "financial-datasets-api", "firecrawl", "gemini", "giphy", "github", "github-copilot", "gmail", "google-bigquery", "google-calendar", "google-docs", "google-drive", "google-maps", "google-scholar", "google-sheets", "google-tasks", "googlesearch", "groq", "hackernews", "homeassistant", "invite-router", "jina", "knowledge-excel", "knowledge-graph", "kubernetes", "linear", "linkup", "lumalabs", "matrix-api", "matrix-calls", "matrix-e2ee", "matrix-live-video", "matrix-message", "matrix-room", "matrix-user", "matrix-voice-message", "mem0", "memory", "microsoft-files", "microsoft-meetings", "microsoft-onenote", "microsoft-people", "microsoft-sharepoint", "microsoft-teams", "microsoft-todo", "modelslabs", "moviepy-video-tools", "neo4j", "newspaper", "notion", "numpy", "oauth-connections", "openai", "openclaw-compat", "openweather", "outlook-calendar", "outlook-mail", "oxylabs", "pandas", "personal-status", "polls", "postgres", "pubmed", "python-sandbox", "react", "reasoning", "reddit", "redshift", "reminders", "replicate", "report-publishing", "resend", "scheduler", "scrapegraph", "script", "searxng", "self-config", "sentence-transformers", "serpapi", "serper", "shared-directories", "shell", "shopify", "skill-manage", "slack", "sleep", "spider", "spotify", "sql", "stop-reply", "supabase", "tavily", "telegram", "temporary-secrets", "terminal", "thread-links", "thread-model", "thread-move", "thread-resolution", "thread-snooze", "thread-summary", "thread-tags", "tinyfish", "todo", "todoist", "trafilatura", "trello", "triggers", "twilio", "unsplash", "update-awareness", "usage-stats", "visualization", "webex", "website", "whatsapp", "wikipedia", "workflow", "x", "yfinance", "youtube", "zendesk", "zep", "zoom"]
 
 [package.metadata.requires-dev]
 desktop-helper = [
@@ -4580,7 +4584,7 @@ dev = [
 
 [[package]]
 name = "mindroom-nio"
-version = "1.4.13"
+version = "1.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -4592,9 +4596,9 @@ dependencies = [
     { name = "pycryptodome" },
     { name = "unpaddedbase64" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/04/98/e590694c3cfd0a5e3bb01512c8413694b10aaabb72208abc2e4be42df5da/mindroom_nio-1.4.13.tar.gz", hash = "sha256:1fa8dfcf9ae837b85cb1c10aac7afcda35e07b5db0a1161ac8739042175b2d9e", size = 235616, upload-time = "2026-12-16T03:00:24.506Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6a/ac/4740ba6850c87ca6fe86d56571a4ef1bb7634801e4a0961a4d2e509f1b98/mindroom_nio-1.5.2.tar.gz", hash = "sha256:84bdc6bbbd04508b74b8484eb4403e1c6f84d43daa5c2cd3f565eed5a2221f8a", size = 248032, upload-time = "2026-12-28T01:28:51.59Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b3/ce/f85c6286e0965320a98f26634d0569da28795648c4cc4ec6561ac56fcd85/mindroom_nio-1.4.13-py3-none-any.whl", hash = "sha256:340a924e635f0bae028424ab36baa5388726cf5df7c9d2972f31b9b018cd4759", size = 272207, upload-time = "2026-12-16T03:00:22.927Z" },
+    { url = "https://files.pythonhosted.org/packages/94/ce/a8b91c1a1d66211f21e135acdd5e3dfcdc8ddb8d01f0f8de45eaee998408/mindroom_nio-1.5.2-py3-none-any.whl", hash = "sha256:bf28fcfab0b540ead77c7868bd0044dfb4ded5f7f7dfc394d8ed3c45394b9cfa", size = 285623, upload-time = "2026-12-28T01:28:49.895Z" },
 ]
 
 [package.optional-dependencies]

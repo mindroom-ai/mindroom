@@ -16,8 +16,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ToolConfigEntry
 from mindroom.config.resolution import room_activity
 from mindroom.config.room_activity import AgentRoomActivityConfig, RoomActivityConfig
-from mindroom.hooks.enrichment import is_transient_context
-from mindroom.llm.messages import stable_serialize
+from mindroom.llm.messages import is_transient_context, stable_serialize
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.room_activity.note import (

@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import StructuredOutput, TokenCounter
     from mindroom.llm.usage import HelperUsage
 
-IDENTITY = ModelIdentity(id="claude-sonnet-5-5", provider="Anthropic")
+IDENTITY = ModelIdentity(id="claude-sonnet-5-6", provider="Anthropic")
 LUNA = ModelIdentity(id="gpt-6-luna", provider="OpenAI")
 _ANSWERED_AT = 1_790_000_000
 

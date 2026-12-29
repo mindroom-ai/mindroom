@@ -8,7 +8,7 @@ import json
 import weakref
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 import pytest
@@ -17,10 +17,10 @@ from structlog.testing import capture_logs
 from mindroom import agents, ai
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, cli_callable
 from mindroom.agent_cli.lifetime import current_cli_lifetime
-from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ToolConfigEntry
@@ -28,43 +28,54 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.delivery_gateway import _silent_run_trace
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
+from mindroom.history.interrupted_replay import stopped_attempt_account
 from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
-from mindroom.llm.events import ToolCompleted, ToolProgress
+from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.redaction import REDACTED
+from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, render_body
+from mindroom.reply_scope import SpanHandle
 from mindroom.response_turn import collect_streamed_response_content
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
+from mindroom.tool_jobs.control import pending_human_messages_context
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system import toolkit_builder
+from mindroom.tool_system.agent_tool_calls import AgentToolCallStep
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.call_record import record_call
+from mindroom.tool_system.cli_events import emit_cli_tool_event, managed_shell_events, stream_cli_events
 from mindroom.tool_system.context_scope import current_call
-from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content
+from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content, message_tool_trace
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import get_call_progress_sink, note_call_refusal, tool_runtime_context
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import ScriptedAgents
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (
     ScriptedProvider,
     install_scripted_shell,
     offered_tools,
-    settled_receipt,
+    settled_shell_call,
     shell_cli_owner,
 )
+from tests.reply_span_helpers import reply_span
 from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.tool_job_helpers import tool_job_runtime
@@ -75,6 +86,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_cli.session import TurnToolRegistry
+    from mindroom.tool_jobs.runtime import _JobWait
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -114,11 +126,11 @@ async def _respond(
         return (await ai.ai_response(turn, runtime.runtime_paths, runtime.config)).text
 
 
-def _tool_outputs(provider: ScriptedProvider, request: int = 1) -> list[str]:
+def _tool_outputs(provider: ScriptedProvider | ScriptedModel, request: int = 1) -> list[str]:
     return [message.get_content_string() for message in provider.requests[request].messages if message.role == "tool"]
 
 
-def _tool_output(provider: ScriptedProvider) -> str:
+def _tool_output(provider: ScriptedProvider | ScriptedModel) -> str:
     return _tool_outputs(provider)[0]
 
 
@@ -448,17 +460,7 @@ async def test_nested_shell_exception_is_masked_before_the_cli_receipt_and_call_
             detail = f"launch failed: T{shell_env.token}/W{shell_env.window}"
             raise ShellLaunchError(detail)
         owner = shell_cli_owner(running_api)
-        await owner.operation(
-            ToolCallOperation(
-                operation="tools.call",
-                call_id=call_id,
-                toolkit="shell",
-                function="run_shell_command",
-                arguments={"args": "inner"},
-            ),
-            window=shell_env.window,
-        )
-        receipt = await settled_receipt(owner, str(call_id))
+        receipt = await settled_shell_call(owner, shell_env.window, call_id, "inner")
         receipts.append(receipt)
         return str(receipt["outcome"])
 
@@ -534,6 +536,195 @@ async def test_a_backgrounded_native_shell_masks_cli_secrets_in_job_handle_and_r
         assert f"W{REDACTED}" in surface
         assert token not in surface
         assert window not in surface
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release", ["steer", "timeout"])
+async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # noqa: PLR0915 - one release and recovery flow.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    release: Literal["steer", "timeout"],
+) -> None:
+    """The shell can keep working after handoff, but the original reply keeps only its foreground observations."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.background_tool_jobs.enabled = True
+    arguments = {"args": "outer", "background_after": 60} if release == "timeout" else {"args": "outer"}
+    runtime.config.background_tool_jobs.exclude_toolkits = ["calculator"]
+    provider = ScriptedModel(
+        [
+            *(
+                calls(tool_call("calculate", call_id, action="add", a=value, b=0))
+                for call_id, value in (("call_a", 1), ("call_b", 2), ("call_a", 3))
+            ),
+            calls(tool_call("run_shell_command", "provider-1-0", **arguments)),
+            answer("done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": provider})
+    started, finish, finished, nested_blocked = (asyncio.Event() for _ in range(4))
+    early, cancelled, pending, late = (uuid4() for _ in range(4))
+    receipts = []
+
+    async def run_shell_command(args: str) -> str:
+        if args != "outer":
+            if args in {"cancelled", "pending"}:
+                nested_blocked.set()
+                await finish.wait()
+            return f"{args} finished"
+        shell_env = current_agent_cli_shell_env()
+        assert shell_env is not None
+        assert shell_env.window is not None
+        owner = shell_cli_owner(running_api)
+        receipts.append(await settled_shell_call(owner, shell_env.window, early, "early"))
+        async with asyncio.TaskGroup() as group:
+            cancelling = group.create_task(settled_shell_call(owner, shell_env.window, cancelled, "cancelled"))
+            await asyncio.wait_for(nested_blocked.wait(), 5)
+            await owner.cancel_call(str(cancelled), window=shell_env.window)
+        assert cancelling.result()["status"] == "cancelled"
+        for call_id, command in ((pending, "pending"), (late, "late")):
+            receipts.append(await settled_shell_call(owner, shell_env.window, call_id, command))
+        finished.set()
+        return "outer finished"
+
+    install_scripted_shell(monkeypatch, run_shell_command)
+    ctx = replace(
+        _turn_context(),
+        run_id=None,
+        execution_identity=runtime.execution_identity,
+        show_tool_calls=True,
+        supports_native_tool_approval=True,
+    )
+    presentation = CollectedStreamPresentation(show_tool_calls=True)
+    jobs = await tool_job_runtime(tmp_path)
+    if release == "timeout":
+        wait = jobs.wait
+
+        async def expired_wait(job_id: str, *, timeout: float, **kwargs: Any) -> _JobWait:  # noqa: ANN401, ASYNC109
+            assert timeout > 0
+            await started.wait()
+            return await wait(job_id, timeout=0, **kwargs)
+
+        monkeypatch.setattr(jobs, "wait", expired_wait)
+    assert ctx.room_id is not None
+    principal = jobs.journal.principal("helper")
+    try:
+        async with reply_span(
+            principal,
+            source_event_id="$source",
+            room_id=ctx.room_id,
+            thread_id=ctx.thread_id,
+            placeholder_event_id="$answer",
+        ) as span:
+            finish_audit_only = await record_call("audit_only", {})
+            await finish_audit_only("done")
+            with (
+                tool_runtime_context(runtime),
+                background_runtime_scope(runtime.runtime_paths, jobs),
+                pending_human_messages_context(started if release == "steer" else None),
+            ):
+                async for event in ai.stream_agent_response(ctx, runtime.runtime_paths, runtime.config):
+                    presentation.apply_chunk(event)
+                    if isinstance(event, ToolStarted) and event.call.tool_call_id == str(pending):
+                        stale = Segment(
+                            "answer",
+                            presentation.response_text,
+                            span.span_id,
+                            tuple(presentation.tool_trace),
+                        )
+                        assert (
+                            await span.runtime.write_ahead(span, Presentation(segments=(stale,)))
+                            is ProgressPermission.SEND
+                        )
+                        started.set()
+                    if isinstance(event, ToolCompleted) and event.call.tool_call_id == "provider-1-0":
+                        job_id = json.loads(str(event.call.result))["job_id"]
+                        finish.set()
+                        await asyncio.wait_for(finished.wait(), 5)
+        *calculations, outer, first, abandoned, handoff = presentation.tool_trace
+        assert [entry.tool_call_id for entry in calculations] == ["call_a", "call_b", "call_a"]
+        assert outer.background_job_id is first.background_job_id is None
+        assert first.result_preview == "early finished"
+        assert (abandoned.tool_call_id, abandoned.type, abandoned.background_job_id) == (
+            str(cancelled),
+            "tool_call_started",
+            None,
+        )
+        assert (handoff.background_job_id, handoff.result_preview) == (job_id, None)
+        assert handoff.parent_bash_call_id == outer.tool_call_id == "provider-1-0"
+        assert [receipt["outcome"] for receipt in receipts] == ["early finished", "pending finished", "late finished"]
+        stored = list(map(json.loads, await principal.replies.tool_calls((span.span_id,))))
+        assert [call["tool_call_id"] for call in stored if call["tool_name"] == "calculate"] == [
+            "call_a",
+            "call_b",
+            "call_a",
+        ]
+        [record] = [call for call in stored if call.get("tool_call_id") == str(pending)]
+        assert (record["type"], record["background_job_id"]) == ("tool_call_started", job_id)
+        restarted = replace(span.runtime, generation="restarted")
+        await restarted.start()
+        async with restarted.span_scope():
+            replay = await restarted.claim(sources=span.span.sources, room_id=ctx.room_id, thread_id=ctx.thread_id)
+            assert isinstance(replay, SpanHandle)
+            body, (*_, restored) = render_body(replay.base)
+            assert "⏳" not in body
+            assert (restored.background_job_id, restored.args_preview) == (job_id, "args=pending")
+            guidance, account = stopped_attempt_account(await restarted.interrupted_tool_calls(replay), partial_text="")
+            assert job_id in account
+            assert "args=pending" not in guidance + account
+            entries = message_tool_trace(await _silent_run_trace(replay, ()))
+            assert entries is not None
+            assert [(entry.tool_name, entry.tool_call_id) for entry in entries] == [
+                ("audit_only", None),
+                ("calculate", "call_a"),
+                ("calculate", "call_b"),
+                ("calculate", "call_a"),
+                (outer.tool_name, outer.tool_call_id),
+                (first.tool_name, first.tool_call_id),
+                (abandoned.tool_name, abandoned.tool_call_id),
+                (handoff.tool_name, handoff.tool_call_id),
+            ]
+            assert [entry.args_preview for entry in entries[1:4]] == [entry.args_preview for entry in calculations]
+            assert entries[-1].background_job_id == job_id
+    finally:
+        await jobs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_handoff_seal_stays_with_its_shell_and_stream() -> None:
+    """A sibling invocation and a new reply stream keep their own forwarding."""
+    key = ToolKey("demo", "demo")
+
+    def start(call_id: str) -> None:
+        emit_cli_tool_event(AgentToolCallStep("started", key, ReportedCall(call_id, "demo", {})), "parent")
+
+    async def child() -> AsyncIterator[None]:
+        start("child")
+        yield None
+
+    async def source() -> AsyncIterator[None]:
+        with managed_shell_events("a" * 16, "parent") as shell:
+            start("handoff")
+            with managed_shell_events("b" * 16, "parent"):
+                start("sibling")
+                shell.seal()
+                emit_cli_tool_event(
+                    AgentToolCallStep("completed", key, ReportedCall("sibling", "demo", {}, result="ok")),
+                    "parent",
+                )
+            start("late")
+            [event] = [event async for event in stream_cli_events(child())]
+            assert isinstance(event, ToolStarted)
+            assert event.call.tool_call_id == "child"
+        yield None
+
+    events = [event async for event in stream_cli_events(source()) if event is not None]
+    assert [(type(event), event.call.tool_call_id, event.call.background_job_id) for event in events] == [
+        (ToolStarted, "handoff", None),
+        (ToolStarted, "sibling", None),
+        (ToolCompleted, "handoff", "a" * 16),
+        (ToolCompleted, "sibling", None),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1050,6 +1241,72 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
 
 
 @pytest.mark.asyncio
+async def test_stopping_minimal_cli_delegation_keeps_the_childs_finished_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Stop cancels the inline child; a later CLI continuation sends its completed work as history."""
+    runtime = _helper_runtime(tmp_path, running_api, memory_backend="none")
+    runtime.config.agents["helper"].delegate_to = ["code"]
+    runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["calculator"])
+    with_responder_access(runtime.config, "code", users=[runtime.requester_id])
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    working = asyncio.Event()
+
+    async def wait_for_stop() -> None:
+        working.set()
+        await asyncio.Event().wait()
+
+    finished = tool_call("calculate", "finished", action="add", a=2, b=3)
+    child = ScriptedModel([calls(finished), [Await(wait_for_stop)], answer("Child continued")])
+    start = _call_and_wait(
+        str(uuid4()),
+        "delegate",
+        "run_subagent",
+        {
+            "agent_name": "code",
+            "task": "Calculate",
+            "title": "Read calculation",
+        },
+    )
+    parent = ScriptedProvider(steps=[[("bash", {"command": start})]])
+    ScriptedAgents({"helper": parent, "code": child}).install(monkeypatch)
+
+    running = asyncio.create_task(_respond(runtime, agent_mode="minimal"))
+    try:
+        await asyncio.wait_for(working.wait(), 10)
+    finally:
+        request_task_cancel(running, cancel_source="user_stop")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(running, 10)
+    [path] = runtime.runtime_paths.storage_root.glob("agents/code/workspace/.mindroom/delegations/*/*/run.json")
+    stopped = json.loads(path.read_text())
+    assert stopped["status"] == "cancelled"
+    assert not running_api._owners
+
+    follow_up = _call_and_wait(
+        str(uuid4()),
+        "delegate",
+        "continue_subagent",
+        {
+            "subagent_id": stopped["subagent_id"],
+            "message": "What did you finish?",
+        },
+    )
+    parent.steps.extend([[("bash", {"command": follow_up})], "Parent continued"])
+    assert (await asyncio.wait_for(_respond(runtime, agent_mode="minimal"), 15)).endswith("Parent continued")
+    [receipt] = _tool_outputs(parent, request=-1)
+    assert "Child continued" in receipt
+    assert len(child.requests) == 3
+    history = child.requests[-1].messages
+    assert [call for message in history for call in message.tool_calls or ()] == [finished]
+    assert [message.content for message in history if message.tool_call_id == "finished"] == [
+        '{"operation": "addition", "result": 5.0}',
+    ]
+
+
+@pytest.mark.asyncio
 async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_own_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1080,7 +1337,22 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
         "calculate",
         {"action": "add", "a": 17, "b": 20},
     )
-    grandchild = ScriptedProvider(steps=[[("run_shell_command", {"args": calculate})], "grandchild done"])
+    sinks = []
+
+    async def child_worker_progress() -> None:
+        sink = get_call_progress_sink()
+        sinks.append(sink)
+        if sink is not None:
+            sink("Starting the child's worker")
+        note_call_refusal()
+        await asyncio.sleep(0)
+
+    grandchild = ScriptedModel(
+        [
+            [Await(child_worker_progress), *calls(tool_call("run_shell_command", "calculate", args=calculate))],
+            answer("grandchild done"),
+        ],
+    )
     ScriptedAgents({"helper": root, "middle": middle, "code": grandchild}).install(monkeypatch)
 
     async with asyncio.timeout(20):
@@ -1093,7 +1365,11 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
         assert "complete_goal" not in offered_tools(provider.requests[0])
         assert GOAL_INSTRUCTIONS not in goal_context(provider.requests[0].messages)
     assert "middle done" in _tool_output(root)
-    assert "grandchild done" in _tool_output(middle)
+    delegation_output = _tool_output(middle)
+    assert "grandchild done" in delegation_output
+    [*_, receipt] = [json.loads(line) for line in delegation_output.splitlines() if line.startswith("{")]
+    assert sinks == [None]
+    assert (receipt["status"], receipt["progress"], receipt["error_kind"]) == ("completed", None, None)
     output = _tool_output(grandchild)
     receipts = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
     assert receipts, output
