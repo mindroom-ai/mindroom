@@ -54,6 +54,8 @@ def _worker_record_path(worker_root: Path) -> Path | None:
 # the directory holding it. The digest-bound directory name cannot be claimed for another worker's key.
 # Every other field is discarded and the owner writes a fresh idle control record, so the worker is listed,
 # idle-stopped, shut down, and retired again while its container is only addressed by the name derived from the key.
+# Older v2 startups could miss inaccessible mounted records. Docker construction still looks for these orphans,
+# but on v2 it neither reads nor rewrites existing control records.
 # Unverifiable records are skipped with a warning and the old file stays inert inside the worker's own root.
 # Coverage: tests/test_docker_worker_backend.py::test_docker_backend_adopts_legacy_mounted_worker_records;
 # tests/test_docker_worker_backend.py::test_docker_backend_skips_unverifiable_legacy_worker_records;
@@ -172,9 +174,10 @@ def migrate_legacy_docker_worker_records(
     *,
     control_root: Path,
     create_idle_record: Callable[[str], None],
+    rewrite_control_records: bool,
     blockers: list[str] | None = None,
 ) -> None:
-    """Converge local metadata without trusting old lifecycle values or contacting Docker."""
+    """Adopt missing control records and, on older volumes, rewrite existing ones."""
     pending = [] if blockers is None else blockers
     try:
         workers_mode = _path_mode(workers_root)
@@ -190,7 +193,11 @@ def migrate_legacy_docker_worker_records(
             return
         if not stat.S_ISDIR(workers_mode):
             return
-        updated = _drop_retired_docker_worker_record_keys(control_root, blockers) if control_mode else 0
+        updated = (
+            _drop_retired_docker_worker_record_keys(control_root, blockers)
+            if control_mode and rewrite_control_records
+            else 0
+        )
         keys = _legacy_docker_worker_keys(workers_root, control_root=control_root, blockers=blockers)
     except OSError:
         pending.append(f"docker_worker_metadata: cannot scan {workers_root}")

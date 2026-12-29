@@ -393,7 +393,13 @@ def _new_worker_metadata(worker_key: str, container_name: str, now: float) -> _D
     )
 
 
-def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[str] | None = None) -> None:
+def _migrate_worker_metadata(
+    workers_root: Path,
+    *,
+    prefix: str,
+    rewrite_control_records: bool,
+    blockers: list[str] | None = None,
+) -> None:
     def create_idle_record(worker_key: str) -> None:
         paths = _docker_worker_paths(workers_root, worker_dir_name(worker_key))
         if paths.root.is_symlink() or paths.metadata_dir.is_symlink():
@@ -409,6 +415,7 @@ def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[
         workers_root,
         control_root=workers_root / _WORKER_CONTROL_DIRNAME,
         create_idle_record=create_idle_record,
+        rewrite_control_records=rewrite_control_records,
         blockers=blockers,
     )
 
@@ -416,7 +423,12 @@ def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[
 def migrate_docker_worker_metadata(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
     """Bring preexisting Docker worker metadata up to date without opening a Docker client."""
     workers_root = docker_workers_root(runtime_paths.storage_root)
-    _migrate_worker_metadata(workers_root, prefix=docker_worker_name_prefix(runtime_paths), blockers=blockers)
+    _migrate_worker_metadata(
+        workers_root,
+        prefix=docker_worker_name_prefix(runtime_paths),
+        rewrite_control_records=True,
+        blockers=blockers,
+    )
 
 
 def _set_docker_request_timeout(client: _DockerClient, timeout_seconds: float) -> None:
@@ -616,10 +628,13 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         )
         self._runtime_namespace = _runtime_namespace_for_workers_root(self._workers_root)
         self._workers_root.mkdir(parents=True, exist_ok=True)
-        # Unstamped standalone or rebased backends still need the bulk migration. Record reads handle
-        # retired fields that earlier releases could miss before stamping the volume.
-        if not inspect_primary_storage_format(self._storage_root).v2_converged:
-            _migrate_worker_metadata(self._workers_root, prefix=self.config.name_prefix)
+        # Earlier startups could stamp v2 while a mounted record was inaccessible. Only look for
+        # missing control records on v2; normal reads already handle retired fields in existing ones.
+        _migrate_worker_metadata(
+            self._workers_root,
+            prefix=self.config.name_prefix,
+            rewrite_control_records=not inspect_primary_storage_format(self._storage_root).v2_converged,
+        )
 
     def begin_shutdown(self) -> None:
         """Wake in-flight readiness waits before draining leases or worker locks."""

@@ -3922,17 +3922,16 @@ def test_docker_backend_checks_the_stamp_of_its_rebased_storage_root(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A standalone backend skips a stamped root's scan but still adopts records on an unstamped root."""
+    """A standalone backend only rewrites existing control records at construction on an unstamped root."""
     paths = test_runtime_paths(tmp_path)
     finalize_storage_format(paths)
     other_root = tmp_path / "rebased"
     for root in (paths.storage_root, other_root):
-        mounted = worker_root_path(root, _TEST_UNSCOPED_WORKER_KEY) / "metadata" / "worker.json"
-        mounted.parent.mkdir(parents=True)
-        mounted.write_text(json.dumps({"worker_key": _TEST_UNSCOPED_WORKER_KEY, "container_name": "legacy"}))
+        control = _control_metadata_path(root, _TEST_UNSCOPED_WORKER_KEY)
+        control.parent.mkdir(parents=True)
+        control.write_text(json.dumps({"worker_key": _TEST_UNSCOPED_WORKER_KEY, "endpoint": "retired"}))
         _backend(monkeypatch, tmp_path, runtime_paths=paths, storage_root=root)
-    assert not _control_metadata_path(paths.storage_root, _TEST_UNSCOPED_WORKER_KEY).exists()
-    assert _control_metadata_path(other_root, _TEST_UNSCOPED_WORKER_KEY).exists()
+        assert ("endpoint" in json.loads(control.read_bytes())) == (root == paths.storage_root)
 
 
 @pytest.mark.asyncio
@@ -3960,9 +3959,22 @@ async def test_startup_withholds_stamp_for_inaccessible_docker_records(tmp_path:
     assert finalize_storage_format(paths)[0].v2_converged
 
 
+@pytest.mark.parametrize(
+    "previously_stamped",
+    [
+        pytest.param(False, id="upgrade"),
+        pytest.param(
+            True,
+            id="previously-stamped",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions"),
+        ),
+    ],
+)
 def test_docker_backend_adopts_legacy_mounted_worker_records(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    previously_stamped: bool,
 ) -> None:
     """Workers recorded inside their mount before the upgrade stay managed, trusting only their digest-bound key."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
@@ -3975,6 +3987,16 @@ def test_docker_backend_adopts_legacy_mounted_worker_records(
         {"container_name": "synapse", "worker_id": "synapse", "status": "failed", "last_used_at": 1e12},
     )
     assert backend.list_workers() == []
+    if previously_stamped:
+        paths = runtime_paths_with_storage_root(test_runtime_paths(tmp_path), tmp_path)
+        mounted_record = worker_root_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY) / "metadata" / "worker.json"
+        mounted_record.parent.chmod(0)
+        try:
+            # The old adoption scan used lexists(), so it saw no record and let startup stamp the volume.
+            assert not os.path.lexists(mounted_record)
+            assert finalize_storage_format(paths)[0].v2_converged
+        finally:
+            mounted_record.parent.chmod(0o700)
 
     upgraded = _restart_backend(backend, tmp_path)
 
