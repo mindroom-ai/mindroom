@@ -1701,7 +1701,9 @@ def test_chroma_era_shared_bases_convert_smallest_first(tmp_path: Path) -> None:
             ),
         )
 
-    assert [refresh.target.base_id for refresh in chroma_era_refreshes(config, runtime_paths)] == ["small", "big"]
+    discovery = chroma_era_refreshes(config, runtime_paths)
+    assert discovery.complete
+    assert [refresh.target.base_id for refresh in discovery.refreshes] == ["small", "big"]
 
 
 @pytest.mark.parametrize("stop_while_refreshing", [False, True])
@@ -1805,6 +1807,55 @@ async def test_early_chroma_discovery_is_reused_but_failed_refreshes_can_retry(
 
 
 @pytest.mark.asyncio
+async def test_startup_retries_a_chroma_publication_read_that_failed_early(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even an unwatched base is converted if its publication becomes readable after early discovery."""
+    config = _config(tmp_path, bases={"legacy": tmp_path / "legacy"}, agent_bases=["legacy"])
+    paths = runtime_paths_for(config)
+    manager = KnowledgeManager("legacy", config=config, runtime_paths=paths)
+    save_publication(
+        manager._base_storage_path,
+        new_publication(
+            settings=replace(manager._indexing_settings, vector_store=""),
+            collection=manager._collections._default_collection,
+            indexed_count=1,
+            source_signature="published",
+            published_revision=None,
+        ),
+    )
+    publication = publication_path(manager._base_storage_path)
+    read_text = Path.read_text
+    reads = 0
+
+    def fail_first_read(path: Path, *, encoding: str | None = None) -> str:
+        nonlocal reads
+        if path == publication:
+            reads += 1
+            if reads == 1:
+                raise PermissionError
+        return read_text(path, encoding=encoding)
+
+    monkeypatch.setattr(Path, "read_text", fail_first_read)
+    refresh = AsyncMock()
+    monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", refresh)
+    scheduler = KnowledgeRefreshScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        await watcher.schedule_chroma_migrations(config, before_watchers=True)
+        assert reads == 1
+        refresh.assert_not_awaited()
+
+        await watcher.sync(config)
+        await _wait_until(lambda: not scheduler._tasks, "The Chroma refresh did not settle")
+        refresh.assert_awaited_once()
+    finally:
+        await watcher.stop()
+        await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) -> None:
     """Ignore linked old indexes, rebuild from source only, and never enqueue again after publication."""
     paths = test_runtime_paths(tmp_path)
@@ -1844,11 +1895,11 @@ async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) 
     outside.mkdir()
     (outside / "chroma.sqlite3").write_bytes(b"not trusted data")
     released.symlink_to(outside, target_is_directory=True)
-    assert not chroma_era_refreshes(config, paths)
+    assert not chroma_era_refreshes(config, paths).refreshes
     released.unlink()
     released.mkdir()
     (released / "chroma.sqlite3").symlink_to(outside / "chroma.sqlite3")
-    assert not chroma_era_refreshes(config, paths)
+    assert not chroma_era_refreshes(config, paths).refreshes
     (released / "chroma.sqlite3").unlink()
     (released / "chroma.sqlite3").mkdir()
     (released / "indexing_settings.json").write_bytes(b"intentionally not JSON")

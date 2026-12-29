@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
+    "ChromaEraDiscovery",
     "ChromaEraRefresh",
     "chroma_era_publication",
     "chroma_era_refreshes",
@@ -72,6 +73,14 @@ class ChromaEraRefresh:
     policy_agent: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ChromaEraDiscovery:
+    """Found refreshes and whether discovery can be reused at watcher startup."""
+
+    refreshes: list[ChromaEraRefresh]
+    complete: bool
+
+
 # LEGACY_COMPAT: Private semantic knowledge before primary-owned index storage.
 # Legacy format: v2026.10.568 resolved a configured private base's index under its agent's state root,
 # `knowledge_db/<storage_key_for_base>/`, with `indexing_settings.json` and `chroma.sqlite3`.
@@ -93,6 +102,7 @@ def _has_released_private_chroma(
     state_root = resolve_agent_storage(agent_name, config, runtime_paths, identity).state_root
     root = Path(state_root.anchor)
     index = state_root.relative_to(root) / "knowledge_db" / storage_key_for_base(base_id, source_path)
+    probe_error: OSError | None = None
     for filename in ("chroma.sqlite3", "indexing_settings.json"):
         try:
             with open_regular_file_within_root(root, index / filename):
@@ -100,22 +110,24 @@ def _has_released_private_chroma(
         except ValueError:
             continue
         except OSError as exc:
-            if exc.errno != errno.ENOENT:
-                logger.warning(
-                    "Could not probe legacy private Chroma storage",
-                    base_id=base_id,
-                    filename=filename,
-                    error=str(exc),
-                )
+            if exc.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                probe_error = exc
+    if probe_error is not None:
+        raise probe_error
     return False
 
 
 def _published_chroma_refreshes(
-    candidates: Iterator[_ChromaCandidate],
+    candidates: Iterator[_ChromaCandidate | None],
     runtime_paths: RuntimePaths,
-) -> list[ChromaEraRefresh]:
+) -> ChromaEraDiscovery:
     found: dict[KnowledgeRefreshTarget, ChromaEraRefresh] = {}
-    for base_id, config, identity, agent in candidates:
+    complete = True
+    for candidate in candidates:
+        if candidate is None:
+            complete = False
+            continue
+        base_id, config, identity, agent = candidate
         try:
             key = resolve_published_index_key(
                 base_id,
@@ -126,7 +138,7 @@ def _published_chroma_refreshes(
             target = refresh_target_for_published_index_key(key)
             if target in found:
                 continue
-            publication = load_publication(published_index_storage_path(key))
+            publication = load_publication(published_index_storage_path(key), strict_io=True)
             if publication is not None:
                 if not chroma_era_publication(publication.settings):
                     continue
@@ -153,8 +165,9 @@ def _published_chroma_refreshes(
                 policy_agent=agent,
             )
         except (OSError, ValueError, RuntimeError) as exc:
+            complete = False
             logger.warning("Could not inspect a legacy knowledge publication", base_id=base_id, error=str(exc))
-    return sorted(
+    refreshes = sorted(
         found.values(),
         key=lambda refresh: (
             refresh.indexed_count is None,
@@ -162,12 +175,13 @@ def _published_chroma_refreshes(
             refresh.target.base_id,
         ),
     )
+    return ChromaEraDiscovery(refreshes, complete=complete)
 
 
 type _ChromaCandidate = tuple[str, Config, ToolExecutionIdentity | None, str | None]
 
 
-def _chroma_candidates(config: Config, runtime_paths: RuntimePaths) -> Iterator[_ChromaCandidate]:
+def _chroma_candidates(config: Config, runtime_paths: RuntimePaths) -> Iterator[_ChromaCandidate | None]:
     for base_id, identity in configured_knowledge_instances(
         config,
         runtime_paths,
@@ -181,9 +195,10 @@ def _chroma_candidates(config: Config, runtime_paths: RuntimePaths) -> Iterator[
                 yield file_memory.base_id, file_memory.config, identity, agent
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Could not inspect a file-memory knowledge publication", agent=agent, error=str(exc))
+            yield None  # Discovery could not resolve this binding.
 
 
-def chroma_era_refreshes(config: Config, runtime_paths: RuntimePaths) -> list[ChromaEraRefresh]:
+def chroma_era_refreshes(config: Config, runtime_paths: RuntimePaths) -> ChromaEraDiscovery:
     """Find every configured binding still published from Chroma, without inspecting orphaned indexes."""
     return _published_chroma_refreshes(_chroma_candidates(config, runtime_paths), runtime_paths)
 
@@ -199,7 +214,7 @@ def retry_chroma_era_refreshes(
             for refresh in refreshes
         ),
         runtime_paths,
-    )
+    ).refreshes
 
 
 # LEGACY_COMPAT: Chroma-era knowledge index files.

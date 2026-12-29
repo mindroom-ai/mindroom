@@ -94,6 +94,26 @@ async def test_existing_tool_cleanup_receipts_do_not_open_credentials(
     await migrate_tool_credential_defaults(paths)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+@pytest.mark.asyncio
+async def test_existing_tool_cleanup_receipts_survive_credentials_directory_repair(tmp_path: Path) -> None:
+    """Repair a restored directory with no search bit and honor its existing receipts."""
+    paths = _runtime(tmp_path)
+    await migrate_tool_credential_defaults(paths)
+    directory = paths.storage_root / "credentials"
+    receipts = {path: path.stat().st_ino for path in directory.glob(".*.json")}
+    assert len(receipts) == 2
+    _reset_credentials_manager_cache()
+
+    directory.chmod(0o600)
+    try:
+        await migrate_tool_credential_defaults(paths)
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert {path: path.stat().st_ino for path in receipts} == receipts
+    finally:
+        directory.chmod(0o700)
+
+
 @pytest.mark.asyncio
 async def test_startup_deletes_worker_copies_of_primary_only_tool_settings_once(tmp_path: Path) -> None:
     """Worker copies of settings for tools that never run in a worker are deleted once; every other store is kept."""

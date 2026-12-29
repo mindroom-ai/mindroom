@@ -271,10 +271,10 @@ class KnowledgeSourceWatcher:
 
     async def schedule_chroma_migrations(self, config: Config, *, before_watchers: bool = False) -> None:
         """Enqueue legacy knowledge refreshes without waiting for source watchers or room setup."""
-        refreshes = await run_blocking_until_complete(chroma_era_refreshes, config, self._runtime_paths)
-        self._schedule_chroma_refreshes(refreshes)
+        discovery = await run_blocking_until_complete(chroma_era_refreshes, config, self._runtime_paths)
+        self._schedule_chroma_refreshes(discovery.refreshes)
         if before_watchers:
-            self._early_chroma_discovery = (config, refreshes)
+            self._early_chroma_discovery = (config, discovery.refreshes) if discovery.complete else None
 
     def _schedule_chroma_refreshes(self, refreshes: list[ChromaEraRefresh]) -> None:
         for refresh in refreshes:
