@@ -635,7 +635,9 @@ def test_local_directory_sandbox_options(
     assert ("network" in fn.strict_boolean_arguments) is local
     assert ("except with mount_dir" in (fn.description or "")) is local
     if local:
-        assert properties["mount_dir"]["description"] == "Mount in a shell-only self-copy."
+        assert properties["mount_dir"]["description"] == (
+            "Directory to share with a shell-only self-copy. Relative paths start in your workspace."
+        )
     if backend == "kubernetes":
         sandbox = WorkerSandboxConfig("project", True)
         assert sandbox.to_stored_dict() == {"mount_dir": "project", "mount_read_only": True}
@@ -822,9 +824,10 @@ def test_named_local_directory_options(
     assert "mount_read_only" in properties
     assert "network" in function.strict_boolean_arguments
     assert not {"system_prompt", "tools", "skills", "knowledge", "profile"} & properties.keys()
-    assert properties["mount_dir"]["description"] == (
-        "Mount in a shell-only child." if eligible == "all" else "Mount in a shell-only child for: helper."
-    )
+    description = "Directory to share with a shell-only child. Relative paths start in your workspace."
+    if eligible == "subset":
+        description += " Supported targets: helper."
+    assert properties["mount_dir"]["description"] == description
 
 
 @pytest.mark.asyncio

@@ -231,11 +231,13 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
 
     def _local_mount_description(self) -> str:
         targets = self._local_sandbox_targets
+        relative = "Relative paths start in your workspace."
         if targets == (self._agent_name,):
-            return "Mount in a shell-only self-copy."
-        if set(targets) == set(self._delegate_to):
-            return "Mount in a shell-only child."
-        return f"Mount in a shell-only child for: {', '.join(targets)}."
+            return f"Directory to share with a shell-only self-copy. {relative}"
+        description = f"Directory to share with a shell-only child. {relative}"
+        if set(targets) != set(self._delegate_to):
+            description += f" Supported targets: {', '.join(targets)}."
+        return description
 
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""
