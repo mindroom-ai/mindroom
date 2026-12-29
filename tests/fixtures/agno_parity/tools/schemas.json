@@ -2862,8 +2862,8 @@
     ]
   },
   "chat_ui": {
-    "instructions": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. Paste its links when helpful; if nothing fits, say you don't know rather than guessing buttons.",
-    "guidance": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. Paste its links when helpful; if nothing fits, say you don't know rather than guessing buttons.",
+    "instructions": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. When asked how to do something there, explain the steps instead of doing it with another tool. Paste its links when helpful; if nothing fits, say you don't know rather than guessing buttons.",
+    "guidance": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. When asked how to do something there, explain the steps instead of doing it with another tool. Paste its links when helpful; if nothing fits, say you don't know rather than guessing buttons.",
     "functions": [
       {
         "name": "find_ui",

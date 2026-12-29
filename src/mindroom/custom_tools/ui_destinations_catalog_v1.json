@@ -7974,7 +7974,7 @@
       "question": "How do thread titles work?"
     },
     {
-      "answer": "Open the request in the thread or in Activity to review the call and choose “Approve” (some requests say “Approve once” or “Approve this exact call” instead) or “Deny”, which asks for an optional reason before you confirm. If “Auto-approve for” is offered, choose a duration; use “Stop auto-approval” on your active approval to end it early.",
+      "answer": "Open the request in the thread or in Activity to review the call and choose “Approve” (some requests say “Approve once” or “Approve this exact call” instead) or “Deny”. In the thread, “Deny” asks for an optional reason before you confirm; in Activity it denies right away. If “Auto-approve for” is offered, choose a duration; use “Stop auto-approval” on your active approval to end it early.",
       "id": "tool-approvals",
       "keywords": [
         "permission",
