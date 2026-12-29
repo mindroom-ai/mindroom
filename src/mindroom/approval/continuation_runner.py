@@ -1753,7 +1753,13 @@ class ApprovalContinuationRunner:
             if not process_shutdown:
                 await run_coroutine_until_complete(self._end_live_resume_span())
             step = await run_coroutine_until_complete(
-                self._end_resume(claimed, Resumed("cancelled", failure), target=target, recover=not process_shutdown),
+                self._end_resume(
+                    claimed,
+                    Resumed("cancelled", failure),
+                    resume_error=error,
+                    target=target,
+                    recover=not process_shutdown,
+                ),
             )
             if isinstance(step, Fence):
                 raise
@@ -1780,7 +1786,13 @@ class ApprovalContinuationRunner:
             process_shutdown = current_task_is_process_shutdown()
             if not process_shutdown:
                 await self._end_live_resume_span()
-            await self._end_resume(claimed, Resumed("raised", failure), target=target, recover=not process_shutdown)
+            await self._end_resume(
+                claimed,
+                Resumed("raised", failure),
+                resume_error=error,
+                target=target,
+                recover=not process_shutdown,
+            )
             return False
         return isinstance(ending, AwaitingApproval | Owed)
 
@@ -1789,6 +1801,7 @@ class ApprovalContinuationRunner:
         claimed: ApprovalContinuation,
         trigger: Resumed,
         *,
+        resume_error: BaseException,
         target: MessageTarget,
         recover: bool = True,
     ) -> Step:
@@ -1812,6 +1825,7 @@ class ApprovalContinuationRunner:
             "approval_continuation_failed",
             approval_id=claimed.approval_id,
             failure_kind=step.failure.kind.value,
+            **exception_log_fields(resume_error),
         )
         # The fence names the claim the resume observed before its settlement reads anything more.
         failing = await self._request_failure(claimed, step.failure)

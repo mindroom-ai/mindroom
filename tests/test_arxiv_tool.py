@@ -7,7 +7,7 @@ import json
 import logging
 import tempfile
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 from urllib.parse import parse_qs, urlparse
 
 import arxiv
@@ -15,6 +15,8 @@ import pytest
 import requests
 from reportlab.pdfgen import canvas
 from structlog.testing import capture_logs
+from urllib3.connection import HTTPSConnection
+from urllib3.exceptions import NewConnectionError
 
 from mindroom.custom_tools import arxiv as arxiv_module
 from mindroom.custom_tools.arxiv import _download_pdf
@@ -157,12 +159,14 @@ def test_search_and_page_bounds(
 
 
 @pytest.mark.asyncio
-async def test_arxiv_failed_search_logs_keep_http_status_without_the_query(
+@pytest.mark.parametrize("connection_failure", [False, True], ids=["http", "connection"])
+async def test_arxiv_failed_search_logs_keep_diagnostics_without_the_query(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     tmp_path: Path,
+    connection_failure: bool,
 ) -> None:
-    """An exhausted SDK search keeps the status but not the query in ordinary logs."""
+    """An exhausted SDK search keeps the error type and any status but not the query in ordinary logs."""
     query = "invented search 雪"
 
     def send(_session: requests.Session, request: requests.PreparedRequest, **_kwargs: object) -> requests.Response:
@@ -172,10 +176,20 @@ async def test_arxiv_failed_search_logs_keep_http_status_without_the_query(
         response.status_code = 429
         return response
 
-    monkeypatch.setattr(requests.Session, "send", send)
+    def offline(connection: HTTPSConnection) -> NoReturn:
+        msg = "synthetic offline"
+        raise NewConnectionError(connection, msg)
+
     toolkit = arxiv_tools()()
     toolkit.client.delay_seconds = 0
     toolkit.client.num_retries = 1
+    if connection_failure:
+        monkeypatch.setattr(HTTPSConnection, "_new_conn", offline)
+        toolkit.client._session.trust_env = False
+        error_class, label = requests.ConnectionError, "ConnectionError"
+    else:
+        monkeypatch.setattr(requests.Session, "send", send)
+        error_class, label = arxiv.HTTPError, "HTTPError (HTTP 429)"
     runtime_paths = test_runtime_paths(tmp_path)
     bridge = tool_policy(HookRegistry.empty(), runtime_paths=runtime_paths)
 
@@ -185,25 +199,34 @@ async def test_arxiv_failed_search_logs_keep_http_status_without_the_query(
     with (
         caplog.at_level(logging.DEBUG, logger="arxiv"),
         capture_logs() as logs,
-        pytest.raises(arxiv.HTTPError, match="HTTP 429") as exc_info,
+        pytest.raises(error_class) as exc_info,
     ):
         await bridge("arxiv_search", search, {"query": query})
 
     assert [record.getMessage() for record in caplog.records if record.name == "arxiv"] == [
         "Requesting page (first: True, try: 0): https://export.arxiv.org/api/query",
-        "Got error (try 0): HTTPError (HTTP 429)",
+        f"Got error (try 0): {label}",
         "Requesting page (first: True, try: 1): https://export.arxiv.org/api/query",
-        "Giving up (try 1): HTTPError (HTTP 429)",
+        f"Giving up (try 1): {label}",
     ]
-    assert exc_info.value.retry == 1
-    assert parse_qs(urlparse(exc_info.value.url).query)["search_query"] == [query]
+    error = exc_info.value
+    if isinstance(error, arxiv.HTTPError):
+        assert (error.retry, error.status) == (1, 429)
+        url = error.url
+    else:
+        assert isinstance(error.request, requests.PreparedRequest)
+        assert error.request.url is not None
+        url = error.request.url
+    url_query = urlparse(url).query
+    assert parse_qs(url_query)["search_query"] == [query]
+    assert url_query in str(error)
     flush_tool_call_logs()
     log_path = runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
-    assert json.loads(log_path.read_text(encoding="utf-8"))["error_message"] == str(exc_info.value)
+    assert json.loads(log_path.read_text(encoding="utf-8"))["error_message"] == str(error)
 
     [warning] = [entry for entry in logs if entry["event"] == "tool_call_failed"]
-    assert warning["error_type"] == "HTTPError"
-    assert warning["error_message"] == "HTTPError (HTTP 429)"
+    assert warning["error_type"] == error_class.__name__
+    assert warning["error_message"] == label
 
 
 @pytest.mark.usefixtures("arxiv_http")

@@ -23,6 +23,7 @@ import httpx
 import httpx2
 import nio
 import pytest
+import requests
 import structlog
 import uvicorn
 from fastapi import FastAPI, WebSocket
@@ -1379,6 +1380,25 @@ def test_arxiv_log_does_not_require_the_optional_sdk(
     with caplog.at_level(logging.DEBUG, logger="arxiv"):
         logging.getLogger("arxiv").debug("Giving up (try %d): %s", 1, ValueError("invented search"))
     assert caplog.messages == ["Giving up (try 1): ValueError"]
+
+
+@pytest.mark.parametrize(
+    ("suffix", "label"),
+    [("?q=invented+search", "HTTPError (HTTP 429)"), ("#part?not-a-query", None)],
+)
+def test_requests_error_log_label_depends_on_its_prepared_query(
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+    label: str | None,
+) -> None:
+    """Requests failures do not depend on arXiv, and query-free errors keep their existing messages."""
+    monkeypatch.setitem(sys.modules, "arxiv", None)
+    response = requests.Response()
+    response.status_code = 429
+    response.request = requests.Request("GET", f"https://search.example/find{suffix}").prepare()
+    error = requests.HTTPError("invented failure", response=response)
+
+    assert logging_config.exception_log_label(error) == label
 
 
 @pytest.mark.parametrize(("name", "url_type"), [("httpx", httpx.URL), ("httpx2", httpx2.URL)])

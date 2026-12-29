@@ -217,7 +217,7 @@ def _scrub_sdk_request_record(record: logging.LogRecord) -> bool:
         if index in targets:
             args[index] = str(arg).partition("?")[0]
         elif isinstance(arg, BaseException):
-            label = exception_log_label(arg) if record.name == "arxiv" else None
+            label = _arxiv_error_label(arg) if record.name == "arxiv" else None
             args[index] = label or type(arg).__name__
     record.args = tuple(args)
     return True
@@ -698,8 +698,7 @@ def exception_log_fields(error: BaseException) -> dict[str, object]:
     }
 
 
-def exception_log_label(error: BaseException) -> str | None:
-    """Return a log label for known exceptions whose messages include request queries."""
+def _arxiv_error_label(error: BaseException) -> str | None:
     if sys.modules.get("arxiv") is None:
         return None
     from arxiv import ArxivError, HTTPError  # noqa: PLC0415 - keep the optional SDK out of logging startup
@@ -708,6 +707,23 @@ def exception_log_label(error: BaseException) -> str | None:
         return f"{type(error).__name__} (HTTP {error.status})"
     if isinstance(error, ArxivError):
         return type(error).__name__
+    return None
+
+
+def exception_log_label(error: BaseException) -> str | None:
+    """Return a log label for known exceptions whose messages can include request queries."""
+    label = _arxiv_error_label(error)
+    if label is not None or sys.modules.get("requests") is None:
+        return label
+    from requests import PreparedRequest  # noqa: PLC0415 - keep the optional SDK out of logging startup
+    from requests.exceptions import RequestException  # noqa: PLC0415
+
+    if isinstance(error, RequestException):
+        request = error.request
+        if isinstance(request, PreparedRequest) and request.url and request.url.partition("#")[0].partition("?")[2]:
+            status = error.response.status_code if error.response is not None else None
+            error_type = type(error).__name__
+            return f"{error_type} (HTTP {status})" if isinstance(status, int) else error_type
     return None
 
 

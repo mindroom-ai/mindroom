@@ -703,6 +703,9 @@ async def test_resumed_raised_fences_with_error_and_settles_its_text(tmp_path: P
     [failure] = [event for event in logs if event["event"] == "approval_continuation_failed"]
     assert failure["approval_id"] == "approval"
     assert failure["failure_kind"] == ApprovalFailureKind.ERROR
+    assert failure["error_type"] == "RuntimeError"
+    assert failure["error_shape"]["chars"] == len(detail)
+    assert any(frame.startswith("continuation_runner.py:") for frame in failure["error_frames"])
     assert "exc_info" not in failure
     assert detail not in repr(failure)
 
