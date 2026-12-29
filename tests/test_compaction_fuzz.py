@@ -226,13 +226,14 @@ class _Runner:
         return session, chunk, _summary_of(_covered(session) | set(chunk))
 
     def _append(self, session: ConversationSession, chunk: list[str], summary: str, basis: object) -> bool:
-        return append_compaction_chunk(
+        row_id = append_compaction_chunk(
             storage=self._storage,
             session=session,
             basis=basis,  # type: ignore[arg-type]
             included_run_ids=chunk,
             summary=summary,
         )
+        return row_id is not None
 
     def _basis(self, session: ConversationSession, run_ids: list[str]) -> object:
         by_id = {run.run_id: run for run in session.runs}

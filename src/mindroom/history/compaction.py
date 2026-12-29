@@ -16,7 +16,13 @@ from mindroom.history.replay import (
     estimate_prompt_visible_history_tokens,
     scope_visible_runs,
 )
-from mindroom.history.storage import append_compaction_chunk, append_fold, read_chunk_basis, record_summary_usage
+from mindroom.history.storage import (
+    append_compaction_chunk,
+    append_fold,
+    latest_summary_row_id,
+    read_chunk_basis,
+    record_summary_usage,
+)
 from mindroom.history.summarizer import (
     ChunkState,
     Summarizer,
@@ -816,10 +822,14 @@ async def compact_running_turn(  # noqa: C901, PLR0915 - prefix and final fold s
     async def report_prefix(chunk: SummaryChunk) -> None:
         if not compaction_hooks_registered(EVENT_COMPACTION_AFTER):
             return
+        tokens = await measure_prefix()
+        # A cut can delete the prefix before a later chunk fails; do not disclose the cached content afterward.
+        if await run_blocking_until_complete(partial(latest_summary_row_id, storage, session)) != basis.proof.based_on:
+            return
         remaining = len(basis.runs) + 1
         compacted = runs_before - remaining
         await _report_committed(
-            outcome(chunk.summary, chunk.model_name, await measure_prefix(), remaining, compacted),
+            outcome(chunk.summary, chunk.model_name, tokens, remaining, compacted),
             scope=scope,
             transcript=_compaction_transcript(original_runs[:compacted]),
             hook_run_count=compacted,

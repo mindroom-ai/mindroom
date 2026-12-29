@@ -1620,7 +1620,7 @@ async def test_each_turn_replays_its_previous_request_whole_and_keeps_turn_conte
         "ok",
     ]
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=persisted.runs,
         max_input_tokens=10_000,

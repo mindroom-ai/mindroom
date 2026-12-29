@@ -381,6 +381,8 @@ def _before_each_request(prepare: Callable[[LoopState], None]) -> BeforeRequestH
 def _observed_compaction_hooks(
     config: Config,
     paths: RuntimePaths,
+    *,
+    after_only: bool = False,
 ) -> tuple[ToolRuntimeContext, list[CompactionHookContext]]:
     """Return a runtime context whose compaction hooks record every context they see, and that record."""
     observed: list[CompactionHookContext] = []
@@ -393,7 +395,7 @@ def _observed_compaction_hooks(
     async def after(ctx: CompactionHookContext) -> None:
         observed.append(ctx)
 
-    registry = HookRegistry.from_plugins([_plugin("compaction-hooks", [before, after])])
+    registry = HookRegistry.from_plugins([_plugin("compaction-hooks", [after] if after_only else [before, after])])
     context = _hook_runtime_context(config=config, runtime_paths=paths, registry=registry, session_id="session-1")
     return context, observed
 
@@ -2384,6 +2386,43 @@ async def test_failed_mid_turn_fold_resumes_from_a_durable_historical_prefix(
 
 
 @pytest.mark.asyncio
+async def test_failed_mid_turn_fold_leaves_excerpted_history_replayable(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths, storage = chunked_scope
+
+    def estimate(text: str) -> int:
+        whole_first_run = "FIRST-HISTORY " + "note " * 250
+        return utf8_byte_bound(text) + 1_200 * text.count("<run ") + 6_000 * text.count(whole_first_run)
+
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=TokenCounter(estimate=estimate))})
+    model = ToolLoopModel(tool_rounds=5)
+
+    async def fail_after_historical_chunks(**kwargs: Any) -> str:  # noqa: ANN401
+        if len(summary_calls.inputs) == 2:
+            model.tool_rounds = len(model.requests)
+            summary_calls.fail = True
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_after_historical_chunks)
+    await _run(_scoped_agent(model, config, paths, storage), "Do the task")
+
+    assert len(summary_calls.inputs) == 3
+    assert "Run truncated to fit compaction budget." in summary_calls.inputs[0]
+    assert "SECOND-HISTORY" in summary_calls.inputs[1]
+    assert "Run truncated to fit compaction budget." not in summary_calls.inputs[1]
+    reopened = create_session_storage("test_agent", config, paths, execution_identity=None)
+    assert summary_rows_of(reopened, TEST_AGENT_SCOPE.key) == []
+    assert folds_of(reopened, TEST_AGENT_SCOPE.key) == []
+    session = reopened.load_session("session-1")
+    assert session is not None
+    assert [run.run_id for run in session.runs][:2] == ["FIRST-HISTORY", "SECOND-HISTORY"]
+    assert session.runs[0].messages[0].content == "FIRST-HISTORY " + "note " * 250
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["tail", "same-text summary", "rewrite", "redaction"])
 async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
@@ -2394,7 +2433,6 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
     config, paths, storage = chunked_scope
     lifecycle = RecordingCompactionLifecycle()
     model = ToolLoopModel(tool_rounds=5)
-    attempts = 0
 
     async def redacted(_event_ids: tuple[str, ...]) -> dict[str, str | None]:
         return {"$FIRST-HISTORY": None}
@@ -2402,10 +2440,8 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
     original_progress = lifecycle.progress
 
     async def race_after_commit(event: CompactionLifecycleProgress) -> None:
-        nonlocal attempts
         await original_progress(event)
-        attempts += 1
-        if attempts != 1:
+        if event.compacted_run_count != 1:
             return
         # End on the next model request so a transient conflict cannot start another compaction in this test.
         model.tool_rounds = len(model.requests)
@@ -2435,7 +2471,7 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
             )
 
     monkeypatch.setattr(lifecycle, "progress", race_after_commit)
-    runtime, hooks = _observed_compaction_hooks(config, paths)
+    runtime, hooks = _observed_compaction_hooks(config, paths, after_only=race == "redaction")
     with tool_runtime_context(runtime):
         record = await _run(
             _scoped_agent(model, config, paths, storage, lifecycle=lifecycle),
@@ -2454,13 +2490,13 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
         assert [(event.compacted_run_count, event.runs_remaining) for event in events] == [(1, 2), (2, 1)]
         assert hooks[-1].compacted_run_count == 3
     else:
-        assert attempts == 1
         assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
         assert isinstance(lifecycle.events[-1], CompactionLifecycleFailure)
         assert lifecycle.events[-1].failure_reason == "The conversation changed during compaction."
-        assert hooks[-1].compacted_run_count == 1
         if race == "redaction":
             assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
+        after = [ctx for ctx in hooks if ctx.event_name == EVENT_COMPACTION_AFTER]
+        assert [ctx.compacted_run_count for ctx in after] == ([1] if race == "rewrite" else [])
 
 
 @pytest.mark.asyncio

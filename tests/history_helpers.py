@@ -154,13 +154,13 @@ def summary_tool_work(
     history_settings: ResolvedHistorySettings,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
     """Return the tool calls, and each tool result's call ID and text, that a compaction summary of ``runs`` reads."""
-    text, _included = build_summary_input(
+    text = build_summary_input(
         previous_summary=None,
         compacted_runs=runs,
         max_input_tokens=100_000,
         history_settings=history_settings,
         token_estimator=quarter_tokens,
-    )
+    ).text
     calls = [call for block in re.findall(r"<tool_calls>\n(.*?)\n</tool_calls>", text) for call in json.loads(block)]
     results = re.findall(r'<message role="tool"[^>]*? tool_call_id="([^"]*)"[^>]*>\n(.*?)\n</message>', text, re.DOTALL)
     return calls, results
@@ -238,7 +238,7 @@ def _included_run_count(previous_summary: str | None, compacted_runs: Sequence[A
             max_input_tokens=budget,
             history_settings=_ALL_HISTORY_SETTINGS,
             token_estimator=quarter_tokens,
-        )[1],
+        ).included_runs,
     )
 
 

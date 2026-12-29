@@ -1097,7 +1097,7 @@ async def test_prepare_history_for_run_auto_required_compaction_finishes_origina
                 history_settings=history_settings,
                 max_input_tokens=budget,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 9
     )
@@ -1444,7 +1444,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 1
         and len(
@@ -1454,7 +1454,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 1
     )

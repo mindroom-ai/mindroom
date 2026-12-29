@@ -219,7 +219,7 @@ def test_build_summary_input_accounts_for_wrappers_separators_and_run_indexes() 
         )
         for index in range(300)
     ]
-    full_input, full_runs = build_summary_input(
+    full_input, full_runs, _ = build_summary_input(
         previous_summary="existing summary",
         compacted_runs=runs,
         max_input_tokens=1_000_000,
@@ -229,7 +229,7 @@ def test_build_summary_input_accounts_for_wrappers_separators_and_run_indexes() 
     assert len(full_runs) == len(runs)
 
     tight_budget = quarter_tokens(full_input) - 50
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary="existing summary",
         compacted_runs=runs,
         max_input_tokens=tight_budget,
@@ -1221,7 +1221,7 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 1
         and len(
@@ -1231,7 +1231,7 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 1
     )
@@ -2094,7 +2094,7 @@ async def test_rewrite_working_session_for_compaction_keeps_the_remaining_runs_t
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 1
         and build_summary_input(
@@ -2103,7 +2103,7 @@ async def test_rewrite_working_session_for_compaction_keeps_the_remaining_runs_t
             max_input_tokens=budget,
             history_settings=_ALL_HISTORY_SETTINGS,
             token_estimator=quarter_tokens,
-        )[1]
+        ).included_runs
         == []
     )
 
@@ -2197,7 +2197,7 @@ async def test_compact_scope_history_persists_the_remaining_runs_as_they_were(tm
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 1
         and build_summary_input(
@@ -2206,7 +2206,7 @@ async def test_compact_scope_history_persists_the_remaining_runs_as_they_were(tm
             max_input_tokens=budget,
             history_settings=_ALL_HISTORY_SETTINGS,
             token_estimator=quarter_tokens,
-        )[1]
+        ).included_runs
         == []
     )
 
@@ -2280,7 +2280,7 @@ async def test_compact_scope_history_emits_progress_after_persisted_chunks(tmp_p
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 1
         and len(
@@ -2290,7 +2290,7 @@ async def test_compact_scope_history_emits_progress_after_persisted_chunks(tmp_p
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 1
     )
@@ -2589,7 +2589,7 @@ async def test_two_chunk_compaction_does_not_overwrite_in_place_rewritten_second
                 max_input_tokens=budget,
                 history_settings=history_settings,
                 token_estimator=quarter_tokens,
-            )[1],
+            ).included_runs,
         )
         == 1
         and "OLD_B_ANSWER"
@@ -2599,7 +2599,7 @@ async def test_two_chunk_compaction_does_not_overwrite_in_place_rewritten_second
             max_input_tokens=budget,
             history_settings=history_settings,
             token_estimator=quarter_tokens,
-        )[0]
+        ).text
     )
 
     def _run2_seq_and_status() -> tuple[int, str]:

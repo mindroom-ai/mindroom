@@ -26,7 +26,7 @@ from mindroom.history.summary_call import (
     generate_compaction_summary,
     is_summary_timeout,
 )
-from mindroom.history.summary_input import _compaction_replay_messages, build_summary_input
+from mindroom.history.summary_input import _compaction_replay_messages, build_summary_input, whole_run_input_tokens
 from mindroom.history.types import HistoryScope, ResolvedHistoryExecutionPlan, with_force_compaction
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
@@ -472,7 +472,7 @@ def test_build_summary_input_advances_past_oversized_oldest_run() -> None:
     )
     small_run = _completed_run("run-small")
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, whole_runs = build_summary_input(
         previous_summary=None,
         compacted_runs=[big_run, small_run],
         max_input_tokens=220,
@@ -481,8 +481,31 @@ def test_build_summary_input_advances_past_oversized_oldest_run() -> None:
     )
 
     assert [run.run_id for run in included_runs] == ["run-big"]
+    assert not whole_runs
     assert "Run truncated to fit compaction budget." in summary_input
     assert 'run_id="run-big"' in summary_input
+
+
+def test_build_summary_input_marks_the_first_run_whole_when_it_fits_without_wrapper_allowance() -> None:
+    run = _completed_run("run-1", messages=[Message(role="user", content="An entire run")])
+    budget = whole_run_input_tokens(
+        previous_summary=None,
+        first_run=run,
+        history_settings=_ALL_HISTORY_SETTINGS,
+        token_estimator=quarter_tokens,
+    )
+    summary_input, included_runs, whole_runs = build_summary_input(
+        previous_summary=None,
+        compacted_runs=[run],
+        max_input_tokens=budget - 1,
+        history_settings=_ALL_HISTORY_SETTINGS,
+        token_estimator=quarter_tokens,
+    )
+
+    assert included_runs == [run]
+    assert whole_runs
+    assert "An entire run" in summary_input
+    assert "Run truncated" not in summary_input
 
 
 def test_build_summary_input_oversized_run_preserves_messages_before_omitted_metadata() -> None:
@@ -500,7 +523,7 @@ def test_build_summary_input_oversized_run_preserves_messages_before_omitted_met
         MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY: {f"$event_{index}": "x" * 2000 for index in range(30)},
     }
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=280,
@@ -527,7 +550,7 @@ def test_build_summary_input_oversized_run_omits_empty_filtered_metadata() -> No
         "model_params": {"temperature": 0.2},
     }
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=220,
@@ -547,7 +570,7 @@ def test_build_summary_input_normal_run_omits_empty_filtered_metadata() -> None:
         "model_params": {"temperature": 0.2},
     }
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=10_000,
@@ -605,7 +628,7 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
     }
     run.metadata = metadata.copy()
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=10_000,
@@ -644,7 +667,7 @@ def test_build_summary_input_preserves_complete_near_cap_summary_without_claimin
     run = _completed_run("run-1")
     previous_summary = ("word " * 975) + "TAIL-FACT-MUST-SURVIVE"
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=previous_summary,
         compacted_runs=[run],
         max_input_tokens=1_001,
@@ -660,7 +683,7 @@ def test_build_summary_input_preserves_complete_near_cap_summary_without_claimin
 
 
 def test_build_summary_input_returns_no_progress_when_run_envelope_cannot_fit() -> None:
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[_completed_run("run-1")],
         max_input_tokens=1,
@@ -675,7 +698,7 @@ def test_build_summary_input_returns_no_progress_when_run_envelope_cannot_fit() 
 def test_build_summary_input_preserves_previous_summary_text() -> None:
     run = _completed_run("run-1")
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary="Useful prior conversation.\n\n## Your Identity\nIDENTITY.md\nCurrent Date and Time",
         compacted_runs=[run],
         max_input_tokens=1_000,
@@ -697,13 +720,13 @@ def test_build_summary_input_renders_a_block_list_one_block_per_line() -> None:
     blocks = [{"type": "text", "text": "first block"}, {"type": "text", "text": "second block"}]
     run = _completed_run("run-1", messages=[Message(role="user", content=blocks)])
 
-    summary_input, _ = build_summary_input(
+    summary_input = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=1_000,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    )
+    ).text
 
     assert '{"text":"first block","type":"text"}\n{"text":"second block","type":"text"}' in summary_input
 
@@ -752,7 +775,7 @@ def test_build_summary_input_excludes_legacy_persisted_prompt_roles(tmp_path: Pa
         ],
     )
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         history_settings=replay_settings(),
@@ -787,7 +810,7 @@ def test_build_summary_input_honors_tool_call_history_limit() -> None:
         ],
     )
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         history_settings=replay_settings(max_tool_calls_from_history=1),
@@ -843,7 +866,7 @@ def test_build_summary_input_oversized_run_keeps_the_call_its_result_answers() -
         ],
     )
 
-    summary_input, included_runs = build_summary_input(
+    summary_input, included_runs, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=300,
@@ -862,13 +885,13 @@ def test_build_summary_input_oversized_run_keeps_the_call_its_result_answers() -
         ],
     )
 
-    summary_input, _included = build_summary_input(
+    summary_input = build_summary_input(
         previous_summary=None,
         compacted_runs=[result_only],
         max_input_tokens=300,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    )
+    ).text
 
     assert "Run truncated to fit compaction budget." in summary_input
     assert "big_b.py" in summary_input
@@ -897,13 +920,13 @@ def test_each_tool_result_names_its_own_call_in_the_summary_input() -> None:
         ],
     )
 
-    summary_input, _included = build_summary_input(
+    summary_input = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=100_000,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    )
+    ).text
 
     assert '<message role="tool" tool_name="missing_tool">\nError: The requested tool does not exist.' in summary_input
     write_result = summary_input.index('<message role="tool" tool_name="write_file">\nWrote a.txt')
@@ -929,13 +952,13 @@ def test_a_failed_tool_result_is_marked_in_the_summary_input(max_input_tokens: i
         ],
     )
 
-    summary_input, _included = build_summary_input(
+    summary_input = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=max_input_tokens,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    )
+    ).text
 
     assert '<message role="tool" tool_call_id="c1" tool_name="shell" error="true">\nmake: *** No rule' in summary_input
     assert '<message role="tool" tool_call_id="c2" tool_name="shell">\nyyy' in summary_input
@@ -954,13 +977,13 @@ def test_the_agents_own_thread_message_is_the_assistants_in_the_summary_input(ma
         ],
     )
 
-    summary_input, _included = build_summary_input(
+    summary_input = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=max_input_tokens,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    )
+    ).text
 
     assert '<message role="assistant">\nmockup.png\n</message>' in summary_input
     assert '<message role="user">\nDid it work?' in summary_input

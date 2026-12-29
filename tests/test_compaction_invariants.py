@@ -60,7 +60,7 @@ from mindroom.history.summary_call import (
     _SummaryRetryDecision,
     generate_compaction_summary,
 )
-from mindroom.history.summary_input import build_summary_input
+from mindroom.history.summary_input import SummaryInput, build_summary_input
 from mindroom.history.types import (
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
     CompactionOutcome,
@@ -756,7 +756,7 @@ async def test_summary_chunk_propagates_original_error_when_rebuilt_input_is_not
         ),
         patch(
             "mindroom.history.summarizer.build_summary_input",
-            return_value=(initial_input, [run]),
+            return_value=SummaryInput(initial_input, [run]),
         ) as rebuild_input,
         pytest.raises(CompactionSummaryOutputLimitError) as raised,
     ):
@@ -786,7 +786,7 @@ async def test_summary_chunk_honors_transient_fallthrough_for_shrink_message_at_
     retry_sleep = AsyncMock()
 
     with (
-        patch("mindroom.history.summarizer.build_summary_input", return_value=("original request", [run])),
+        patch("mindroom.history.summarizer.build_summary_input", return_value=SummaryInput("original request", [run])),
         patch(
             "mindroom.history.summarizer.generate_compaction_summary",
             new=generate_summary,
@@ -815,7 +815,7 @@ async def test_summary_chunk_shrinks_around_a_large_durable_summary() -> None:
     previous_summary = "s" * 24_000
     runs = [_completed_run(f"run-{index}", padding=2_000) for index in range(3)]
     summary_input_budget = 10_000
-    initial_input, initial_runs = build_summary_input(
+    initial_input, initial_runs, _ = build_summary_input(
         previous_summary=previous_summary,
         compacted_runs=runs,
         history_settings=_HISTORY_SETTINGS,
@@ -853,7 +853,7 @@ async def test_summary_chunk_propagates_error_when_no_smaller_progress_input_exi
     previous_summary = "s" * 24_000
     runs = [_completed_run("run-1", padding=2_000)]
     summary_input_budget = 6_100
-    _initial_input, initial_runs = build_summary_input(
+    _initial_input, initial_runs, _ = build_summary_input(
         previous_summary=previous_summary,
         compacted_runs=runs,
         history_settings=_HISTORY_SETTINGS,
@@ -1031,7 +1031,7 @@ async def test_summary_chunk_switches_to_fallback_once_with_unchanged_prompt_and
     logger_mock = MagicMock()
 
     with (
-        patch("mindroom.history.summarizer.build_summary_input", return_value=("original request", [run])),
+        patch("mindroom.history.summarizer.build_summary_input", return_value=SummaryInput("original request", [run])),
         patch("mindroom.history.summarizer.generate_compaction_summary", new=generate_summary),
         patch("mindroom.history.summarizer.asyncio.sleep", new=retry_sleep),
         patch("mindroom.history.summarizer.logger", logger_mock),
@@ -1099,7 +1099,7 @@ async def test_summary_chunk_propagates_fallback_refusal_or_failure(fallback_err
     )
 
     with (
-        patch("mindroom.history.summarizer.build_summary_input", return_value=("original request", [run])),
+        patch("mindroom.history.summarizer.build_summary_input", return_value=SummaryInput("original request", [run])),
         patch("mindroom.history.summarizer.generate_compaction_summary", new=generate_summary),
         pytest.raises(type(fallback_error)) as raised,
     ):
@@ -1130,7 +1130,7 @@ async def test_summary_chunk_exhausting_transient_retry_still_switches_to_fallba
     retry_sleep = AsyncMock()
 
     with (
-        patch("mindroom.history.summarizer.build_summary_input", return_value=("original request", [run])),
+        patch("mindroom.history.summarizer.build_summary_input", return_value=SummaryInput("original request", [run])),
         patch("mindroom.history.summarizer.generate_compaction_summary", new=generate_summary),
         patch("mindroom.history.summarizer.asyncio.sleep", new=retry_sleep),
     ):
