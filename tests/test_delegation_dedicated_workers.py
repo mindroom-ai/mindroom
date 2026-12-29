@@ -962,7 +962,13 @@ async def test_named_local_refusal_precedes_mount_probe(
 @pytest.mark.usefixtures("enforce_turn_authorization", "local_sandbox_available")
 @pytest.mark.parametrize(
     ("agent_name", "grant"),
-    [("leader", "approval"), ("helper", "shell"), ("leader", "delegate_to"), ("helper", "requester")],
+    [
+        ("leader", "approval"),
+        ("helper", "shell"),
+        ("leader", "delegate_to"),
+        ("helper", "requester"),
+        ("helper", "other_room"),
+    ],
 )
 async def test_named_local_shell_rechecks_live_delegation(
     tmp_path: Path,
@@ -970,9 +976,10 @@ async def test_named_local_shell_rechecks_live_delegation(
     agent_name: str,
     grant: str,
 ) -> None:
-    """Revocation during an already-offered shell turn wins before any launch-time mount probe."""
+    """A revoked grant or mismatched room prevents the shell from probing the mount."""
     paths = _paths(tmp_path, _DOCKER)
     config = _named_local_config(paths)
+    with_responder_access(config, "leader", users=[_REQUESTER])
     live = config.model_copy(deep=True)
     project = agent_workspace_root_path(paths.storage_root, "leader") / "project"
     project.mkdir(parents=True)
@@ -981,7 +988,13 @@ async def test_named_local_shell_rechecks_live_delegation(
         pytest.fail("Revoked shell reached mount validation")
 
     async def revoke() -> None:
-        _revoke_local_grant(live, agent_name, grant)
+        if grant == "other_room":
+            context = get_tool_runtime_context()
+            assert context is not None
+            other_room = replace(context, target=replace(context.target, room_id="!other:example.org"))
+            monkeypatch.setattr("mindroom.delegation.lifecycle.get_tool_runtime_context", lambda: other_room)
+        else:
+            _revoke_local_grant(live, agent_name, grant)
         monkeypatch.setattr("mindroom.custom_tools.local_subagent_shell.local_child_launch_settings", unexpected_probe)
 
     model = ScriptedModel(

@@ -13306,11 +13306,14 @@ Review any executable inputs from a writable workspace, such as `.git/hooks`, be
 
 ### Local directory-sandboxed subagents
 
-On a non-Kubernetes Linux primary with Bubblewrap, share one directory with a shell-only subagent using `run_subagent(agent_name="helper", task="…", title="…", mount_dir="project")`, or omit `agent_name` to start a shell-only copy of the caller.
+On a non-Kubernetes Linux primary with Bubblewrap, share one directory with a shell-only subagent using `run_subagent(agent_name="helper", task="…", title="…", mount_dir="project")`.
+Omit `agent_name` to start a shell-only copy of the caller, which does not get the caller's configured role or instructions.
+Naming the caller itself as `agent_name` starts the same copy with the same prompt.
 The caller must be allowed to delegate to the target, and both agents must have `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off`.
-A named target uses its own configured model by default and runs in its own [AI trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
-A named child keeps the target's identity, configured role, and instructions, but gets only the confined shell and no preloaded workspace context, skills, knowledge, or memory.
+A different target agent uses its own configured model by default and runs in its own [AI trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
+That agent keeps its own identity, configured role, and instructions.
 The role and instructions go to the model, including text loaded by `!include_text`, so do not put secrets in them.
+Either kind of child gets only the confined shell, with no preloaded workspace context, skills, knowledge, or memory.
 This mode requires Bubblewrap with `--bind-fd` and `--ro-bind-fd` support.
 Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
 The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.

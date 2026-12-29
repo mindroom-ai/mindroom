@@ -53,14 +53,7 @@ from mindroom.custom_tools.local_subagent_shell import LocalSubagentShell
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.lifecycle import (
-    active_delegation_edges,
-    execution_caller_access,
-    live_delegation_config,
-    reauthorize_child,
-    running_child_job_turn,
-    running_child_run,
-)
+from mindroom.delegation.lifecycle import reauthorize_child, running_child_job_turn, running_child_run
 from mindroom.delegation.personas import (
     caller_toolkit_names,
     persona_allows,
@@ -2269,33 +2262,17 @@ def _create_sandbox_agent(
         caller_identity = replace(target_identity, agent_name=child.caller_agent_name)
 
         def authorize_launch() -> tuple[Path, ResolvedWorkerTarget] | None:
-            edges = active_delegation_edges(target_identity)
-            if not edges:
+            if running_child_run() is not obs:
                 return None
             authorized = reauthorize_child(
                 child,
                 child.task,
-                config=live_delegation_config(config),
+                config=config,
                 runtime_paths=runtime_paths,
                 execution_identity=caller_identity,
                 purpose="live_shell",
             )
             if isinstance(authorized, str):
-                return None
-            if (context := get_tool_runtime_context()) is not None:
-                membership_index = context.require_agent_reply_memberships()
-            elif (detached := get_detached_requester_context()) is not None:
-                membership_index = detached.agent_reply_memberships
-            else:
-                return None
-            caller_failure, _ = execution_caller_access(
-                authorized,
-                target_identity,
-                edges,
-                runtime_paths,
-                membership_index,
-            )
-            if caller_failure is not None:
                 return None
             return (
                 local_sandbox_caller_root(child.caller_agent_name, authorized, runtime_paths, caller_identity),

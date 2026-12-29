@@ -1536,20 +1536,12 @@ def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: 
     return runs
 
 
-def _answers_requester(
-    grant: _DelegationGrant,
-    requester_id: str,
-    agent_name: str,
-    *access: Any,  # noqa: ANN401
-    purpose: _DelegationPurpose,
-) -> bool:
+def _answers_requester(grant: _DelegationGrant, requester_id: str, agent_name: str, *access: Any) -> bool:  # noqa: ANN401
     """Return whether the agent may reply to the requester; for a workflow run, raise while that is undecided."""
     try:
-        options = {"require_resolved_membership": True} if grant == "workflow" or purpose == "live_shell" else {}
+        options = {"require_resolved_membership": True} if grant == "workflow" else {}
         return is_sender_allowed_for_responder(requester_id, agent_name, *access, **options)
     except ReplyMembershipPendingError as exc:
-        if purpose == "live_shell":
-            return True  # Accepted work stops only on proven denial, even for the direct target of a team self-copy.
         msg = f"Whether '{agent_name}' may reply to you is still loading. Try again in a moment."
         raise DelegationPendingError(msg) from exc
 
@@ -1571,6 +1563,30 @@ def _target_refusal(
         # Which agents a workflow may run depends on the requester and the room, which `authorize_delegation` sees.
         return None
     return f"Cannot delegate to '{agent_name}'. Allowed subagents: {', '.join(allowed_targets)}."
+
+
+def _running_local_child_denied(
+    caller_name: str,
+    agent_name: str,
+    execution_identity: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> bool:
+    """Return whether no local directory child of this caller runs here, or its caller chain lost access."""
+    observation = running_child_run()
+    if (
+        observation is None
+        or delegation_grant(child := observation.child) != "delegate"
+        or child.worker_sandbox is None
+        or child.worker_sandbox.network is None
+        or (child.caller_agent_name, child.child_agent_name) != (caller_name, agent_name)
+        or execution_identity != replace(owner := child_execution_identity(child), agent_name=caller_name)
+    ):
+        return True
+    # The chain check covers this edge's grant and requester, and keeps accepted work running while membership resolves.
+    edges = active_delegation_edges(owner)
+    return execution_caller_access(config, owner, edges, runtime_paths, membership_index)[0] is not None
 
 
 def live_delegation_config(config: Config) -> Config:
@@ -1628,24 +1644,9 @@ def authorize_delegation(  # noqa: PLR0911
     purpose: _DelegationPurpose = "admission",
 ) -> Config | str:
     """Recheck the caller's current grant and requester authority, returning the live config."""
-    if purpose == "live_shell" and (
-        grant != "delegate"
-        or (observation := running_child_run()) is None
-        or delegation_grant(child := observation.child) != "delegate"
-        or child.worker_sandbox is None
-        or child.worker_sandbox.network is None
-        or (child.caller_agent_name, child.child_agent_name) != (caller_name, agent_name)
-        or execution_identity != replace(child_execution_identity(child), agent_name=caller_name)
+    if purpose == "admission" and (
+        refusal := _target_refusal(caller_name, agent_name, task, config=config, grant=grant)
     ):
-        return "Cannot authorize a live shell without a matching local directory delegation."
-    refusal = _target_refusal(
-        caller_name,
-        agent_name,
-        task,
-        config=config,
-        grant=grant,
-    )
-    if refusal is not None:
         return refusal
 
     runtime_context = get_tool_runtime_context()
@@ -1670,22 +1671,46 @@ def authorize_delegation(  # noqa: PLR0911
         return f"Cannot delegate to '{agent_name}': requester authorization is unavailable."
     if active_config is None or agent_name not in active_config.agents:
         return f"Cannot delegate to '{agent_name}': that agent is not allowed to reply to you."
-    if not caller_grants_child(caller_name, agent_name, active_config, grant) or (
-        grant == "workflow" and not _run_runs_agent(caller_name, agent_name, active_config, runtime_context)
+    # A command runs only for the requester, room, and transport that its running child was accepted on. The detached
+    # branch above matched its own channel and runtime, and a Matrix turn serves only Matrix owners.
+    if purpose == "live_shell" and (
+        grant != "delegate"
+        or execution_identity is None
+        or (requester_id, authorization_room_id) != (execution_identity.requester_id, execution_identity.room_id)
+        or (
+            runtime_context is not None
+            and (execution_identity.channel != "matrix" or runtime_context.runtime_paths != runtime_paths)
+        )
+        or _running_local_child_denied(
+            caller_name,
+            agent_name,
+            execution_identity,
+            active_config,
+            runtime_paths,
+            membership_index,
+        )
+    ):
+        return "Cannot authorize a live shell: its local directory delegation is not running or no longer allowed."
+    if purpose == "admission" and (
+        not caller_grants_child(caller_name, agent_name, active_config, grant)
+        or (grant == "workflow" and not _run_runs_agent(caller_name, agent_name, active_config, runtime_context))
     ):
         return f"Cannot delegate to '{agent_name}': it is no longer an allowed target."
     # A workflow participant is the caller's own copy inside the caller's tool call, so the requester
     # the caller already serves, possibly only through a team's access, keeps that access. So does the copy of
     # itself that a workflow run's script runs; any other agent of a run must answer the requester, as a subagent.
-    if (grant == "delegate" or (grant == "workflow" and agent_name != caller_name)) and not _answers_requester(
-        grant,
-        requester_id,
-        agent_name,
-        authorization_room_id,
-        active_config,
-        runtime_paths,
-        membership_index,
-        purpose=purpose,
+    if (
+        purpose == "admission"
+        and (grant == "delegate" or (grant == "workflow" and agent_name != caller_name))
+        and not _answers_requester(
+            grant,
+            requester_id,
+            agent_name,
+            authorization_room_id,
+            active_config,
+            runtime_paths,
+            membership_index,
+        )
     ):
         return f"Cannot delegate to '{agent_name}': that agent is not allowed to reply to you."
     if active_config.agents[agent_name].private is not None and not is_access_checked_requester_id(
