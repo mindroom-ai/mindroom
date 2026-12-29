@@ -54,12 +54,15 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = [
+    "LOCAL_SANDBOX_ACCESS_REQUIRED",
     "child_placement",
     "dedicated_worker_caller_refusal",
     "dedicated_worker_refusal",
     "local_child_launch_settings",
+    "local_sandbox_caller_root",
     "local_sandbox_eligible",
     "local_sandbox_request",
+    "local_sandbox_targets",
     "parse_delegation_sandbox",
     "resource_profiles_available",
     "sandbox_persona_refusal",
@@ -70,6 +73,10 @@ __all__ = [
     "validate_sandbox_target",
 ]
 
+
+LOCAL_SANDBOX_ACCESS_REQUIRED = (
+    "Local directory sandbox requires unrestricted local shell access for both caller and target in the Linux primary."
+)
 
 _MINIMAL_SANDBOX_TOOLKITS = frozenset({"shell"})
 _INVALID_RESOURCE_PROFILE = "Cannot delegate: resource_profile must be small, standard, or large."
@@ -94,22 +101,30 @@ def _valid_resource_profile(value: object) -> TypeIs[ScriptResourceProfileName |
     return value is None or (isinstance(value, str) and value in SCRIPT_RESOURCE_PROFILE_NAMES)
 
 
-def local_sandbox_eligible(
-    caller: str,
+def _local_sandbox_host_ready(paths: RuntimePaths) -> bool:
+    with suppress(WorkerBackendError):
+        return (
+            sys.platform == "linux"
+            and worker_backend_kind(paths) is not WorkerBackendKind.KUBERNETES
+            and shutil.which("bwrap") is not None
+        )
+    return False
+
+
+def _agent_local_shell_eligible(
+    agent_name: str,
     config: Config,
     paths: RuntimePaths,
     identity: ToolExecutionIdentity | None,
     persona: SubagentPersona | None = None,
 ) -> bool:
-    """Check whether this self-copy caller is already allowed to run shell directly on the Linux primary."""
-    if not (sys.platform == "linux" and shutil.which("bwrap") and caller in config.agents):
+    if agent_name not in config.agents:
         return False
-    agent = config.resolve_agent(caller)
+    agent = config.resolve_agent(agent_name)
     if not (
-        caller in config.agents[caller].delegate_to
-        and agent.file_access == "unrestricted"
+        agent.file_access == "unrestricted"
         and config.defaults.allow_shell_without_worker
-        and not tool_may_require_approval(config, SHELL_FUNCTION, agent_name=caller)
+        and not tool_may_require_approval(config, SHELL_FUNCTION, agent_name=agent_name)
         and (persona is None or persona.tools is None or persona_allows(persona.tools, "shell", SHELL_FUNCTION))
     ):
         return False
@@ -118,18 +133,70 @@ def local_sandbox_eligible(
         placement = tool_placement(paths, tools.tools)
         if (
             placement.proxy_config.runner_mode
-            or worker_backend_kind(paths) is WorkerBackendKind.KUBERNETES
             or tools.ordinary_tool_route("shell", placement) is not False
             or "shell" in tools.local_toolkits
         ):
             return False
         for entry in tools.candidates():
             if entry.name == "shell" and entry.defer != "code_mode":
-                target = resolve_agent_execution(caller, config, paths, execution_identity=identity).worker_target
+                bound_identity = replace(identity, agent_name=agent_name) if identity is not None else None
+                target = resolve_agent_execution(
+                    agent_name,
+                    config,
+                    paths,
+                    execution_identity=bound_identity,
+                ).worker_target
                 functions, _ = tools.functions_for(entry, paths, target)
                 primary_shell = tools.deferred_shell_uses_private_scratch(entry, paths, target)
                 return primary_shell and SHELL_FUNCTION in (functions or ())
     return False
+
+
+def local_sandbox_eligible(
+    caller: str,
+    child: str,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+    persona: SubagentPersona | None = None,
+) -> bool:
+    """Check the placement grant and both agents' local shell authority, before probing the mount."""
+    return (
+        _local_sandbox_host_ready(paths)
+        and caller in config.agents
+        and child in config.agents[caller].delegate_to
+        and _agent_local_shell_eligible(caller, config, paths, identity, persona)
+        and (caller == child or _agent_local_shell_eligible(child, config, paths, identity))
+    )
+
+
+def local_sandbox_targets(
+    caller: str,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+    persona: SubagentPersona | None = None,
+) -> tuple[str, ...]:
+    """List the caller's configured targets for which the local mount options are available."""
+    if caller not in config.agents:
+        return ()
+    return tuple(
+        child
+        for child in config.agents[caller].delegate_to
+        if local_sandbox_eligible(caller, child, config, paths, identity, persona)
+    )
+
+
+def local_sandbox_caller_root(
+    caller: str,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+) -> Path:
+    """Resolve the caller's workspace, the only workspace exempt from the hidden-storage block."""
+    bound_identity = replace(identity, agent_name=caller) if identity is not None else None
+    storage = resolve_agent_storage(caller, config, paths, execution_identity=bound_identity)
+    return storage.workspace(config, paths, create=False).root.resolve()
 
 
 def local_sandbox_request(args: Mapping[str, object], paths: RuntimePaths) -> bool:
@@ -285,17 +352,19 @@ def _validate_sandbox_execution(  # noqa: C901, PLR0911, PLR0912 - shared placem
 ) -> str | None:
     """Validate sandbox execution eligibility; only authorized callers may check the mount on disk."""
     if sandbox.network is not None:
-        eligible = local_sandbox_eligible(caller_name, config, runtime_paths, execution_identity)
-        if caller_name != child_name or not eligible:
-            return "Local directory sandbox requires unrestricted self-copy shell access in the Linux primary."
+        if not local_sandbox_eligible(caller_name, child_name, config, runtime_paths, execution_identity):
+            return LOCAL_SANDBOX_ACCESS_REQUIRED
+        if caller_name != child_name and persona is not None:
+            return "Cannot delegate: persona overrides apply only to yourself."
+        if refusal := sandbox_persona_refusal(persona, "minimal"):
+            return refusal
         if check_mount:
             try:
-                storage = resolve_agent_storage(caller_name, config, runtime_paths, execution_identity)
-                root = storage.workspace(config, runtime_paths, create=False).root.resolve()
+                root = local_sandbox_caller_root(caller_name, config, runtime_paths, execution_identity)
                 local_child_launch_settings(runtime_paths, sandbox, root)
             except (LocalSandboxError, OSError, ValueError) as exc:
                 return f"Cannot run local directory sandbox: {exc}"
-        return sandbox_persona_refusal(persona, "minimal")
+        return None
     pre_refusal = (
         dedicated_worker_refusal(
             caller_name,

@@ -1363,6 +1363,7 @@ def reauthorize_child(
     config: Config,
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
+    check_mount: bool = True,
 ) -> Config | str:
     """Recheck a started child's saved model, storage scope, and caller's grant against live policy."""
     authorized = authorize_delegation(
@@ -1381,7 +1382,7 @@ def reauthorize_child(
     if not delegation_storage_matches(authorized, child.storage_bindings):
         return SUBAGENT_STORAGE_CHANGED
     if child.worker_sandbox is not None and child.worker_sandbox.network is not None:
-        return validate_sandbox_child(child, authorized, runtime_paths) or authorized
+        return validate_sandbox_child(child, authorized, runtime_paths, check_mount=check_mount) or authorized
     return authorized
 
 

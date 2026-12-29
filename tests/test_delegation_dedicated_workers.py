@@ -21,12 +21,15 @@ from mindroom.ai_policy import (
     current_ai_policy_scope,
     team_ai_policy_scope,
 )
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import child_run_context, prepare_child_turn, start_child_turn
+from mindroom.delegation.sessions import load_subagent, reserve_subagent_turn
 from mindroom.delegation.state import DelegationChild, DelegationExecutor
 from mindroom.delegation.targets import resolve_fresh_target
 from mindroom.delegation.workers import child_placement, dedicated_worker_refusal
@@ -35,7 +38,11 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TURN_BEFORE_REQUEST
 from mindroom.shell.local_sandbox import LocalSandboxError, _probe_local_sandbox
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    current_execution_identity,
+    tool_runtime_context,
+)
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement, placement_for_session
@@ -118,12 +125,13 @@ def _tools(
     paths: RuntimePaths,
     *,
     delegation_executor: DelegationExecutor | None = None,
+    workspace_root: Path | None = None,
 ) -> DelegateTools:
     return DelegateTools(
         agent_name="leader",
         runtime_paths=paths,
         config=config,
-        workspace_root=agent_workspace_root_path(paths.storage_root, "leader"),
+        workspace_root=workspace_root or agent_workspace_root_path(paths.storage_root, "leader"),
         execution_identity=_identity(),
         delegation_executor=delegation_executor or default_delegation_executor(),
     )
@@ -553,18 +561,61 @@ def _local_config(paths: RuntimePaths) -> Config:
     return config
 
 
-@pytest.mark.parametrize("backend", ["docker", "kubernetes"])
-def test_local_directory_sandbox_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
-    """A Docker primary with a local shell offers directory options, never a Kubernetes worker's network flag."""
+def _named_local_config(paths: RuntimePaths) -> Config:
+    config = _local_config(paths)
+    config.agents["leader"].delegate_to = ["helper"]
+    config.agents["helper"] = AgentConfig(
+        display_name="Helper",
+        tools=["shell", "filesystem"],
+        file_access="unrestricted",
+        worker_tools=[],
+    )
+    with_responder_access(config, "helper", users=[_REQUESTER])
+    entity_ids(config, paths)
+    return config
+
+
+@pytest.fixture
+def local_sandbox_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offer local sandbox placement without requiring namespaces for policy-only tests."""
     monkeypatch.setattr("mindroom.delegation.workers.sys.platform", "linux")
-    monkeypatch.setattr("mindroom.delegation.workers.shutil.which", lambda _: "/bin/bwrap")
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/bwrap" if name == "bwrap" else real_which(name))
+
+
+@pytest.fixture
+def require_bubblewrap() -> None:
+    """Skip real directory shells only on hosts that cannot run Bubblewrap."""
+    try:
+        _probe_local_sandbox()
+    except LocalSandboxError as exc:
+        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+
+
+@pytest.mark.parametrize(
+    ("backend", "platform"),
+    [("docker", "linux"), ("kubernetes", "linux"), ("docker", "darwin")],
+)
+@pytest.mark.usefixtures("local_sandbox_available")
+def test_local_directory_sandbox_options(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    platform: str,
+) -> None:
+    """The mount options are available only on the Linux primary, not on Kubernetes or macOS."""
+    monkeypatch.setattr("mindroom.delegation.workers.sys.platform", platform)
     paths = _paths(tmp_path, {"MINDROOM_WORKER_BACKEND": backend})
     fn = toolkit_offers(_tools(_local_config(paths), paths), "run_subagent")
     options = {"mount_dir", "mount_read_only", "network", "dedicated_worker", "sandbox", "resource_profile"}
-    assert options & fn.parameters["properties"].keys() == (
-        {"mount_dir", "mount_read_only", "network"} if backend == "docker" else set()
-    )
-    assert ("network" in fn.strict_boolean_arguments) is (backend == "docker")
+    local = backend == "docker" and platform == "linux"
+    properties = fn.parameters["properties"]
+    assert options & properties.keys() == ({"mount_dir", "mount_read_only", "network"} if local else set())
+    assert ("network" in fn.strict_boolean_arguments) is local
+    if local:
+        assert properties["mount_dir"]["description"] == "Mount in a shell-only self-copy."
     if backend == "kubernetes":
         sandbox = WorkerSandboxConfig("project", True)
         assert sandbox.to_stored_dict() == {"mount_dir": "project", "mount_read_only": True}
@@ -612,17 +663,12 @@ async def test_local_directory_mount_names_are_literal(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("require_bubblewrap")
 async def test_local_directory_subagent_rechecks_live_policy_before_each_command(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An already-offered shell must not start after policy changes during the model request."""
-    try:
-        _probe_local_sandbox()
-    except LocalSandboxError as exc:
-        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
-            pytest.fail(str(exc))
-        pytest.skip(str(exc))
     paths = _paths(tmp_path / "runtime", _DOCKER)
     config = _local_config(paths)
     live = config
@@ -650,17 +696,12 @@ async def test_local_directory_subagent_rechecks_live_policy_before_each_command
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("require_bubblewrap")
 async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - one run exercises the stored lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise the actual child response, shell-only tool surface, and persisted mount through the delegate API."""
-    try:
-        _probe_local_sandbox()
-    except LocalSandboxError as exc:
-        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
-            pytest.fail(str(exc))
-        pytest.skip(str(exc))
     paths = _paths(
         tmp_path / "runtime",
         {
@@ -734,9 +775,9 @@ async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - 
         assert stored["worker_sandbox"]["network"] is True
         config.agents["leader"].file_access = "workspace"
         refused = await tools.continue_subagent(subagent_id, "No longer eligible")
-        assert "requires unrestricted self-copy shell access" in direct_failure_text(refused)
+        assert "requires unrestricted local shell access for both caller and target" in direct_failure_text(refused)
         refused = await tools.run_subagent("No longer eligible", mount_dir="missing-dir", network=False)
-        assert "requires unrestricted self-copy shell access" in direct_failure_text(refused)
+        assert "requires unrestricted local shell access for both caller and target" in direct_failure_text(refused)
         config.agents["leader"].file_access = "unrestricted"
         missing = await tools.run_subagent("No mount", mount_read_only=True)
         assert "require mount_dir" in direct_failure_text(missing)
@@ -749,3 +790,250 @@ async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - 
     assert "Public internet via the HTTP/HTTPS proxy" in system_prompts(model)[-1]
     assert "run_shell_command" not in seen_tools
     assert seen_requests == [(ordinary_session, _REQUESTER)]
+
+
+@pytest.mark.usefixtures("local_sandbox_available")
+@pytest.mark.parametrize("eligible", ["all", "subset"])
+def test_named_local_directory_options(
+    tmp_path: Path,
+    eligible: str,
+) -> None:
+    """Mount options don't grant persona authoring and describe which configured targets support them."""
+    paths = _paths(tmp_path, _DOCKER)
+    config = _named_local_config(paths)
+    if eligible == "subset":
+        config.agents["other"] = AgentConfig(display_name="Other")
+        config.agents["leader"].delegate_to.append("other")
+    function = toolkit_offers(_tools(config, paths), "run_subagent")
+    properties = function.parameters["properties"]
+    assert "mount_read_only" in properties
+    assert "network" in function.strict_boolean_arguments
+    assert not {"system_prompt", "tools", "skills", "knowledge", "profile"} & properties.keys()
+    assert properties["mount_dir"]["description"] == (
+        "Mount in a shell-only child." if eligible == "all" else "Mount in a shell-only child for: helper."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_sandbox_available")
+async def test_named_local_mount_uses_caller_root_and_target_zone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The storage exception belongs to the caller; a wider named target keeps its model but not registered files."""
+    paths = _paths(tmp_path, _DOCKER)
+    config = _named_local_config(paths)
+    config.agents["leader"].allow_ai_tags = ["local"]
+    config.agents["leader"].default_subagent_model = "default"
+    config.agents["helper"].allow_ai_tags = ["remote"]
+    config.agents["helper"].model = "helper-model"
+    config.models["default"].tags = ["local"]
+    config.models["helper-model"] = ModelConfig(provider="openai", id="named-test-model", tags=["remote"])
+    workspace = agent_workspace_root_path(paths.storage_root, "leader")
+    target_workspace = agent_workspace_root_path(paths.storage_root, "helper")
+    project = workspace / "project"
+    project.mkdir(parents=True)
+    target_project = target_workspace / "project"
+    target_project.mkdir(parents=True)
+    source = workspace / "registered.txt"
+    source.write_text("Synthetic caller file outside the mount")
+    identity = _identity()
+    registered = register_local_attachment(
+        paths.storage_root,
+        source,
+        kind="file",
+        room_id=identity.room_id,
+        thread_id=identity.resolved_thread_id,
+    )
+    assert registered is not None
+
+    async def check_zone() -> None:
+        identity = current_execution_identity()
+        assert identity is not None
+        assert identity.agent_name == "helper"
+        assert allowed_tags(None, "chat") == {"remote"}
+        context = get_tool_runtime_context()
+        assert context is not None
+        assert context.runtime_attachment_ids == []
+
+    model = ScriptedModel([[Await(check_zone), *answer("Named child finished")]])
+    models = ScriptedAgents({"helper-model": model})
+    models.install(monkeypatch)
+    context = _delegate_runtime_context(config, paths, execution_identity=identity)
+    context.runtime_attachment_ids.append(registered.attachment_id)
+    tools = _tools(config, paths, workspace_root=target_workspace)
+    with tool_runtime_context(context), agent_ai_policy_scope(config, "leader"):
+        refused = await tools.run_subagent("Wrong root", agent_name="helper", mount_dir=str(target_project))
+        assert "Unsafe local shell sandbox root" in direct_failure_text(refused)
+        result = await tools.run_subagent("Use caller project", agent_name="helper", mount_dir="project", network=False)
+    subagent_id = subagent_id_from_result(result)
+    stored = json.loads((subagent_sessions_dir(paths) / f"{subagent_id}.json").read_text())["child"]
+    assert stored["worker_sandbox"]["mount_dir"] == str(project)
+    assert stored["model_name"] == "helper-model"
+    assert offered_tools(model) == [["run_shell_command"]]
+    assert context.runtime_attachment_ids == [registered.attachment_id]
+
+
+def _revoke_local_grant(config: Config, agent_name: str, grant: str) -> None:
+    agent = config.agents[agent_name]
+    match grant:
+        case "file_access":
+            agent.file_access = "workspace"
+        case "shell":
+            agent.tools = []
+        case "sandbox":
+            agent.tools = [ToolConfigEntry(name="shell", overrides={"local_sandbox": "read_only"})]
+        case "approval":
+            config.tool_approval.rules.append(
+                ApprovalRuleConfig(match="run_shell_command", action="require_approval", agents=[agent_name]),
+            )
+        case "allow_shell_without_worker":
+            config.defaults.allow_shell_without_worker = False
+        case "delegate_to":
+            config.agents["leader"].delegate_to = []
+        case "requester":
+            with_responder_access(config, "helper", users=["@bob:example.org"])
+        case _:
+            pytest.fail(f"Unexpected grant: {grant}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization", "local_sandbox_available")
+@pytest.mark.parametrize(
+    ("agent_name", "grant"),
+    [(agent, grant) for agent in ("leader", "helper") for grant in ("file_access", "shell", "sandbox", "approval")]
+    + [("leader", grant) for grant in ("allow_shell_without_worker", "delegate_to", "requester", "persona")],
+)
+async def test_named_local_refusal_precedes_mount_probe(
+    tmp_path: Path,
+    agent_name: str,
+    grant: str,
+) -> None:
+    """A nonexistent mount cannot win over a live authorization or persona refusal."""
+    paths = _paths(tmp_path, _DOCKER)
+    snapshot = _named_local_config(paths)
+    tools = _tools(snapshot, paths)
+    live = snapshot.model_copy(deep=True)
+    if grant != "persona":
+        _revoke_local_grant(live, agent_name, grant)
+    context = _delegate_runtime_context(snapshot, paths, execution_identity=_identity())
+    with tool_runtime_context(replace(context, config_provider=lambda: live)):
+        result = await tools.run_subagent(
+            "Check",
+            agent_name="helper",
+            mount_dir="missing-dir",
+            network=False,
+            system_prompt="Override" if grant == "persona" else None,
+        )
+    expected = {
+        "requester": "not allowed to reply to you",
+        "persona": "apply only to yourself",
+    }.get(grant, "requires unrestricted local shell access for both caller and target")
+    assert expected in direct_failure_text(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization", "local_sandbox_available")
+@pytest.mark.parametrize(
+    ("agent_name", "grant"),
+    [("leader", "approval"), ("helper", "shell"), ("leader", "delegate_to"), ("helper", "requester")],
+)
+async def test_named_local_shell_rechecks_live_delegation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_name: str,
+    grant: str,
+) -> None:
+    """Revocation during an already-offered shell turn wins before any launch-time mount probe."""
+    paths = _paths(tmp_path, _DOCKER)
+    config = _named_local_config(paths)
+    live = config.model_copy(deep=True)
+    project = agent_workspace_root_path(paths.storage_root, "leader") / "project"
+    project.mkdir(parents=True)
+
+    def unexpected_probe(*_args: object) -> None:
+        pytest.fail("Revoked shell reached mount validation")
+
+    async def revoke() -> None:
+        _revoke_local_grant(live, agent_name, grant)
+        monkeypatch.setattr("mindroom.custom_tools.local_subagent_shell.local_child_launch_settings", unexpected_probe)
+
+    model = ScriptedModel(
+        [[Await(revoke), *calls(tool_call("run_shell_command", "revoked", args=["true"]))], answer("Finished")],
+    )
+    ScriptedAgents({"helper": model}).install(monkeypatch)
+    context = _delegate_runtime_context(config, paths, execution_identity=_identity())
+    with tool_runtime_context(replace(context, config_provider=lambda: live)):
+        result = await _tools(config, paths).run_subagent(
+            "Check",
+            agent_name="helper",
+            mount_dir="project",
+            network=False,
+        )
+    subagent_id_from_result(result)
+    [refusal] = [message for message in model.requests[1].messages if message.tool_call_id == "revoked"]
+    assert refusal.content == "Local directory sandbox shell access was revoked."
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("require_bubblewrap")
+async def test_named_local_directory_continues_after_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A named child can use the mount across turns and an abandoned persisted turn without either self-grant."""
+    paths = _paths(tmp_path / "runtime", {**_DOCKER, "PARENT_ONLY": "synthetic"})
+    config = _named_local_config(paths)
+    project = agent_workspace_root_path(paths.storage_root, "leader") / "project"
+    project.mkdir(parents=True)
+    write = 'test -z "${PARENT_ONLY+x}" && printf result > done'
+    read = 'value=$(<done) && printf "%s" "$value"'
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "write", args=write)),
+            answer("First pass"),
+            calls(tool_call("run_shell_command", "read", args=read)),
+            answer("Follow-up pass"),
+        ],
+    )
+    ScriptedAgents({"helper": model}).install(monkeypatch)
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before(context: ToolBeforeCallContext) -> None:
+        context.decline("The caller's hook must not run inside the child.")
+
+    registry = HookRegistry.from_plugins([_plugin("parent-policy", [before])])
+    owner = _identity()
+    with tool_runtime_context(
+        _delegate_runtime_context(config, paths, execution_identity=owner, hook_registry=registry),
+    ):
+        tools = _tools(config, paths)
+        result = await tools.run_subagent("Write a file", agent_name="helper", mount_dir="project", network=False)
+        subagent_id = subagent_id_from_result(result)
+        assert subagent_id_from_result(await tools.continue_subagent(subagent_id, "Read it")) == subagent_id
+    assert (project / "done").read_text() == "result"
+    assert offered_tools(model) == [["run_shell_command"]] * 4
+    assert any("result" in str(msg.content) for msg in model.requests[-1].messages if msg.tool_call_id == "read")
+
+    # Simulate a restart after the next handle was reserved but before its child response started.
+    options = {"owner": owner, "config": config, "runtime_paths": paths, "depth": 0}
+    previous = await load_subagent(subagent_id, **options)
+    pending = prepare_child_turn(
+        "leader",
+        "helper",
+        "Abandoned follow-up",
+        **options,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=previous,
+        persona=None,
+    )
+    await reserve_subagent_turn(pending, owner=owner, runtime_paths=paths)
+    restarted = config.model_copy(deep=True)
+    resumed = ScriptedModel([calls(tool_call("run_shell_command", "read-again", args=read)), answer("Resumed")])
+    ScriptedAgents({"helper": resumed}).install(monkeypatch)
+    with tool_runtime_context(_delegate_runtime_context(restarted, paths, execution_identity=owner)):
+        result = await _tools(restarted, paths).continue_subagent(subagent_id, "Read after restart")
+    assert subagent_id_from_result(result) == subagent_id
+    assert offered_tools(resumed) == [["run_shell_command"]] * 2
+    [output] = [msg for msg in resumed.requests[-1].messages if msg.tool_call_id == "read-again"]
+    assert "result" in str(output.content)

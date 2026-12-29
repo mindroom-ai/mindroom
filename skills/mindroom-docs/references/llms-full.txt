@@ -13306,7 +13306,9 @@ Review any executable inputs from a writable workspace, such as `.git/hooks`, be
 
 ### Local directory-sandboxed subagents
 
-On a non-Kubernetes Linux primary with Bubblewrap, an agent with `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off` can delegate to a shell-only copy using `run_subagent(task="…", title="…", mount_dir="~/repos/worktrees/project")`.
+On a non-Kubernetes Linux primary with Bubblewrap, share one directory with a shell-only subagent using `run_subagent(agent_name="helper", task="…", title="…", mount_dir="project")`, or omit `agent_name` to start a shell-only copy of the caller.
+The caller must be allowed to delegate to the target, and both agents must have `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off`.
+A named target uses its own configured model by default and runs in its own [AI trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
 This mode requires Bubblewrap with `--bind-fd` and `--ro-bind-fd` support.
 Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
 The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.
@@ -13322,7 +13324,7 @@ When unmatched hosts are allowed, HTTPS to those hosts is tunnelled without insp
 Use `network=false` to disable internet access or when the broker is unavailable.
 A filesystem Unix socket in the mounted directory can still reach its host peer even with `network=false`.
 Give the child only the files it needs and review its changes before executing them on the host.
-Follow-ups reuse the mount and recheck the caller's permissions.
+Follow-ups reuse the mount and recheck permissions.
 Forks, workflow script calls, and workflow follow-ups cannot use this mode, but an agent running in a workflow can start an ordinary directory-sandboxed child.
 
 ### Workers vs. Local OS Sandbox
@@ -20236,7 +20238,7 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 - **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
   Inbound attachments are never inlined automatically into the model request.
   The child does not inherit files the caller's turn registered if, under the live instance policy, its zone allows a tag for any purpose that the caller's run does not, even if no destination has that tag.
-  A shared worker or workspace can still expose those files.
+  A shared worker, shared workspace, or explicit [local directory mount](https://docs.mindroom.chat/tools/execution-and-coding/#local-directory-sandboxed-subagents) can still expose those files.
 - **Containment:** `delegate_to` limits direct delegation only; children can delegate through their own lists.
   The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can also run agents whose bots are in the run's room and that may answer the requester there.
   Check zones along delegation chains and which agents workflows can reach given room membership and requester access.
@@ -21304,6 +21306,7 @@ Only an exact, explicitly approved foreground call may use the local shell's uns
 An approved host command can execute code planted in a writable workspace, such as `.git/hooks`, so review its executable inputs as well as its text.
 
 A [directory-sandboxed subagent](https://docs.mindroom.chat/tools/execution-and-coding/#local-directory-sandboxed-subagents) on Linux shares the host kernel and gets only a confined shell, not the parent's tools or broker credentials.
+Both caller and target must already have unrestricted local shell access, and only the caller's workspace is exempt from the hidden-storage block for the selected mount.
 Its Git metadata is read-only, commits are left to the parent, and SSH Git is unsupported.
 Anything granted in the mount can be sent out while internet access is on, and the parent should review child-written files before running them.
 

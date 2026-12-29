@@ -208,7 +208,9 @@ Review any executable inputs from a writable workspace, such as `.git/hooks`, be
 
 ### Local directory-sandboxed subagents
 
-On a non-Kubernetes Linux primary with Bubblewrap, an agent with `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off` can delegate to a shell-only copy using `run_subagent(task="…", title="…", mount_dir="~/repos/worktrees/project")`.
+On a non-Kubernetes Linux primary with Bubblewrap, share one directory with a shell-only subagent using `run_subagent(agent_name="helper", task="…", title="…", mount_dir="project")`, or omit `agent_name` to start a shell-only copy of the caller.
+The caller must be allowed to delegate to the target, and both agents must have `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off`.
+A named target uses its own configured model by default and runs in its own [AI trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
 This mode requires Bubblewrap with `--bind-fd` and `--ro-bind-fd` support.
 Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
 The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.
@@ -224,7 +226,7 @@ When unmatched hosts are allowed, HTTPS to those hosts is tunnelled without insp
 Use `network=false` to disable internet access or when the broker is unavailable.
 A filesystem Unix socket in the mounted directory can still reach its host peer even with `network=false`.
 Give the child only the files it needs and review its changes before executing them on the host.
-Follow-ups reuse the mount and recheck the caller's permissions.
+Follow-ups reuse the mount and recheck permissions.
 Forks, workflow script calls, and workflow follow-ups cannot use this mode, but an agent running in a workflow can start an ordinary directory-sandboxed child.
 
 ### Workers vs. Local OS Sandbox

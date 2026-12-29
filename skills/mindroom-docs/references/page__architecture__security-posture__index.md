@@ -26,6 +26,7 @@ Only an exact, explicitly approved foreground call may use the local shell's uns
 An approved host command can execute code planted in a writable workspace, such as `.git/hooks`, so review its executable inputs as well as its text.
 
 A [directory-sandboxed subagent](https://docs.mindroom.chat/tools/execution-and-coding/#local-directory-sandboxed-subagents) on Linux shares the host kernel and gets only a confined shell, not the parent's tools or broker credentials.
+Both caller and target must already have unrestricted local shell access, and only the caller's workspace is exempt from the hidden-storage block for the selected mount.
 Its Git metadata is read-only, commits are left to the parent, and SSH Git is unsupported.
 Anything granted in the mount can be sent out while internet access is on, and the parent should review child-written files before running them.
 

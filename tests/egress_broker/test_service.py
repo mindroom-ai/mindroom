@@ -2452,7 +2452,11 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
     )
     sandbox = WorkerSandboxConfig(str(root), network=True)
     agent_runtime = cast("ResolvedAgentRuntime", runtime)
-    shell = LocalSubagentShell(paths, sandbox, agent_runtime, lambda: True)
+
+    def authorize_launch() -> tuple[Path, ResolvedWorkerTarget]:
+        return agent_runtime.workspace.root.resolve(), agent_runtime.execution.worker_target
+
+    shell = LocalSubagentShell(paths, sandbox, authorize_launch)
     public = "93.184.216.34"
     allowed_host, private = "api.github.com", "10.0.0.10"
     config = Config(
@@ -2578,7 +2582,7 @@ except urllib.error.URLError as error:
             assert isinstance(refused, ToolOutcome)
             assert refused.is_error
             assert "running loopback egress broker" in refused.content
-        offline = LocalSubagentShell(paths, replace(sandbox, network=False), agent_runtime, lambda: True)
+        offline = LocalSubagentShell(paths, replace(sandbox, network=False), authorize_launch)
         assert "unreachable" in await get(f"http://127.0.0.1:{http_upstream.port}/echo", offline)
     unavailable = await shell.run_shell_command(["true"])
     assert isinstance(unavailable, ToolOutcome)
