@@ -1282,14 +1282,14 @@ async def test_configured_team_manual_compaction_preparation_failure_respects_me
     await _dispatch_message(target, room, _addressed(target, "/compact squad", "$command"))
 
     fail = Mock(side_effect=RuntimeError("synthetic storage failure"))
-    monkeypatch.setattr(runner_module.ResponseRunner, "_read_queued_forced_compaction", fail)
+    monkeypatch.setattr(runner_module, "has_queued_force_compaction", fail)
     with capture_logs() as logs:
         await asyncio.wait_for(await _start_fold(target), 30)
 
     fail.assert_called_once()
     [warning] = [entry for entry in logs if entry["event"] == "manual_compaction_preparation_failed"]
     assert warning.get("exc_info") is (not opt_out)
-    assert _DEFERRED in str(target.client.room_send.await_args_list)
+    _assert_deferred(target)
     assert "compact:$command:squad" not in await target.journal_principal().unsettled_event_ids()
 
 

@@ -672,6 +672,9 @@ def _chat_completion(prompt_tokens: int, completion_tokens: int, **usage: object
     )
 
 
+_MEM0_ADD_FAILURE_DETAIL = "the vector store rejected the extracted facts"
+
+
 def _mem0_memory_reporting_usage(
     config: Config,
     *,
@@ -692,8 +695,7 @@ def _mem0_memory_reporting_usage(
             # Mem0 runs its extraction prompt in a worker thread.
             await asyncio.to_thread(mem0_llm.generate_response, messages=messages)
             if fail_after_extraction:
-                msg = "the vector store rejected the extracted facts"
-                raise RuntimeError(msg)
+                raise RuntimeError(_MEM0_ADD_FAILURE_DETAIL)
 
         return SimpleNamespace(llm=mem0_llm, add=add, vector_store=MagicMock())
 
@@ -776,7 +778,7 @@ async def test_team_memory_extraction_counts_as_internal_usage(config: Config) -
 
 @pytest.mark.asyncio
 async def test_team_extraction_usage_is_recorded_when_storing_the_facts_fails(config: Config) -> None:
-    """A team turn's extraction is paid for even when the team's store rejects the extracted facts."""
+    """A team's Mem0 SDK failure keeps billed extraction usage without its traceback or payload."""
     config.teams = {"shared_team": MockTeamConfig(agents=["general", "calculator"])}
     recorded, record = _recorder()
 
@@ -799,7 +801,11 @@ async def test_team_extraction_usage_is_recorded_when_storing_the_facts_fails(co
 
     [(run, _kwargs)] = recorded
     assert run.metrics.tokens.total_tokens == 150
-    assert any(log["event"] == "Failed to add memory" for log in logs)
+    [failure] = [log for log in logs if log["event"] == "Failed to add memory"]
+    assert failure["error_type"] == "RuntimeError"
+    assert failure["log_level"] == "error"
+    assert "exc_info" not in failure
+    assert _MEM0_ADD_FAILURE_DETAIL not in str(logs)
     assert not any(log["event"] == "Memory added" for log in logs)
 
 

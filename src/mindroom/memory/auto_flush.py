@@ -468,6 +468,7 @@ class _MemoryAutoFlushWorker:
     runtime_paths: RuntimePaths
     redacted_event_ids: RedactedEventIds
     plan_provider: Callable[[], _FlushPlan | None]
+    logging_config_provider: Callable[[], Config | None]
     clock: Callable[[], float] = time.time
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, kw_only=True)
     _storage_root: Path = field(init=False)
@@ -645,10 +646,6 @@ class _MemoryAutoFlushWorker:
     def _superseded(self, plan: _FlushPlan) -> bool:
         return self.plan_provider() is not plan
 
-    def _logging_config(self) -> Config | None:
-        plan = self.plan_provider()
-        return plan.config if plan is not None else None
-
     def _due(
         self,
         config: Config,
@@ -774,7 +771,11 @@ class _MemoryAutoFlushWorker:
                     timeout_seconds=settings.extractor.max_extraction_seconds,
                 )
             else:
-                vetoed = payload_logging_vetoed(config, scope.agent_name, logging_config_provider=self._logging_config)
+                vetoed = payload_logging_vetoed(
+                    config,
+                    scope.agent_name,
+                    logging_config_provider=self.logging_config_provider,
+                )
                 logger.exception(
                     "Memory auto-flush failed",
                     agent=scope.agent_name,
@@ -816,7 +817,7 @@ class _MemoryAutoFlushWorker:
                 lines=lines,
                 existing_context=_existing_memory_context(memories, config),
                 execution_identity=scope.execution_identity,
-                logging_config_provider=self._logging_config,
+                logging_config_provider=self.logging_config_provider,
             )
         if self._superseded(plan):
             return False
@@ -906,6 +907,7 @@ class MemoryAutoFlushService:
             runtime_paths=self.runtime_paths,
             redacted_event_ids=self.redacted_event_ids,
             plan_provider=self._current_plan,
+            logging_config_provider=self.config_provider,
             _wake_event=self._wake_event,
         )
         try:

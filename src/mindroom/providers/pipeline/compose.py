@@ -26,8 +26,6 @@ from mindroom.providers.pipeline.stream_guard import stream_guard_stream
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from mindroom.llm.provider import ModelProvider
     from mindroom.providers.pipeline.wrapped import ModelStage
 
@@ -40,11 +38,10 @@ def wrap_provider(
     idle_timeout_seconds: float | None,
     media_fallback_prompt: str,
     request_log: RequestLog,
-    warning_payload_vetoed: Callable[[], bool] | None = None,
     model_stage: ModelStage | None = None,
 ) -> ModelProvider:
     """Return ``adapter`` with the full request pipeline around its ``stream``."""
-    warning_payload_vetoed = warning_payload_vetoed or request_log.payload_vetoed
+    warning_payload_vetoed = request_log.warning_payload_vetoed
     provider = WrappedProvider(adapter, partial(logged_stream, log=request_log))
     provider = WrappedProvider(provider, partial(stream_guard_stream, idle_timeout_seconds=idle_timeout_seconds))
     provider = WrappedProvider(provider, refusal_stream)

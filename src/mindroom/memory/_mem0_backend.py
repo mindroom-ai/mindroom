@@ -336,7 +336,8 @@ class Mem0MemoryBackend:
                 await _strict_mem0_add(memory, messages, user_id=scope.user_id, metadata=metadata)
             except Exception as error:
                 if (detail := _record_classified_embedder_failure(error, health_recorder)) is None:
-                    logger.exception("Failed to add memory", error_type=type(error).__name__, **log_context)
+                    # Unclassified SDK errors may quote the transcript, including in detached writes.
+                    logger.error("Failed to add memory", error_type=type(error).__name__, **log_context)  # noqa: TRY400
                 else:
                     logger.warning("Failed to add memory", error=detail, **log_context)
                 return

@@ -68,6 +68,11 @@ class RequestLog:
     codex_usage_scope: str | None = None
     claude_explicit_profile: bool = False
     payload_vetoed: Callable[[], bool] = no_payload_veto
+    warning_payload_veto: Callable[[], bool] | None = None
+
+    def warning_payload_vetoed(self) -> bool:
+        """Check the diagnostic policy, which can be stricter than the full request log's policy."""
+        return (self.warning_payload_veto or self.payload_vetoed)()
 
     def _enabled_debug(self) -> DebugConfig | None:
         """Return the current logging settings unless either the global switch or an agent veto forbids writes."""
@@ -268,12 +273,13 @@ def _log_usage(
     }
     if provider_attempt_id is not None:
         payload["provider_attempt_id"] = provider_attempt_id
-    if served_provider is not None:
-        payload["served_provider"] = served_provider
     if stop_reason is not None:
         payload["stop_reason"] = stop_reason
-    if raw_stop_reason is not None:
-        payload["raw_stop_reason"] = raw_stop_reason
+    if (served_provider is not None or raw_stop_reason is not None) and not log.warning_payload_vetoed():
+        if served_provider is not None:
+            payload["served_provider"] = served_provider
+        if raw_stop_reason is not None:
+            payload["raw_stop_reason"] = raw_stop_reason
     payload |= _attribution(context)
     if usage is not None:
         counts = usage.tokens

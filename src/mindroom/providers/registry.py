@@ -53,6 +53,7 @@ from mindroom.providers.openai.build import (
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
 from mindroom.providers.openai.build import supports_tool_free_requests as openai_supports_tool_free_requests
+from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.codex_auth import (
     SHARED_CODEX_COOLDOWN_SCOPE,
     is_user_scoped_codex_model,
@@ -650,6 +651,8 @@ def _build_single_provider(
     model_stage = _stage(binding, model_name, adapter.identity) if binding else None
     if model_stage is not None and isinstance(adapter, ResponsesAdapter) and adapter.wire.store is None:
         adapter = replace(adapter, wire=replace(adapter.wire, store=False))
+    if isinstance(adapter, ChatAdapter):
+        adapter = replace(adapter, warning_payload_vetoed=warning_payload_vetoed)
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))
@@ -665,6 +668,7 @@ def _build_single_provider(
         configured_provider=model_config.provider,
         debug=lambda: ((logging_config_provider or live_runtime_config)() or config).debug,
         payload_vetoed=payload_vetoed,
+        warning_payload_veto=warning_payload_vetoed,
         storage_root=runtime_paths.storage_root,
         codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,
         claude_explicit_profile=(
@@ -680,7 +684,6 @@ def _build_single_provider(
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
-        warning_payload_vetoed=warning_payload_vetoed,
         model_stage=model_stage,
     )
     return WrappedProvider(provider, policy_guard)

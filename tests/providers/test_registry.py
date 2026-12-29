@@ -75,6 +75,7 @@ from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, accepted_ex
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.codex_auth import user_codex_home, user_codex_usage_scope, write_codex_auth
 from mindroom.providers.openai.responses import ResponsesAdapter
+from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
 from mindroom.providers.registry import (
     _stream_idle_timeout_seconds,
@@ -1374,17 +1375,12 @@ async def test_shared_provider_respects_scopes_before_fallback_attribution(
         )
         assert turn.message.metrics.tokens.input_tokens > 0
 
-    async def both_scopes() -> None:
-        with agent_ai_policy_scope(config, "quiet"):
-            helper = asyncio.create_task(ask("helper payload without attribution"))
-            with (
-                bind_llm_request_log_context(agent_id="quiet"),
-                subagent_ai_policy_scope(config, "quiet", "normal"),
-            ):
-                await ask("distinct target payload")
-            await helper
+    with agent_ai_policy_scope(config, "quiet"):
+        helper = asyncio.create_task(ask("helper payload without attribution"))
+        with bind_llm_request_log_context(agent_id="quiet"), subagent_ai_policy_scope(config, "quiet", "normal"):
+            await ask("distinct target payload")
+        await helper
 
-    await both_scopes()
     with team_ai_policy_scope(config, ["normal", "quiet"]), bind_llm_request_log_context(agent_id="normal"):
         await ask("mixed team payload")
     with bind_llm_request_log_context(agent_id="quiet"):
@@ -1465,6 +1461,72 @@ async def test_team_retry_and_fallback_warnings_omit_provider_echo(
         assert any(record.get("record") == "response" and record["model_name"] == "backup" for record in records)
     else:
         assert not records
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["team", "quiet", "normal"])
+async def test_chat_terminal_diagnostics_follow_warning_policy(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+) -> None:
+    config = _debug_logging_config()
+    config.models["default"].provider = "openrouter"
+    config.debug.log_llm_requests = caller != "normal"
+    monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    native_echo, finish_echo = "invented native echo", "invented finish echo"
+    provider_echo = "invented upstream provider echo"
+    chunk = {"id": "gen-test", "object": "chat.completion.chunk", "created": 1, "model": "test-model"}
+    error_choice = {"index": 0, "delta": {}, "finish_reason": "error", "native_finish_reason": native_echo}
+    partial_choice = {"index": 0, "delta": {"content": "Partial"}, "finish_reason": finish_echo}
+    partial_chunk = {**chunk, "choices": [partial_choice], "provider": provider_echo}
+    usage_chunk = {
+        **chunk,
+        "choices": [],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
+    }
+    wire.replies.extend(
+        [
+            lambda _: sse_response([{**chunk, "choices": [error_choice]}, "[DONE]"]),
+            lambda _: sse_response([partial_chunk, usage_chunk, "[DONE]"]),
+        ],
+    )
+    scope = (
+        team_ai_policy_scope(config, ["normal"], team_name="squad")
+        if caller == "team"
+        else agent_ai_policy_scope(config, caller)
+    )
+    with scope:
+        provider = build_model_provider(config, runtime_paths)
+    calls: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=calls.append))
+    with capture_logs() as logs:
+        events = [event async for event in provider.stream(request)]
+
+    assert len(wire.requests) == 2
+    assert [call.outcome for call in calls] == ["failed", "completed"]
+    assert calls[-1].tokens == TokenCounts(input_tokens=12, output_tokens=3, total_tokens=15)
+    assert any(entry["event"] == "provider_request_retried" for entry in logs)
+    finished = events[-1]
+    assert isinstance(finished, TurnCompleted)
+    assert (finished.stop_reason, finished.raw_stop_reason) == ("incomplete", finish_echo)
+    assert (finished.message.provider_data or {})["model_extra"]["provider"] == provider_echo
+    first, second = [entry for entry in logs if entry["event"] == "chat_abnormal_finish"]
+    [usage] = [entry for entry in logs if entry["event"] == "LLM usage" and entry.get("usage_available")]
+    assert first["stop_reason"] == second["stop_reason"] == usage["stop_reason"] == "incomplete"
+    assert usage["provider"] == provider.identity.provider
+    assert (usage["input_tokens"], usage["output_tokens"]) == (12, 3)
+    if caller == "normal":
+        assert (first["finish_reason"], first["native_finish_reason"]) == ("error", native_echo)
+        assert second["finish_reason"] == usage["raw_stop_reason"] == finish_echo
+        assert usage["served_provider"] == provider_echo
+    else:
+        assert native_echo not in str(logs)
+        assert finish_echo not in str(logs)
+        assert "served_provider" not in usage
+        assert provider_echo not in str(logs)
+    assert len(_debug_records(runtime_paths)) == (3 if caller == "team" else 0)
 
 
 @pytest.mark.asyncio

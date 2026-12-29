@@ -409,6 +409,9 @@ class SkillReviewRunner:
 
         task.add_done_callback(forget, context=contextvars.Context())
 
+    def _payload_vetoed(self, config: Config, agent_name: str) -> bool:
+        return payload_logging_vetoed(config, agent_name, logging_config_provider=self.logging_config_provider)
+
     async def _compact(
         self,
         config: Config,
@@ -419,12 +422,6 @@ class SkillReviewRunner:
         state: _WorkspaceCompactionState,
     ) -> None:
         log_context = _review_log_context(scope, correlation_id)
-        payload_vetoed = partial(
-            payload_logging_vetoed,
-            config,
-            scope.agent,
-            logging_config_provider=self.logging_config_provider,
-        )
 
         def cool_off() -> None:
             state.agent = scope.agent
@@ -444,7 +441,7 @@ class SkillReviewRunner:
                 before=outcome.before,
                 after=outcome.after,
                 backup_path=outcome.backup_path,
-                summary=None if payload_vetoed() else outcome.summary,
+                summary=None if self._payload_vetoed(config, scope.agent) else outcome.summary,
             )
 
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
@@ -510,7 +507,7 @@ class SkillReviewRunner:
                 logger.warning(
                     "Automatic skill compaction failed",
                     skill=outcome.name,
-                    error=None if payload_vetoed() else outcome.error,
+                    error=None if self._payload_vetoed(config, scope.agent) else outcome.error,
                     backoff=backoff,
                 )
 
@@ -557,11 +554,7 @@ class SkillReviewRunner:
         except Exception:
             logger.exception(
                 "Skill review failed",
-                exc_info=not payload_logging_vetoed(
-                    config,
-                    scope.agent,
-                    logging_config_provider=self.logging_config_provider,
-                ),
+                exc_info=not self._payload_vetoed(config, scope.agent),
             )
             return None
         finally:
