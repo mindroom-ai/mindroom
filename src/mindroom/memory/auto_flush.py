@@ -57,6 +57,7 @@ from mindroom.requester_identity import discover_agent_instances, is_private_ins
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.activity import PrivateOwnerBackfill, subscribe_session_activity
 from mindroom.session_storage.agent_storage import create_session_storage, session_database_settings
+from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -389,6 +390,7 @@ async def _extract_memory_summary(
     lines: list[str],
     existing_context: str,
     execution_identity: ToolExecutionIdentity | None,
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> str | None:
     extractor = config.memory.auto_flush.extractor
     existing_block = (
@@ -405,7 +407,13 @@ async def _extract_memory_summary(
     )
 
     model_name = extractor.model or entity_model_name(config, agent_name)
-    provider = await provider_registry.abuild_model_provider(config, runtime_paths, model_name, purpose="memory")
+    provider = await provider_registry.abuild_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        purpose="memory",
+        logging_config_provider=logging_config_provider,
+    )
     response = await complete_prompt(
         provider,
         prompt,
@@ -637,6 +645,10 @@ class _MemoryAutoFlushWorker:
     def _superseded(self, plan: _FlushPlan) -> bool:
         return self.plan_provider() is not plan
 
+    def _logging_config(self) -> Config | None:
+        plan = self.plan_provider()
+        return plan.config if plan is not None else None
+
     def _due(
         self,
         config: Config,
@@ -762,7 +774,13 @@ class _MemoryAutoFlushWorker:
                     timeout_seconds=settings.extractor.max_extraction_seconds,
                 )
             else:
-                logger.exception("Memory auto-flush failed", agent=scope.agent_name, session_id=session_id)
+                vetoed = payload_logging_vetoed(config, scope.agent_name, logging_config_provider=self._logging_config)
+                logger.exception(
+                    "Memory auto-flush failed",
+                    agent=scope.agent_name,
+                    session_id=session_id,
+                    exc_info=not vetoed,
+                )
             if not _record_failure(entry, settings, self.clock()):
                 await self._persist(state)
                 return 1
@@ -798,6 +816,7 @@ class _MemoryAutoFlushWorker:
                 lines=lines,
                 existing_context=_existing_memory_context(memories, config),
                 execution_identity=scope.execution_identity,
+                logging_config_provider=self._logging_config,
             )
         if self._superseded(plan):
             return False

@@ -79,7 +79,7 @@ from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
-from mindroom.tool_system.runtime_context import live_config_context, payload_logging_vetoed
+from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
@@ -263,9 +263,12 @@ class LockedTurns:
 
         return notify
 
+    def _payload_vetoed(self) -> bool:
+        return payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
+
     def _log_attempt_exception(self, event: str, error: Exception) -> None:
         """Keep an attempt's exception class even when the agent vetoes payloads and tracebacks."""
-        vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
+        vetoed = self._payload_vetoed()
         self.deps.logger.error(
             event,
             error_type=type(error).__name__,
@@ -275,7 +278,7 @@ class LockedTurns:
 
     def _log_delivery_failure(self, *, response_kind: str, error: Exception) -> None:
         """Log one response delivery failure, omitting raw details for opted-out agents."""
-        vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
+        vetoed = self._payload_vetoed()
         self.deps.logger.error(
             "Error in response delivery",
             response_kind=response_kind,
@@ -868,12 +871,12 @@ class LockedTurns:
         handle = current_span()
         if handle is None:
             return await coroutine
-        with live_config_context(lambda: self.deps.runtime.config):
-            result = await run_cancellable_span_work(
-                register=handle.register,
-                coroutine=coroutine,
-                logger=self.deps.logger,
-            )
+        result = await run_cancellable_span_work(
+            register=handle.register,
+            coroutine=coroutine,
+            logger=self.deps.logger,
+            payload_vetoed=self._payload_vetoed,
+        )
         if not isinstance(result, Cancelled):
             return result
         outcome = FinalDeliveryOutcome(ending=result)
@@ -934,7 +937,7 @@ class LockedTurns:
         """Run one response-generation attempt with cancellation support; return what it delivered, or its cancellation."""
         handle = current_span()
         assert handle is not None, "every response attempt runs in a reply span"
-        runner = ResponseAttemptRunner(
+        return await ResponseAttemptRunner(
             ResponseAttemptDeps(
                 client=self.client(),
                 logger=self.deps.logger,
@@ -944,18 +947,17 @@ class LockedTurns:
                     and handle.reply.stop_button_event_id is None
                     and self.deps.runtime.config.defaults.show_stop_button
                 ),
+                payload_vetoed=self._payload_vetoed,
+            ),
+        ).run(
+            ResponseAttemptRequest[FinalDeliveryOutcome](
+                target=target,
+                response_function=response_function,
+                existing_event_id=existing_event_id,
+                user_id=user_id,
+                span=self._span_attempt(handle),
             ),
         )
-        with live_config_context(lambda: self.deps.runtime.config):
-            return await runner.run(
-                ResponseAttemptRequest[FinalDeliveryOutcome](
-                    target=target,
-                    response_function=response_function,
-                    existing_event_id=existing_event_id,
-                    user_id=user_id,
-                    span=self._span_attempt(handle),
-                ),
-            )
 
     def _span_attempt(self, handle: SpanHandle) -> SpanAttempt:
         """Return the current reply span's ownership of an attempt: its Stop and its Stop button."""

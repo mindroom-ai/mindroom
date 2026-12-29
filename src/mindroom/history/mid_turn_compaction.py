@@ -601,7 +601,11 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     except Exception as error:
         if not requested:
             raise
-        logger.exception("Could not prepare the requested mid-turn compaction", run_id=state.record.run_id)
+        logger.exception(
+            "Could not prepare the requested mid-turn compaction",
+            run_id=state.record.run_id,
+            exc_info=not payload_logging_vetoed(policy.config),
+        )
         failure = compaction_failure_reason(error)
     else:
         if isinstance(fold, _Fold):

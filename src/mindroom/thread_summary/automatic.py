@@ -203,6 +203,7 @@ async def _provisional_title(
     runtime_paths: RuntimePaths,
     model_name: str,
     room_settings: Callable[[], Awaitable[tuple[str | None, str | None]]],
+    logging_config_provider: Callable[[], Config | None] | None,
 ) -> tuple[str, str] | None:
     """Return a new thread's first title and its model: a fork's parent's short title, else its prompt's, if any.
 
@@ -225,6 +226,7 @@ async def _provisional_title(
                 model_name=model_name,
                 tag_vocabulary=None,
                 room_instructions=room_instructions,
+                logging_config_provider=logging_config_provider,
             )
         except AIPolicyError:
             return None  # The model gate already reported the denial.
@@ -591,13 +593,22 @@ def _summary_ai_policy_scope(
     return entity_ai_policy_scope(config, entity_name, member_names=members)
 
 
-def _log_summary_exception(event: str, error: Exception, config: Config, room_id: str, thread_id: str) -> None:
+def _log_summary_exception(
+    event: str,
+    error: Exception,
+    config: Config,
+    room_id: str,
+    thread_id: str,
+    *,
+    logging_config_provider: Callable[[], Config | None] | None,
+) -> None:
+    vetoed = payload_logging_vetoed(config, logging_config_provider=logging_config_provider)
     logger.error(
         event,
         room_id=room_id,
         thread_id=thread_id,
         error_type=type(error).__name__,
-        exc_info=False if payload_logging_vetoed(config) else error,
+        exc_info=False if vetoed else error,
     )
 
 
@@ -616,6 +627,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     requester_id: str | None = None,
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> None:
     """Title a new thread from its first turn's messages without advancing the post-reply schedule.
 
@@ -696,6 +708,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 runtime_paths=runtime_paths,
                 model_name=resolve_thread_summary_model_name(config, runtime_paths, room_id, entity_name=entity_name),
                 room_settings=partial(room_title_settings, client, config, runtime_paths, room_id),
+                logging_config_provider=logging_config_provider,
             )
             if titled is None:
                 return
@@ -728,7 +741,14 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
             if delivered is not None:
                 baselines.supersede_provisional_title(room_id, thread_id)
     except Exception as error:
-        _log_summary_exception("Prompt thread summary failed", error, config, room_id, thread_id)
+        _log_summary_exception(
+            "Prompt thread summary failed",
+            error,
+            config,
+            room_id,
+            thread_id,
+            logging_config_provider=logging_config_provider,
+        )
 
 
 def _record_generation_failure(room_id: str, thread_id: str, state: SummaryState) -> None:
@@ -754,6 +774,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
     membership_index: AgentReplyMembershipIndex,
     retitle: bool = False,
     use_global_ai_policy: bool | None = None,  # noqa: ARG001 - consumed by @with_ai_policy_scope
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> None:
     """Generate an early summary, then one final title check with one-shot initial tags, then stop.
 
@@ -865,10 +886,18 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
                 room_instructions=room_instructions,
                 current_title=current_title,
                 allow_fallback=state.summary is None,
+                logging_config_provider=logging_config_provider,
             )
         except Exception as exc:
             if not isinstance(exc, AIPolicyError):
-                _log_summary_exception("Thread summary generation failed", exc, config, room_id, thread_id)
+                _log_summary_exception(
+                    "Thread summary generation failed",
+                    exc,
+                    config,
+                    room_id,
+                    thread_id,
+                    logging_config_provider=logging_config_provider,
+                )
             _record_generation_failure(room_id, thread_id, state)
             return
 

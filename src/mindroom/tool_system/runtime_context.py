@@ -791,13 +791,14 @@ def payload_logging_vetoed(
     agent_name: str | None = None,
     *,
     bound_scope: AIPolicyScope | None = None,
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> bool:
     """Check live opt-outs for an operation's principals, falling back to identity and then attribution.
 
     Attribution can still name the parent of a distinct target, or one member of a team.
     Provider-bound principals also apply when a helper's stream is pulled outside its construction scope.
     """
-    config = live_runtime_config() or config
+    config = (logging_config_provider or live_runtime_config)() or config
     if config is None:
         return False
     scope = current_ai_policy_scope()

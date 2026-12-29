@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import requester_identity
 from mindroom.ai_policy import current_ai_policy_scope, require_embedder_allowed
@@ -684,7 +685,8 @@ async def test_a_long_backlog_spreads_over_passes(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_episode_failing_for_days_is_dropped(tmp_path: Path) -> None:
+@pytest.mark.parametrize("opt_out", [False, True], ids=["inherits", "opted-out"])
+async def test_an_episode_failing_for_days_is_dropped(tmp_path: Path, *, opt_out: bool) -> None:
     """A rejection that never clears, such as a request the provider always refuses, stops costing calls."""
     config, paths = _config(), _paths(tmp_path)
     store = _FakeStore(error=ConnectionError("graph database unavailable"))
@@ -692,10 +694,20 @@ async def test_an_episode_failing_for_days_is_dropped(tmp_path: Path) -> None:
     worker = _worker(config, paths, store)
 
     await _pass(worker, config, now=T0 + 10)
-    await _pass(worker, config, now=T0 + 10 + 3 * DAY + 1)
+    live = config.model_copy(deep=True)
+    live.agents["mind"].log_llm_requests = False if opt_out else None
+    worker.config_provider = lambda: live
+    with capture_logs() as logs:
+        await _pass(worker, live, now=T0 + 10 + 3 * DAY + 1)
+    failures = [log for log in logs if log["event"] == "Knowledge graph ingestion failed"]
+    assert failures
+    assert ("graph database unavailable" in repr(failures)) is not opt_out
+    drops = [log for log in logs if log["event"] == "Knowledge graph dropped an episode it could not extract"]
+    assert drops
+    assert all(bool(log.get("exc_info")) is not opt_out for log in drops)
     store.error = None
-    _seed(config, paths, "!room:x:$t1", ["r1", "r2"])
-    await _pass(worker, config, now=T0 + 10 + 4 * DAY)
+    _seed(live, paths, "!room:x:$t1", ["r1", "r2"])
+    await _pass(worker, live, now=T0 + 10 + 4 * DAY)
 
     assert _answers(store) == ["Mind: answer r2"]
 

@@ -1037,7 +1037,11 @@ class ResponseRunner:
             raise  # Replacement must replay the pending source.
         except Exception as error:
             if not isinstance(error, ReplyMembershipPendingError | DegradedThreadHistoryError):
-                self.deps.logger.exception("manual_compaction_preparation_failed", source=event.event_id)
+                self.deps.logger.exception(
+                    "manual_compaction_preparation_failed",
+                    source=event.event_id,
+                    exc_info=not payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name),
+                )
             notice = _COMPACTION_DEFERRED
         if notice:
             with suppress(Exception):  # Best-effort notice only; transport failure must not retry this row.

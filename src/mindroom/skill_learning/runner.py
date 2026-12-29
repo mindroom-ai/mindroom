@@ -45,6 +45,7 @@ from mindroom.skill_learning.transcript import (
     turn_p3_evidence,
     unreviewed_runs,
 )
+from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.tool_system.skills import agent_workspace_skills_root
 
 if TYPE_CHECKING:
@@ -436,7 +437,7 @@ class SkillReviewRunner:
                 before=outcome.before,
                 after=outcome.after,
                 backup_path=outcome.backup_path,
-                summary=outcome.summary,
+                summary=None if payload_logging_vetoed(config, scope.agent) else outcome.summary,
             )
 
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
@@ -501,7 +502,7 @@ class SkillReviewRunner:
                 logger.warning(
                     "Automatic skill compaction failed",
                     skill=outcome.name,
-                    error=outcome.error,
+                    error=None if payload_logging_vetoed(config, scope.agent) else outcome.error,
                     backoff=backoff,
                 )
 
@@ -545,7 +546,7 @@ class SkillReviewRunner:
             logger.info("Skill review reached its timeout")
             return None
         except Exception:
-            logger.exception("Skill review failed")
+            logger.exception("Skill review failed", exc_info=not payload_logging_vetoed(config, scope.agent))
             return None
         finally:
             # The notice runs on its own, so a new response that stops the review after its writes landed cannot stop

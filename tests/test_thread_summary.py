@@ -113,6 +113,7 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedTextDispatch
 from mindroom.turns.facts import IngressFacts
+from mindroom.usage.stats import collect_admin_usage
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import record_room_history_recovery
@@ -1096,11 +1097,18 @@ class TestMaybeGenerateThreadSummary:
     async def test_queued_summary_uses_live_payload_logging(self, kind: str, *, veto: bool) -> None:
         """A summary queued before reload keeps its input and output but uses the edited logging setting."""
         config = _mock_config(first_threshold=2)
-        config.agents["helper"] = AgentConfig(display_name="Helper")
+        config.agents["helper"] = AgentConfig(display_name="Helper", allow_ai_tags=["local"])
         config.debug.log_llm_requests = True
         config.defaults.thread_summary_passive = True
         persist_entity_accounts(config, self.rp)
-        model = ModelConfig(provider="openai", api="chat_completions", id="test-model", api_key="test-key")
+        model = ModelConfig(
+            provider="openai",
+            api="chat_completions",
+            id="test-model",
+            api_key="test-key",
+            tags=["local"],
+            extra_kwargs={"temperature": 0.9},
+        )
         config.models["default"] = model
         self.monkeypatch.setattr(provider_registry, "build_model_provider", self.build_model_provider)
         wire = Wire(
@@ -1198,7 +1206,9 @@ class TestMaybeGenerateThreadSummary:
 
         assert len(wire.requests) == 1
         assert prompt.body in wire.body()["messages"][-1]["content"]
+        assert wire.body()["temperature"] == config.defaults.thread_summary_temperature
         assert _sent_summaries(self.client)[0]["summary"] == "Trip plan"
+        assert collect_admin_usage(config=config, runtime_paths=self.rp).totals.total_tokens == 17
         records = [
             json.loads(line)
             for path in (self.rp.storage_root / "logs" / "llm_requests").glob("*.jsonl")

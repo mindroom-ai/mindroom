@@ -2719,9 +2719,12 @@ class TestAgentBot(AgentBotTestBase):
         assert sent[-1]["m.new_content"]["io.mindroom.ai_run"] == expected_ai_run
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("opt_out", [False, True], ids=["inherits", "opted-out"])
     async def test_finalize_dispatch_failure_uses_system_response_kind_for_team_bot(
         self,
         tmp_path: Path,
+        *,
+        opt_out: bool,
     ) -> None:
         """Dispatch setup failures are system replies even when they occur on a team bot."""
         config = _runtime_bound_config(
@@ -2761,13 +2764,22 @@ class TestAgentBot(AgentBotTestBase):
         bot._delivery_gateway.send_text = AsyncMock(return_value="$team-error")
         _replace_turn_policy_deps(bot, delivery_gateway=bot._delivery_gateway)
 
-        await bot._interactive_selections._finalize_dispatch_failure(
-            target=MessageTarget.resolve("!test:localhost", "$thread_root", "$event"),
-            error=RuntimeError("boom"),
-            handled_turn=TurnRecord.create(["$event"], completed=False),
-            existing_event_id="$placeholder",
-        )
+        live = config.model_copy(deep=True)
+        if opt_out:
+            live.agents["general"].log_llm_requests = False
+        bot.orchestrator.config = live
+        error = RuntimeError("boom")
+        with capture_logs() as logs:
+            await bot._interactive_selections._finalize_dispatch_failure(
+                target=MessageTarget.resolve("!test:localhost", "$thread_root", "$event"),
+                error=error,
+                handled_turn=TurnRecord.create(["$event"], completed=False),
+                existing_event_id="$placeholder",
+            )
 
+        [entry] = [log for log in logs if log["event"] == "agent_error"]
+        assert entry["error_type"] == "RuntimeError"
+        assert entry["error"] == (None if opt_out else repr(error))
         assert bot._delivery_gateway.send_text.await_args.args == (
             SendTextRequest(
                 provenance=TurnOutput(UNRESTRICTED),

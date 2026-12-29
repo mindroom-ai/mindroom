@@ -1556,6 +1556,37 @@ async def test_a_policy_reload_leaves_the_flush_pass_due(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opt_out", [False, True], ids=["inherits", "opted-out"])
+async def test_a_logging_reload_during_extraction_protects_the_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    opt_out: bool,
+) -> None:
+    """The active extraction keeps its policy but its failure logs use the new plan."""
+    config = _config(tmp_path)
+    worker = await _started(config)
+    session = _thread("t1")
+    _seed(config, session, [_run("r1", session, T0 + 10)])
+
+    async def extract_and_fail(**_kwargs: object) -> None:
+        live = config.model_copy(deep=True)
+        live.agents["general"].log_llm_requests = False if opt_out else None
+        _publish_worker_config(worker, live)
+        msg = "invented extraction detail"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract_and_fail)
+    with capture_logs() as logs:
+        await worker._run_cycle()
+
+    [entry] = [log for log in logs if log["event"] == "Memory auto-flush failed"]
+    assert bool(entry.get("exc_info")) is not opt_out
+    assert _entry(tmp_path, session)["failures"] == 1
+    assert _general_notes(tmp_path) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("agent_zone", [False, True], ids=["global-policy", "agent-zone"])
 async def test_a_standing_memory_policy_denial_leaves_turns_pending(
     tmp_path: Path,

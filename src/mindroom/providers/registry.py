@@ -268,6 +268,7 @@ def build_model_provider(
     *,
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> ModelProvider:
     """Build a configured provider with its full request pipeline and configured fallbacks.
 
@@ -280,6 +281,7 @@ def build_model_provider(
         model_name,
         execution_identity=execution_identity,
         purpose=purpose,
+        logging_config_provider=logging_config_provider,
     )
 
 
@@ -333,6 +335,7 @@ _UNSET: Final = _Unset.VALUE
 class _ModelBuildKwargs(TypedDict, total=False):
     execution_identity: ToolExecutionIdentity | None
     purpose: AIPurpose
+    logging_config_provider: Callable[[], Config | None]
 
 
 async def abuild_model_provider(
@@ -342,6 +345,7 @@ async def abuild_model_provider(
     *,
     execution_identity: ToolExecutionIdentity | _Unset | None = _UNSET,
     purpose: AIPurpose | _Unset = _UNSET,
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> ModelProvider:
     """Build a configured provider with its full request pipeline and configured fallbacks.
 
@@ -354,6 +358,8 @@ async def abuild_model_provider(
         kwargs["execution_identity"] = execution_identity
     if purpose is not _UNSET:
         kwargs["purpose"] = purpose
+    if logging_config_provider is not None:
+        kwargs["logging_config_provider"] = logging_config_provider
     model_args = () if model_name is _UNSET else (model_name,)
     return await asyncio.to_thread(build_model_provider, config, runtime_paths, *model_args, **kwargs)
 
@@ -388,6 +394,7 @@ def _build_model_provider(
     purpose: AIPurpose = "chat",
     budget_monitor: BudgetMonitor | None = None,
     fallback_models: Sequence[str] | None = None,
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> ModelProvider:
     binding = model_stage_binding(config, runtime_paths)
     if config.model_stage != (binding[0][2] if binding else None):
@@ -399,6 +406,7 @@ def _build_model_provider(
         config,
         execution_identity.agent_name if execution_identity is not None else None,
         bound_scope=bound_scope,
+        logging_config_provider=logging_config_provider,
     )
     build = partial(
         _build_single_provider,
@@ -409,6 +417,7 @@ def _build_model_provider(
         bound_scope=bound_scope,
         binding=binding,
         payload_vetoed=payload_vetoed,
+        logging_config_provider=logging_config_provider,
     )
     provider = build(model_name)
     chain = _fallback_chain(
@@ -616,6 +625,7 @@ def _build_single_provider(
     bound_scope: AIPolicyScope | None,
     binding: StageBinding | None,
     payload_vetoed: Callable[[], bool],
+    logging_config_provider: Callable[[], Config | None] | None,
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
@@ -650,7 +660,7 @@ def _build_single_provider(
     request_log = RequestLog(
         model_name=model_name,
         configured_provider=model_config.provider,
-        debug=lambda: (live_runtime_config() or config).debug,
+        debug=lambda: ((logging_config_provider or live_runtime_config)() or config).debug,
         payload_vetoed=payload_vetoed,
         storage_root=runtime_paths.storage_root,
         codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,

@@ -16,7 +16,6 @@ from mindroom.thread_summary.automatic import maybe_generate_thread_summary
 from mindroom.thread_summary.schedule import should_queue_thread_summary as should_queue_thread_summary_check
 from mindroom.timing import timed
 from mindroom.tool_system.events import strip_visible_tool_markers
-from mindroom.tool_system.runtime_context import live_config_context
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -109,8 +108,7 @@ class PostResponseEffectsSupport:
         summary_coro: Awaitable[None],
     ) -> None:
         """Run thread-summary generation with duration logging."""
-        with live_config_context(lambda: self.runtime.config):
-            await summary_coro
+        await summary_coro
 
     def _queue_thread_summary(
         self,
@@ -135,6 +133,7 @@ class PostResponseEffectsSupport:
             membership_index=self.runtime.agent_reply_memberships,
             retitle=retitle,
             use_global_ai_policy=use_global_ai_policy,
+            logging_config_provider=lambda: self.runtime.config,
         )
         create_background_task(
             self._timed_thread_summary(

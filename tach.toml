@@ -7783,6 +7783,7 @@ visibility = ["mindroom.memory.functions"]
 [[modules]]
 path = "mindroom.memory.auto_flush"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.constants",
     "mindroom.contacts.turns",
@@ -12102,7 +12103,6 @@ depends_on = []
 [[modules]]
 path = "mindroom.post_response_effects"
 depends_on = [
-    "mindroom.tool_system.runtime_context",
     "mindroom.final_delivery",
     "mindroom.matrix.conversation_reads",
     "mindroom.runtime_protocols",
@@ -12380,6 +12380,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.interactive_selection"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.ai_run_metadata",
     "mindroom.matrix_content_keys",
     "mindroom.delivery_gateway",
@@ -12467,7 +12468,6 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.dispatch"
 depends_on = [
-    "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.constants",
@@ -13742,12 +13742,9 @@ visibility = [
     "mindroom.api.openai_compat",
     "mindroom.api.run_service",
     "mindroom.knowledge_graph.clients",
-    "mindroom.post_response_effects",
-    "mindroom.reply_turn.locked_turn",
     "mindroom.response_runner",
     "mindroom.router.relay",
     "mindroom.teams",
-    "mindroom.turns.dispatch",
 ]
 
 [[interfaces]]
@@ -18397,6 +18394,7 @@ visibility = ["mindroom.cli.main"]
 [[modules]]
 path = "mindroom.skill_learning.reviewer"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.agent_loop",
     "mindroom.agent_loop.helper",
@@ -18422,6 +18420,7 @@ visibility = ["mindroom.skill_learning.runner"]
 [[modules]]
 path = "mindroom.skill_learning.runner"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.llm",
     "mindroom.entity_resolution",
     "mindroom.history.run_visibility",
@@ -18572,6 +18571,7 @@ visibility = [
 [[modules]]
 path = "mindroom.knowledge_graph.ingestion"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.background_tasks",
     "mindroom.ai_policy",
     "mindroom.automations.threads",

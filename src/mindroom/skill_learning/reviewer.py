@@ -31,6 +31,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.tools import SkillTools, load_skill_catalog
 from mindroom.skill_learning.transcript import build_standing_context_index
+from mindroom.tool_system.runtime_context import payload_logging_vetoed
 from mindroom.tool_system.skills import SkillsToolkit
 from mindroom.tool_system.tool_schema import validated_entrypoint
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -199,7 +200,7 @@ async def _triage(
             requester_id=identity.requester_id if identity is not None else None,
         )
     except Exception:
-        logger.exception("Skill review triage failed")
+        logger.exception("Skill review triage failed", exc_info=not payload_logging_vetoed(config))
         return None
     decision = result.content
     return decision if isinstance(decision, _TriageDecision) else None

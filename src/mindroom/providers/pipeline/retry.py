@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import random
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.llm.errors import (
@@ -146,13 +145,12 @@ def retrying_stream(
         return inner.stream(request)
     identity, recover = inner.identity, inner.capabilities.sticky_replay_recovery
     budget = request.retry_budget if isinstance(request.retry_budget, _RetryBudget) else _RetryBudget()
-    transient = partial(_reissue, request=request, budget=budget, model_id=identity.id, payload_vetoed=payload_vetoed)
 
     async def reissue(error: ProviderError) -> Retry | None:
         if error.code in {SAFEGUARD_REFUSAL, DLP_BLOCKED}:
             return None
         error.retry_budget = budget
-        retry = transient(error)
+        retry = _reissue(error, request=request, budget=budget, model_id=identity.id, payload_vetoed=payload_vetoed)
         if retry is not None or error.replay_stripped or recover is None:
             return retry
         if (recovered := await asyncio.to_thread(recover, request, error)) is None:

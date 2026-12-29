@@ -23,7 +23,7 @@ from mindroom.timing import timed
 from mindroom.tool_system.events import body_without_tool_markers
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     import nio
@@ -157,7 +157,12 @@ def _to_generated_summary(content: _ThreadSummary) -> GeneratedSummary:
     return GeneratedSummary(summary=content.title, tags=tuple(tags), keep_current=content.keep_current)
 
 
-def _summary_provider(config: Config, runtime_paths: RuntimePaths, model_name: str) -> ModelProvider:
+def _summary_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str,
+    logging_config_provider: Callable[[], Config | None] | None = None,
+) -> ModelProvider:
     """Return the summary model's provider without the temperature its config authors.
 
     Summaries send ``defaults.thread_summary_temperature`` instead, and no temperature at all when that is None or
@@ -173,7 +178,10 @@ def _summary_provider(config: Config, runtime_paths: RuntimePaths, model_name: s
             {**config.models, base_name: model_config.model_copy(update={"extra_kwargs": extra_kwargs})},
         )
         config = config.model_copy(update={"models": models})
-    return provider_registry.build_model_provider(config, runtime_paths, model_name, purpose="summary")
+    build = provider_registry.build_model_provider
+    if logging_config_provider is None:
+        return build(config, runtime_paths, model_name, purpose="summary")
+    return build(config, runtime_paths, model_name, purpose="summary", logging_config_provider=logging_config_provider)
 
 
 def resolve_thread_summary_model_name(
@@ -281,6 +289,7 @@ async def generate_summary(
     room_instructions: str | None = None,
     current_title: str | None = None,
     allow_fallback: bool = False,
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> GeneratedSummary | None:
     """Summarize a thread's ordinary messages with ``model_name``, plus one-shot tags from ``tag_vocabulary`` when given.
 
@@ -288,7 +297,7 @@ async def generate_summary(
     ``current_title`` is shown after the thread, and the system rules let the model keep it unless the topic changed.
     ``allow_fallback`` keeps the shortest intact ``<= 80``-char candidate if every attempt exceeds the word limit.
     """
-    provider = await asyncio.to_thread(_summary_provider, config, runtime_paths, model_name)
+    provider = await asyncio.to_thread(_summary_provider, config, runtime_paths, model_name, logging_config_provider)
     prompt = config.render_prompt(
         "THREAD_SUMMARY_USER_PROMPT_TEMPLATE",
         conversation=escape(_conversation_text(messages)),
