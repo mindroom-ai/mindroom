@@ -456,7 +456,7 @@ class ChatUITools(Toolkit):
             room_id=context.room_id if context is not None else None,
             thread_id=context.resolved_thread_id if context is not None else None,
         )
-        return self._payload("ok", action="find_ui", **matches)
+        return custom_tool_payload("chat_ui", "ok", True, True, action="find_ui", **matches)
 
     @tool(offer_background_after=False)
     async def open_ui(self, destination: str, params: dict[str, str] | None = None) -> str:

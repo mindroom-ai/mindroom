@@ -16502,14 +16502,15 @@ The agent cannot choose the recipient, room, thread, or an external URL for an o
 
 Before answering how MindRoom Chat works or where something is, pass the question to `find_ui`, for example `find_ui(query="How do I hide a thread until later?")`.
 Use the matching guides for the steps and paste their Markdown links when helpful.
-`topics` lists guide questions and the names of pages and settings unless the query exactly matches a guide question.
-If the guides and results do not answer the question, pass the closest topic back to `find_ui` verbatim.
+Unless the query exactly matches a guide question, `topics` groups all guide questions by subject and destination titles by type, with settings under their page titles.
+If the guides and results do not answer the question, pass the closest guide question, page title, or destination title back to `find_ui` verbatim.
 If nothing fits, say you don't know rather than guessing button names.
 `find_ui` also returns matching destination IDs, parameters, and ready-to-paste Markdown links, plus any matching plugin destination templates.
 `limit` and `kind` apply to destinations, not guides.
 `find_ui` sends no notice, and a link in an ordinary reply opens nothing until someone chooses it.
 A link is usually enough, for example when explaining where to find a setting or the **Usage** page to check AI spend.
 Use `open_ui(destination, params=None)` when the user wants the view opened now, passing the ID from `find_ui` rather than its URL.
+If a result says `auto_openable: false`, share its link instead.
 For example, `open_ui("settings/appearance", {"setting": "messageSpacing"})` focuses Message Spacing without changing it.
 `open_ui("settings")` opens the default Appearance section (called General in older clients), while a passive Settings link can restore the most recently viewed section.
 Success means Chat was asked to open the view, not that the user saw it.
