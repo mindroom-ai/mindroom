@@ -14300,6 +14300,7 @@ Use these tools to give agents general web search, news search, answer-style sea
 | [`searxng`] | Your SearXNG `host` | Self-hosted search, including image, IT, map, music, science, news, and video categories. |
 | [`linkup`] | API key | Raw results or a sourced answer from one call. |
 | [`tinyfish`] | API key | Ranked web results from TinySearch and pages read as Markdown with TinyFetch. |
+| [`searchapi`] | API key | Paid Google web and Google News results trimmed to title, link, snippet, date, and site. |
 
 ## Setup
 
@@ -14317,6 +14318,7 @@ Each API-backed tool also reads its key from the environment when no `api_key` i
 | `serper` | `SERPER_API_KEY` |
 | `linkup` | `LINKUP_API_KEY` |
 | `tinyfish` | `TINYFISH_API_KEY` |
+| `searchapi` | `SEARCHAPI_API_KEY` |
 
 Missing Python dependencies install on first use; see [Automatic Dependency Installation](https://docs.mindroom.chat/tools/#automatic-dependency-installation).
 Every toolkit that has an `all` option enables all of its functions when `all: true`, regardless of the individual `enable_*` flags, except that [`tavily`] still provides only one search function.
@@ -14613,6 +14615,36 @@ agents:
     tools:
       - tinyfish:
           location: GB
+```
+
+## [`searchapi`]
+
+`searchapi` provides `searchapi(action, query=None, num_results=None, time_period=None)` (`web`, `news`) through the SearchApi API.
+`searchapi(action="web", query=...)` returns Google web results and `searchapi(action="news", query=...)` returns Google News results, each as JSON `results` with `position`, `title`, `link`, `snippet`, `date`, and `site` when known.
+One call returns one Google page, so `num_results` is 1 to 10 and the answer says when Google returned fewer.
+Some `link` values are Google redirect URLs; `site` names the publisher by domain or by name, so filter or cite by `site` rather than by `link`.
+Queries are sent to SearchApi's API and are subject to SearchApi's terms.
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `api_key` | `password` | `null` | SearchApi API key; required unless `SEARCHAPI_API_KEY` is set. |
+| `location` | `text` | `null` | Google country code (`gl`) for all searches, such as `br`; unset means Google's default. |
+| `language` | `text` | `null` | Google interface language (`hl`) for all searches, such as `en` or `pt-br`; a locale such as `en-GB` maps to its language, and an unsupported value makes every search fail with an error. |
+| `num_results` | `number` | `10` | Default result count when a call does not pass one; values outside 1 to 10 count as the nearest limit. |
+| `time_period` | `text` | `null` | Default date filter for all searches: `last_hour`, `last_day`, `last_week`, `last_month`, or `last_year`. |
+| `enable_search` | `boolean` | `true` | Enable `searchapi(action="web")`. |
+| `enable_search_news` | `boolean` | `true` | Enable `searchapi(action="news")`. |
+| `all` | `boolean` | `false` | Enable all functions. |
+| `timeout` | `number` | `30` | Request timeout in seconds; values below 5 count as 5. |
+
+```yaml
+agents:
+  analyst:
+    tools:
+      - searchapi:
+          location: br
+          language: pt-br
+          time_period: last_year
 ```
 
 ## Related Docs
