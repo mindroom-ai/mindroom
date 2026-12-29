@@ -150,7 +150,10 @@ def _transcode_webp_bytes(data: bytes) -> tuple[bytes, str] | None:
         return None
 
 
-def _transcode_webp_messages(messages: Sequence[Message]) -> list[Message] | None:
+def _transcode_webp_messages(
+    messages: Sequence[Message],
+    image_ids: frozenset[str] | None = None,
+) -> list[Message] | None:
     """Transcode local WebP images in ``messages`` to PNG/JPEG; return None when no image was transcoded."""
     rewritten: list[Message] = []
     changed = False
@@ -160,7 +163,8 @@ def _transcode_webp_messages(messages: Sequence[Message]) -> list[Message] | Non
             continue
         replaced = [
             replace(image, content=encoded[0], filepath=None, url=None, mime_type=encoded[1], format=None)
-            if (raw := _read_local_webp_bytes(image)) is not None
+            if (image_ids is None or image.id in image_ids)
+            and (raw := _read_local_webp_bytes(image)) is not None
             and (encoded := _transcode_webp_bytes(raw)) is not None
             else image
             for image in message.images
@@ -173,9 +177,14 @@ def _transcode_webp_messages(messages: Sequence[Message]) -> list[Message] | Non
     return rewritten if changed else None
 
 
-async def transcode_webp_if(should_check: bool, base: Sequence[Message]) -> tuple[Sequence[Message], bool]:
+async def transcode_webp_if(
+    should_check: bool,
+    base: Sequence[Message],
+    *,
+    image_ids: frozenset[str] | None = None,
+) -> tuple[Sequence[Message], bool]:
     """Transcode local WebP images off the event loop when ``should_check`` is True."""
-    if not should_check or (transcoded := await asyncio.to_thread(_transcode_webp_messages, base)) is None:
+    if not should_check or (transcoded := await asyncio.to_thread(_transcode_webp_messages, base, image_ids)) is None:
         return base, False
     return transcoded, True
 
@@ -188,7 +197,6 @@ def _names_png_jpeg_allowlist(text: str) -> bool:
 
 def is_webp_transcode_candidate(
     error: ProviderError,
-    remaining: frozenset[MediaKind],
     sent: dict[str, MediaKind],
     local_images: frozenset[str],
     *,
@@ -197,8 +205,7 @@ def is_webp_transcode_candidate(
 ) -> bool:
     """Return whether ``error`` looks like an image format/MIME rejection worth retrying with transcoded WebP."""
     if (
-        "image" not in remaining
-        or not local_images
+        not local_images
         or not (isinstance(error, InvalidRequest) or error.status_code == _UNSUPPORTED_MEDIA_TYPE_STATUS)
         or (isinstance(error, InvalidRequest) and error.inline_file_rejection is not None)
         or error.status_code == PAYLOAD_TOO_LARGE_STATUS

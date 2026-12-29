@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -22,13 +21,13 @@ from copilot.session_events import (
     UserMessageData,
 )
 
-from mindroom.llm.errors import InlineFileRejection, InvalidRequest, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import InvalidRequest, ProviderError, ProviderUnavailable
 from mindroom.llm.media import canonical_mime_type
 from mindroom.llm.messages import stored_tool_call
 from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import finished_turn
-from mindroom.providers.github_copilot.errors import classify_copilot_error
+from mindroom.providers.github_copilot.errors import attribute_document_rejection, classify_copilot_error
 from mindroom.providers.session_prompt import answer_of, canonical_arguments
 
 if TYPE_CHECKING:
@@ -214,22 +213,19 @@ def _undelivered_documents(data: UserMessageData, documents: Documents) -> froze
     supported = {canonical_mime_type(mime) for mime in data.supported_native_document_mime_types or ()}
     paths = set(data.native_document_path_fallback_paths or ())
     rejected_names = set()
+    blobs = set()
     for item in data.attachments or ():
         if isinstance(item, AttachmentFile) and item.display_name in documents:
             rejected_names.add(item.display_name)
             paths.discard(item.path)
-        elif isinstance(item, AttachmentBlob) and item.omitted_reason is not None:
-            rejected_names.add(item.display_name)
-    # An uncorrelated path cannot be assigned to any one blob. An echo of its bytes is not evidence of delivery.
+        elif isinstance(item, AttachmentBlob) and item.omitted_reason is None:
+            blobs.add((item.display_name, canonical_mime_type(item.mime_type)))
+    # An uncorrelated path cannot be assigned to any one blob, and only a document's own echoed blob counts as sent.
     return frozenset(
-        mid for name, (mid, mime) in documents.items() if paths or name in rejected_names or mime not in supported
+        mid
+        for name, (mid, mime) in documents.items()
+        if paths or name in rejected_names or mime not in supported or (name, mime) not in blobs
     )
-
-
-def _document_rejection(error: InvalidRequest, ids: frozenset[str], route: str | None) -> InvalidRequest:
-    error.rejected_media = ids
-    error.inline_file_rejection = InlineFileRejection(ids, route)
-    return error
 
 
 def _session_error(
@@ -249,16 +245,14 @@ def _session_error(
         provider_error_type=data.provider_error_type,
         dlp_block=data.dlp_block is not None,
     )
-    if not documents or not isinstance(error, InvalidRequest):
-        return error
-    codes = {value.casefold() for value in (data.error_code, data.provider_error_code) if value}
-    detail = re.search(r"\b(?:invalid|malformed|corrupt(?:ed)?) (pdf|document)\b", data.message[:2000], re.IGNORECASE)
-    if detail or codes & {"invalid_document", "invalid_pdf"}:
-        pdf_only = "invalid_pdf" in codes or (detail is not None and detail[1].casefold() == "pdf")
-        ids = frozenset(mid for mid, mime in documents.values() if not pdf_only or mime == "application/pdf")
-        if rejected := ids.union(undelivered or ()):
-            return _document_rejection(error, rejected, route)
-    return error
+    return attribute_document_rejection(
+        error,
+        data.message,
+        documents,
+        route,
+        codes=(data.error_code, data.provider_error_code),
+        undelivered=undelivered,
+    )
 
 
 async def read_step(  # noqa: C901, PLR0912 - keep the event drain and completion boundary together
@@ -304,7 +298,7 @@ async def read_step(  # noqa: C901, PLR0912 - keep the event drain and completio
         if stop not in {"content_filter", "refusal"}:
             error = InvalidRequest("GitHub Copilot did not accept these native documents.", provider=session.provider)
             ids = turn.undelivered or frozenset(mid for mid, _ in turn.documents.values())
-            raise _document_rejection(error, ids, route)
+            raise error.rejecting_files(ids, route)
         turn.expected.clear()
     calls = [
         stored_tool_call(

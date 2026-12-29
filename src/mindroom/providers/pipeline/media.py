@@ -335,8 +335,9 @@ def _narrowed_removal(
     remaining: frozenset[MediaKind],
     *,
     transcoded_webp: bool,
-) -> tuple[frozenset[MediaKind], frozenset[str]] | None:
-    """Return newly removed kinds and IDs, or None for the media-free backstop."""
+) -> tuple[frozenset[MediaKind], frozenset[str]]:
+    """Return the kinds and IDs to remove next; every remaining kind is the media-free backstop."""
+    everything = (remaining, frozenset[str]())
     if isinstance(error, InvalidRequest):
         inline = error.inline_file_rejection
         if inline is not None and inline.ids and inline.ids <= sent.keys():
@@ -344,7 +345,8 @@ def _narrowed_removal(
         if ids := error.rejected_media & sent.keys():
             # A ready view receipt cannot be matched to one image, so rejecting one removes them all.
             removed = _IMAGES if any(mid.startswith(VIEWED_IMAGE_ID_PREFIX) for mid in ids) else frozenset()
-            return (removed, ids) if any(mid not in ids and kind not in removed for mid, kind in sent.items()) else None
+            keeps = any(mid not in ids and kind not in removed for mid, kind in sent.items())
+            return (removed, ids) if keeps else everything
         kinds = (_FILES if inline is not None else _named_media_kinds(error)) & remaining
         if kinds and kinds != remaining:
             return kinds, frozenset()
@@ -355,7 +357,7 @@ def _narrowed_removal(
         and remaining != _IMAGES
     ):
         return _IMAGES, frozenset()
-    return None
+    return everything
 
 
 def _remember_inline_retry(
@@ -393,6 +395,7 @@ async def media_fallback_stream(
     base, transcoded_webp = await webp.transcode_webp_if(checked_webp, base)
     first = replace(request, messages=_without_media(base, removed, ids, fallback_prompt))
     sent = _sent_media(first.messages)
+    local_images = webp.local_image_ids(first.messages)
     learn_webp = False
     learned: set[MediaKind] = set()
     inline_retry: InlineFileRejection | None = None
@@ -416,24 +419,23 @@ async def media_fallback_stream(
             status_code=error.status_code,
             error=redact_sensitive_text(str(error), max_length=500),
         )
+        remaining_local_images = local_images.intersection(sent)
         if not checked_webp and webp.is_webp_transcode_candidate(
             error,
-            remaining,
             sent,
-            webp.local_image_ids(first.messages),
+            remaining_local_images,
             is_image_capability_gap="image" in _names_capability_gap(error, _IMAGES),
             names_image_kind="image" in _named_media_kinds(error),
         ):
-            base, transcoded_webp = await webp.transcode_webp_if(True, base)
+            checked_webp = True
+            base, transcoded_webp = await webp.transcode_webp_if(True, base, image_ids=remaining_local_images)
             if transcoded_webp:
-                checked_webp = True
+                inline_retry = None
                 learn_webp = webp.should_learn_webp_unsupported(error)
                 log("Retrying model request after transcoding WebP images")
                 return Retry(replace(request, messages=_without_media(base, removed, ids, fallback_prompt)))
         # Every subsequent retry must remove something the latest attempt still carried.
-        checked_webp = True
-        narrowed = _narrowed_removal(error, sent, remaining, transcoded_webp=transcoded_webp)
-        kinds, rejected = (remaining, frozenset()) if narrowed is None else narrowed
+        kinds, rejected = _narrowed_removal(error, sent, remaining, transcoded_webp=transcoded_webp)
         learn_webp &= "image" not in kinds and all(sent[mid] != "image" for mid in rejected)
         removed |= kinds
         ids |= rejected

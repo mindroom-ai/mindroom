@@ -1740,6 +1740,20 @@ async def test_reversed_webp_combination_does_not_teach_the_route() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_webp_removed_by_id_is_not_transcoded_for_the_image_still_sent() -> None:
+    webp = Image(id="att_webp", content=_webp_bytes(), mime_type="image/webp")
+    unreadable = _rejection(webp.id, message="The image attachment could not be read")
+    webp_error = classify_provider_error("Unsupported MIME type: image/webp", provider="Scripted", status_code=400)
+    inner = _ScriptedProvider([[unreadable], [webp_error], [_turn()]])
+    request = ModelRequest(messages=[_user(_PROMPT, images=[webp, _image()])])
+
+    await drain(_fallback_stage(inner), request)
+
+    # Transcoding only the removed WebP would resend the second attempt unchanged.
+    assert [attempt.messages[0].images for attempt in inner.requests] == [[webp, _image()], [_image()], None]
+
+
+@pytest.mark.asyncio
 async def test_webp_transcode_is_preserved_across_subsequent_file_rejection() -> None:
     webp = Image(id="att_webp", content=_webp_bytes(), mime_type="image/webp")
     webp_error = classify_provider_error("Unsupported MIME type: image/webp", provider="Scripted", status_code=400)

@@ -151,7 +151,7 @@ class Runtime:
         self.event("assistant.turn_end", turnId=str(self.turn_index), model=self.model)
         self.event("session.idle")
 
-    def start_turn(self, params: dict[str, Any]) -> None:  # noqa: C901, PLR0912
+    def start_turn(self, request_id: int, params: dict[str, Any]) -> None:  # noqa: C901, PLR0912
         """Start the next scripted send, optionally leaving it waiting on SDK callbacks."""
         turns = self.scenario["turns"]
         self.turn_index = sum(
@@ -159,13 +159,19 @@ class Runtime:
         )
         assert 0 < self.turn_index <= len(turns), "Unexpected extra inference request"
         self.turn = turns[self.turn_index - 1]
+        if error := self.turn.get("send_error"):
+            self.answer(request_id, error=error["message"], code=error["code"])
+            return
+        self.answer(request_id, result={"messageId": str(uuid4())})
         if (user := self.turn.get("user_message", {})) is not None:
+            omitted = self.turn.get("absent_blob")
+            attachments = [item for item in params.get("attachments") or () if item["displayName"] != omitted]
             self.event(
                 "user.message",
                 **{
                     "content": params["prompt"],
                     "clientTurnId": params.get("clientTurnId"),
-                    "attachments": params.get("attachments"),
+                    "attachments": attachments,
                     **user,
                 },
             )
@@ -278,8 +284,7 @@ class Runtime:
                     self.answer(request_id, error=error["message"], code=error["code"])
                     return
                 assert params["sessionId"] == self.session_id
-                self.answer(request_id, result={"messageId": str(uuid4())})
-                self.start_turn(params)
+                self.start_turn(request_id, params)
             case "session.tools.handlePendingToolCall":
                 assert params["sessionId"] == self.session_id
                 if self.turn.get("stale_result"):

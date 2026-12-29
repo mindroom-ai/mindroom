@@ -317,7 +317,7 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
     error_type: str | None = None,
     stream_code: str | None = None,
     retry_after_seconds: float | None = None,
-    media_http: Literal["ollama", "openai"] | None = None,
+    media_http: Literal["ollama", "llama_cpp"] | None = None,
 ) -> ProviderError:
     """Return the normalized error of one failed provider response; the first rule that matches decides.
 
@@ -331,8 +331,8 @@ def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider fail
        marked ``TOKENS_PER_MINUTE``: only a smaller request passes. A rate-limit name with that wording decides on any
        status, as Groq sends it with a 413; otherwise a status other than 429 outranks a rate-limit name.
     2. A transient status, 408, 409, or any 5xx, is ``ProviderUnavailable``, except for llama-server's exact media
-       rejections on HTTP 500 (``InvalidRequest``) when the HTTP adapter opts in with ``media_http``, and physical
-       batch size errors (``ContextWindowExceeded``).
+       rejections on HTTP 500 (``InvalidRequest``) on native Ollama or compatible Chat routes, and physical batch size
+       errors (``ContextWindowExceeded``).
     3. A 401 status or Anthropic's ``authentication_error`` is ``AuthenticationFailed``.
     4. Wording or a code that names the context window, on a client error or an event without a status, is
        ``ContextWindowExceeded``: a retry cannot make the request fit. A 5xx that mentions it stays transient.

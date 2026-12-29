@@ -6,7 +6,7 @@ import json
 from itertools import groupby
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.errors import InlineFileRejection, InvalidRequest
+from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.media import File
 from mindroom.llm.messages import tool_result_view
 from mindroom.providers import session_prompt
@@ -50,14 +50,8 @@ def _blocks(parts: Sequence[PromptPart], provider: str, rejected: set[str]) -> l
 
 def _reject_documents(rejected: set[str], provider: str) -> None:
     if rejected:
-        ids = frozenset(rejected)
-        error = InvalidRequest(
-            "Claude Code requires a readable inline PDF or text document.",
-            provider=provider,
-            rejected_media=ids,
-        )
-        error.inline_file_rejection = InlineFileRejection(ids, None)
-        raise error
+        error = InvalidRequest("Claude Code requires a readable inline PDF or text document.", provider=provider)
+        raise error.rejecting_files(rejected)
 
 
 def _merged(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:

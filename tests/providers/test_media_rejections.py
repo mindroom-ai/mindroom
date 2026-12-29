@@ -26,6 +26,8 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from mindroom.attachments.media import attachment_records_to_media
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.errors import (
@@ -39,7 +41,7 @@ from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ToolSpec, complete
 from mindroom.llm.request_context import bind_request_headers
-from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
+from mindroom.model_defaults import GROQ_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.errors import part_at, path_tokens
@@ -52,6 +54,7 @@ from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_auth
 from mindroom.providers.openai.errors import provider_error as openai_provider_error
 from mindroom.providers.openai.errors import rejected_media as openai_rejected_media
+from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL
 from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
@@ -449,20 +452,24 @@ async def test_request_local_video_rejection_does_not_teach_the_route(tmp_path: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("family", "field"), [("openai_chat", "models"), ("openai_responses", "fallbacks")])
+@pytest.mark.parametrize(
+    ("family", "field"),
+    [("openai_chat", "models"), ("openai_responses", "fallbacks"), ("openai_chat", "provider")],
+)
 async def test_compatible_proxy_with_authored_routing_does_not_learn_media_limits(
     tmp_path: Path,
     family: str,
     field: str,
 ) -> None:
-    """Authored routing overrides disable learning on compatible proxies, not only OpenRouter hosts."""
+    """Authored model or upstream routing disables learning on compatible proxies, not only OpenRouter hosts."""
     spec = FAMILIES[family]
     extra = {"base_url": "https://router.test/v1"}
+    routing = {"only": ["upstream"]} if field == "provider" else ["upstream/alternate"]
     routed = replace(
         spec,
         config={
             **spec.config,
-            "extra_kwargs": {**extra, "request_params": {"extra_body": {field: ["upstream/alternate"]}}},
+            "extra_kwargs": {**extra, "request_params": {"extra_body": {field: routing}}},
         },
     )
     rejection = _rejected({"message": "Video input is not supported"})
@@ -474,7 +481,7 @@ async def test_compatible_proxy_with_authored_routing_does_not_learn_media_limit
     await complete(provider, request)
 
     assert len(wire.requests) == 3
-    assert wire.body(0)[field] == ["upstream/alternate"]
+    assert wire.body(0)[field] == routing
     assert [sends(wire.body(i), b"mp4 video") for i in range(3)] == [True, False, True]
 
 
@@ -598,6 +605,37 @@ async def test_ollama_keeps_the_image_when_audio_is_rejected_by_item_and_then_by
 
 
 @pytest.mark.asyncio
+async def test_ollama_can_retry_webp_after_rejecting_audio(tmp_path: Path) -> None:
+    """A prior audio-only rejection does not disable WebP recovery for the remaining image."""
+    spec = FAMILIES["ollama"]
+    wire = Wire(
+        httpx.Response(500, json={"error": "audio input is not supported" + _MMPROJ_HINT}),
+        httpx.Response(415, json={"error": "Unsupported MIME type: image/webp"}),
+        spec.reply(),
+    )
+    webp = _webp_photo()
+    wav = replace(_CLIP, content=pcm_to_wav(b"\x00\x00"))
+    message = Message(role="user", content=_PROMPT, images=[webp], audio=[wav])
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    await complete(provider, ModelRequest(messages=[message], tools=[tool]))
+
+    first, second, retry = (wire.body(i) for i in range(3))
+    assert [image_format(base64.b64decode(body["messages"][-1]["images"][0])) for body in (first, second, retry)] == [
+        "webp",
+        "webp",
+        "png",
+    ]
+    assert base64.b64decode(first["messages"][-1]["images"][1]) == wav.content
+    assert len(second["messages"][-1]["images"]) == len(retry["messages"][-1]["images"]) == 1
+    assert prompt_text(second) == prompt_text(retry) == f"{_PROMPT}\n\n{_NOTE}"
+    assert first["tools"] == second["tools"] == retry["tools"]
+    assert message.images == [webp]
+    assert message.audio == [wav]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "kind"),
     [
@@ -630,9 +668,22 @@ async def test_llama_cpp_mmproj_500_omits_only_the_rejected_kind_and_remembers_i
     photo = Image.from_dict({**fixture, "id": _PHOTO.id})
     message = Message(role="user", content=_PROMPT, images=[photo])
     wav = pcm_to_wav(b"\x00\x00")
+    retained = []
     if kind == "audio":
-        message.audio = [replace(_CLIP, content=wav)]
-        next_message = replace(message, audio=[replace(_CLIP, id="att_other", content=pcm_to_wav(b"\x01\x00"))])
+        clips = []
+        for name, data in (("clip.wav", wav), ("fresh.wav", pcm_to_wav(b"\x01\x00"))):
+            path = tmp_path / name
+            path.write_bytes(data)
+            record = register_local_attachment(tmp_path, path, kind="audio", mime_type="application/octet-stream")
+            assert record is not None
+            assert record.local_path.suffix == ".bin"
+            [audio], _, _, _ = attachment_records_to_media([record])
+            assert (audio.id, audio.format) == (record.attachment_id, None)
+            assert audio.mime_type in {"audio/wav", "audio/x-wav"}
+            clips.append(audio)
+            retained.append((record.local_path, data))
+        message.audio = clips[:1]
+        next_message = replace(message, audio=clips[1:])
         part_type = "input_audio"
     else:
         message.videos = [Video(id="att_video", content=b"mp4 video")]
@@ -663,27 +714,63 @@ async def test_llama_cpp_mmproj_500_omits_only_the_rejected_kind_and_remembers_i
     }
     assert retry["tools"] == wire.body(2)["tools"] == first["tools"]
     assert (request.messages[0].to_dict(), next_request.messages[0].to_dict()) == originals
+    assert all(path.read_bytes() == data for path, data in retained)
 
 
 @pytest.mark.parametrize(
-    ("provider", "message"),
+    "message",
     [
-        ("LlamaCpp", "Video encoder failed unexpectedly"),
-        ("OpenAI", "video input is not supported"),
-        ("LlamaCpp", "Audio input is not supported in this format"),
-        ("OpenAI", "audio input is not supported"),
+        "Video encoder failed unexpectedly",
+        "Audio input is not supported in this format",
+        "audio input is not supported",
     ],
 )
-def test_other_media_500s_are_still_transient(provider: str, message: str) -> None:
-    """Neither a generic llama.cpp crash nor another backend's wording opts out of transient retry."""
+def test_other_media_500s_are_still_transient(message: str) -> None:
+    """On a llama.cpp Chat route, neither a generic crash nor other media wording opts out of transient retry."""
     request = httpx2.Request("POST", "https://api.openai.test/v1/chat/completions")
     body = {"code": 500, "message": message, "type": "server_error"}
     error = openai.InternalServerError(message, response=httpx2.Response(500, request=request), body=body)
 
-    failure = openai_provider_error(error, provider=provider)
+    failure = openai_provider_error(error, provider="LlamaCpp", llama_chat=True)
 
     assert isinstance(failure, ProviderUnavailable)
     assert failure.retryable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "endpoint"),
+    [
+        ("openai_chat", OPENAI_BASE_URL_DEFAULT),
+        ("openai_chat", OPENROUTER_BASE_URL_DEFAULT),
+        ("openai_chat", f"{GROQ_HOST_DEFAULT}/openai/v1"),
+        ("openai_chat", KIMI_BASE_URL),
+        ("openai_responses", "http://llama.test:8080/v1"),
+    ],
+)
+async def test_mmproj_audio_500_stays_transient_outside_compatible_chat(
+    tmp_path: Path,
+    family: str,
+    endpoint: str,
+) -> None:
+    """The exact rejection is not a media fallback signal on hosted Chat or on any Responses wire."""
+    spec = FAMILIES[family]
+    configured = replace(
+        spec,
+        config={
+            **spec.config,
+            "extra_kwargs": {"base_url": "https://shadowed.test/v1", "client_params": {"base_url": endpoint + "/"}},
+        },
+    )
+    error = {"code": 500, "message": "audio input is not supported" + _MMPROJ_HINT, "type": "server_error"}
+    wire = Wire(httpx.Response(500, json={"error": error}), spec.reply())
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[_CLIP])])
+
+    assert (await complete(pipeline_provider(configured.adapter(tmp_path, wire)), request)).content == "ok"
+
+    assert len(wire.requests) == 2
+    assert sends(wire.body(1), b"PNG photo")
+    assert wire.body(0) == wire.body(1)
 
 
 @pytest.mark.asyncio
@@ -1800,22 +1887,28 @@ async def test_codex_short_file_rejection_groups_pdfs_without_stripping_png(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["failed-targeted-retry", "only-prose-path", "mixed-mapping"])
+@pytest.mark.parametrize("case", ["failed-targeted-retry", "only-prose-path", "mixed-mapping", "webp-retry-answers"])
 async def test_codex_unconfirmed_retry_does_not_remember_files(shared_codex_runtime: RuntimePaths, case: str) -> None:
-    """A retry without all matching parts or a broad retry cannot confirm attribution."""
+    """A retry without all matching parts, a broad retry, or a later WebP retry cannot confirm attribution."""
     blob = File(id="att_blob", content=b"binary data!", filename="data.bin", mime_type="application/octet-stream")
-    param = None if case == "only-prose-path" else f"input[0].content[{2 if case == 'mixed-mapping' else 1}].file_data"
+    webp = case == "webp-retry-answers"
+    # A raw content file or an image precedes the blob.
+    shifted = webp or case == "mixed-mapping"
+    param = None if case == "only-prose-path" else f"input[0].content[{2 if shifted else 1}].file_data"
     reply = FAMILIES["openai_responses"].reply
     rejected = [_rejected({**_RESPONSES_BINARY_FILE, "param": param})]
     if case == "failed-targeted-retry":
         rejected.append(_rejected(_RESPONSES_SVG_FILE))
+    if webp:
+        rejected.append(_rejected({"code": "image_parse_error", "message": "Could not parse the image."}))
     content: str | list[Any] = _PROMPT
     if case == "mixed-mapping":
         content = _raw_responses_file("data.bin", "application/octet-stream")
     wire = Wire(*rejected, reply(), reply())
     provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
+    images = [_webp_photo()] if webp else None
     request = ModelRequest(
-        messages=[Message(role="user", content=content, files=[blob, _REPORT])],
+        messages=[Message(role="user", content=content, images=images, files=[blob, _REPORT])],
         rejected_inline_files={},
     )
 
@@ -1826,7 +1919,7 @@ async def test_codex_unconfirmed_retry_does_not_remember_files(shared_codex_runt
     if case == "mixed-mapping":
         assert not sends(wire.body(1), b"binary data!")
         assert all(_RAW_FILE.encode() in sent.content for sent in wire.requests[:2])
-    assert sends(wire.body(), b"%PDF-1.4 report") is (case == "mixed-mapping")
+    assert sends(wire.body(), b"%PDF-1.4 report") is shifted
     assert (await complete(provider, request)).content == "ok"
     assert sends(wire.body(), b"binary data!")
 

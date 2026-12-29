@@ -466,7 +466,16 @@ async def test_copilot_skips_all_unreadable_documents_on_one_retry(tmp_path: Pat
 
 @pytest.mark.parametrize(
     "rejection",
-    ["unsupported", "no-mime-info", "no-user-event", "other-turn", "path-fallback", "named-path", "invalid"],
+    [
+        "unsupported",
+        "no-mime-info",
+        "no-user-event",
+        "other-turn",
+        "path-fallback",
+        "named-path",
+        "missing-blob",
+        "invalid",
+    ],
 )
 async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to_the_loop(
     tmp_path: Path,
@@ -488,17 +497,23 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
         "named-path": {
             "supportedNativeDocumentMimeTypes": [_PDF, _DOCX],
             "nativeDocumentPathFallbackPaths": ["/private/scratch/a.pdf"],
-            "attachments": [{"type": "file", "path": "/private/scratch/a.pdf", "displayName": "Document 2"}],
+            "attachments": [
+                {"type": "file", "path": "/private/scratch/a.pdf", "displayName": "Document 2"},
+                {"type": "blob", "mimeType": _DOCX, "displayName": "Document 3"},
+            ],
         },
+        "missing-blob": {"supportedNativeDocumentMimeTypes": [_PDF, _DOCX]},
         "invalid": {"supportedNativeDocumentMimeTypes": [_PDF, _DOCX]},
     }[rejection]
-    keep_good = rejection in {"unsupported", "named-path", "invalid"}
+    keep_good = rejection in {"unsupported", "named-path", "missing-blob", "invalid"}
     refused = {
         "user_message": user_event,
         "reasoning": ["Must not escape either."],
         "text": ["Must not escape."],
         "calls": [["call_a", "a"]],
     }
+    if rejection == "missing-blob":
+        refused["absent_blob"] = "Document 2"
     if rejection == "invalid":
         refused["session_error"] = {
             "errorType": "api_error",
@@ -507,7 +522,8 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
             "message": "Invalid PDF at /private/scratch/a.pdf",
         }
     recovered = {"text": ["Saw the siblings."], "user_message": {"supportedNativeDocumentMimeTypes": [_DOCX]}}
-    cli = fake_cli(tmp_path, refused, recovered, recovered, recovered, models=[], auto=auto_metadata(enabled=True))
+    accepted_again = {"text": ["Read the original."], "user_message": {"supportedNativeDocumentMimeTypes": [bad_mime]}}
+    cli = fake_cli(tmp_path, refused, recovered, recovered, accepted_again, models=[], auto=auto_metadata(enabled=True))
     provider = pipeline_provider(cli.provider(model="auto"))
     image = Image(content=base64.b64decode(_PNG), format="png")
     message = replace(_user("Compare these."), files=[bad, good] if keep_good else [bad], images=[image])
@@ -517,10 +533,13 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
     assert [event.text for event in events if isinstance(event, TextDelta)] == ["Saw the siblings."]
     assert not any(isinstance(event, ReasoningDelta | ToolCallReady) for event in events)
     assert (await complete(provider, request)).content == "Saw the siblings."
-    # A new loop on Auto still tries a different document; nothing learned a route-wide ban.
-    assert (await complete(provider, replace(request, messages=[replace(message, files=[good])]))).content
-    first, retry, next_step, other_file = cli.rpc("session.send")
-    assert [item["mimeType"] for item in other_file["attachments"]] == ["image/png", _DOCX]
+    # On a new loop, Auto can send the same document to a model that accepts it.
+    new_loop = replace(request, messages=[replace(message, files=[bad])], rejected_inline_files={})
+    assert (await complete(provider, new_loop)).content == "Read the original."
+    first, retry, next_step, same_file = cli.rpc("session.send")
+    assert [item["mimeType"] for item in same_file["attachments"]] == ["image/png", bad_mime]
+    assert base64.b64decode(same_file["attachments"][-1]["data"]) == bad.content
+    assert "att_bad" not in same_file["prompt"]
     kept = ["image/png", _DOCX] if keep_good else ["image/png"]
     assert [item["mimeType"] for item in first["attachments"]] == ["image/png", bad_mime, *kept[1:]]
     for sent in (retry, next_step):
@@ -528,6 +547,7 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
         assert "att_bad" in sent["prompt"]
         assert "/private/" not in sent["prompt"]
     assert message.files == ([bad, good] if keep_good else [bad])
+    assert all(session["tools"]["definitions"][0]["name"] == _LOOKUP.name for session in cli.rpc("session.create"))
 
 
 @pytest.mark.parametrize("confirmed", [True, False], ids=["matching-event", "no-event"])
@@ -568,6 +588,41 @@ async def test_copilot_merges_invalid_pdf_with_confirmed_document_rejections(
     assert ("att_zip" in retry["prompt"]) is confirmed
     assert "/private/" not in retry["prompt"]
     assert message.files == files
+
+
+@pytest.mark.parametrize("idle", [False, True], ids=["fresh", "idle"])
+async def test_invalid_pdf_from_session_send_keeps_png_docx_and_tools(tmp_path: Path, *, idle: bool) -> None:
+    pdf = File(id="att_pdf", content=b"%PDF-broken", mime_type=_PDF)
+    docx = File(id="att_docx", content=b"PK\x03\x04synthetic", mime_type=_DOCX)
+    image = Image(content=base64.b64decode(_PNG), format="png")
+    message = replace(_user("Compare these."), files=[pdf, docx], images=[image])
+    rejected = {"send_error": {"code": -32602, "message": "Invalid PDF at /private/scratch/a.pdf"}}
+    recovered = {
+        "calls": [["call_siblings", "siblings"]],
+        "user_message": {"supportedNativeDocumentMimeTypes": [_DOCX]},
+    }
+    cli = fake_cli(tmp_path, *([{"text": ["Ready."]}] if idle else []), rejected, recovered)
+    provider = pipeline_provider(cli.provider(execution_identity=_CONVERSATION))
+    messages = []
+    if idle:
+        first = _user("Get ready.")
+        answer = await complete(provider, ModelRequest(messages=[first], tools=[_LOOKUP]))
+        messages += [first, answer.message]
+    request = ModelRequest(messages=[*messages, message], tools=[_LOOKUP])
+
+    turn = await complete(provider, request)
+
+    assert turn.message.tool_calls == [tool_call("lookup", "call_siblings", key="siblings")]
+    *earlier, first, retry = cli.rpc("session.send")
+    if idle:
+        assert earlier[0]["sessionId"] == first["sessionId"]
+    assert first["sessionId"] != retry["sessionId"]
+    assert [item["mimeType"] for item in first["attachments"]] == ["image/png", _PDF, _DOCX]
+    assert [item["mimeType"] for item in retry["attachments"]] == ["image/png", _DOCX]
+    assert [base64.b64decode(item["data"]) for item in retry["attachments"]] == [image.content, docx.content]
+    assert "att_pdf" in retry["prompt"]
+    assert "/private/" not in retry["prompt"]
+    assert message.files == [pdf, docx]
 
 
 async def test_permission_callback_denies_even_a_read_only_shell_request(tmp_path: Path) -> None:
@@ -710,12 +765,15 @@ async def test_rpc_failures_are_typed_without_exposing_cli_diagnostics(
     marker: str | None,
 ) -> None:
     private = "private-diagnostic /private/account/path"
-    cli = fake_cli(tmp_path, send_error={"code": code, "message": f"{diagnostic}: {private}"})
+    cli = fake_cli(tmp_path, send_error={"code": code, "message": f"{diagnostic}: Invalid PDF: {private}"})
+    pdf = File(id="att_pdf", content=b"%PDF-synthetic", mime_type=_PDF)
+    request = ModelRequest(messages=[replace(_user("Hello"), files=[pdf])])
     async with asyncio.timeout(10):
         with pytest.raises(kind, match="GitHub Copilot") as raised:
-            await complete(cli.provider(), ModelRequest(messages=[_user("Hello")]))
+            await complete(cli.provider(), request)
 
     assert type(raised.value) is kind
+    assert bool(raised.value.rejected_media) is (kind is InvalidRequest)
     assert (raised.value.status_code, raised.value.code) == (status, marker)
     assert private not in "".join(traceback.format_exception(raised.value))
     assert private not in str(describe_reply_error(raised.value).to_wire())

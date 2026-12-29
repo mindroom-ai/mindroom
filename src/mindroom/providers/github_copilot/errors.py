@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
 from mindroom.llm.errors import (
     DLP_BLOCKED,
@@ -16,7 +17,10 @@ from mindroom.llm.errors import (
 )
 from mindroom.providers.errors import SAFEGUARD_CODES, classify_provider_error
 
-__all__ = ["classify_copilot_error"]
+if TYPE_CHECKING:
+    from mindroom.providers.github_copilot.prompt import Documents
+
+__all__ = ["attribute_document_rejection", "classify_copilot_error"]
 
 _AUTH_HINT = "GitHub Copilot did not authorize the request. Check the configured account's sign-in and model access."
 _QUOTA_HINT = "GitHub Copilot's account quota is exhausted."
@@ -109,3 +113,25 @@ def _policy_refusal(provider: str, status_code: int | None, provider_code: str |
         provider_code=public_code,
         explicit_rejection=True,
     )
+
+
+def attribute_document_rejection(
+    error: ProviderError,
+    message: str,
+    documents: Documents,
+    route: str | None,
+    *,
+    codes: tuple[str | None, ...] = (),
+    undelivered: frozenset[str] | None = None,
+) -> ProviderError:
+    """Use private diagnostic detail to narrow an already classified invalid request."""
+    if not documents or not isinstance(error, InvalidRequest):
+        return error
+    names = {value.casefold() for value in codes if value}
+    detail = re.search(r"\b(?:invalid|malformed|corrupt(?:ed)?) (pdf|document)\b", message[:2000], re.IGNORECASE)
+    if detail or names & {"invalid_document", "invalid_pdf"}:
+        pdf_only = "invalid_pdf" in names or (detail is not None and detail[1].casefold() == "pdf")
+        ids = frozenset(mid for mid, mime in documents.values() if not pdf_only or mime == "application/pdf")
+        if rejected := ids.union(undelivered or ()):
+            return error.rejecting_files(rejected, route)
+    return error

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from copilot.tools import ToolBinaryResult, ToolResult
 
-from mindroom.llm.errors import InlineFileRejection, InvalidRequest
+from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.media import File, canonical_mime_type, image_mime_type, named_mime_type
 from mindroom.llm.messages import tool_result_view
 from mindroom.providers import session_prompt
@@ -85,14 +85,8 @@ def _render(
 
 def _reject_documents(rejected: set[str], provider: str) -> None:
     if rejected:
-        ids = frozenset(rejected)
-        error = InvalidRequest(
-            "GitHub Copilot requires readable document bytes for inline input.",
-            provider=provider,
-            rejected_media=ids,
-        )
-        error.inline_file_rejection = InlineFileRejection(ids, None)
-        raise error
+        error = InvalidRequest("GitHub Copilot requires readable document bytes for inline input.", provider=provider)
+        raise error.rejecting_files(rejected)
 
 
 def rebuild_input(messages: Sequence[Message], provider: str) -> tuple[str, str, list[Attachment], Documents]:

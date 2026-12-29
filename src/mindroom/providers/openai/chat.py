@@ -379,7 +379,12 @@ class ChatAdapter:
                 # Servers may omit a finish reason or ``[DONE]``, but a stream with neither was cut off.
                 return
         except sdk_failures() as error:
-            failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
+            failure = provider_error(
+                error,
+                provider=self.identity.provider,
+                endpoint=self.identity.endpoint,
+                llama_chat=self.wire.llama_media_errors,
+            )
             self._attribute_rejected_media(failure, error, kwargs, request, inline_file_ids, dispatched)
             raise failure from error
         parts = accumulator.parts

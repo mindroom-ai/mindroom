@@ -116,7 +116,8 @@ class _WireSettings:
 
     def pins_media_model(self, sent_model_id: str | None) -> bool:
         """Return whether a media rejection can be attributed to the model the request sends."""
-        if not sent_model_id:
+        # Even a single upstream slug can select several endpoints, and can change without changing the model or URL.
+        if not sent_model_id or self.effective_body_field("provider") is not None:
             return False
         return not is_unpinned_openrouter_route(
             sent_model_id,

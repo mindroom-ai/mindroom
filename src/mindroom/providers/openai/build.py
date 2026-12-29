@@ -191,6 +191,10 @@ _CHAT_MEDIA_LIMITS: dict[str | None, frozenset[MediaKind]] = {
     urlsplit(GROQ_HOST_DEFAULT).hostname: frozenset({"audio", "file", "video"}),
     _CEREBRAS_HOST: frozenset({"audio", "file", "video"}),
 }
+# Hosted APIs that llama-server never answers, so its HTTP 500 media wording stays a transient failure there.
+_HOSTED_CHAT_HOSTS = frozenset(_CHAT_MEDIA_LIMITS) | {
+    urlsplit(url).hostname for url in (OPENROUTER_BASE_URL_DEFAULT, ZAI_BASE_URL_DEFAULT, KIMI_BASE_URL, CODEX_BASE_URL)
+}
 # The endpoint variable of every route that reads one, by route.
 ENDPOINT_VARIABLES = {key: route.base_url_variable for key, route in _CHAT_ROUTES.items() if route.base_url_variable}
 # Every route this module builds, as ``provider_route`` names it.
@@ -527,7 +531,8 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     host = urlsplit(base_url).hostname
     omitted: frozenset[MediaKind] = _CHAT_MEDIA_LIMITS.get(host, frozenset())
     # Without a custom base URL the Azure client uses its own deployment protocol.
-    if (route_key == "azure" and not base_url) or (host and host.endswith(".openai.azure.com")):
+    azure_hosted = (route_key == "azure" and not base_url) or bool(host and host.endswith(".openai.azure.com"))
+    if azure_hosted:
         omitted = frozenset({"video"})
     capabilities = Capabilities(
         structured_output=structured_output,
@@ -550,6 +555,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
             system_role="developer" if identity.endpoint == OPENAI_BASE_URL_DEFAULT else "system",
             replay_reasoning_content=settings.replay_reasoning_content,
             endpoint=identity.endpoint,
+            llama_media_errors=bool(host) and host not in _HOSTED_CHAT_HOSTS and not azure_hosted,
         ),
         settings=settings,
         clients=SDKClients(

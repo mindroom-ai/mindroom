@@ -168,7 +168,13 @@ def body_retry_after(body: object) -> float | None:
     return None
 
 
-def provider_error(error: Exception, *, provider: str, endpoint: str | None = None) -> ProviderError:
+def provider_error(
+    error: Exception,
+    *,
+    provider: str,
+    endpoint: str | None = None,
+    llama_chat: bool = False,
+) -> ProviderError:
     """Return the normalized error for one SDK or transport failure; ``provider`` is the route's provider name."""
     import openai  # noqa: PLC0415 - keep the SDK out of module import time
 
@@ -183,7 +189,7 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
             classify_text,
             provider=provider,
             status_code=error.status_code,
-            media_http="openai",
+            media_http="llama_cpp" if llama_chat else None,
             code=code,
             error_type=error_type,
             retry_after_seconds=retry_after if retry_after is not None else body_retry_after(error.body),
