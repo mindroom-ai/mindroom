@@ -219,8 +219,10 @@ def is_webp_transcode_candidate(
 
 
 def should_learn_webp_unsupported(error: ProviderError) -> bool:
-    """Return whether ``error`` proves the route rejects WebP, rather than one malformed or animated image."""
+    """Return whether ``error`` proves the route rejects WebP, rather than one image or media combination."""
     text = str(error).lower()[:MAX_SCANNED_ERROR_CHARS]
-    if _REJECTED_WEBP_ERROR.search(text):
-        return True
+    if rejection := _REJECTED_WEBP_ERROR.search(text):
+        return not text[rejection.end() :].lstrip().startswith("with ")
+    if "supported with " in text:
+        return False
     return not _STANDALONE_WEBP_FORMAT.search(text) and _names_png_jpeg_allowlist(text)

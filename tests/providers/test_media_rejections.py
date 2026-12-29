@@ -625,6 +625,29 @@ async def test_openrouter_upstream_webp_rejection_transcodes_and_learns_proactiv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["WebP is not supported with video", "Only JPEG and PNG are supported with video"])
+async def test_webp_video_combination_rejection_retries_without_learning(tmp_path: Path, error: str) -> None:
+    """The mixed request retries with PNG and the video; image-only requests still try the original WebP."""
+    spec = replace(FAMILIES["openai_chat"], config={"provider": "llama_cpp", "id": "webp-video"})
+    webp = _webp_photo()
+    image_only = Message(role="user", content=_PROMPT, images=[webp])
+    mixed = replace(image_only, videos=[Video(id="att_video", content=b"mp4 video")])
+    wire = Wire(_rejected({"message": error}), spec.reply(), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+
+    await complete(provider, ModelRequest(messages=[mixed]))
+    await complete(provider, ModelRequest(messages=[image_only]))
+
+    original_url = f"data:image/webp;base64,{base64.b64encode(webp.content or b'').decode()}"
+    assert user_parts(wire.body(0))[1]["image_url"]["url"] == original_url
+    assert user_parts(wire.body(1))[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert sends(wire.body(0), b"mp4 video")
+    assert sends(wire.body(1), b"mp4 video")
+    assert user_parts(wire.body(2))[1]["image_url"]["url"] == original_url
+    assert not webp_stage.LEARNED_WEBP_UNSUPPORTED
+
+
+@pytest.mark.asyncio
 async def test_chat_image_parse_error_code_with_generic_message_transcodes_webp(tmp_path: Path) -> None:
     """OpenAI wire ``code: image_parse_error`` triggers WebP transcoding via ``error.provider_code``."""
     webp = _webp_photo()

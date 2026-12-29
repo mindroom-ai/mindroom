@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 from anthropic.types.beta import BetaMessage, BetaUsage
 
-from mindroom.llm.errors import InlineFileRejection, InvalidRequest
 from mindroom.llm.media import canonical_mime_type, file_text, image_format, is_text_mime_type, named_mime_type
 from mindroom.llm.messages import Message, ToolResultView, stored_tool_call, system_texts, tool_result_view
 from mindroom.llm.usage import MessageMetrics, TokenCounts
@@ -298,7 +297,7 @@ def image_block(image: Image, provider: str) -> dict[str, Any] | None:
 
 
 def document_block(file: File, provider: str, *, strict: bool = False) -> dict[str, Any] | None:
-    """Render an inline Claude document, admitting only actual PDF or declared text in strict session mode."""
+    """Render an inline Claude document, or return None for an unsupported document in strict session mode."""
     media_type = canonical_mime_type(file.mime_type)
     if file.filepath is not None:
         data = read_media_bytes(file.filepath, media_id=file.id, kind="file", provider=provider)
@@ -311,14 +310,7 @@ def document_block(file: File, provider: str, *, strict: bool = False) -> dict[s
         if media_type in {None, "application/octet-stream"}:
             media_type = named_mime_type(file.filename or file.filepath or "") or ("application/pdf" if pdf else None)
         if not data or not (is_text_mime_type(media_type) or (media_type == "application/pdf" and pdf)):
-            ids = frozenset({file.id})
-            error = InvalidRequest(
-                "Claude Code requires an inline PDF or text document.",
-                provider=provider,
-                rejected_media=ids,
-            )
-            error.inline_file_rejection = InlineFileRejection(ids, None)
-            raise error
+            return None
     if data is None:
         return None
     if is_text_mime_type(media_type):

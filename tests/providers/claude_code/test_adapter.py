@@ -1832,22 +1832,25 @@ async def test_documents_survive_fresh_idle_and_parked_tool_user_turns(tmp_path:
 
 
 @pytest.mark.parametrize("mime", [None, "application/zip", "application/pdf"])
-async def test_unsupported_claude_document_does_not_drop_its_sibling(tmp_path: Path, mime: str | None) -> None:
+async def test_unsupported_claude_documents_do_not_drop_their_siblings(tmp_path: Path, mime: str | None) -> None:
     cli = fake_cli(tmp_path, {"turns": [text_turn("Saw the sibling.")]})
     provider = cli.provider()
     bad = File(id="att_bad", content=b"PK\x03\x04synthetic", mime_type=mime)
-    message = replace(user("Compare these."), images=[Image(content=PNG, format="png")], files=[bad])
+    other = File(id="att_other", content=b"not a pdf", mime_type="application/pdf")
+    pdf = File(id="att_report", content=b"%PDF-1.4 synthetic", mime_type="application/pdf")
+    message = replace(user("Compare these."), images=[Image(content=PNG, format="png")], files=[bad, pdf, other])
     assert provider.capabilities.omitted_media == {"audio", "video"}
     request = ModelRequest(messages=[message])
     with pytest.raises(InvalidRequest) as raised:
         await complete(provider, request)
-    assert raised.value.rejected_media == {bad.id}
+    assert raised.value.rejected_media == {bad.id, other.id}
 
     assert (await complete(pipeline_provider(provider), request)).content == "Saw the sibling."
     [sent] = cli.events("user")
-    assert "att_bad" in sent["content"][0]["text"]
-    assert [block["type"] for block in sent["content"]] == ["text", "image"]
-    assert message.files == [bad]
+    assert all(item.id in sent["content"][0]["text"] for item in (bad, other))
+    assert [block["type"] for block in sent["content"]] == ["text", "image", "document"]
+    assert base64.b64decode(sent["content"][-1]["source"]["data"]) == pdf.content
+    assert message.files == [bad, pdf, other]
 
 
 async def test_a_user_message_after_the_results_of_a_parked_turn_rebuilds_as_a_user_message(tmp_path: Path) -> None:

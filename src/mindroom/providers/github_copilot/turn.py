@@ -86,7 +86,7 @@ class _Turn:
     documents: Documents
     client_turn_id: str | None
     route: str | None
-    undelivered: frozenset[str] = field(init=False)
+    undelivered: frozenset[str] | None = None  # None until a matching user.message event arrives.
     text: _Text = field(default_factory=_Text)
     reasoning: _Text = field(default_factory=_Text)
     expected: dict[str, AssistantMessageToolRequest] = field(default_factory=dict)
@@ -99,8 +99,9 @@ class _Turn:
     message_ids: set[str] = field(default_factory=set)
     decode_unreliable: bool = False
 
-    def __post_init__(self) -> None:
-        self.undelivered = frozenset(mid for mid, _ in self.documents.values())
+    @property
+    def documents_ready(self) -> bool:
+        return not self.documents or (self.undelivered is not None and not self.undelivered)
 
     def announce(self, data: AssistantMessageData) -> None:
         requests = data.tool_requests or ()
@@ -173,7 +174,7 @@ class _Turn:
             self.message_ids.add(data.message_id)
         match data:
             case SessionErrorData():
-                raise _session_error(data, self.provider, self.documents, self.route)
+                raise _session_error(data, self.provider, self.documents, self.route, self.undelivered)
             case UserMessageData() if self.documents and data.client_turn_id == self.client_turn_id:
                 self.undelivered = _undelivered_documents(data, self.documents)
             case AssistantUsageData():
@@ -183,18 +184,18 @@ class _Turn:
                 self.external_request(data)
             case AssistantMessageData():
                 self.announce(data)
-                if not self.undelivered and (chunk := self.text.add(data.message_id, data.content, complete=True)):
+                if self.documents_ready and (chunk := self.text.add(data.message_id, data.content, complete=True)):
                     self.decode_unreliable = True
                     return TextDelta(chunk)
-            case AssistantMessageDeltaData() if not self.undelivered and (
+            case AssistantMessageDeltaData() if self.documents_ready and (
                 chunk := self.text.add(data.message_id, data.delta_content)
             ):
                 return TextDelta(chunk)
-            case AssistantReasoningData() if not self.undelivered and (
+            case AssistantReasoningData() if self.documents_ready and (
                 chunk := self.reasoning.add(data.reasoning_id, data.content, complete=True)
             ):
                 return ReasoningDelta(chunk)
-            case AssistantReasoningDeltaData() if not self.undelivered and (
+            case AssistantReasoningDeltaData() if self.documents_ready and (
                 chunk := self.reasoning.add(data.reasoning_id, data.delta_content)
             ):
                 return ReasoningDelta(chunk)
@@ -204,7 +205,7 @@ class _Turn:
         if data.aborted:
             msg = "Copilot aborted the turn."
             raise ProviderUnavailable(msg, provider=self.provider)
-        if not self.undelivered and (self.expected or self.external or self.unoffered_batch):
+        if self.documents_ready and (self.expected or self.external or self.unoffered_batch):
             msg = "Copilot went idle before handing off a valid tool call batch."
             raise ProviderError(msg, provider=self.provider)
 
@@ -231,7 +232,13 @@ def _document_rejection(error: InvalidRequest, ids: frozenset[str], route: str |
     return error
 
 
-def _session_error(data: SessionErrorData, provider: str, documents: Documents, route: str | None) -> ProviderError:
+def _session_error(
+    data: SessionErrorData,
+    provider: str,
+    documents: Documents,
+    route: str | None,
+    undelivered: frozenset[str] | None,
+) -> ProviderError:
     error = classify_copilot_error(
         data.message,
         provider=provider,
@@ -249,8 +256,8 @@ def _session_error(data: SessionErrorData, provider: str, documents: Documents, 
     if detail or codes & {"invalid_document", "invalid_pdf"}:
         pdf_only = "invalid_pdf" in codes or (detail is not None and detail[1].casefold() == "pdf")
         ids = frozenset(mid for mid, mime in documents.values() if not pdf_only or mime == "application/pdf")
-        if ids:
-            return _document_rejection(error, ids, route)
+        if rejected := ids.union(undelivered or ()):
+            return _document_rejection(error, rejected, route)
     return error
 
 
@@ -293,10 +300,11 @@ async def read_step(  # noqa: C901, PLR0912 - keep the event drain and completio
 
     # Suppress unverified output, but drain to the normal boundary so usage and policy errors still take precedence.
     stop = _STOP_REASONS.get(turn.finish_reason or "", "incomplete" if turn.finish_reason else "end")
-    if turn.undelivered:
+    if not turn.documents_ready:
         if stop not in {"content_filter", "refusal"}:
             error = InvalidRequest("GitHub Copilot did not accept these native documents.", provider=session.provider)
-            raise _document_rejection(error, turn.undelivered, route)
+            ids = turn.undelivered or frozenset(mid for mid, _ in turn.documents.values())
+            raise _document_rejection(error, ids, route)
         turn.expected.clear()
     calls = [
         stored_tool_call(
@@ -310,7 +318,7 @@ async def read_step(  # noqa: C901, PLR0912 - keep the event drain and completio
     ]
     session.requests = {call_id: turn.external[call_id].request_id for call_id in turn.expected}
     content = "".join(turn.text.parts) or None
-    session.answer = None if turn.undelivered else answer_of(content, calls)
+    session.answer = answer_of(content, calls) if turn.documents_ready else None
     for call in calls:
         yield timer.output(ToolCallReady(call))
     timer.decode_unreliable |= turn.decode_unreliable or len(turn.message_ids) > 1

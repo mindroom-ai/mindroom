@@ -507,6 +507,46 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
     assert message.files == ([bad, good] if keep_good else [bad])
 
 
+@pytest.mark.parametrize("confirmed", [True, False], ids=["matching-event", "no-event"])
+async def test_copilot_merges_invalid_pdf_with_confirmed_document_rejections(
+    tmp_path: Path,
+    *,
+    confirmed: bool,
+) -> None:
+    pdf = File(id="att_pdf", content=b"%PDF-broken", mime_type=_PDF)
+    zip_file = File(id="att_zip", content=b"PK\x03\x04archive", mime_type="application/zip")
+    docx = File(id="att_docx", content=b"PK\x03\x04document", mime_type=_DOCX)
+    image = Image(content=base64.b64decode(_PNG), format="png")
+    files = [pdf, zip_file, docx] if confirmed else [pdf, docx]
+    recovered = {"text": ["Saw the siblings."], "user_message": {"supportedNativeDocumentMimeTypes": [_DOCX]}}
+    cli = fake_cli(
+        tmp_path,
+        {
+            "user_message": {"supportedNativeDocumentMimeTypes": [_PDF, _DOCX]} if confirmed else None,
+            "session_error": {
+                "errorType": "api_error",
+                "statusCode": 400,
+                "errorCode": "invalid_document",
+                "message": "Invalid PDF at /private/scratch/a.pdf",
+            },
+        },
+        recovered,
+        recovered,
+    )
+    provider = pipeline_provider(cli.provider())
+    message = replace(_user("Compare these."), files=files, images=[image])
+
+    assert (await complete(provider, ModelRequest(messages=[message]))).content == "Saw the siblings."
+    first, retry = cli.rpc("session.send")
+    assert [item["mimeType"] for item in first["attachments"]] == ["image/png", *(file.mime_type for file in files)]
+    assert [item["mimeType"] for item in retry["attachments"]] == ["image/png", _DOCX]
+    assert base64.b64decode(retry["attachments"][-1]["data"]) == docx.content
+    assert "att_pdf" in retry["prompt"]
+    assert ("att_zip" in retry["prompt"]) is confirmed
+    assert "/private/" not in retry["prompt"]
+    assert message.files == files
+
+
 async def test_permission_callback_denies_even_a_read_only_shell_request(tmp_path: Path) -> None:
     cli = fake_cli(tmp_path, {"permission": True, "final": ["Permission denied."]})
 
