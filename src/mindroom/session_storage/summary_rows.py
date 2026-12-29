@@ -391,16 +391,14 @@ def append_summary(
     proof: StoredPrefixProof,
     summary: str,
     fold: Fold | None = None,
-    fence_run: tuple[str, str | None] | None = None,
     session: ConversationSession | None = None,
     initial_session: ConversationSession | None = None,
-    skip_if_paused: bool = False,
+    checkpoint_for: tuple[str, str | None] | None = None,
 ) -> int | None:
     """Append a summary unless its proof or fence failed; raise on a pause-only historical checkpoint conflict."""
     names = storage.names
 
-    if fold is not None:
-        fence_run = (fold.run.run_id, fold.run.parent_run_id)
+    fence_run = (fold.run.run_id, fold.run.parent_run_id) if fold is not None else checkpoint_for
 
     def write(connection: Connection) -> tuple[int | None, bool]:
         if fence_run is not None and is_removed(connection, names, session_id, *fence_run):
@@ -409,7 +407,7 @@ def append_summary(
         if validated is None:
             return None, False
         # A pause blocks historical checkpoints, but does not invalidate the final fold's proof.
-        if skip_if_paused and _has_paused_run(connection, names, session_id):
+        if checkpoint_for is not None and _has_paused_run(connection, names, session_id):
             raise HistoricalCheckpointPausedError
         _, through, run_metadata = validated
         empty = [] if isinstance(connection, PostgresSession) else None

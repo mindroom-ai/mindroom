@@ -239,7 +239,7 @@ def _included_run_count(previous_summary: str | None, compacted_runs: Sequence[A
             max_input_tokens=budget,
             history_settings=_ALL_HISTORY_SETTINGS,
             token_estimator=quarter_tokens,
-        ).included_runs,
+        )[1],
     )
 
 

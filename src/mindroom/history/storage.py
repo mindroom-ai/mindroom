@@ -407,8 +407,7 @@ def append_compaction_chunk(
     included_run_ids: Collection[str],
     summary: str,
     require_unmodified_tail: bool = False,
-    fence_run: tuple[str, str | None] | None = None,
-    skip_if_paused: bool = False,
+    checkpoint_for: tuple[str, str | None] | None = None,
 ) -> int | None:
     """Append a chunk if its proof and fence hold; raise on a pause-only mid-turn checkpoint conflict."""
     if require_unmodified_tail and basis.tail is None:
@@ -419,9 +418,8 @@ def append_compaction_chunk(
         scope_key=owner_scope(session).key,
         proof=basis.subset(included_run_ids, keep_tail_guard=require_unmodified_tail),
         summary=summary,
-        fence_run=fence_run,
         session=session,
-        skip_if_paused=skip_if_paused,
+        checkpoint_for=checkpoint_for,
     )
 
 

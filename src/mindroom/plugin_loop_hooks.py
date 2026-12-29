@@ -104,7 +104,7 @@ def _whole_request_history(
     current = {message.id: message for message in messages if message.from_history}
     existing_summary = next((message for message in messages if is_scope_summary(message)), None)
     layout = request_layout(
-        summary=summary,
+        summary=summary.text if summary is not None else None,
         history=[
             *(message for message in messages if message.role == "system"),
             *(current.get(message.id, message) for message in history),

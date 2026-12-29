@@ -52,8 +52,10 @@ class RequestFrame:
 
         Without either, it is the request without its history, which sizes what every request holds besides it.
         """
-        messages = (*self.system_messages, *request_layout(summary=summary, history=history, turn=self.turn))
-        return replace(with_native_history(self.template, native), messages=messages)
+        messages = request_layout(
+            summary=summary.text if summary is not None else None, history=history, turn=self.turn
+        )
+        return replace(with_native_history(self.template, native), messages=(*self.system_messages, *messages))
 
 
 @dataclass(frozen=True, slots=True)

@@ -847,6 +847,8 @@ async def test_summary_chunk_shrinks_around_a_large_durable_summary() -> None:
     assert previous_summary in retry_input
     assert "<run " in retry_input.split("</previous_summary>")[1]
     assert [run.run_id for run in generated.included_runs] == ["run-0"]
+    assert "Run truncated to fit compaction budget." in retry_input
+    assert not generated.whole_run_xml
 
 
 @pytest.mark.asyncio
@@ -1332,7 +1334,7 @@ async def test_optional_guidance_does_not_strand_carried_summary_or_skip_the_pri
     fallback = summary_model("Unneeded fallback")
     summarizer = _summarizer(primary, budget, fallback=SummaryModel(fallback, "backup", budget * 2))
     cap = estimate_summary_text_tokens("", primary, upper_bound=True) + 128
-    xml, included = build_summary_input(
+    xml, included, _ = build_summary_input(
         previous_summary=previous,
         compacted_runs=runs,
         max_input_tokens=budget,

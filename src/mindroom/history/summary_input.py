@@ -152,11 +152,7 @@ def build_summary_input(
     if first is None:
         return SummaryInput(summary_block, [])
     serialized_run, whole_run = first
-    return SummaryInput(
-        _compose_summary_input(summary_block, serialized_run),
-        [compacted_runs[0]],
-        whole_runs=whole_run,
-    )
+    return SummaryInput(_compose_summary_input(summary_block, serialized_run), [compacted_runs[0]], whole_run)
 
 
 def minimum_summary_input_tokens(

@@ -586,7 +586,7 @@ def test_native_checkpoint_estimate_does_not_count_the_summary_it_replaced(tmp_p
 
     def sized(summary: ScopeSummary | None) -> int:
         history = [message for run in runs for message in run.messages]
-        messages = request_layout(summary=summary, history=history)
+        messages = request_layout(summary=summary.text if summary is not None else None, history=history)
         return adapter.request_tokens(ModelRequest(messages=messages, native_compaction=native))
 
     without_summary = sized(None)

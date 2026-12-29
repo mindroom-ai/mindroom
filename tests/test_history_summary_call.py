@@ -720,13 +720,13 @@ def test_build_summary_input_renders_a_block_list_one_block_per_line() -> None:
     blocks = [{"type": "text", "text": "first block"}, {"type": "text", "text": "second block"}]
     run = _completed_run("run-1", messages=[Message(role="user", content=blocks)])
 
-    summary_input = build_summary_input(
+    summary_input, _included, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=1_000,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    ).text
+    )
 
     assert '{"text":"first block","type":"text"}\n{"text":"second block","type":"text"}' in summary_input
 
@@ -885,13 +885,13 @@ def test_build_summary_input_oversized_run_keeps_the_call_its_result_answers() -
         ],
     )
 
-    summary_input = build_summary_input(
+    summary_input, _included, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[result_only],
         max_input_tokens=300,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    ).text
+    )
 
     assert "Run truncated to fit compaction budget." in summary_input
     assert "big_b.py" in summary_input
@@ -920,13 +920,13 @@ def test_each_tool_result_names_its_own_call_in_the_summary_input() -> None:
         ],
     )
 
-    summary_input = build_summary_input(
+    summary_input, _included, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=100_000,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    ).text
+    )
 
     assert '<message role="tool" tool_name="missing_tool">\nError: The requested tool does not exist.' in summary_input
     write_result = summary_input.index('<message role="tool" tool_name="write_file">\nWrote a.txt')
@@ -952,13 +952,13 @@ def test_a_failed_tool_result_is_marked_in_the_summary_input(max_input_tokens: i
         ],
     )
 
-    summary_input = build_summary_input(
+    summary_input, _included, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=max_input_tokens,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    ).text
+    )
 
     assert '<message role="tool" tool_call_id="c1" tool_name="shell" error="true">\nmake: *** No rule' in summary_input
     assert '<message role="tool" tool_call_id="c2" tool_name="shell">\nyyy' in summary_input
@@ -977,13 +977,13 @@ def test_the_agents_own_thread_message_is_the_assistants_in_the_summary_input(ma
         ],
     )
 
-    summary_input = build_summary_input(
+    summary_input, _included, _ = build_summary_input(
         previous_summary=None,
         compacted_runs=[run],
         max_input_tokens=max_input_tokens,
         history_settings=_ALL_HISTORY_SETTINGS,
         token_estimator=quarter_tokens,
-    ).text
+    )
 
     assert '<message role="assistant">\nmockup.png\n</message>' in summary_input
     assert '<message role="user">\nDid it work?' in summary_input

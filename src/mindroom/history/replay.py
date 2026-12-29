@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.history.request_messages import request_layout, scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, compaction_summary_text, is_scope_summary
+from mindroom.history.tool_pruning import checkpoint_limit_before_pruned_outputs
 from mindroom.history.types import (
     NO_STORED_HISTORY,
     HistoryPolicy,
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.session_storage.summary_rows import FoldBasis
     from mindroom.session_storage.types import ConversationSession
 
 __all__ = [
@@ -41,6 +43,8 @@ __all__ = [
     "estimate_summary_text_tokens",
     "estimate_summary_tokens",
     "estimate_summary_wrapper_tokens",
+    "estimate_whole_history_tokens",
+    "fold_replay_facts",
     "has_effective_persisted_replay",
     "holds_fold_basis",
     "log_replay_plan",
@@ -69,20 +73,27 @@ def estimate_prompt_visible_history_tokens(
     history_settings: ResolvedHistorySettings,
     model: ModelProvider,
     max_messages: int | None = None,
-    pruned_tool_outputs: Mapping[str, int] | None = None,
 ) -> int:
     """Estimate the durable summary plus visible persisted history of the scope owning ``session`` for one run.
 
     The history is the selection a request under ``history_settings`` sends, estimated as ``model``'s route renders
     it, optionally capped to the newest ``max_messages`` conversation messages.
     """
-    history = prompt_visible_history(
-        session,
-        history_settings,
-        max_messages=max_messages,
-        pruned_tool_outputs=pruned_tool_outputs,
-    )
-    return _added_tokens(model, request_layout(summary=session.summary, history=history))
+    history = prompt_visible_history(session, history_settings, max_messages=max_messages)
+    return _added_tokens(model, request_layout(summary=current_summary_text(session), history=history))
+
+
+def estimate_whole_history_tokens(
+    summary: str | None,
+    runs: Sequence[AnyRunRecord],
+    *,
+    scope: HistoryScope,
+    model: ModelProvider,
+    pruned_tool_outputs: Mapping[str, int],
+) -> int:
+    """Size the whole portable history projection under the same pruning map before and after a checkpoint."""
+    history = scope_history_messages(runs, scope=scope, pruned_tool_outputs=pruned_tool_outputs)
+    return _added_tokens(model, request_layout(summary=summary, history=history))
 
 
 def _added_tokens(model: ModelProvider, messages: Sequence[Message]) -> int:
@@ -183,6 +194,44 @@ def holds_fold_basis(
         (digest := message_digest(actual)) is not None and digest == message_digest(target)
         for actual, target in zip(non_summary, expected, strict=True)
     )
+
+
+def fold_replay_facts(
+    basis: FoldBasis,
+    history: Sequence[Message],
+    *,
+    scope: HistoryScope,
+    settings: ResolvedHistorySettings,
+    plan: ResolvedReplayPlan | None,
+    model: ModelProvider,
+    request: ModelRequest,
+    checkpoint_enabled: bool,
+    has_fallback: bool,
+) -> tuple[bool, int]:
+    """Return whether live history matches the fold basis and how many runs may be checkpointed."""
+    matches = holds_fold_basis(
+        history,
+        basis_summary=basis.summary,
+        basis_runs=basis.runs,
+        scope=scope,
+        pruned_tool_outputs=basis.pruned_tool_outputs,
+    )
+    # Approval replay can move a finite window or be bound to the original request prefix.
+    if (
+        not matches
+        or not checkpoint_enabled
+        or not settings.replays_whole_history
+        or plan is None
+        or not plan.replays_whole_history
+        or basis.has_paused_run
+        or request.native_compaction is not None
+        or any(native_checkpoint_id(message) is not None for message in request.messages)
+        or (model.native_history_route is not None and not request.portable_replay)
+        or model.capabilities.may_bind_prefix
+        or has_fallback
+    ):
+        return matches, 0
+    return matches, checkpoint_limit_before_pruned_outputs(basis.runs, history, basis.pruned_tool_outputs)
 
 
 def compaction_marker(session: ConversationSession) -> tuple[str | None, str | None]:

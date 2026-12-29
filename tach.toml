@@ -5907,6 +5907,7 @@ visibility = [
 path = "mindroom.history.tool_pruning"
 depends_on = ["mindroom.llm", "mindroom.logging_config"]
 visibility = [
+    "mindroom.history.replay",
     "mindroom.history.idle_compaction",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
@@ -15235,6 +15236,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.replay"
 depends_on = [
+    "mindroom.history.tool_pruning",
     "mindroom.llm",
     "mindroom.history.summary_message",
     "mindroom.history.types",

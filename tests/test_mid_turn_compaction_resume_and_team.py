@@ -665,9 +665,10 @@ def _pad_checkpoint_history(agent: _Resumable, *, start: int = 0) -> None:
         "strict tool continuation",
         "provider-managed history",
         "portable provider history",
+        "expanding recap",
     ],
 )
-async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_resume(
+async def test_failed_mid_turn_compaction_checkpoints_only_safe_approval_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
@@ -684,7 +685,8 @@ async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_res
     nonportable_history = binding == "provider-managed history"
     portable_replay = binding == "portable provider history"
     provider_history = nonportable_history or portable_replay
-    signed_thinking = not (strict_tool_continuation or provider_history)
+    expanding = binding == "expanding recap"
+    signed_thinking = not (strict_tool_continuation or provider_history or expanding)
     if signed_thinking:
         gate[-1].message.provider_data = thinking
     if provider_history:
@@ -714,7 +716,10 @@ async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_res
     )
     if portable_replay:
         agent.build = replace(agent.build, request_template=replace(agent.build.request_template, portable_replay=True))
-    _pad_checkpoint_history(agent)
+    # In the expansion case the recap is smaller than all history, but larger than the run it replaces.
+    _pad_checkpoint_history(agent, start=int(expanding))
+    if expanding:
+        summary_calls.summary = "Verbose historical recap. " * 18
     # Each historical run fits whole, but two runs do not fit the same summary request.
     counter = TokenCounter(estimate=lambda text: len(text) + 2_000 * text.count("<run "))
     install_model_providers(monkeypatch, {"summary": summary_model(token_counter=counter)})
@@ -727,7 +732,10 @@ async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_res
     paused = await _pause(agent)
     assert "q1" in summary_calls.inputs[0]
     assert "q2" not in summary_calls.inputs[0]
+    assert "Run truncated to fit compaction budget." not in summary_calls.inputs[0]
     assert "q2" in summary_calls.inputs[1]
+    if expanding:
+        assert "Verbose historical recap." in summary_calls.inputs[1]
     finished = await _resume(agent, paused)
 
     assert finished.status is RunStatus.completed
@@ -747,53 +755,6 @@ async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_res
     assert [compaction_summary_text(m) for m in _summaries(resumed.messages) if m.from_history] == expected_summaries
     resumed_history = [m.content for m in resumed.messages if m.from_history and not is_compaction_summary(m)]
     assert resumed_history == (original[2:] if portable_replay else original)
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("resume_probe")
-async def test_failed_mid_turn_compaction_does_not_expand_replayed_history_on_approval_resume(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    summary_calls: SummaryCalls,
-) -> None:
-    model = ScriptedModel(
-        [calls(tool_call("compact_context", "fold")), calls(tool_call("approve_me", "gate")), answer("Done")],
-    )
-    agent = _resumable(
-        tmp_path,
-        monkeypatch,
-        model,
-        context_window=100_000,
-        summary_context_window=7_500,
-        replays_history=True,
-        with_compaction_tool=True,
-    )
-    _pad_checkpoint_history(agent, start=1)
-    # This fits the summary cap and is smaller than all stored history, but exceeds the first run it would replace.
-    summary_calls.summary = "Verbose historical recap. " * 18
-    counter = TokenCounter(estimate=lambda text: len(text) + 2_000 * text.count("<run "))
-    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=counter)})
-
-    async def fail_second_chunk(**kwargs: Any) -> str:  # noqa: ANN401
-        summary_calls.fail = bool(summary_calls.inputs)
-        return await summary_calls(**kwargs)
-
-    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_second_chunk)
-    paused = await _pause(agent)
-    first, second = summary_calls.inputs[:2]
-    assert "q1" in first
-    assert "q2" not in first
-    assert "Run truncated to fit compaction budget." not in first
-    assert "q2" in second
-    assert "Verbose historical recap." in second
-    finished = await _resume(agent, paused)
-
-    assert finished.status is RunStatus.completed
-    first_request, _, resumed_request = model.requests
-    original = [m.content for m in first_request.messages if m.from_history]
-    assert len(original) == 4
-    assert [m.content for m in resumed_request.messages if m.from_history] == original
-    assert summary_rows_of(agent.store, TEST_AGENT_SCOPE.key) == []
 
 
 @pytest.mark.asyncio

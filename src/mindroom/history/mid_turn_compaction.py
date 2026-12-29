@@ -34,7 +34,11 @@ from mindroom.history.context_gauge import ContextMeterTelemetry, context_gauge,
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.replay import HistorySummaryBudgetError, holds_fold_basis, scope_visible_runs
+from mindroom.history.replay import (
+    HistorySummaryBudgetError,
+    fold_replay_facts,
+    scope_visible_runs,
+)
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import compaction_failure_reason, run_scope_compaction_with_lifecycle, try_tier1_prune
 from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state
@@ -48,10 +52,8 @@ from mindroom.history.summary_message import (
 )
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
-    SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS,
     apply_pruned_tool_outputs,
     can_prune_tool_outputs,
-    is_inline_prunable_tool_output,
     is_prunable_tool_output,
     select_mid_turn_tier1_prune_ids,
 )
@@ -107,7 +109,6 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.session_storage.summary_rows import FoldBasis
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -963,49 +964,6 @@ async def _compact_run_local(
     return _Fold(rewritten_tokens, commit=commit_run_local)
 
 
-def _select_scope_fold_fork(
-    policy: _Policy,
-    live_request: ModelRequest,
-    *,
-    layout: _Layout,
-    basis_matches: bool,
-    scope: HistoryScope,
-    session_id: str,
-    run_id: str,
-) -> SummaryFork | None:
-    """Select a warm summary fork only when the live history still matches the stored basis."""
-    if policy.reloaded:
-        return None
-    if basis_matches:
-        return _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains)
-    logger.info(
-        "Mid-turn compaction fork skipped; falling back to XML summary",
-        run_id=run_id,
-        session_id=session_id,
-        scope=scope.key,
-        compaction_strategy="xml",
-        fork_skip_reason="fold_basis_mismatch",
-    )
-    return None
-
-
-def _checkpoint_run_limit(layout: _Layout, basis: FoldBasis) -> int:
-    """Stop before replayed pruned inline output whose disk recall may be disabled on approval resume."""
-    if not basis.pruned_tool_outputs:
-        return len(basis.runs)
-    replayed_pruned_ids = {
-        message.id
-        for message in layout.history
-        if message.role == "tool" and basis.pruned_tool_outputs.get(message.id) in SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS
-    }
-    for index, run in enumerate(basis.runs):
-        if any(
-            message.id in replayed_pruned_ids and is_inline_prunable_tool_output(message) for message in run.messages
-        ):
-            return index
-    return len(basis.runs)
-
-
 async def _compact_scope(
     compaction: _MidTurnCompaction,
     policy: _Policy,
@@ -1033,23 +991,29 @@ async def _compact_scope(
         logger.warning("Mid-turn compaction skipped because the conversation changed", run_id=record.run_id)
         raise ConversationChangedError
     scope = owner_scope(session)
-    basis_matches = await asyncio.to_thread(
-        holds_fold_basis,
+    active_model = compaction.config.models.get(compaction.model_name)
+    basis_matches, checkpoint_run_limit = await asyncio.to_thread(
+        fold_replay_facts,
+        basis,
         layout.history,
-        basis_summary=basis.summary,
-        basis_runs=basis.runs,
         scope=scope,
-        pruned_tool_outputs=basis.pruned_tool_outputs,
+        settings=policy.inputs.history_settings,
+        plan=compaction.replay_plan,
+        model=compaction.model,
+        request=live_request,
+        checkpoint_enabled=focus is None and compaction.initial_inputs.history_settings.replays_whole_history,
+        has_fallback=bool(active_model and active_model.fallbacks) or has_in_turn_fallback(messages),
     )
-    fork = _select_scope_fold_fork(
-        policy,
-        live_request,
-        layout=layout,
-        basis_matches=basis_matches,
-        scope=scope,
-        session_id=session.session_id,
-        run_id=record.run_id,
-    )
+    fork = _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains) if basis_matches else None
+    if not basis_matches and not policy.reloaded:
+        logger.info(
+            "Mid-turn compaction fork skipped; falling back to XML summary",
+            run_id=record.run_id,
+            session_id=session.session_id,
+            scope=scope.key,
+            compaction_strategy="xml",
+            fork_skip_reason="fold_basis_mismatch",
+        )
     fold = _fold(record, layout)
     folded_calls = _folded_calls(fold)
     prepared: list[Message] | None = None
@@ -1071,24 +1035,6 @@ async def _compact_scope(
 
     plan = inputs.execution_plan
     snapshots = _snapshots(record, layout, inputs)
-    # Approval replay can move a finite window (including a per-turn cap), or be bound to the old prefix.
-    replay_plan = compaction.replay_plan
-    active_model = compaction.config.models.get(compaction.model_name)
-    keep_prefix = (
-        basis.has_paused_run
-        or not policy.inputs.history_settings.replays_whole_history
-        or replay_plan is None
-        or replay_plan.num_history_runs is not None
-        or replay_plan.num_history_messages is not None
-        or live_request.native_compaction is not None
-        or (compaction.model.native_history_route is not None and not live_request.portable_replay)
-        or compaction.model.capabilities.may_bind_prefix
-        or has_in_turn_fallback(messages)
-        or bool(active_model and active_model.fallbacks)
-    )
-    checkpoint_run_limit = (
-        _checkpoint_run_limit(layout, basis) if basis_matches and focus is None and not keep_prefix else 0
-    )
 
     conversation_changed = False
 
@@ -1127,7 +1073,6 @@ async def _compact_scope(
                 available_history_budget=plan.limit_tokens,
                 max_summary_tokens=max_summary_tokens,
                 model=compaction.model,
-                history_settings=policy.inputs.history_settings,
                 on_commit=on_commit,
                 # Size the prospective rewritten request before SQLite commit.
                 rewritten_request_tokens=size_rewritten,

@@ -113,15 +113,15 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
   Any configured or effective replay limit, including a scheduled message cap that the current history fits within, disables intermediate rows because a later replay can drop older messages but keep their summary.
   A turn paused in the same session blocks further intermediate rows without invalidating an otherwise valid final fold.
-  Intermediate rows are also disabled when native replay is enabled, the primary can bind pending tool calls or signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
+  Intermediate rows are also disabled when the request has a native checkpoint or enables native replay, the primary can bind pending tool calls or signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
   A route that manages its own history also blocks intermediate rows unless the request uses explicit portable replay without a native checkpoint.
   An approval resume rebuilds history from storage, so replacing the prefix could invalidate a native checkpoint or signed thinking, or prevent continuation of provider-stored history or a parked session.
   Saving stops at the first chunk that cannot be saved independently, including a chunk with a budget-truncated run or a replayed pruned inline result that an approval resume might no longer be able to look up.
   That chunk and all later chunks stay in memory until the final fold.
   A restart can reuse a saved prefix, but later runs appended to storage during the fold are not absorbed into its proof or summary.
   The live request stays unchanged until the final row atomically stores all current-turn fold effects, so a later failed or cancelled chunk can leave historical progress without folding any of the running turn.
-  A historical checkpoint runs the before hook for its own runs but does not emit a mid-turn progress notice or an after hook; those checkpoints do not complete the live fold.
-  Single-chunk XML and warm-fork compactions still write only the final row.
+  A historical checkpoint runs the before hook for its own runs, but only the final fold reports success and runs the after hook.
+  Pre-reply compaction refreshes stored snapshots after each append, but rebasing a mid-turn proof must keep its original uncovered runs so its final fold still matches the live request.
 
 ## Sizing
 

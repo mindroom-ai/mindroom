@@ -1226,7 +1226,7 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            ).included_runs,
+            )[1],
         )
         == 1
         and len(
@@ -1236,7 +1236,7 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            ).included_runs,
+            )[1],
         )
         == 1
     )
@@ -2137,7 +2137,7 @@ async def test_rewrite_working_session_for_compaction_keeps_the_remaining_runs_t
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            ).included_runs,
+            )[1],
         )
         == 1
         and build_summary_input(
@@ -2146,7 +2146,7 @@ async def test_rewrite_working_session_for_compaction_keeps_the_remaining_runs_t
             max_input_tokens=budget,
             history_settings=_ALL_HISTORY_SETTINGS,
             token_estimator=quarter_tokens,
-        ).included_runs
+        )[1]
         == []
     )
 
@@ -2240,7 +2240,7 @@ async def test_compact_scope_history_persists_the_remaining_runs_as_they_were(tm
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            ).included_runs,
+            )[1],
         )
         == 1
         and build_summary_input(
@@ -2249,7 +2249,7 @@ async def test_compact_scope_history_persists_the_remaining_runs_as_they_were(tm
             max_input_tokens=budget,
             history_settings=_ALL_HISTORY_SETTINGS,
             token_estimator=quarter_tokens,
-        ).included_runs
+        )[1]
         == []
     )
 
@@ -2323,7 +2323,7 @@ async def test_compact_scope_history_emits_progress_after_persisted_chunks(tmp_p
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            ).included_runs,
+            )[1],
         )
         == 1
         and len(
@@ -2333,7 +2333,7 @@ async def test_compact_scope_history_emits_progress_after_persisted_chunks(tmp_p
                 max_input_tokens=budget,
                 history_settings=_ALL_HISTORY_SETTINGS,
                 token_estimator=quarter_tokens,
-            ).included_runs,
+            )[1],
         )
         == 1
     )
@@ -2632,7 +2632,7 @@ async def test_two_chunk_compaction_does_not_overwrite_in_place_rewritten_second
                 max_input_tokens=budget,
                 history_settings=history_settings,
                 token_estimator=quarter_tokens,
-            ).included_runs,
+            )[1],
         )
         == 1
         and "OLD_B_ANSWER"
@@ -2642,7 +2642,7 @@ async def test_two_chunk_compaction_does_not_overwrite_in_place_rewritten_second
             max_input_tokens=budget,
             history_settings=history_settings,
             token_estimator=quarter_tokens,
-        ).text
+        )[0]
     )
 
     def _run2_seq_and_status() -> tuple[int, str]:

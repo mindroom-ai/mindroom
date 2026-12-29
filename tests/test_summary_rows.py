@@ -477,7 +477,7 @@ def test_a_cut_fences_a_historical_chunk_even_with_a_valid_prefix(
             basis=basis,
             included_run_ids=("history",),
             summary="forbidden prefix",
-            fence_run=fence,
+            checkpoint_for=fence,
         )
         is None
     )
@@ -488,7 +488,7 @@ def test_a_cut_fences_a_historical_chunk_even_with_a_valid_prefix(
         basis=basis,
         included_run_ids=("history",),
         summary="valid prefix",
-        fence_run=("live", None),
+        checkpoint_for=("live", None),
     )
     assert row_id is not None
     assert row_id == _latest_id(store)

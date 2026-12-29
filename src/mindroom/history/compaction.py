@@ -14,19 +14,15 @@ from mindroom.history.conversation_text import utterances
 from mindroom.history.replay import (
     current_summary_text,
     estimate_prompt_visible_history_tokens,
+    estimate_summary_text_tokens,
+    estimate_whole_history_tokens,
     scope_visible_runs,
 )
-from mindroom.history.storage import (
-    append_compaction_chunk,
-    append_fold,
-    read_chunk_basis,
-    record_summary_usage,
-)
+from mindroom.history.storage import append_compaction_chunk, append_fold, read_chunk_basis, record_summary_usage
 from mindroom.history.summarizer import (
     ChunkState,
     Summarizer,
     SummaryChunk,
-    check_summary_budget,
     summarize_chunk,
     summarize_runs,
 )
@@ -51,13 +47,13 @@ from mindroom.tool_system.context_scope import current_requester_id, get_tool_ru
 from mindroom.tool_system.runtime_context import scope_hook_context_kwargs, scope_workspace_root
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     from mindroom.history.conversation_text import Utterance
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.summary_fork import SummaryFork
-    from mindroom.history.types import CompactionMode, ResolvedHistorySettings
+    from mindroom.history.types import CompactionMode
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
@@ -386,17 +382,17 @@ async def compact_scope_history(
 
 async def _execute_storage_write(
     storage: ConversationStore,
-    write: Callable[[ConversationStore], bool],
+    write: Callable[[ConversationStore], int | None],
     *,
     session_id: str,
     reload_session: ConversationSession | None = None,
 ) -> tuple[bool, asyncio.CancelledError | None]:
-    """Run one CAS storage write, tracking whether it committed even if cancelled mid-write."""
+    """Run a CAS write returning a row ID or bool, tracking commits even if cancelled mid-write."""
     committed = False
 
     def persist(opened: ConversationStore) -> bool:
         nonlocal committed
-        committed = write(opened)
+        committed = bool(write(opened))
         return committed
 
     cancelled: asyncio.CancelledError | None = None
@@ -547,7 +543,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
     fork_only: bool = False,
     require_unmodified_tail: bool = False,
 ) -> None:
-    """Fold ``runs``, oldest first, into one appended summary row per chunk.
+    """Fold ``runs``, oldest first, refreshing stored snapshots after each append.
 
     Tries ``fork`` once on the first pass and falls back to XML only when the caller allows it.
     """
@@ -566,18 +562,18 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
     ) -> bool:
         nonlocal last_chunk, previous_summary, remaining
 
-        def append(opened: ConversationStore) -> bool:
-            row_id = append_compaction_chunk(
-                opened,
+        appended, cancelled = await _execute_storage_write(
+            storage,
+            partial(
+                append_compaction_chunk,
                 session=persisted_session,
                 basis=basis,
                 included_run_ids=tuple(run.run_id for run in chunk.included_runs),
                 summary=chunk.summary,
                 require_unmodified_tail=require_unmodified_tail,
-            )
-            return row_id is not None
-
-        appended, cancelled = await _execute_storage_write(storage, append, session_id=persisted_session.session_id)
+            ),
+            session_id=persisted_session.session_id,
+        )
         if not appended:
             return False
         if on_chunk_committed is not None:
@@ -672,27 +668,6 @@ def _stop_compaction(error: Exception, session_id: str, scope: HistoryScope, com
     )
 
 
-def _estimate_checkpoint_replay_tokens(
-    session: ConversationSession,
-    history_settings: ResolvedHistorySettings,
-    model: ModelProvider,
-    pruned_tool_outputs: Mapping[str, int],
-    summary: str | None,
-    runs: Sequence[AnyRunRecord],
-) -> int:
-    """Estimate the stored history an approval would rebuild, without loading a new fold basis."""
-    return estimate_prompt_visible_history_tokens(
-        session=replace(
-            session,
-            runs=list(runs),
-            summary=ScopeSummary(text=summary, updated_at=datetime.now(UTC)) if summary else None,
-        ),
-        history_settings=history_settings,
-        model=model,
-        pruned_tool_outputs=pruned_tool_outputs,
-    )
-
-
 async def compact_running_turn(
     *,
     storage: ConversationStore,
@@ -707,7 +682,6 @@ async def compact_running_turn(
     available_history_budget: int | None,
     max_summary_tokens: int | None,
     model: ModelProvider,
-    history_settings: ResolvedHistorySettings,
     on_commit: Callable[[], None],
     rewritten_request_tokens: Callable[[str], int],
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
@@ -715,45 +689,44 @@ async def compact_running_turn(
     hook_mode: CompactionMode = "auto",
     checkpoint_run_limit: int = 0,
 ) -> CompactionOutcome:
-    """Save replayable chunks from the eligible historical prefix, then atomically fold the running turn."""
+    """Checkpoint only from the frozen basis, then atomically fold the running turn."""
     scope = owner_scope(session)
     proof = basis.proof
-    checkpointed = 0
     after_tokens: int | None = None
-    original_replay_tokens: int | None = None
-    estimate_replay = partial(
-        _estimate_checkpoint_replay_tokens,
-        session,
-        history_settings,
-        model,
-        basis.pruned_tool_outputs,
+    replay_tokens = partial(
+        estimate_whole_history_tokens,
+        scope=scope,
+        model=model,
+        pruned_tool_outputs=basis.pruned_tool_outputs,
     )
-    workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT
 
     def validate_final_summary(summary: str) -> None:
         nonlocal after_tokens
         after_tokens = rewritten_request_tokens(summary)
 
-    async def checkpoint(chunk: SummaryChunk) -> bool:
-        nonlocal proof, checkpointed, workspace_root, original_replay_tokens
-        end = checkpointed + len(chunk.included_runs)
-        if end > checkpoint_run_limit or tuple(chunk.included_runs) != basis.runs[checkpointed:end]:
+    def fits_checkpoint(summary: str, remaining: Sequence[AnyRunRecord]) -> bool:
+        if max_summary_tokens is not None and (
+            estimate_summary_text_tokens(summary, model, upper_bound=True) > max_summary_tokens
+        ):
             return False
-        try:
-            await check_summary_budget(chunk.summary, max_summary_tokens, model)
-        except SummaryBudgetExceededError:
-            return False  # Later chunks would build on an unpublished prefix.
+        # Compare in one pass: the tokenizer can warm between chunks.
+        return replay_tokens(summary, remaining) <= replay_tokens(basis.summary, basis.runs)
+
+    async def checkpoint(chunk: SummaryChunk) -> bool:
+        nonlocal proof
+        checkpointed = len(basis.runs) - len(proof.covered)
+        end = checkpointed + len(chunk.included_runs)
+        if (
+            not chunk.whole_run_xml
+            or end > checkpoint_run_limit
+            or tuple(chunk.included_runs) != basis.runs[checkpointed:end]
+        ):
+            return False
         remaining = basis.runs[end:]
-        original_replay_tokens = (
-            await asyncio.to_thread(estimate_replay, basis.summary, basis.runs)
-            if original_replay_tokens is None
-            else original_replay_tokens
-        )
-        # An approval replays the uncovered suffix and paused exchanges too; the summary's cap alone is not enough.
-        if await asyncio.to_thread(estimate_replay, chunk.summary, remaining) > original_replay_tokens:
+        if not await asyncio.to_thread(fits_checkpoint, chunk.summary, remaining):
             return False
         summarizer.check_request_allowed()
-        workspace_root = await emit_compaction_hook(
+        await emit_compaction_hook(
             event_name=EVENT_COMPACTION_BEFORE,
             scope=scope,
             transcript=_compaction_transcript(chunk.included_runs)
@@ -763,7 +736,6 @@ async def compact_running_turn(
             token_count_before=before_tokens,
             kind="mid_turn",
             mode=hook_mode,
-            workspace_root=workspace_root,
         )
         summarizer.check_request_allowed()
         try:
@@ -775,8 +747,7 @@ async def compact_running_turn(
                     basis=proof,
                     included_run_ids=tuple(run.run_id for run in chunk.included_runs),
                     summary=chunk.summary,
-                    fence_run=(fold.run.run_id, fold.run.parent_run_id),
-                    skip_if_paused=True,
+                    checkpoint_for=(fold.run.run_id, fold.run.parent_run_id),
                 ),
                 session_id=session.session_id,
             )
@@ -784,23 +755,18 @@ async def compact_running_turn(
             return False
         if row_id is None:
             raise ConversationChangedError
-        checkpointed = end
         # Rebase only the frozen suffix. A fresh fold basis would absorb concurrent appends.
         proof = replace(proof.subset({run.run_id for run in remaining}), based_on=row_id)
-        if remaining and (
-            await run_blocking_until_complete(
-                partial(
-                    read_chunk_basis,
-                    storage,
-                    session,
-                    remaining,
-                    previous_summary=replayed_summary_text(chunk.summary),
-                ),
-            )
-            != proof
-        ):
+        read_suffix = partial(
+            read_chunk_basis,
+            storage,
+            session,
+            remaining,
+            previous_summary=replayed_summary_text(chunk.summary),
+        )
+        if await run_blocking_until_complete(read_suffix) != proof:
             raise ConversationChangedError
-        return checkpointed < checkpoint_run_limit
+        return end < checkpoint_run_limit
 
     summary, summary_model = await summarize_runs(
         summarizer,
@@ -822,6 +788,7 @@ async def compact_running_turn(
             messages=list(fold.messages),
             metadata=fold.run.metadata,
         )
+        checkpointed = len(basis.runs) - len(proof.covered)
         before_transcript = _compaction_transcript([*basis.runs[checkpointed:], folded_run])
         after_transcript = (*_compaction_transcript(basis.runs[:checkpointed]), *before_transcript)
     runs_before = len(basis.runs) + 1
