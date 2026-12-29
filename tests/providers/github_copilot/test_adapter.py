@@ -441,6 +441,29 @@ async def test_document_blobs_reach_fresh_idle_and_rebuilt_copilot_turns(tmp_pat
         ]
 
 
+async def test_copilot_skips_all_unreadable_documents_on_one_retry(tmp_path: Path) -> None:
+    cli = fake_cli(tmp_path, {"text": ["Read the PDF."], "user_message": {"supportedNativeDocumentMimeTypes": [_PDF]}})
+    provider = pipeline_provider(cli.provider())
+    empty = File(id="att_empty", content=b"", mime_type=_PDF)
+    missing = File(id="att_missing", filepath=str(tmp_path / "missing.pdf"), mime_type=_PDF)
+    pdf = File(id="att_pdf", content=b"%PDF-synthetic", mime_type=_PDF)
+    image = Image(content=base64.b64decode(_PNG), format="png")
+    # The two rejected files straddle the checkpoint and current input.
+    earlier = replace(_user("Read this too."), files=[empty])
+    current = replace(_user("Compare these."), files=[missing, pdf], images=[image])
+    messages = [earlier, Message(role="assistant", content="Ready."), current]
+
+    assert (await complete(provider, ModelRequest(messages=messages, tools=[_LOOKUP]))).content == "Read the PDF."
+    [sent] = cli.rpc("session.send")
+    assert [item["mimeType"] for item in sent["attachments"]] == ["image/png", _PDF]
+    assert base64.b64decode(sent["attachments"][-1]["data"]) == pdf.content
+    assert "att_empty" in sent["prompt"]
+    assert "att_missing" in sent["prompt"]
+    assert "att_pdf" not in sent["prompt"]
+    assert earlier.files == [empty]
+    assert current.files == [missing, pdf]
+
+
 @pytest.mark.parametrize(
     "rejection",
     ["unsupported", "no-mime-info", "no-user-event", "other-turn", "path-fallback", "named-path", "invalid"],

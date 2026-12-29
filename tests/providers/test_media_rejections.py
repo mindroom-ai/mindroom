@@ -510,7 +510,7 @@ async def test_openrouter_404_video_rejection_preserves_other_media_and_learns_g
 
 
 @pytest.mark.asyncio
-async def test_ollama_rejects_incorrect_audio_bytes_by_id_without_teaching_a_kind_ban(tmp_path: Path) -> None:
+async def test_ollama_rejects_empty_or_invalid_audio_by_id_without_teaching_a_kind_ban(tmp_path: Path) -> None:
     """Reject a forged WAV by ID before dispatch, while keeping the other inputs and leaving the source intact."""
     spec = FAMILIES["ollama"]
     wire = Wire(spec.reply())
@@ -518,19 +518,23 @@ async def test_ollama_rejects_incorrect_audio_bytes_by_id_without_teaching_a_kin
     bad = replace(_CLIP, content=b"RIFF-not-wave", id="att_bad")
     wav = replace(_CLIP, content=b"RIFF\x00\x00\x00\x00WAVEdata")
     ogg = replace(_CLIP, content=b"OggS-not-wave", id="att_ogg")
-    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[bad, wav, ogg])
+    empty_path = tmp_path / "empty.wav"
+    empty_path.touch()
+    empty = Audio(id="att_empty", filepath=str(empty_path), format="wav")
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[bad, empty, wav, ogg])
 
     await complete(provider, ModelRequest(messages=[message]))
     await complete(provider, ModelRequest(messages=[replace(message, audio=[wav])]))
 
     assert len(wire.requests) == 2
-    assert prompt_text(wire.body(0)) == _named("audio (att_bad)", "audio (att_ogg)")
+    assert prompt_text(wire.body(0)) == _named("audio (att_bad)", "audio (att_empty)", "audio (att_ogg)")
     assert prompt_text(wire.body(1)) == _PROMPT
     assert all(
         sends(wire.body(index), data) for index in (0, 1) for data in (b"RIFF\x00\x00\x00\x00WAVEdata", b"PNG photo")
     )
     assert not any(sends(wire.body(0), item.content or b"") for item in (bad, ogg))
-    assert message.audio == [bad, wav, ogg]
+    assert message.audio == [bad, empty, wav, ogg]
+    assert empty_path.read_bytes() == b""
 
 
 @pytest.mark.asyncio

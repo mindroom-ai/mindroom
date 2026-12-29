@@ -307,9 +307,7 @@ async def _format_message(message: Message, provider: str) -> dict[str, Any]:
         images = [data for image in message.images or () if (data := await _media_bytes(image, "image", provider))]
         rejected = set()
         for clip in message.audio or ():
-            if not (data := await _media_bytes(clip, "audio", provider)):
-                continue  # Empty sources and restored metadata-only clips have no bytes to send.
-            if _is_audio(data):
+            if (data := await _media_bytes(clip, "audio", provider)) and _is_audio(data):
                 images.append(data)
             else:
                 rejected.add(clip.id)

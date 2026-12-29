@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from copilot.tools import ToolBinaryResult, ToolResult
 
-from mindroom.llm.errors import InvalidRequest
+from mindroom.llm.errors import InlineFileRejection, InvalidRequest
 from mindroom.llm.media import File, canonical_mime_type, image_mime_type, named_mime_type
 from mindroom.llm.messages import tool_result_view
 from mindroom.providers import session_prompt
@@ -37,13 +37,12 @@ def _image(image: Image, provider: str) -> tuple[str, str] | None:
     return (base64.b64encode(data).decode("ascii"), image_mime_type(image, data)) if data else None
 
 
-def _document(file: File, provider: str) -> tuple[str, str]:
+def _document(file: File, provider: str) -> tuple[str, str] | None:
     data = file.content.encode("utf-8") if isinstance(file.content, str) else file.content
     if file.filepath is not None:
         data = read_media_bytes(file.filepath, media_id=file.id, kind="file", provider=provider)
     if not data:
-        msg = "GitHub Copilot requires document bytes for inline input."
-        raise InvalidRequest(msg, provider=provider, rejected_media=frozenset({file.id}))
+        return None
     mime = canonical_mime_type(file.mime_type)
     if mime in {None, "application/octet-stream"}:
         mime = named_mime_type(file.filename or file.filepath or "") or "application/octet-stream"
@@ -55,6 +54,7 @@ def _render(
     provider: str,
     attachments: list[Attachment],
     documents: Documents,
+    rejected: set[str],
 ) -> list[str]:
     lines: list[str] = []
     for part in parts:
@@ -63,7 +63,14 @@ def _render(
             continue
         index = len(attachments) + 1
         if isinstance(part, File):
-            data, mime = _document(part, provider)
+            try:
+                document = _document(part, provider)
+            except InvalidRequest:
+                document = None  # The local reader could not read this document.
+            if document is None:
+                rejected.add(part.id)
+                continue
+            data, mime = document
             name = f"Document {index}"
             documents[name] = (part.id, mime)
         elif (image := _image(part, provider)) is not None:
@@ -76,14 +83,28 @@ def _render(
     return lines
 
 
+def _reject_documents(rejected: set[str], provider: str) -> None:
+    if rejected:
+        ids = frozenset(rejected)
+        error = InvalidRequest(
+            "GitHub Copilot requires readable document bytes for inline input.",
+            provider=provider,
+            rejected_media=ids,
+        )
+        error.inline_file_rejection = InlineFileRejection(ids, None)
+        raise error
+
+
 def rebuild_input(messages: Sequence[Message], provider: str) -> tuple[str, str, list[Attachment], Documents]:
     """Give a fresh session its system text, checkpoint, and current user input with inline media."""
     system, history, current = session_prompt.checkpoint_parts(messages, wire_name)
     attachments: list[Attachment] = []
     documents: Documents = {}
-    lines = _render(history, provider, attachments, documents) + (
-        _render(current, provider, attachments, documents) or [session_prompt.CONTINUE_TEXT]
+    rejected: set[str] = set()
+    lines = _render(history, provider, attachments, documents, rejected) + (
+        _render(current, provider, attachments, documents, rejected) or [session_prompt.CONTINUE_TEXT]
     )
+    _reject_documents(rejected, provider)
     return system, "\n".join(lines), attachments, documents
 
 
@@ -123,5 +144,7 @@ def plan_continuation(
         )
     attachments: list[Attachment] = []
     documents: Documents = {}
-    prompt = "\n".join(_render(session_prompt.user_parts(plan.users), provider, attachments, documents))
+    rejected: set[str] = set()
+    prompt = "\n".join(_render(session_prompt.user_parts(plan.users), provider, attachments, documents, rejected))
+    _reject_documents(rejected, provider)
     return ({}, prompt, attachments, documents) if prompt else None

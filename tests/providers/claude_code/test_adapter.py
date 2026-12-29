@@ -1791,17 +1791,18 @@ async def test_the_pooled_media_of_a_batch_of_several_calls_reach_a_new_process_
     assert image["type"] == "image"
 
 
-async def test_documents_survive_fresh_idle_and_parked_tool_user_turns(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mime", ["application/pdf", "application/octet-stream", None])
+async def test_documents_survive_fresh_idle_and_parked_tool_user_turns(tmp_path: Path, mime: str | None) -> None:
     cli = fake_cli(
         tmp_path,
         {"turns": [text_turn("Ready."), [{"tools": [call("toolu_a", "a")]}]]},
         {"turns": [text_turn("Rebuilt.")]},
     )
     provider = cli.provider(execution_identity=CONVERSATION)
-    pdf = tmp_path / "private.pdf"
+    pdf = tmp_path / "report.bin"
     data = b"%PDF-1.4\nsynthetic"
     pdf.write_bytes(data)
-    first = replace(user("Read this."), files=[File(filepath=str(pdf), mime_type="application/pdf")])
+    first = replace(user("Read this."), files=[File(filepath=str(pdf), mime_type=mime)])
     next_user = replace(user("And this?"), files=[File(content="original text", mime_type="text/plain")])
     messages = [first]
     answered = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))

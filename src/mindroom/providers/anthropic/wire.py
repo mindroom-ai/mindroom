@@ -308,7 +308,9 @@ def document_block(file: File, provider: str, *, strict: bool = False) -> dict[s
     if strict:
         pdf = data is not None and data.startswith(b"%PDF-")
         if media_type in {None, "application/octet-stream"}:
-            media_type = named_mime_type(file.filename or file.filepath or "") or ("application/pdf" if pdf else None)
+            media_type = named_mime_type(file.filename or file.filepath or "")
+            if pdf and media_type in {None, "application/octet-stream"}:
+                media_type = "application/pdf"
         if not data or not (is_text_mime_type(media_type) or (media_type == "application/pdf" and pdf)):
             return None
     if data is None:
