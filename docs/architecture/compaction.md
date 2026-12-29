@@ -84,7 +84,8 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   XML summaries that carry forward into another chunk or come from a smaller route are asked to leave extra room for new history.
   Replay and rewrite checks still decide whether the whole summary may be used, and nothing saves a truncated response.
   Run-local XML can proceed without replay headroom because the rewritten request has its own fit check.
-  Before any provider work has committed, an XML summary rejected by a fit check can use its one existing retry if tighter guidance fits alongside the same input.
+  Before any provider work has committed, an XML summary over its replay budget can use its one existing retry if tighter guidance fits alongside the same input.
+  A final rewritten request that does not fit does not trigger that retry, but an eligible fallback can still produce a summary that fits.
   A provider output-limit stop still requires a smaller input.
 - The XML request turns off the provider's own retries, because the summary retry policy owns them, and the prompt cache, because a one-off summary never reuses its prefix.
 - On the Claude routes, the XML request leaves out the authored `thinking` setting, and on GitHub Copilot the `reasoning_effort`, because thinking spends the output budget the summary needs.

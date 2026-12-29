@@ -1297,66 +1297,27 @@ async def test_optional_guidance_does_not_strand_carried_summary_or_skip_the_pri
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("reject_draft", "retry_room"),
-    [(False, False), (True, False), (True, True)],
-    ids=["unguided-fits", "retry-does-not-fit", "retry-fits"],
-)
-async def test_run_local_xml_uses_full_input_budget_without_replay_body_room(
-    *,
-    reject_draft: bool,
-    retry_room: bool,
-) -> None:
+async def test_run_local_xml_uses_full_input_budget_without_replay_body_room() -> None:
     input_budget = 4_000
-    carried = "c" * (2_000 if retry_room else input_budget - 220)
-    draft = "Long draft " * 100 + "end" if reject_draft else "First draft"
-    primary = summary_model(
-        carried,
-        draft,
-        "Final handoff",
-        token_counter=TokenCounter(estimate=utf8_byte_bound),
-        default=None,
-    )
+    carried = "c" * (input_budget - 220)
+    primary = summary_model(carried, "Final handoff", token_counter=TokenCounter(estimate=utf8_byte_bound), default=None)
     summarizer = _summarizer(primary, input_budget)
     wrapper = estimate_summary_text_tokens("", primary, upper_bound=True)
-    rewrite_budget = wrapper + 128
-    checked: list[str] = []
 
-    def validate_rewrite(summary: str) -> None:
-        checked.append(summary)
-        summary_tokens = estimate_summary_text_tokens(summary, primary, upper_bound=True)
-        if summary_tokens > rewrite_budget:
-            raise HistorySummaryBudgetError(summary_tokens=summary_tokens, available_tokens=rewrite_budget)
-
-    result = summarize_runs(
+    result = await summarize_runs(
         summarizer,
         None,
-        [_completed_run("one", padding=4_000), _completed_run("two", padding=0 if retry_room else 4_000)],
+        [_completed_run("one", padding=4_000), _completed_run("two", padding=4_000)],
         max_summary_tokens=wrapper,
         model=primary,
-        validate_final_summary=validate_rewrite,
     )
-    if reject_draft and not retry_room:
-        with pytest.raises(HistorySummaryBudgetError):
-            await result
-    else:
-        assert await result == ("Final handoff" if retry_room else draft, "summary-model")
 
-    first, second, *retries = primary.requests
+    assert result == ("Final handoff", "summary-model")
+    first, second = primary.requests
     assert first.messages[0].content == second.messages[0].content == summarizer.prompt
     xml = second.messages[-1].get_content_string()
     assert f"<previous_summary>\n{carried}\n</previous_summary>" in xml
     assert 'run_id="two"' in xml
-    directive = format_summary_body_budget(64)
-    assert (utf8_byte_bound(xml) + utf8_byte_bound(directive) <= input_budget) is retry_room
-    if retry_room:
-        [retry] = retries
-        assert retry.messages[0].content == summarizer.prompt + directive
-        assert retry.messages[-1].content == xml
-        assert checked == [draft, "Final handoff"]
-    else:
-        assert not retries
-        assert checked == [draft]
 
 
 @pytest.mark.asyncio
@@ -1487,7 +1448,8 @@ async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_act
     rejected = "too big " * 800
     primary = summary_model(
         first_summary,
-        *([refusal] if rejection == "refusal" else [rejected, rejected]),
+        refusal if rejection == "refusal" else rejected,
+        *([rejected] if rejection == "replay-budget" else []),
         provider="anthropic",
         default=None,
     )
@@ -1515,9 +1477,9 @@ async def test_dedicated_summary_model_failure_on_second_chunk_falls_back_to_act
     )
 
     assert (summary, served) == ("integrated summary", "default")
-    assert len(primary.requests) == (2 if rejection == "refusal" else 3)
+    assert len(primary.requests) == (3 if rejection == "replay-budget" else 2)
     if rejection == "rewrite-fit":
-        assert checked == [rejected.strip(), rejected.strip(), "integrated summary"]
+        assert checked == [rejected.strip(), "integrated summary"]
     [request] = active.requests
     assert first_summary in str(request.messages[-1].content)
     assert "two content" in str(request.messages[-1].content)

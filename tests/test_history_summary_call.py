@@ -18,11 +18,9 @@ from mindroom.config.main import Config
 from mindroom.config.models import CompactionOverrideConfig, ModelConfig, ReasoningConfig
 from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS
 from mindroom.history.conversation_text import own_thread_message
-from mindroom.history.replay import HistorySummaryBudgetError
 from mindroom.history.storage import read_scope_state
 from mindroom.history.summarizer import load_summarizer
 from mindroom.history.summary_call import (
-    CompactionSummaryOutputLimitError,
     SummaryRetryPolicy,
     _CompactionSummaryTimeoutError,
     generate_compaction_summary,
@@ -802,31 +800,6 @@ def test_build_summary_input_honors_tool_call_history_limit() -> None:
     assert "first result" not in summary_input
     assert "call-2" in summary_input
     assert "second result" in summary_input
-
-
-@pytest.mark.parametrize("output_limit", [False, True], ids=["rewrite-fit", "output-limit"])
-def test_summary_retry_policy_distinguishes_rewrite_fit_from_output_limit(*, output_limit: bool) -> None:
-    policy = SummaryRetryPolicy()
-    error = (
-        CompactionSummaryOutputLimitError("output limit", summary_tokens=800, available_tokens=500)
-        if output_limit
-        else HistorySummaryBudgetError(summary_tokens=800, available_tokens=500)
-    )
-    assert (error.summary_tokens, error.available_tokens) == (800, 500)
-    decision = policy.retry_budget(
-        attempt=1,
-        budget=4_000,
-        input_tokens=4_000,
-        minimum_progress_input_tokens=0,
-        error=error,
-        body_tokens=1_000,
-        wrapper_tokens=100,
-    )
-    assert decision is not None
-    if output_limit:
-        assert (decision.kind, decision.budget, decision.body_tokens) == ("shrink", 2_000, None)
-    else:
-        assert (decision.kind, decision.budget, decision.body_tokens) == ("tighter-guidance", 4_000, 200)
 
 
 def test_owned_timeout_classification_does_not_depend_on_message_text() -> None:

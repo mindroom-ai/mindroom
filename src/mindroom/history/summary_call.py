@@ -14,7 +14,6 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.cancellation import request_task_cancel
-from mindroom.history.replay import HistorySummaryBudgetError
 from mindroom.history.types import COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS
 from mindroom.llm.errors import (
     TRANSPORT_TIMEOUT,
@@ -202,7 +201,7 @@ class SummaryRetryPolicy:
             if smaller_budget < input_tokens:
                 return _SummaryRetryDecision(budget=smaller_budget, kind="shrink")
         if (
-            isinstance(error, (HistorySummaryBudgetError, SummaryBudgetExceededError))
+            isinstance(error, SummaryBudgetExceededError)
             and not isinstance(error, CompactionSummaryOutputLimitError)
             and error.summary_tokens is not None
             and error.available_tokens is not None

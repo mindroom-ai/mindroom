@@ -6065,7 +6065,6 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summary_call"
 depends_on = [
-    "mindroom.history.replay",
     "mindroom.native_compaction",
     "mindroom.cancellation",
     "mindroom.history.types",
@@ -15240,7 +15239,6 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
-    "mindroom.history.summary_call",
     "mindroom.plugin_loop_hooks",
     "mindroom.history.context_gauge",
     "mindroom.history.native_checkpoint",

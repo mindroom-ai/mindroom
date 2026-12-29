@@ -54,8 +54,6 @@ class HistorySummaryBudgetError(RuntimeError):
     """The saved summary cannot fit in the current run's history budget."""
 
     def __init__(self, *, summary_tokens: int, available_tokens: int) -> None:
-        self.summary_tokens = summary_tokens
-        self.available_tokens = available_tokens
         super().__init__(
             "Saved conversation summary exceeds the available history budget "
             f"({summary_tokens} estimated tokens; {available_tokens} available). "

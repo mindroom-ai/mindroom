@@ -1462,33 +1462,20 @@ async def test_the_first_request_anchors_on_the_previous_reply_s_answer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "summary_text"),
+    [("p" * 16_000, "Short handoff"), ("Do the task", "x" * 20_000)],
+    ids=["oversized-prompt", "oversized-summary"],
+)
 async def test_rewritten_request_over_the_limit_raises_the_summary_budget_error(
     tmp_path: Path,
-    summary_calls: SummaryCalls,
-) -> None:
-    """A run-local fold, which stores no summary, fails the turn when its rewritten request exceeds the model's window."""
-    config, paths = _config(tmp_path)
-    model = ToolLoopModel(tool_rounds=5)
-    agent = _Agent(model, config, paths)
-
-    with pytest.raises(
-        HistorySummaryBudgetError,
-        match="Saved conversation summary exceeds the available history budget",
-    ):
-        await _run(agent, [Message(role="user", content="p" * 16_000)])
-
-    assert summary_calls.inputs
-    assert [record.status for record in agent.records] == [RunStatus.error]
-
-
-@pytest.mark.asyncio
-async def test_automatic_run_local_rewrite_failure_survives_a_tighter_retry_timeout(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    prompt: str,
+    summary_text: str,
 ) -> None:
-    # The active model's 4,000-token window is too small for an implicit summary fallback.
+    """A run-local fold that cannot fit the rewritten request fails the turn without a corrective retry."""
     config, paths = _config(tmp_path)
-    summary = summary_model("x" * 20_000, TimeoutError(), default=None)
+    summary = summary_model(summary_text, default=None)
     install_model_providers(monkeypatch, {"summary": summary})
     model = ToolLoopModel(tool_rounds=5)
     agent = _Agent(model, config, paths)
@@ -1497,12 +1484,9 @@ async def test_automatic_run_local_rewrite_failure_survives_a_tighter_retry_time
         HistorySummaryBudgetError,
         match="Saved conversation summary exceeds the available history budget",
     ):
-        await _run(agent, "Do the task")
+        await _run(agent, prompt)
 
-    initial, retry = summary.requests
-    assert retry.messages[-1].content == initial.messages[-1].content
-    assert retry.messages[0].content != initial.messages[0].content
-    assert len(model.requests) <= model.tool_rounds
+    assert len(summary.requests) == 1
     assert not any(is_compaction_summary(message) for request in model.requests for message in request.messages)
     assert [record.status for record in agent.records] == [RunStatus.error]
 
@@ -3051,7 +3035,7 @@ async def test_manual_run_local_compaction_reports_a_rewrite_that_does_not_fit(
     config, paths = _config(tmp_path, enabled=False)
     model = ScriptedModel([calls(tool_call("compact_context", "fold")), answer("Done")])
     oversized = "x" * 20_000
-    summary = summary_model(oversized, oversized, default=None)
+    summary = summary_model(oversized, default=None)
     install_model_providers(monkeypatch, {"summary": summary})
     hook_context, _ = _observed_compaction_hooks(config, paths)
 
@@ -3060,7 +3044,7 @@ async def test_manual_run_local_compaction_reports_a_rewrite_that_does_not_fit(
         record = await _run(agent, "Hello")
 
     assert record.status is RunStatus.completed
-    assert len(summary.requests) == 2
+    assert len(summary.requests) == 1
     result = model.requests[1].messages[-1]
     assert result.tool_call_id == "fold"
     assert "Saved conversation summary exceeds the available history budget" in result.get_content_string()
@@ -3077,7 +3061,7 @@ async def test_run_local_oversized_rewrite_falls_back_to_active_model(
 ) -> None:
     config, paths = _config(tmp_path, enabled=not manual, context_window=8000, replay_window_tokens=4000)
     oversized = "x" * 32_000
-    primary = summary_model(oversized, TimeoutError(), default=None)
+    primary = summary_model(oversized, default=None)
     install_model_providers(monkeypatch, {"summary": primary})
     # Larger than the replay window, but small enough for the active model's window.
     recovered = "fact " * 3600
@@ -3095,7 +3079,7 @@ async def test_run_local_oversized_rewrite_falls_back_to_active_model(
         record = await _run(agent, "Do the task")
 
     assert record.content == "Task complete"
-    assert len(primary.requests) == 2
+    assert len(primary.requests) == 1
     _, fallback, resumed = model.requests
     assert not fallback.tools
     [summary] = [message for message in resumed.messages if is_compaction_summary(message)]
