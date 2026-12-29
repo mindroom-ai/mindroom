@@ -959,7 +959,10 @@ class CoalescingGate:
         marker = submission_marker(pending_event)
         if marker is not None and self._has_queued_submission(key, event.sender, marker.submission_id):
             return key
-        if pending_event.claim is not None and pending_event.claim.prepares_replay(key.room_id, key.thread_id):
+        # A definite observer dispatches the scheduled barrier normally instead of holding it behind unrelated work.
+        if pending_event.scheduled_observer or (
+            pending_event.claim is not None and pending_event.claim.prepares_replay(key.room_id, key.thread_id)
+        ):
             return key
         active_response = self._conversation_is_busy(key)
         preparing = (

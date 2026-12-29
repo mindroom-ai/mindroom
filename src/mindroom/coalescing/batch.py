@@ -130,6 +130,8 @@ class PendingEvent:
     claim: TurnClaim | None = None
     notice: QueuedHumanNoticeReservation | None = None
     selection: InteractiveSelectionDispatch | None = None
+    # Ingress knows this direct scheduled wake is addressed elsewhere and this bot does not route it.
+    scheduled_observer: bool = False
 
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""
