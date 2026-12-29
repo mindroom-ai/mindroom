@@ -320,6 +320,7 @@ class ChatAdapter:
                 chat=True,
                 provider=self.identity.provider,
                 endpoint=self.identity.endpoint,
+                typed_content=not self.settings.has_body_overrides(("messages",)),
             )
         else:
             # A download code can still name a kind, even though the upstream path was rewritten.

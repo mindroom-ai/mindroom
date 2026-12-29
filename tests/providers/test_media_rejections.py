@@ -359,12 +359,16 @@ async def test_chat_timing_out_on_a_quoted_image_url_retries_without_only_that_i
 
 
 @pytest.mark.asyncio
-async def test_a_chat_rejection_that_names_no_part_or_kind_retries_without_any_media(tmp_path: Path) -> None:
+@pytest.mark.parametrize("error", [_CHAT_AUDIO, {"message": "invalid message format"}], ids=["unnamed", "no-video"])
+async def test_a_chat_rejection_that_names_no_part_or_kind_retries_without_any_media(
+    tmp_path: Path,
+    error: dict[str, Any],
+) -> None:
     """A whole-message rejection names neither a rejected part nor a kind, so the retry is media-free."""
     spec = FAMILIES["openai_chat"]
     notes = File(id="att_notes", content=b"# notes one", filename="notes.md", mime_type="text/markdown")
     message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[_CLIP], files=[notes])
-    wire = Wire(_rejected(_CHAT_AUDIO), spec.reply())
+    wire = Wire(_rejected(error), spec.reply())
 
     await complete(pipeline_provider(spec.adapter(tmp_path, wire)), ModelRequest(messages=[message]))
 
@@ -633,6 +637,60 @@ async def test_ollama_can_retry_webp_after_rejecting_audio(tmp_path: Path) -> No
     assert first["tools"] == second["tools"] == retry["tools"]
     assert message.images == [webp]
     assert message.audio == [wav]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "diagnostic", "reject_retry"),
+    [
+        pytest.param(
+            "openai_responses",
+            "'type' must be one of 'input_text', 'input_image', or 'input_file'",
+            False,
+            id="responses-allowlist",
+        ),
+        pytest.param("openai_chat", "invalid message format", False, id="chat-invalid-format"),
+        pytest.param("openai_chat", "invalid message format", True, id="chat-backstop"),
+    ],
+)
+async def test_compatible_http_400_retries_with_the_standard_image_part(
+    tmp_path: Path,
+    family: str,
+    diagnostic: str,
+    *,
+    reject_retry: bool,
+) -> None:
+    """Keep the supported wire parts on retry without learning from a format rejection."""
+    spec = FAMILIES[family]
+    responses = family == "openai_responses"
+    message = Message(
+        role="user",
+        content=_PROMPT,
+        images=[_PHOTO],
+        audio=[replace(_CLIP, content=pcm_to_wav(b"\x00\x00"))] if responses else None,
+        videos=None if responses else [Video(id="att_clip", content=b"mp4 video")],
+    )
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=[message], tools=[tool])
+    config = {**spec.config, "extra_kwargs": {"base_url": "http://compatible.test/v1"}}
+    rejections = [_rejected({"message": diagnostic}) for _ in range(2 if reject_retry else 1)]
+    wire = Wire(*rejections, spec.reply(), spec.reply())
+    provider = pipeline_provider(replace(spec, config=config).adapter(tmp_path, wire))
+
+    assert (await complete(provider, request)).content == "ok"
+    first, retry = wire.body(0), wire.body(1)
+    parts = user_parts(first)
+    assert parts[2]["type"] == ("input_audio" if responses else "video_url")
+    assert user_parts(retry)[1:] == parts[1:2]
+    if reject_retry:
+        assert len(wire.requests) == 3
+        assert not sends(wire.body(), b"PNG photo")
+    else:
+        assert len(wire.requests) == 2
+    assert (await complete(provider, request)).content == "ok"
+    assert user_parts(wire.body()) == parts
+    assert all(wire.body(i)["tools"] == first["tools"] for i in range(len(wire.requests)))
+    assert message.images == [_PHOTO]
 
 
 @pytest.mark.asyncio

@@ -289,7 +289,7 @@ def codex_inline_file_rejection(
     return InlineFileRejection(ids, learning_route if ids else None)
 
 
-def rejected_media(  # noqa: PLR0911 - one return per rule
+def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
     error: Exception,
     body: Mapping[str, Any],
     messages: Sequence[Message],
@@ -297,6 +297,7 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
     chat: bool,
     provider: str = "",
     endpoint: str | None = None,
+    typed_content: bool = True,
 ) -> frozenset[str]:
     """Return the ids of the attachments an SDK rejection names, among ``messages``, the ones the request ``body`` sent.
 
@@ -308,6 +309,7 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
     2. A download failure that quotes a URL names the media at that URL.
     3. Responses' "but got .md" names the files the body sent under a name with that extension.
     4. An image code, type, or wording names every image, and a file code, type, or wording every file.
+    5. An exact HTTP 400 parser diagnostic can narrow a retry of typed content using its sent part types.
 
     Anything else, an error without a body included, names none.
     """
@@ -340,7 +342,19 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
         return media_ids(messages, "image")
     if names & _FILE_CODES or any(wording in lowered for wording in _FILE_WORDING):
         return media_ids(messages, "file")
-    return frozenset()
+    diagnostic = (
+        "invalid message format" if chat else "'type' must be one of 'input_text', 'input_image', or 'input_file'"
+    )
+    if not typed_content or not isinstance(error, openai.BadRequestError) or text != diagnostic:
+        return frozenset()
+    types = {part["type"] for part in _sent_parts(body, "messages" if chat else "input")}
+    # The Chat diagnostic is ambiguous: try removing video only when everything else is text or images.
+    if chat and (not types & {"text", "image_url"} or types - {"text", "image_url", "video_url"}):
+        return frozenset()
+    excluded = ("video_url",) if chat else ("input_audio", "input_video")
+    return frozenset(
+        mid for part_type in types.intersection(excluded) for mid in media_ids(messages, _PART_KINDS[part_type])
+    )
 
 
 def _file_fields(part: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -357,13 +371,20 @@ def _data_url_type(value: object) -> str | None:
     return value[len("data:") : end if end != -1 else None].casefold() or None
 
 
+def _sent_parts(body: Mapping[str, Any], *fields: str) -> Iterator[Mapping[str, Any]]:
+    for field in fields:
+        for item in _as_list(body.get(field)):
+            content = item.get("content") if isinstance(item, Mapping) else None
+            yield from (
+                part for part in _as_list(content) if isinstance(part, Mapping) and isinstance(part.get("type"), str)
+            )
+
+
 def _sent_file_parts(body: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
     """Yield the file fields from each actual part of the sent body."""
-    for item in (*_as_list(body.get("messages")), *_as_list(body.get("input"))):
-        content = item.get("content") if isinstance(item, Mapping) else None
-        for part in _as_list(content):
-            if isinstance(part, Mapping) and part.get("type") in ("file", "input_file"):
-                yield _file_fields(part)
+    return (
+        _file_fields(part) for part in _sent_parts(body, "messages", "input") if part["type"] in ("file", "input_file")
+    )
 
 
 def _rendered_inline_file_ids(
