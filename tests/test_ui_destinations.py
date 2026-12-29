@@ -204,7 +204,10 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         ("How do I start a space?", "create-room-or-space"),
         ("How do I move a room into a space?", "space-contents"),
         ("How do I reply to an older message?", "reply-to-message"),
-        ("How do I link my OpenAI account?", "connect-model-key-app"),
+        ("How do I link my OpenAI account?", "connect-model-account"),
+        ("How do I connect GitHub?", "connect-service"),
+        ("replace my api key", "add-api-key"),
+        ("connect Claude Code", "connect-external-app"),
     ],
 )
 def test_published_guides_answer_common_questions(query: str, guide_id: str) -> None:
