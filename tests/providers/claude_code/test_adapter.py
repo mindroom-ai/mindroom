@@ -36,11 +36,12 @@ from mindroom.llm.errors import (
     STREAM_DEGENERATE,
     AuthenticationFailed,
     ContextWindowExceeded,
+    InvalidRequest,
     ModelStageError,
     ProviderError,
     ProviderUnavailable,
 )
-from mindroom.llm.media import Image
+from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -1788,6 +1789,112 @@ async def test_the_pooled_media_of_a_batch_of_several_calls_reach_a_new_process_
     *_history, said, image = cli.events("user")[1]["content"]
     assert said["text"].endswith("</conversation-checkpoint>\nThe tool call above generated the attached media.")
     assert image["type"] == "image"
+
+
+@pytest.mark.parametrize("mime", ["application/pdf", "application/octet-stream", None])
+async def test_documents_survive_fresh_idle_and_parked_tool_user_turns(tmp_path: Path, mime: str | None) -> None:
+    cli = fake_cli(
+        tmp_path,
+        {"turns": [text_turn("Ready."), [{"tools": [call("toolu_a", "a")]}]]},
+        {"turns": [text_turn("Rebuilt.")]},
+    )
+    provider = cli.provider(execution_identity=CONVERSATION)
+    pdf = tmp_path / "report.bin"
+    data = b"%PDF-1.4\nsynthetic"
+    pdf.write_bytes(data)
+    first = replace(user("Read this."), files=[File(filepath=str(pdf), mime_type=mime)])
+    next_user = replace(user("And this?"), files=[File(content="original text", mime_type="text/plain")])
+    messages = [first]
+    answered = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))
+    messages += [answered.message, next_user]
+    asked = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))
+    made = replace(result("toolu_a", "Captured."), files=first.files)
+    follow_up = media_follow_up([made])
+    assert follow_up is not None
+    messages += [asked.message, made, follow_up]
+    assert (await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))).content == "Rebuilt."
+
+    fresh, idle, rebuilt = [event["content"] for event in cli.events("user")]
+    pdf_block = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": base64.b64encode(data).decode()},
+    }
+    text_block = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "original text"}}
+    assert fresh[-1] == pdf_block
+    assert idle == [{"type": "text", "text": "And this?"}, text_block]
+    assert [block for block in rebuilt if block["type"] == "document"] == [pdf_block, text_block, pdf_block]
+    assert tagged_json("\n".join(block["text"] for block in rebuilt if block["type"] == "text"), "tool-result") == [
+        {"id": "toolu_a", "name": "mcp__mindroom__lookup", "output": "Captured."},
+    ]
+    assert rebuilt[-2]["text"].endswith("The tool call above generated the attached media.")
+    assert str(pdf) not in json.dumps(rebuilt)
+    assert len(cli.events("spawn")) == 2
+    assert cli.events("tool_result") == []
+
+
+@pytest.mark.parametrize("mime", [None, "application/zip", "application/pdf"])
+async def test_unsupported_claude_documents_do_not_drop_their_siblings(tmp_path: Path, mime: str | None) -> None:
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Saw the sibling.")]})
+    provider = cli.provider()
+    bad = File(id="att_bad", content=b"PK\x03\x04synthetic", mime_type=mime)
+    other = File(id="att_other", content=b"not a pdf", mime_type="application/pdf")
+    pdf = File(id="att_report", content=b"%PDF-1.4 synthetic", mime_type="application/pdf")
+    message = replace(user("Compare these."), images=[Image(content=PNG, format="png")], files=[bad, pdf, other])
+    assert provider.capabilities.omitted_media == {"audio", "video"}
+    request = ModelRequest(messages=[message])
+    with pytest.raises(InvalidRequest) as raised:
+        await complete(provider, request)
+    assert raised.value.rejected_media == {bad.id, other.id}
+
+    assert (await complete(pipeline_provider(provider), request)).content == "Saw the sibling."
+    [sent] = cli.events("user")
+    assert all(item.id in sent["content"][0]["text"] for item in (bad, other))
+    assert [block["type"] for block in sent["content"]] == ["text", "image", "document"]
+    assert base64.b64decode(sent["content"][-1]["source"]["data"]) == pdf.content
+    assert message.files == [bad, pdf, other]
+
+
+async def test_claimed_session_document_retry_waits_for_its_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready.")]}, {"turns": [text_turn("Saw the image.")]})
+    idle_limit = 1.0
+    provider = pipeline_provider(cli.provider(execution_identity=CONVERSATION), idle_timeout_seconds=idle_limit)
+    first = user("Get ready.")
+    ready = await complete(provider, ModelRequest(messages=[first], tools=[LOOKUP]))
+    assert len(SESSIONS.resting) == 1
+    closing, release = asyncio.Event(), asyncio.Event()
+    original_close = ClaudeProcess.close
+
+    async def hold_first_close(process: ClaudeProcess) -> None:
+        if not closing.is_set():
+            closing.set()
+            await release.wait()
+        await original_close(process)
+
+    monkeypatch.setattr(ClaudeProcess, "close", hold_first_close)
+    bad = File(id="att_bad", content=b"not a pdf", mime_type="application/pdf")
+    next_user = replace(user("Compare these."), files=[bad], images=[Image(content=PNG, format="png")])
+    request = ModelRequest(messages=[first, ready.message, next_user], tools=[LOOKUP])
+    with capture_logs() as logs:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            turn = tasks.create_task(complete(provider, request))
+            try:
+                await closing.wait()
+                # Closing the claimed process must not run inside the adapter read deadline.
+                await asyncio.sleep(idle_limit + 0.1)
+            finally:
+                release.set()
+
+    assert [entry for entry in logs if entry["event"] == "provider_request_retried"] == []
+    assert turn.result().content == "Saw the image."
+    assert len(cli.events("spawn")) == 2
+    _, retry = cli.events("user")
+    assert [block["type"] for block in retry["content"]] == ["text", "image"]
+    assert base64.b64decode(retry["content"][-1]["source"]["data"]) == PNG
+    assert "att_bad" in retry["content"][0]["text"]
 
 
 async def test_a_user_message_after_the_results_of_a_parked_turn_rebuilds_as_a_user_message(tmp_path: Path) -> None:

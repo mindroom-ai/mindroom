@@ -41,7 +41,7 @@ def build_provider(
         identity=model_identity(model_config),
         capabilities=Capabilities(
             structured_output="json_mode",
-            omitted_media=frozenset({"audio", "video", "file"}),
+            omitted_media=frozenset({"audio", "video"}),
             provider_default_sampling=True,
             strict_tool_continuation=True,
             prompt_cache=configured_prompt_cache_policy(model_config),

@@ -381,7 +381,7 @@ def url_file_name(url: str) -> str:
     return PurePosixPath(unquote(urlsplit(url).path)).name
 
 
-def _audio_format(mime_type: str | None) -> str | None:
+def audio_format_for_mime(mime_type: str | None) -> str | None:
     """Return the audio format, such as ``mp3``, that ``mime_type`` means, or None for a type with no such format."""
     return _AUDIO_FORMATS.get(canonical_mime_type(mime_type) or "")
 
@@ -525,7 +525,7 @@ def named_by_resource[T: Image | Audio | Video | File](
             and media_format not in _AUDIO_SUFFIX_FORMATS
             and not (named_type or "").startswith("audio/")
         ):
-            media_format = _audio_format(mime_type) or media_format
+            media_format = audio_format_for_mime(mime_type) or media_format
     return replace(media, mime_type=mime_type, format=media_format)
 
 
@@ -537,6 +537,7 @@ __all__ = [
     "File",
     "Image",
     "Video",
+    "audio_format_for_mime",
     "canonical_mime_type",
     "file_text",
     "image_format",

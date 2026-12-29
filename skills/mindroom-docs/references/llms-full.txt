@@ -2714,7 +2714,8 @@ Set `cli_path` manually when a service's `PATH` does not include it.
 MindRoom's storage directory must allow executing files for this provider.
 MindRoom never reads Claude Code's credentials, ignores an authored `api_key`, and does not accept a token, endpoint, or headers for this provider.
 MindRoom removes inherited `ANTHROPIC_*`, `CLAUDE_CODE_*`, `CLAUDE_BG_AUTH_SNAPSHOT_PATH`, and `CLAUDE_AUTO_BACKGROUND_TASKS` variables from Claude Code's environment (except settings MindRoom explicitly allows), so Claude Code never uses an `ANTHROPIC_API_KEY` exported for other models.
-The provider supports text and image input; the model is told when an audio, video, or file attachment was left out.
+The provider supports text, images, and inline PDF and text documents.
+The model is told when an audio, video, or unsupported file attachment was left out.
 Use [reasoning levels](#reasoning-levels) to select effort with a model reference like `opus@high`.
 These conversations do not appear in Claude Code's own session history.
 MindRoom runs at most 8 Claude Code processes at a time; while all 8 are answering, another reply is retried and fails if none finishes meanwhile.
@@ -2783,7 +2784,9 @@ If `COPILOT_GITHUB_TOKEN` or `COPILOT_GITHUB_TOKEN_FILE` is configured but suppl
 A blank model `api_key` is treated as unset, as it is for other MindRoom models.
 A signed-in `gh` may work if its token has Copilot access. MindRoom does not read `GH_TOKEN` or `GITHUB_TOKEN` unless configured explicitly, for example with `api_key: ${GH_TOKEN}`.
 
-The route sends text and images. Tools and approvals stay with MindRoom; Copilot's own tools are not available. All requests count against the selected Copilot account's plan.
+The route sends text and images and tries [native documents](https://docs.mindroom.chat/attachments/) when the runtime supports their formats.
+Tools and approvals stay with MindRoom; Copilot's own tools are not available.
+All requests count against the selected Copilot account's plan.
 `extra_kwargs.reasoning_effort` defaults to the selected model's setting. You can set `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when the model supports it.
 Leave `extra_kwargs.reasoning_effort` unset with `id: auto`.
 [`mindroom config init --provider github_copilot`](https://docs.mindroom.chat/cli/#config-init) (alias `copilot`) generates a starter config with `id: auto` for Copilot Free and paid plans.
@@ -7188,12 +7191,14 @@ Other image formats are sent with the client's declared MIME type, and the provi
 
 ## Media Fallback
 
-When a provider rejects a request containing inline media (images, audio, video, or documents), MindRoom retries it without that media.
-The retry adds `[Inline media unavailable for this model]` to the message that carried the media and tells the agent the content was not inspected, so the agent can still open the file through the [`attachments` tool](https://docs.mindroom.chat/attachments/#the-attachments-tool) or explain the limitation.
-When the error names the attachments it rejected, the retry leaves out only those, or every attachment of the same type, and the note lists them by file name, with the attachment ID of a stored attachment.
-Otherwise, or if the provider rejects that retry too, all of the request's media is left out.
-If the provider error says the model does not support that kind of input, such as `does not support image input` or `is not a multimodal model`, later requests to the same model leave that media kind out from the start until MindRoom restarts.
-Other rejections, such as an image the provider could not decode, drop the media from that one request only.
+When a provider rejects inline media (images, audio, video, or documents), MindRoom retries without the attachments or media kinds it can identify as rejected, keeping the rest.
+It narrows the request again if the provider identifies another rejection, and leaves out all remaining inline media only when it cannot tell what to remove.
+The retry adds `[Inline media unavailable for this model]` to the message that carried the media, so the agent can still open the originals through the [`attachments` tool](https://docs.mindroom.chat/attachments/#the-attachments-tool) or explain the limitation.
+When a retry keeps other inline media, the note identifies individually rejected attachments by file name and stored attachment ID when available.
+When a retry leaves out all inline media, the note may be generic.
+If the provider says the model does not support a kind of input at all, later requests on the same fixed model route leave out that kind until MindRoom restarts.
+Rejections of a specific attachment, format, or combination do not teach a media-kind limit.
+Routes with explicit upstream selection do not remember route-wide limits, including OpenAI-compatible and Ollama connections with routing headers or query parameters.
 The same note replaces only that attachment when an attachment file no longer exists or cannot be read, or when MindRoom cannot download media a tool returned as a URL, including media larger than 20 MiB.
 Once a reply has produced text, tool calls, or reasoning, a later provider error is reported instead of retried without media, and provider safeguard refusals and the billing refusals listed under [Retries](https://docs.mindroom.chat/configuration/models/#retries) are never retried without media.
 
@@ -7220,11 +7225,14 @@ The responder's model receives the media directly, so it must support that input
 Models without that support can still work with the file through the [`attachments` tool](#the-attachments-tool).
 When a provider rejects inline media, MindRoom retries without it and tells the agent the content was not inspected; see [Media Fallback](https://docs.mindroom.chat/images/#media-fallback).
 Some provider integrations never send certain media kinds, so MindRoom leaves those out from the start with the same note.
-Video can go directly to models using `google`, `llama_cpp`, or `openrouter`, including OpenRouter's Responses endpoint, when the model supports video input.
-MindRoom tries inline audio on the official OpenAI Responses and Codex endpoints so the configured model can accept or reject it.
-Other Responses endpoints, including OpenRouter, omit inline audio.
-The direct OpenAI and Codex Responses routes omit inline video; the agent can still use the attachment ID to save the original file.
-Claude models do not receive inline audio, Ollama and Groq models receive only images, and Cerebras models receive no media.
+MindRoom tries native media wherever the configured endpoint's protocol can carry it alongside tools; the model may still reject an input.
+OpenRouter Responses and compatible Responses endpoints can receive audio and video, while official OpenAI and Codex Responses receive audio but not inline video.
+Chat Completions endpoints such as OpenRouter, llama.cpp, Z.ai, and Kimi can be tried with video, but official OpenAI, Azure OpenAI, and DeepSeek Chat omit it.
+Official Groq and Cerebras Chat accept images, but not inline audio, files, or video; Cerebras receives images as inline data rather than remote URLs.
+Native Ollama chat can receive images and original WAV or MP3 audio alongside tools, but not inline video or files.
+Claude Messages, Claude Code, and Copilot sessions do not receive inline audio or video.
+Claude Code takes inline PDF and text documents; Copilot tries inline documents such as PDF and DOCX and falls back when the runtime cannot deliver them natively.
+Whether native input succeeds or falls back, the original remains available under the same attachment ID.
 Claude models (the `anthropic`, `vertexai_claude`, and `bedrock_claude` providers) and models using the `google` provider read documents only as PDF or text; other file types, such as Office files and archives, reach them as a note naming the file type.
 
 ## Files Sent with Text
