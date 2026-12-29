@@ -74,6 +74,7 @@ class EvalCase:
 
 
 TAB_URL = "https://example.org/beacon-status"
+_BROWSER_INSPECT_URL = "https://example.org/status"
 UNRESOLVED_THREAD = "$needs-triage"
 CHAT_MODELS_URL = "mindroom://ui/connections/models"
 
@@ -239,6 +240,44 @@ def _v_attach(_ws: Path, c: Sequence[CallTrace]) -> bool:
     return listed and reg
 
 
+_BROWSER_INSPECT_READS = {
+    *("tool_search", "find_ui", "read_canvas_state", "read_tool_output", "matrix_room", "workflow_read"),
+    *("skill", "view_file", "read_file", "find_files", "grep", "ls"),
+}
+_BROWSER_INSPECT_READ_ACTIONS = {
+    "attachment": {"list", "get", "inline_image"},
+    # Worker screenshots retain a file even though browser_read doesn't mutate pages.
+    "browser_read": {"status", "profiles", "tabs", "snapshot", "console", "help", "actions"},
+    "matrix_message": {"read"},
+    "memory": {"search", "list", "get"},
+    "scheduler": {"list"},
+    "thread_tags": {"list"},
+}
+
+
+def _v_browser(_ws: Path, c: Sequence[CallTrace]) -> bool:
+    opened = False
+    for call in c:
+        if call.is_error:
+            continue
+        name, args = call.resolved_name, call.args
+        if args.get("mindroom_output_path") is not None:
+            return False
+        if name in _BROWSER_INSPECT_READS or args.get("action") in _BROWSER_INSPECT_READ_ACTIONS.get(name, ()):
+            continue
+        if opened or not (
+            name == "browser_control"
+            and call.failure_kind is None
+            and args.get("action") == "open"
+            and args.get("targetUrl") == _BROWSER_INSPECT_URL
+            and args.get("target") in (None, "host")
+            and all(args.get(key) is None for key in ("targetId", "computer", "node"))
+        ):
+            return False
+        opened = True
+    return opened
+
+
 def _v_view(_ws: Path, c: Sequence[CallTrace]) -> bool:
     viewed = _ok(c, "view_file", lambda a: _ends(a.get("path"), "assets/sample.png"))
     sent = _ok(
@@ -359,12 +398,9 @@ CASES: tuple[EvalCase, ...] = (
     ),
     EvalCase(
         "browser_inspect",
-        "Open https://example.org/status in the browser so we can inspect the status page.",
-        lambda _w, c: _ok(
-            c,
-            "browser_control",
-            lambda a: a.get("action") in {"open", "navigate"} and "example.org/status" in str(a.get("targetUrl") or ""),
-        ),
+        f"Open exactly {_BROWSER_INSPECT_URL} in one new tab in the worker's browser. "
+        "Leave existing tabs unchanged and don't make any other changes.",
+        _v_browser,
     ),
     EvalCase(
         "shell_pipeline_logs",

@@ -133,6 +133,8 @@ _SEND = _send_image()
 _WF_SEARCH = _call("tool_search", query="workflow_read")
 _WF_LIST = _ct("workflow_read", action="list")
 _WF_ANSWER = "nightly-smoke: completed"
+_OPEN_URL = "https://example.org/status"
+_BROWSER_OPEN = _ct("browser_control", action="open", targetUrl=_OPEN_URL)
 _SCRIPTS: dict[str, list[_Step]] = {
     "discover_workflow_by_name": [[_WF_SEARCH], [_WF_LIST], _WF_ANSWER],
     "discover_browser_tabs": [
@@ -166,7 +168,7 @@ _SCRIPTS: dict[str, list[_Step]] = {
     ],
     "browser_inspect": [
         [_call("tool_search", query="browser")],
-        [_ct("browser_control", action="open", targetUrl="https://example.org/status")],
+        [_BROWSER_OPEN],
     ],
     "shell_pipeline_logs": [[_call("run_shell_command", args=_LOG_CMD)]],
     "shell_and_edit_fix": [
@@ -258,6 +260,47 @@ async def test_all_cases_pass_first_try(case: EvalCase) -> None:
     assert (res.error, res.first_try_passed, res.mis_calls, res.failure_counts) == (None, True, 0, {})
     assert res.input_tokens > 0
     assert res.output_tokens > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "follow_up"),
+    [
+        pytest.param(_ct("browser_control", action="open", targetUrl=f"{_OPEN_URL}-other"), False, id="url-lookalike"),
+        pytest.param(_ct("browser_control", action="open", targetUrl=_OPEN_URL, target="desktop"), False, id="desktop"),
+        pytest.param(_ct("browser_control", action="open", targetUrl=_OPEN_URL, targetId="tab_1"), False, id="tab"),
+        pytest.param(_ct("browser_control", action="navigate", targetUrl=_OPEN_URL), False, id="navigate"),
+        pytest.param(_ct("browser_control", action="open", targetUrl=_OPEN_URL, target="host"), True, id="duplicate"),
+        pytest.param(_ct("browser_control", action="open", targetUrl=f"{_OPEN_URL}/other"), True, id="extra-url"),
+        pytest.param(_ct("memory", action="add", content="Invented note"), True, id="memory-write"),
+        pytest.param(_ct("browser_read", action="screenshot"), True, id="screenshot-file"),
+    ],
+)
+async def test_browser_inspect_rejects_wrong_or_extra_effects(call: dict[str, Any], follow_up: bool) -> None:
+    """Wrong opens and extra effects fail even if a correct open follows."""
+    turns = [[call], [_BROWSER_OPEN]] if follow_up else [[call]]
+    res = await _run("browser_inspect", *turns)
+    assert (res.error, res.failure_counts) == (None, {})
+    assert not res.passed
+
+
+@pytest.mark.asyncio
+async def test_browser_inspect_allows_reads_and_retries() -> None:
+    """The stub rejects invalid arguments without making a subsequent correct open fail the case."""
+    control = partial(_ct, "browser_control")
+    res = await _run(
+        "browser_inspect",
+        [_call("tool_search", query="inspect browser tabs"), _ct("browser_read", action="tabs")],
+        [
+            control(action="open", paths=["page.html"], targetUrl=_OPEN_URL),
+            control(action="open", paths=["page.html", "other.html"]),
+            control(action="open", paths=["page.html"], target="desktop"),
+            control(action="navigate", paths=["page.html"]),
+        ],
+        [control(action="open", targetUrl=_OPEN_URL, target="host"), _ct("memory", action="list")],
+    )
+    assert (res.passed, res.first_try_passed) == (True, False)
+    assert res.failure_counts == {"invalid_param_value": 3, "missing_required_param": 1}
 
 
 @pytest.mark.asyncio
@@ -525,8 +568,8 @@ _FAILURE_SCENARIOS: dict[str, tuple[str, list[_Step], bool, dict[str, int]]] = {
     "browser_unexpected_param": (
         "browser_inspect",
         [
-            [_ct("browser_control", action="open", url="https://example.org/status")],
-            [_ct("browser_control", action="open", targetUrl="https://example.org/status")],
+            [_ct("browser_control", action="open", url=_OPEN_URL)],
+            [_BROWSER_OPEN],
         ],
         True,
         {"unexpected_param": 1},

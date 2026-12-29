@@ -163,6 +163,15 @@ def _check_workflow_or_tags(name: str, action: str, kw: Mapping[str, Any]) -> No
         _need(sources == 1, "Invalid value for parameter: give only one of source, path, or name.")
 
 
+def _check_browser_destination(action: str, kw: Mapping[str, Any]) -> None:
+    has_url, paths = _str(kw.get("targetUrl")), kw.get("paths")
+    if action == "open" and paths:
+        _need(kw.get("target") != "desktop", "Invalid value for parameter 'target': opening a file requires host.")
+        _need(not has_url and len(paths) == 1, "Invalid value for parameter: open takes a URL or one path.")
+    else:
+        _need(has_url, f"Missing required parameter 'targetUrl' for action={action!r}.")
+
+
 def _check_semantics(name: str, action: str, kw: Mapping[str, Any], ws: Path) -> None:
     if name == "show_canvas":
         _need(bool(kw.get("canvas_event_id")) or _str(kw.get("title")), "Missing required parameter 'title'.")
@@ -186,8 +195,7 @@ def _check_semantics(name: str, action: str, kw: Mapping[str, Any], ws: Path) ->
         if action == "update":
             _need(_str(kw.get("content")), "Missing required parameter 'content' for action='update'.")
     elif name == "browser_control" and action in {"open", "navigate"}:
-        has_target = _str(kw.get("targetUrl")) or bool(kw.get("paths"))
-        _need(has_target, f"Missing required parameter 'targetUrl' for action={action!r}.")
+        _check_browser_destination(action, kw)
     elif name == "attachment":
         _check_attachment(action, kw, ws)
     elif name in {"workflow_read", "workflow_write", "thread_tags"}:
