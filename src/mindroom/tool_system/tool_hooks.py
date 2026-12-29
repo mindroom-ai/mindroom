@@ -121,7 +121,7 @@ __all__ = [
     "implicit_tool_read_allowed",
     "mask_given_secret_text",
     "owned_sync_tool_completion",
-    "resolve_tool_batch_hooks",
+    "resolve_loop_hooks",
     "run_async_entrypoint_blocking_call",
     "tool_hook_name",
 ]
@@ -346,17 +346,21 @@ def _resolve_tool_context(
     )
 
 
-def resolve_tool_batch_hooks(
+def resolve_loop_hooks(
+    event_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
     *,
     identity: ToolExecutionIdentity | None,
     detached_registry: HookRegistry | None,
 ) -> _ResolvedToolContext | None:
-    """Resolve batch hooks from the conversation or the registry already captured at tool assembly."""
-    context = get_tool_runtime_context()
-    registry = context.hooks.registry if context is not None else detached_registry
-    if registry is None or not registry.has_hooks(EVENT_TOOL_BEFORE_BATCH):
+    """Resolve loop hooks from the conversation or detached runner bindings."""
+    registry = detached_registry
+    if (context := get_tool_runtime_context()) is not None:
+        registry = context.hooks.registry
+    elif (detached := get_detached_requester_context()) is not None and detached.hooks is not None:
+        registry = detached.hooks.registry
+    if registry is None or not registry.has_hooks(event_name):
         return None
     return _resolve_tool_context(
         current_execution_identity() or identity,

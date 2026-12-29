@@ -59,7 +59,7 @@ from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.registry import build_model_provider
-from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
+from mindroom.reply_turn.enrichment import prepare_model_context
 from mindroom.response_runner import (
     _paused_with_committed_presentation,
 )
@@ -775,7 +775,7 @@ def test_compose_current_turn_prompt_keeps_model_only_tail_without_timestamp() -
 class TestUserIdPassthrough:
     """A reply runs under its turn's identity, prompts, and run id, and reports what its run did."""
 
-    def test_prepare_memory_and_model_context_keeps_raw_prompt_when_model_prompt_only_contains_substring(
+    def test_prepare_model_context_keeps_raw_prompt_when_model_prompt_only_contains_substring(
         self,
         tmp_path: Path,
     ) -> None:
@@ -784,7 +784,7 @@ class TestUserIdPassthrough:
         runtime_paths = _runtime_paths(tmp_path)
         persist_entity_accounts(config, runtime_paths)
 
-        memory_prompt, memory_thread_history, model_prompt, model_thread_history = prepare_memory_and_model_context(
+        model_prompt, model_thread_history = prepare_model_context(
             "report",
             [],
             config=config,
@@ -793,14 +793,12 @@ class TestUserIdPassthrough:
             model_prompt="Available attachment IDs: att_report. Use tool calls to inspect or process them.",
         )
 
-        assert memory_prompt == "report"
-        assert memory_thread_history == []
         assert model_thread_history == []
         assert model_prompt.endswith(
             "report\n\nAvailable attachment IDs: att_report. Use tool calls to inspect or process them.",
         )
 
-    def test_prepare_memory_and_model_context_keeps_existing_timestamped_merged_model_prompt(
+    def test_prepare_model_context_keeps_existing_timestamped_merged_model_prompt(
         self,
         tmp_path: Path,
     ) -> None:
@@ -811,7 +809,7 @@ class TestUserIdPassthrough:
 
         existing_model_prompt = "[2026-03-20 08:15 PDT] report\n\nAvailable attachment IDs: att_report."
 
-        _memory_prompt, _memory_thread_history, model_prompt, _model_thread_history = prepare_memory_and_model_context(
+        model_prompt, _model_thread_history = prepare_model_context(
             "report",
             [],
             config=config,
@@ -822,7 +820,7 @@ class TestUserIdPassthrough:
 
         assert model_prompt == existing_model_prompt
 
-    def test_prepare_memory_and_model_context_leaves_current_turn_timestamp_structured(
+    def test_prepare_model_context_leaves_current_turn_timestamp_structured(
         self,
         tmp_path: Path,
     ) -> None:
@@ -831,7 +829,7 @@ class TestUserIdPassthrough:
         runtime_paths = _runtime_paths(tmp_path)
         persist_entity_accounts(config, runtime_paths)
 
-        memory_prompt, _memory_thread_history, model_prompt, _model_thread_history = prepare_memory_and_model_context(
+        model_prompt, _model_thread_history = prepare_model_context(
             "plain text message",
             [],
             config=config,
@@ -839,10 +837,9 @@ class TestUserIdPassthrough:
             timezone="America/Los_Angeles",
         )
 
-        assert memory_prompt == "plain text message"
         assert model_prompt == "plain text message"
 
-    def test_prepare_memory_and_model_context_timestamps_thread_history_user_turns(
+    def test_prepare_model_context_timestamps_thread_history_user_turns(
         self,
         tmp_path: Path,
     ) -> None:
@@ -851,21 +848,22 @@ class TestUserIdPassthrough:
         runtime_paths = _runtime_paths(tmp_path)
         persist_entity_accounts(config, runtime_paths)
 
-        _memory_prompt, memory_thread_history, _model_prompt, model_thread_history = prepare_memory_and_model_context(
+        history = [
+            make_visible_message(
+                sender="@alice:localhost",
+                body="older text",
+                timestamp=1_774_018_800_000,
+            ),
+        ]
+        _model_prompt, model_thread_history = prepare_model_context(
             "current",
-            [
-                make_visible_message(
-                    sender="@alice:localhost",
-                    body="older text",
-                    timestamp=1_774_018_800_000,
-                ),
-            ],
+            history,
             config=config,
             runtime_paths=runtime_paths,
             timezone="America/Los_Angeles",
         )
 
-        assert memory_thread_history[0].body == "older text"
+        assert history[0].body == "older text"
         assert model_thread_history[0].body == "[2026-03-20 08:00 PDT] older text"
 
     @pytest.mark.asyncio
@@ -1908,27 +1906,29 @@ class TestUserIdPassthrough:
     ) -> None:
         """A switch for the current response rebuilds the agent and continues the same task under a fresh run id."""
         config, runtime_paths = _bound(tmp_path)
-        _install(monkeypatch, _switch("call-switch", "default", "after-toolcall"), answer("Finished the task."))
+        model = _install(monkeypatch, _switch("call-switch", "default", "after-toolcall"), answer("Finished the task."))
         run_ids: list[str] = []
 
         async def note_attempt(run_id: str, _model_name: str) -> None:
             run_ids.append(run_id)
 
-        with patch("mindroom.ai._prepare_agent_and_prompt", new=AsyncMock(wraps=_prepare_agent_and_prompt)) as prepare:
-            response = await _respond(
-                make_turn_context("general", session_id="session1", run_id="run-1"),
-                config,
-                runtime_paths,
-                model_prompt="test\n\nUse attachment att_1.",
-                show_tool_calls=False,
-                sinks=TurnSinks(on_attempt_start=note_attempt),
-            )
+        response = await _respond(
+            make_turn_context("general", session_id="session1", run_id="run-1"),
+            config,
+            runtime_paths,
+            model_prompt="test\n\nUse attachment att_1.",
+            show_tool_calls=False,
+            sinks=TurnSinks(on_attempt_start=note_attempt),
+        )
 
         assert response.text == "Finished the task."
-        assert prepare.await_count == 2
-        assert prepare.await_args_list[0].args[0].model_prompt == "test\n\nUse attachment att_1."
-        assert prepare.await_args_list[1].args[0].model_prompt == "Use attachment att_1."
-        assert "Continue the same task" in prepare.await_args_list[1].args[0].prompt
+        first, switched = model.requests
+        assert not any(message.meta.runtime_event == "attempt" for message in first.messages)
+        [notice] = [message for message in switched.messages if message.meta.runtime_event == "attempt"]
+        assert switched.messages[-1] == notice
+        assert first.messages[-1].content == switched.messages[-2].content == "test\n\nUse attachment att_1."
+        assert notice.is_turn_context
+        assert "You are `default`: continue the same task now" in notice.get_content_string()
         assert run_ids[0] == "run-1"
         assert len(run_ids) == 2
         assert run_ids[1] != "run-1"
@@ -2103,7 +2103,7 @@ class TestUserIdPassthrough:
         config, runtime_paths = _bound(tmp_path)
         _install(monkeypatch, answer("Partial response"))
         with queued_message_signal_context(None) as signal:
-            signal.ended_for_follow_up = True
+            signal.follow_up_sources = ()
             result = await _respond(make_turn_context("general", session_id="session1"), config, runtime_paths)
 
         payload = result.run_metadata[AI_RUN_METADATA_KEY]

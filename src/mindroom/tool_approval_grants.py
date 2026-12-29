@@ -64,7 +64,13 @@ def valid_auto_approve_seconds(value: object) -> bool:
 
 def approval_binding(config: Config) -> str:
     """Fence grants when authored tool, agent, or provider bindings change."""
-    return hashlib.sha256(config.model_dump_json().encode()).hexdigest()
+    # LEGACY_COMPAT: Timed grant and pending card bindings written before the recall section existed.
+    # Legacy format: A digest of the complete config JSON without a recall section.
+    # Last legacy release: v2026.12.690 at the recall feature base.
+    # Handling: Omit only disabled recall from the binding; keep the full config when recall is enabled.
+    # Coverage: tests/approval/test_policy_compatibility.py::test_disabled_recall_preserves_existing_grant_binding.
+    exclude = None if config.recall.enabled else {"recall"}
+    return hashlib.sha256(config.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

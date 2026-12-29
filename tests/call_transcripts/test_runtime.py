@@ -26,9 +26,11 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.personal_room_store import (
     PERSONAL_ROOM_OWNERSHIP_EVENT,
+    PersonalRoomAdoption,
     PersonalRoomRecord,
     personal_room_ownership,
     personal_room_record_path,
+    read_personal_room,
     write_personal_room,
 )
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
@@ -793,6 +795,62 @@ async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_
         with pytest.raises(CallRefusedError, match="no longer your private"):
             await service.heartbeat_external(ROOM, ANN, call.id)
         assert (await service.live(ROOM, ANN)).call is None
+    finally:
+        await coordinator.stop()
+
+
+@pytest.mark.asyncio
+async def test_adopted_private_capture_distinguishes_shared_history_from_unavailable_state(tmp_path: Path) -> None:
+    """An attested creator and joined history can prove privacy; unavailable state cannot disprove it."""
+    paths, config, agent, events = _private_capture(tmp_path)
+    path = personal_room_record_path(paths, "assistant", ANN)
+    record = read_personal_room(path)
+    assert record is not None
+    record.adoption = PersonalRoomAdoption(
+        creator_user_id=ANN,
+        agent_user_id=agent.client.user_id,
+        expected_history_visibility="joined",
+    )
+    write_personal_room(path, record)
+    create = events[0]
+    create["sender"] = ANN
+    history = next(event for event in events if event["type"] == "m.room.history_visibility")
+    history["content"] = {"history_visibility": "joined"}
+    coordinator = _coordinator(paths, lambda: config, _Sleeps())
+    _bind(coordinator, config, {"assistant": agent})
+    try:
+        service = coordinator.service()
+        assert service is not None
+        assert await service.destination(ROOM, ANN) is True
+        call = await service.join(ROOM, ANN, source_kind="external", personal_only=True)
+        await asyncio.gather(*service._settling.values())
+
+        record.adoption.expected_history_visibility = "shared"
+        write_personal_room(path, record)
+        history["content"] = {"history_visibility": "shared"}
+        # The steward still gets complete state; only the independent private proof is unavailable.
+        for snapshot in (events[1:], [{**create, "sender": None}, *events[1:]], [*events, history]):
+            with (
+                patch(
+                    "mindroom.api.verified_room_state.read_filtered_room_state",
+                    return_value=nio.RoomGetStateResponse(snapshot, ROOM),
+                ),
+                pytest.raises(CallRefusedError) as unavailable,
+            ):
+                await service.heartbeat_external(ROOM, ANN, call.id)
+            assert unavailable.value.code == "unavailable"
+
+        store = CallTranscriptStore(paths.storage_root)
+        assert (stored := store.call(call.id)) is not None
+        assert not stored.privacy_revoked
+        with pytest.raises(CallRefusedError) as refused:
+            await service.destination(ROOM, ANN)
+        assert refused.value.code == "forbidden"
+        with pytest.raises(CallRefusedError) as revoked:
+            await service.heartbeat_external(ROOM, ANN, call.id)
+        assert revoked.value.code == "forbidden"
+        assert (stored := store.call(call.id)) is not None
+        assert stored.privacy_revoked
     finally:
         await coordinator.stop()
 

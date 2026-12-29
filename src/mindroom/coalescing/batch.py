@@ -26,7 +26,7 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, ROUTE_DISPOSITION_KEY, ROUTE_REVISION_KEY
-from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode, mid_turn_mode
+from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_model_choice
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
@@ -155,7 +155,7 @@ class PreparedTurn:
     coalescing_key: CoalescingKey
     # Whether any of the batch's events queued behind its conversation's running response.
     active_follow_up: bool
-    # Whether the mid-turn judge said that response cannot wait for one of the batch's events.
+    # Whether a direct Steer or a mid-turn judgment stopped a reply for this batch.
     stopped_reply: bool
     payload: DispatchPayloadMetadata
     current_prompt_is_structured: bool
@@ -588,7 +588,5 @@ def build_prepared_turn(
         queued_follow_up_notices=queued_follow_up_notices,
         queues_other_run=queues_other_run,
         detach_notices=detach_notices,
-        mid_turn_mode=coalesced_mid_turn_mode(
-            tuple(mid_turn_mode(pending_event.event.source.get("content")) for pending_event in ordered_pending_events),
-        ),
+        mid_turn_mode=coalesced_mid_turn_mode(p.facts.mid_turn_mode(p.event) for p in ordered_pending_events),
     )

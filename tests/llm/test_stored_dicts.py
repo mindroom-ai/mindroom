@@ -490,7 +490,7 @@ def test_message_meta_tri_state_malformed_and_legacy_values_round_trip() -> None
     }
 
 
-@pytest.mark.parametrize("event", ["notice", "handoff", "wake"])
+@pytest.mark.parametrize("event", ["notice", "handoff", "wake", "attempt"])
 def test_runtime_event_round_trips_without_provider_metadata_leak(event: str) -> None:
     raw = {"role": "user", "content": "message", "provider_data": {"mindroom_runtime_event": event}}
     decoded = Message.from_dict(raw)
@@ -745,7 +745,6 @@ def test_a_tool_execution_stores_every_set_field_under_its_stored_key_false_incl
         requires_confirmation=False,
         confirmed=False,
         confirmation_note="No.",
-        external_execution_required=False,
         approval_type="mindroom_policy",
     )
 
@@ -760,7 +759,6 @@ def test_a_tool_execution_stores_every_set_field_under_its_stored_key_false_incl
         "requires_confirmation": False,
         "confirmed": False,
         "confirmation_note": "No.",
-        "external_execution_required": False,
         "approval_type": "mindroom_policy",
     }
     assert ToolExecution.from_dict(owned.to_dict()) == owned
@@ -952,7 +950,7 @@ def test_a_decision_is_recorded_on_the_call(decision: str, note: str | None) -> 
     assert (execution.confirmed, execution.confirmation_note) == (approved, recorded_note)
     # The call still records that it needed confirmation; a resume clears that once it acts on the decision.
     assert execution.requires_confirmation is True
-    assert owned.is_resolved() is True
+    assert owned.needs_confirmation is False
     assert owned.needs_confirmation is False
 
 
@@ -977,17 +975,6 @@ def test_a_requirement_that_was_not_denied_has_no_denial_note(decision: str) -> 
 
     with pytest.raises(ValueError, match="not a recorded denial"):
         _ = owned.denial_note
-
-
-def test_an_external_result_is_recorded_on_the_call() -> None:
-    delegation = ToolExecution(tool_call_id="call_3", tool_name="run_subagent", external_execution_required=True)
-    owned = RunRequirement(delegation)
-    assert owned.needs_external_execution is True
-
-    owned.set_external_execution_result("subagent said hi")
-
-    assert delegation.result == "subagent said hi"
-    assert owned.is_resolved() is True
 
 
 # --- run records -----------------------------------------------------------------------------------------------

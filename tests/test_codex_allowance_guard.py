@@ -29,11 +29,12 @@ from mindroom.llm.errors import (
     CodexIncludedUsageExhausted,
     ModelSafeguardRefusal,
     ProviderError,
+    ProviderUnavailable,
     fails_over,
 )
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import AttemptDeadlineError, ModelSelected, TurnCompleted, complete
+from mindroom.llm.provider import AttemptDeadlineError, ModelSelected, RequestOverrides, TurnCompleted, complete
 from mindroom.providers import model_http_client, registry
 from mindroom.providers.openai import codex_usage
 from mindroom.providers.openai.codex_auth import (
@@ -43,6 +44,7 @@ from mindroom.providers.openai.codex_auth import (
     write_codex_auth,
 )
 from mindroom.providers.pipeline import fallback as fallback_stage
+from mindroom.providers.pipeline import stream_guard
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage import limit_store
@@ -54,7 +56,7 @@ from tests.providers.test_openai_family_wire import _completed, _item_event, _re
 from tests.test_codex_user_auth import _ALICE, _REQUEST, _encrypted_paths
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -82,7 +84,9 @@ _HEADERS = {
 
 @dataclass
 class _Traffic:
-    usage: list[httpx.Response | httpx.HTTPError | asyncio.Event] = field(default_factory=list)
+    usage: list[httpx.Response | httpx.HTTPError | asyncio.Event | Callable[[], httpx.Response]] = field(
+        default_factory=list,
+    )
     replies: list[httpx.Response] = field(default_factory=list)
     checks: list[httpx.Request] = field(default_factory=list)
     sends: list[httpx2.Request] = field(default_factory=list)
@@ -123,13 +127,23 @@ def _provider_with_fallbacks(paths: RuntimePaths, *, second_login: bool = False,
     return registry.build_model_provider(Config(models=models), paths, execution_identity=identity)
 
 
-def _login(paths: RuntimePaths, connection: str) -> str:
-    token = unsigned_jwt({"exp": 4102444800, "sub": connection})
+def _login(
+    paths: RuntimePaths,
+    connection: str,
+    *,
+    subject: str | None = None,
+    refreshable: bool = True,
+) -> str:
+    token = unsigned_jwt({"exp": 4102444800, "sub": subject or connection})
     write_codex_auth(
         user_codex_home(paths.storage_root, _ALICE, connection),
         {
             "auth_mode": "chatgpt",
-            "tokens": {"access_token": token, "account_id": f"acct-{connection}", "refresh_token": "fake-refresh"},
+            "tokens": {
+                "access_token": token,
+                "account_id": f"acct-{connection}",
+                "refresh_token": "fake-refresh" if refreshable else None,
+            },
         },
         credentials_manager=get_runtime_credentials_manager(paths),
     )
@@ -173,7 +187,7 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
         if isinstance(answer, asyncio.Event):
             answer.set()
             return await asyncio.Future[httpx.Response]()  # Stall until the check is cancelled.
-        return answer
+        return answer() if callable(answer) else answer
 
     class UsageClient(httpx.AsyncClient):
         def __init__(self, *, timeout: float, follow_redirects: bool) -> None:
@@ -383,7 +397,7 @@ async def test_spend_control_details_do_not_block_available_allowance(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 403, 503])
+@pytest.mark.parametrize("status", [403, 503])
 async def test_blocked_check_does_not_retry_without_inline_media(
     tmp_path: Path,
     traffic: _Traffic,
@@ -412,8 +426,136 @@ async def test_blocked_check_does_not_retry_without_inline_media(
     refresh.assert_not_called()
     assert "This attempt was not sent" in str(error.value)
     assert "upstream private detail" not in str(error.value)
-    if status in (401, 403):
+    if status == 403:
         assert "reconnect your Codex sign-in in Connections" in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [_ALLOWED, _DENIED, None], ids=["allowed", "exhausted", "exhausted-fallback"])
+async def test_usage_401_rechecks_refreshed_login_before_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    traffic: _Traffic,
+    limit: dict[str, object] | None,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    original = _login(paths, "work")
+    fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
+    refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "account_id": "acct-refreshed"}))
+    monkeypatch.setattr(httpx, "post", refresh)
+    payload = _PAYLOAD | {"account_id": "acct-refreshed", "rate_limit": limit or _DENIED}
+    traffic.usage.extend([httpx.Response(401), httpx.Response(200, json=payload)])
+    traffic.allow_api = limit is None
+    provider = _provider_with_fallbacks(paths) if limit is None else _guarded_provider(paths)
+    on_send = AsyncMock()
+    image = Image(id="fixture-photo", content=b"PNG photo", mime_type="image/png")
+    message = replace(_REQUEST.messages[0], images=(image,))
+    request = replace(_REQUEST, messages=(message,), on_send=on_send)
+
+    if limit == _DENIED:
+        with pytest.raises(CodexIncludedUsageExhausted) as error:
+            await complete(provider, request)
+        assert fails_over(error.value)
+        assert not traffic.sends
+        on_send.assert_not_awaited()
+    else:
+        done = await complete(provider, request)
+        assert done.message.content == "Answered"
+        [sent] = traffic.sends
+        assert traffic.order == ["usage", "usage", "openrouter.ai" if limit is None else "chatgpt.com"]
+        if limit is None:
+            assert done.message.meta.fallback_model == "api"
+        else:
+            assert sent.headers["authorization"] == f"Bearer {fresh}"
+            assert sent.headers["chatgpt-account-id"] == "acct-refreshed"
+            assert b"input_image" in sent.content
+            assert b"data:image/png;base64,UE5HIHBob3Rv" in sent.content
+        on_send.assert_awaited_once()
+    refresh.assert_called_once()
+    assert [(req.headers["authorization"], req.headers["chatgpt-account-id"]) for req in traffic.checks] == [
+        (original, "acct-work"),
+        (f"Bearer {fresh}", "acct-refreshed"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_status", [pytest.param(200, id="usage-rejected-again"), 400, 401, 403, None])
+async def test_usage_401_forgets_rejected_login_and_fails_over(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    traffic: _Traffic,
+    refresh_status: int | None,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    original = _login(paths, "work", refreshable=refresh_status is not None)
+    fallback = _login(paths, "work-2")
+    fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
+    payload = {"access_token": fresh} if refresh_status == 200 else {"error": "invalid_grant"}
+    refresh = Mock(return_value=httpx.Response(refresh_status, json=payload)) if refresh_status is not None else Mock()
+    monkeypatch.setattr(httpx, "post", refresh)
+    home = user_codex_home(paths.storage_root, _ALICE, "work")
+    traffic.usage.extend(httpx.Response(401) for _ in range(2 if refresh_status == 200 else 1))
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD | {"account_id": "acct-work-2"}))
+
+    provider = _provider_with_fallbacks(paths, second_login=True)
+    events = [event async for event in provider.stream(_REQUEST)]
+
+    assert [event.login_required_connection for event in events if isinstance(event, ModelSelected)][-1] == "work"
+    [done] = [event for event in events if isinstance(event, TurnCompleted)]
+    assert done.message.meta.fallback_model == "work-2"
+    [sent] = traffic.sends
+    expected = [original, f"Bearer {fresh}", fallback] if refresh_status == 200 else [original, fallback]
+    assert [req.headers["authorization"] for req in traffic.checks] == expected
+    assert sent.headers["authorization"] == fallback
+    assert sent.headers["chatgpt-account-id"] == "acct-work-2"
+    assert not (home / "auth.json").exists()
+    assert refresh.call_count == int(refresh_status is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_status", [200, 503], ids=["concurrent-reconnect", "refresh-unavailable"])
+async def test_usage_401_preserves_login_on_reconnect_or_outage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    traffic: _Traffic,
+    refresh_status: int,
+) -> None:
+    paths = _signed_in_paths(tmp_path)
+    auth_path = user_codex_home(paths.storage_root, _ALICE, "work") / "auth.json"
+    saved = auth_path.read_bytes()
+    fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
+    refresh = Mock(return_value=httpx.Response(refresh_status, json={"access_token": fresh}))
+    monkeypatch.setattr(httpx, "post", refresh)
+    traffic.usage.append(httpx.Response(401))
+
+    def reconnect() -> httpx.Response:
+        nonlocal saved
+        assert traffic.checks[-1].headers["authorization"] == f"Bearer {fresh}"
+        _login(paths, "work", subject="reconnected")
+        saved = auth_path.read_bytes()
+        return httpx.Response(401, text="upstream private detail")
+
+    if refresh_status == 200:
+        traffic.usage.append(reconnect)
+    request = replace(_REQUEST, overrides=RequestOverrides(transient_retries="caller"))
+    with pytest.raises(AuthenticationFailed if refresh_status == 200 else ProviderUnavailable) as error:
+        await complete(_guarded_provider(paths), request)
+    assert error.value.code is None
+    if refresh_status == 200:
+        assert error.value.status_code == 401
+        assert "reconnect" in str(error.value)
+        assert "This attempt was not sent." in str(error.value)
+        assert "upstream private detail" not in str(error.value)
+    assert auth_path.read_bytes() == saved
+    assert not traffic.sends
+    refresh.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_usage_fetch_presents_401_and_403_as_signed_out(traffic: _Traffic, status: int) -> None:
+    traffic.usage.append(httpx.Response(status))
+    assert await codex_usage.fetch_codex_usage("fixture-token", "acct-work") == "not_signed_in"
 
 
 @pytest.mark.asyncio
@@ -618,9 +760,24 @@ async def test_provider_retries_need_fresh_permission(
     fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
     refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "account_id": "acct-refreshed"}))
     monkeypatch.setattr(httpx, "post", refresh)
-    provider = _guarded_provider(paths, stream_idle_timeout_seconds=0.4 if status == "stall" else None)
+    provider = _guarded_provider(paths, stream_idle_timeout_seconds=60 if status == "stall" else None)
     if status == "stall":
-        error = sse_response([{}], pause_seconds=2)
+        deadline: asyncio.Timeout | None = None
+
+        def record_timeout(seconds: float) -> asyncio.Timeout:
+            nonlocal deadline
+            deadline = asyncio.timeout(seconds)
+            return deadline
+
+        class _StalledBody(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                assert deadline is not None
+                # Expire only the body read so preflight can finish on both attempts.
+                deadline.reschedule(asyncio.get_running_loop().time())
+                yield await asyncio.Future[bytes]()
+
+        monkeypatch.setattr(stream_guard, "asyncio", SimpleNamespace(timeout=record_timeout))
+        error = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StalledBody())
     else:
         error = httpx.Response(status, headers={"Retry-After": "0.001"}, json={"error": {"message": "Retry"}})
     traffic.replies.append(error)
@@ -976,16 +1133,22 @@ async def test_probe_publishes_allow_and_deny_but_never_uses_display_as_permissi
 
 
 @pytest.mark.asyncio
-async def test_signed_out_allowance_probe_demotes_prior_reading(traffic: _Traffic) -> None:
-    traffic.usage.extend([httpx.Response(200, json=_SAFE_PAYLOAD), httpx.Response(401)])
+@pytest.mark.parametrize("status", [401, 403])
+async def test_signed_out_allowance_probe_demotes_prior_reading(traffic: _Traffic, status: int) -> None:
+    traffic.usage.extend([httpx.Response(200, json=_SAFE_PAYLOAD), httpx.Response(status)])
     await _verify()
     reading = limit_store.get_passive_windows("codex", "work")
     assert reading is not None
 
-    with pytest.raises(ProviderError, match="reconnect"):
-        await _verify(force_fresh=True)
-    assert len(traffic.checks) == 2
+    deadline = AttemptDeadlineError()
+    error_type = codex_usage.CodexUsageUnauthorized if status == 401 else ProviderError
+    with pytest.raises(error_type, match="reconnect"):
+        await _verify(force_fresh=True, deadline=deadline)
+    assert deadline.error is None
     assert limit_store.get_passive_windows("codex", "work") == replace(reading, fresh_eligible=False)
+    traffic.usage.append(httpx.Response(200, json=_SAFE_PAYLOAD))
+    await _verify()
+    assert len(traffic.checks) == 3
 
 
 @pytest.mark.asyncio

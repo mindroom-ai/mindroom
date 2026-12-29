@@ -64,9 +64,13 @@ def cards(room_id: str, limit: int) -> list[dict[str, Any]]:
     originals: list[dict[str, Any]] = []
     statuses: dict[str, str] = {}
     for event in _room_events(room_id, limit):
-        if event["type"] != CARD_TYPE:
-            continue
         content = event.get("content", {})
+        marked = any(
+            isinstance(layer, dict) and layer.get("msgtype") == "m.notice" and layer.get(CARD_TYPE) is True
+            for layer in (content, content.get("m.new_content"))
+        )
+        if event["type"] != CARD_TYPE and not (event["type"] == "m.room.message" and marked):
+            continue
         relation = content.get("m.relates_to") or {}
         if relation.get("rel_type") == "m.replace":
             statuses[relation["event_id"]] = content.get("m.new_content", content).get("status")

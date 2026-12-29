@@ -189,7 +189,6 @@ def _resolve_every_endpoint(shape: _Shape, monkeypatch: pytest.MonkeyPatch) -> d
         request,
         runtime_paths=shape.runtime_paths,
         config=shape.config,
-        runner_token=TOKEN,
     )
     assert not isinstance(route, WorkerFailure), route
     context = sandbox_runner._prepare_execute_request(
@@ -388,7 +387,6 @@ def test_a_tool_without_a_base_dir_runs_in_the_agent_workspace(tmp_path: Path, s
         request,
         runtime_paths=shape.runtime_paths,
         config=shape.config,
-        runner_token=TOKEN,
     )
     assert not isinstance(route, WorkerFailure), route
     context = sandbox_runner._prepare_execute_request(

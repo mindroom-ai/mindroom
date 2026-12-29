@@ -467,7 +467,6 @@ class DesktopBridge:
     monotonic_clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     journal_path: Path | None = None
-    legacy_journal_path: Path | None = None
     preserved_controller_keys: frozenset[str] = frozenset()  # Saved pins excluded for this temporary run.
     display_sleep_assertion: DisplaySleepAssertion = field(default_factory=DisplaySleepAssertion)
     escape_monitor_factory: Callable[[Callable[[], None]], EscapeInterruptMonitor] | None = None
@@ -537,7 +536,6 @@ class DesktopBridge:
         self._journal = DesktopCommandJournal.load(
             self.journal_path,
             controller_key=self._primary_controller_key(),
-            legacy_path=self.legacy_journal_path,
         )
         if self.policy.control_lease_expires_at_ms is not None:
             remaining_seconds = max(0.0, self.policy.control_lease_expires_at_ms / 1000 - self.clock())

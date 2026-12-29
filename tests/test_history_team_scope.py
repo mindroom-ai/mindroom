@@ -158,7 +158,6 @@ async def test_a_team_turn_prepares_its_scope_once_on_the_leader_model(
         prompt="Current prompt",
         transient_context_messages=(),
         response_sender_id=None,
-        current_event_id=None,
         config=config,
         runtime_paths=runtime_paths,
         timezone="UTC",

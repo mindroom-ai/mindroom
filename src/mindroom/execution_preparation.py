@@ -88,6 +88,7 @@ __all__ = [
     "PreparedExecutionContext",
     "ThreadHistoryRenderLimits",
     "prepare_execution_context",
+    "prepared_history_with_scheduled_limit",
     "render_current_prompt",
     "render_prepared_messages_text",
     "transient_turn_messages",
@@ -443,7 +444,7 @@ def _messages_with_current_prompt(
 def transient_turn_messages(ctx: ResponseTurnContext, standing: str) -> tuple[Message, ...]:
     """Place standing context before the runtime's separate turn-start messages."""
     stem = (Message(role="user", content=standing, is_turn_context=True),) if standing else ()
-    return (*stem, *ctx.runtime_context_messages)
+    return (*(ctx.stored_turn_context or ()), *stem, *ctx.runtime_context_messages)
 
 
 def render_prepared_messages_text(messages: Sequence[Message]) -> str:
@@ -722,30 +723,30 @@ def _replayed_scope_history(
     return replayed_history(scope_context.session, scope_context.scope, history_settings, replay_plan)
 
 
-def _prepared_history_with_scheduled_limit(
+def prepared_history_with_scheduled_limit(
     prepared_history: PreparedHistoryState,
     max_persisted_messages: int,
 ) -> PreparedHistoryState:
     """Limit persisted replay for this scheduled turn without permitting sticky pruning."""
-    prepared_history = replace(prepared_history, allow_tool_output_pruning=False)
-    if max_persisted_messages <= 0:
-        return replace(
-            prepared_history,
-            replay_plan=NO_STORED_HISTORY,
-            replays_persisted_history=False,
-        )
     plan = prepared_history.replay_plan
-    if plan is None or not plan.add_history_to_context or plan.mode == "disabled":
-        return prepared_history
-    if plan.num_history_messages is not None and plan.num_history_messages <= max_persisted_messages:
-        return prepared_history
+    replays_history = prepared_history.replays_persisted_history
+    if max_persisted_messages <= 0:
+        plan = NO_STORED_HISTORY
+        replays_history = False
+    elif plan is not None:
+        if (
+            plan.add_history_to_context
+            and plan.mode != "disabled"
+            and (plan.num_history_messages is None or plan.num_history_messages > max_persisted_messages)
+        ):
+            plan = replace(plan, mode="limited", num_history_messages=max_persisted_messages, cut_to_fit=False)
+        elif plan.cut_to_fit:
+            plan = replace(plan, cut_to_fit=False)
     return replace(
         prepared_history,
-        replay_plan=replace(
-            plan,
-            mode="limited",
-            num_history_messages=max_persisted_messages,
-        ),
+        replay_plan=plan,
+        replays_persisted_history=replays_history,
+        allow_tool_output_pruning=False,
     )
 
 
@@ -884,7 +885,6 @@ async def prepare_execution_context(
     prompt: str,
     transient_context_messages: Sequence[Message],
     response_sender_id: str | None,
-    current_event_id: str | None,
     config: Config,
     runtime_paths: RuntimePaths,
     timezone: str,
@@ -911,11 +911,14 @@ async def prepare_execution_context(
         active_context_window=runtime_model.context_window,
     )
     attachment_context = _ThreadAttachmentContext(storage_path=runtime_paths.storage_root, room_id=ctx.room_id)
-    # Outside Matrix no message has a sender to name.
-    current_sender_id = None if ctx.outside_matrix else ctx.current_sender_id or ctx.requester_id
+    # Outside Matrix no message has a sender to name; a restored prompt is already rendered.
+    current_sender_id = (
+        None if ctx.outside_matrix or ctx.stored_turn_context is not None else ctx.current_sender_id or ctx.requester_id
+    )
     pipeline_timing = ctx.pipeline_timing
     thread_history = _without_untrusted_authorship_claims(ctx.thread_history, config, runtime_paths)
-    history_boundary_event_id = ctx.history_boundary_event_id or ctx.reply_to_event_id
+    current_event_id = ctx.reply_to_event_id
+    history_boundary_event_id = ctx.history_boundary_event_id or current_event_id
     # The prompt already holds a route's named messages; the current one stays as the history's boundary.
     held = set(ctx.prompt_source_event_ids) - {history_boundary_event_id}
     thread_history = thread_history and [message for message in thread_history if message.event_id not in held]
@@ -1020,7 +1023,7 @@ async def prepare_execution_context(
         pipeline_timing=pipeline_timing,
     )
     if scheduled_history_budget is not None:
-        prepared_history = _prepared_history_with_scheduled_limit(
+        prepared_history = prepared_history_with_scheduled_limit(
             prepared_history,
             max(0, scheduled_history_budget.limit - len(final_messages.context)),
         )

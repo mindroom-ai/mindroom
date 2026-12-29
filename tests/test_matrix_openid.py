@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 from structlog.testing import capture_logs
 
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
@@ -15,6 +16,7 @@ from mindroom.matrix_openid import (
     MatrixOpenIDToken,
     homeserver_binds_openid_audience,
     homeserver_openid_binding,
+    verify_bound_matrix_openid,
     verify_matrix_openid,
 )
 from tests.computer_helpers import ComputerPeer
@@ -78,6 +80,50 @@ async def test_verify_matrix_openid_returns_subject(homeserver: tuple[ComputerPe
     """Returns the verified Matrix subject from the homeserver."""
     _, paths = homeserver
     assert await verify_matrix_openid(TOKEN, paths) == "@alice:example.org"
+
+
+@pytest.mark.asyncio
+async def test_bound_verification_reuses_only_its_own_connection(tmp_path: Path) -> None:
+    """The ordered checks reuse one connection per verification without sharing cookies."""
+    peer = ComputerPeer(expected_audience=AUDIENCE)
+    userinfo = "/_matrix/federation/v1/openid/userinfo"
+    versions = "/_matrix/client/versions"
+    requests: list[tuple[str, object, str | None]] = []
+
+    async def record(request: web.Request) -> web.Response:
+        assert request.transport is not None
+        requests.append((request.path, request.transport, request.headers.get("Cookie")))
+        if request.path == userinfo:
+            response = await peer.openid(request)
+            response.set_cookie("probe", "not-for-the-next-request")
+            return response
+        return await peer.versions(request)
+
+    app = web.Application()
+    app.router.add_get(userinfo, record)
+    app.router.add_get(versions, record)
+    async with TestServer(app) as server:
+        # A default aiohttp cookie jar accepts cookies from hostnames, not IP literals.
+        paths = resolve_runtime_paths(
+            config_path=tmp_path / "config.yaml",
+            storage_path=tmp_path,
+            process_env={
+                "MATRIX_HOMESERVER": str(server.make_url("").with_host("localhost")),
+                "MATRIX_SERVER_NAME": "example.org",
+                "MINDROOM_PUBLIC_URL": AUDIENCE,
+            },
+        )
+        for _ in range(2):
+            assert await verify_bound_matrix_openid(TOKEN, paths, binding_required_detail="Binding required") == (
+                "@alice:example.org"
+            )
+
+    assert [path for path, _, _ in requests] == [userinfo, versions, userinfo] * 2
+    assert all(cookie is None for _, _, cookie in requests)
+    first, second = requests[0][1], requests[3][1]
+    assert first is not second
+    assert all(transport is first for _, transport, _ in requests[:3])
+    assert all(transport is second for _, transport, _ in requests[3:])
 
 
 @pytest.mark.asyncio

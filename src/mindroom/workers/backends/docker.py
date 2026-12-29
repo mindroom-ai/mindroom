@@ -33,6 +33,7 @@ from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES, SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.storage_format import inspect_primary_storage_format
 from mindroom.tls_trust import httpx_ssl_context
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 from mindroom.tool_system.worker_routing import (
@@ -392,7 +393,13 @@ def _new_worker_metadata(worker_key: str, container_name: str, now: float) -> _D
     )
 
 
-def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[str] | None = None) -> None:
+def _migrate_worker_metadata(
+    workers_root: Path,
+    *,
+    prefix: str,
+    rewrite_control_records: bool,
+    blockers: list[str] | None = None,
+) -> None:
     def create_idle_record(worker_key: str) -> None:
         paths = _docker_worker_paths(workers_root, worker_dir_name(worker_key))
         if paths.root.is_symlink() or paths.metadata_dir.is_symlink():
@@ -401,13 +408,14 @@ def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[
         name = _container_name_for_worker(worker_key, prefix=prefix, runtime_namespace=namespace)
         metadata = _new_worker_metadata(worker_key, name, time.time())
         metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
-        save_worker_metadata(paths, metadata, ensure_root=True, create_only=True)
+        save_worker_metadata(paths, metadata, create_only=True)
 
     namespace = _runtime_namespace_for_workers_root(workers_root)
     migrate_legacy_docker_worker_records(
         workers_root,
         control_root=workers_root / _WORKER_CONTROL_DIRNAME,
         create_idle_record=create_idle_record,
+        rewrite_control_records=rewrite_control_records,
         blockers=blockers,
     )
 
@@ -415,7 +423,12 @@ def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[
 def migrate_docker_worker_metadata(runtime_paths: RuntimePaths, *, blockers: list[str] | None = None) -> None:
     """Bring preexisting Docker worker metadata up to date without opening a Docker client."""
     workers_root = docker_workers_root(runtime_paths.storage_root)
-    _migrate_worker_metadata(workers_root, prefix=docker_worker_name_prefix(runtime_paths), blockers=blockers)
+    _migrate_worker_metadata(
+        workers_root,
+        prefix=docker_worker_name_prefix(runtime_paths),
+        rewrite_control_records=True,
+        blockers=blockers,
+    )
 
 
 def _set_docker_request_timeout(client: _DockerClient, timeout_seconds: float) -> None:
@@ -615,7 +628,13 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         )
         self._runtime_namespace = _runtime_namespace_for_workers_root(self._workers_root)
         self._workers_root.mkdir(parents=True, exist_ok=True)
-        _migrate_worker_metadata(self._workers_root, prefix=self.config.name_prefix)
+        # Earlier startups could stamp v2 while a mounted record was inaccessible. Only look for
+        # missing control records on v2; normal reads already handle retired fields in existing ones.
+        _migrate_worker_metadata(
+            self._workers_root,
+            prefix=self.config.name_prefix,
+            rewrite_control_records=not inspect_primary_storage_format(self._storage_root).v2_converged,
+        )
 
     def begin_shutdown(self) -> None:
         """Wake in-flight readiness waits before draining leases or worker locks."""
@@ -987,7 +1006,6 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         save_worker_metadata(
             paths,
             metadata,
-            ensure_root=True,
             lock=self._metadata_lock,
         )
 

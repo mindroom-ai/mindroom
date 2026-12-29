@@ -457,8 +457,8 @@ models:
     id: gpt-6.2-sol
     provider: openai
   # --- Google ---
-  gemini_hydrogen:
-    id: gemini-4-hydrogen
+  gemini_helium:
+    id: gemini-helium
     provider: google
   # --- OpenRouter ---
   deepseek:

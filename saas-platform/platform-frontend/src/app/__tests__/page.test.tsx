@@ -33,6 +33,15 @@ const hero = () => within(document.querySelector('section') as HTMLElement)
 const selfHost = () => within(document.getElementById('self-host') as HTMLElement)
 
 describe('LandingPage', () => {
+  it('credits All Purpose in the footer', () => {
+    render(<LandingPage />)
+
+    const footer = within(document.querySelector('footer')!)
+    const credit = footer.getByRole('link', { name: 'Supported by All Purpose' })
+    expect(credit).toHaveAttribute('href', 'https://allpurpose.com/')
+    expect(within(credit).getByRole('img', { name: 'All Purpose' })).toHaveAttribute('src', '/res/branding/all-purpose-light.svg')
+  })
+
   it('links to the public documentation', () => {
     render(<LandingPage />)
 
@@ -176,7 +185,7 @@ describe('LandingPage', () => {
   it('shows the painted house in the hero', () => {
     render(<LandingPage />)
 
-    expect(hero().getByRole('img', { name: /A painted house cut open to show its rooms/ })).toBeInTheDocument()
+    expect(hero().getByRole('img', { name: /A painted house .* in the shape of the M in MindRoom’s logo/ })).toBeInTheDocument()
   })
 
   it('gives every use case a painted agent avatar', () => {
@@ -191,25 +200,20 @@ describe('LandingPage', () => {
     }
   })
 
-  it('gives every reason its room painting and a docs link, in floor order', () => {
+  it('links every reason to its docs section', () => {
     render(<LandingPage />)
 
-    const why = within(document.getElementById('why') as HTMLElement)
-    const rooms = why.getAllByRole('article')
-    expect(rooms).toHaveLength(6)
-    const destinations = rooms.map((room) => {
-      const painting = room.querySelector('img')
-      expect(painting).toHaveAttribute('alt', '')
-      expect(painting).toHaveAttribute('loading', 'lazy')
-      return [painting?.getAttribute('src'), within(room).getByRole('link').getAttribute('href')]
-    })
-    expect(destinations).toEqual([
-      ['/house/attic.avif', 'https://docs.mindroom.chat/#they-remember-and-keep-improving'],
-      ['/house/workshop.avif', 'https://docs.mindroom.chat/#agents-that-know-you-and-your-work'],
-      ['/house/hall.avif', 'https://docs.mindroom.chat/#works-where-you-already-are'],
-      ['/house/living-room.avif', 'https://docs.mindroom.chat/#a-chat-app-built-for-agents'],
-      ['/house/front-door.avif', 'https://docs.mindroom.chat/#safe-to-give-real-access'],
-      ['/house/bedroom.avif', 'https://docs.mindroom.chat/#private-where-it-matters'],
+    const reasons = within(within(document.getElementById('why') as HTMLElement).getByRole('list')).getAllByRole('listitem')
+    expect(reasons.map((reason) => {
+      const link = within(reason).getByRole('link')
+      return [link.textContent, link.getAttribute('href')]
+    })).toEqual([
+      ['Memory that keeps improving', 'https://docs.mindroom.chat/#they-remember-and-keep-improving'],
+      ['Connected to your tools and documents', 'https://docs.mindroom.chat/#agents-that-know-you-and-your-work'],
+      ['Works where you already are', 'https://docs.mindroom.chat/#works-where-you-already-are'],
+      ['A chat app built for agents', 'https://docs.mindroom.chat/#a-chat-app-built-for-agents'],
+      ['Safe to give real access', 'https://docs.mindroom.chat/#safe-to-give-real-access'],
+      ['Private where it matters', 'https://docs.mindroom.chat/#private-where-it-matters'],
     ])
   })
 

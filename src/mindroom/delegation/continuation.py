@@ -35,11 +35,12 @@ from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
     CONTINUE_SUBAGENT,
+    PARENT_DELEGATION_ID_KEY,
     SPENT_RUNS_KEY,
     interrupted_by_restart,
 )
 from mindroom.delegation.workers import validate_sandbox_child
-from mindroom.history.interrupted_replay import render_stopped_attempt
+from mindroom.history.interrupted_replay import stopped_attempt_account
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
 from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
 from mindroom.session_storage.checkpoint import retry_checkpoint_read
@@ -57,9 +58,10 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
+    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["continued_subagent_job"]
+__all__ = ["checkpoint_tool_trace", "continuation_prompt", "continued_subagent_job"]
 
 # How many of a job's continuations its saved adapter counts, so the count survives further restarts.
 _CONTINUATIONS_KEY = "restart_continuations"
@@ -85,13 +87,12 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
 
     Called in the tool context of the job's conversation, as a reply's ``continue_subagent`` call is. The child's
     handle is settled first, so this writes state. The job continues only from a turn the restart settled: a turn
-    that ended on its own stands, and a turn left paused, for an approval or a nested subagent, holds no run history
-    replays. The continuation is a follow-up turn of the same subagent, which the caller's delegation and the
-    requester's access must still allow. Its task, which the room shows as the turn's label, stays the cut-short
-    turn's; the child is sent the continuation prompt instead (`_continuation_prompt`), after its history, which holds
-    the cut-short run's own messages as far as its history limits replay them. The prompt is built here once and
-    saved with the job: only this turn's first response starts on it, and a restart that stops the turn before its
-    first call sends it again.
+    that ended on its own stands, and a turn left paused for an approval holds no run history replays. The
+    continuation is a follow-up turn of the same subagent, which the caller's delegation and the requester's access
+    must still allow. Its task, which the room shows as the turn's label, stays the cut-short turn's; the child is
+    sent the continuation prompt instead (`_continuation_prompt`), after its history, which holds the cut-short run's
+    own messages as far as its history limits replay them. The prompt is built here once and saved with the job: only
+    this turn's first response starts on it, and a restart that stops the turn before its first call sends it again.
 
     Only the call of a workflow run is kept from a wait for approvals (`waited_for_approval`), and no restart cut
     that short. Its turn is still paused when the stop left it so: the job then resumes that same turn, asking about
@@ -314,6 +315,7 @@ async def _continued_cost(
     if child.workflow_run_id is not None:
         return None
     cost = _retained_restart_cost(job)
+    await _add_interrupted_subagents(child, cost, config, runtime_paths, runtime)
     # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
     own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
     if run is not None:
@@ -329,6 +331,40 @@ async def _continued_cost(
         cost.received.add(child.delegation_id)
     cost.unknown |= bool(cost.received)
     return cost
+
+
+async def _add_interrupted_subagents(
+    child: DelegationChild,
+    cost: SubagentCost,
+    config: Config,
+    paths: RuntimePaths,
+    runtime: ToolJobRuntime,
+) -> None:
+    """Recover this turn's unread spend after the journal settles jobs at every depth."""
+    by_parent: dict[str, list[BackgroundJob]] = {}
+    for job in runtime.retained_jobs():
+        parent = job.adapter.get(PARENT_DELEGATION_ID_KEY)
+        if isinstance(parent, str) and not job.consumed:
+            by_parent.setdefault(parent, []).append(job)
+
+    async def add(parent: DelegationChild, receipts: SubagentCost) -> None:
+        for job in by_parent.get(parent.delegation_id, ()):
+            child = delegation_child(job)
+            if not child.has_job_cost(job.adapter):
+                continue
+            usd, unknown = child.cost_usd, child.cost_unknown
+            if job.status == "interrupted" and child.delegation_id in by_parent:
+                # A finished child already includes all its descendants. A restart can cut off that settlement.
+                run = await read_child_run(child, config, paths)
+                earlier = SubagentCost.from_metadata(run.metadata if run is not None else None)
+                await add(child, earlier)
+                extra = (earlier.usd or 0.0) - (child.subagents_cost_usd or 0.0)
+                if extra > 0:
+                    usd = (usd or 0.0) + extra
+                unknown |= earlier.unknown
+            receipts.record_receipt(child.delegation_id, usd, unknown=unknown)
+
+    await add(child, cost)
 
 
 def _retained_restart_cost(job: BackgroundJob) -> SubagentCost:
@@ -357,7 +393,7 @@ async def _sent_or_resumed(
         return run.unfinished_handoff("Restart interrupted the cost-limited child.")
     prompt = await _continuation_prompt(job, child, run, config)
     if prompt is None:
-        return "its turn's run holds calls recovery could not finish, as a run paused for a decision or a subagent does"
+        return "its turn's run holds calls recovery could not finish, as a run paused for a decision does"
     return prompt, None, run
 
 
@@ -414,24 +450,27 @@ async def _continuation_prompt(
         return sent if child.workflow_run_id is None else None
     if not is_recovered_run(run):
         return None if run.tools else sent
+    guidance, account = (
+        stopped_attempt_account(checkpoint_tool_trace(run, config), partial_text="") if run.tools else ("", "")
+    )
     # The prompt of a workflow run's call is sent whole: what it asks for may stand at its end.
-    clip = len(sent) > _MAX_TASK_CHARACTERS and child.workflow_run_id is None
-    task = f"{sent[:_MAX_TASK_CHARACTERS]}…" if clip else sent
+    return continuation_prompt(sent, guidance, account, config, clip=child.workflow_run_id is None)
+
+
+def continuation_prompt(sent: str, guidance: str, account: str, config: Config, *, clip: bool = True) -> str:
+    """Tell the agent to continue its original task with the account of the interrupted turn."""
+    task = f"{sent[:_MAX_TASK_CHARACTERS]}…" if clip and len(sent) > _MAX_TASK_CHARACTERS else sent
     note = config.get_prompt("SUBAGENT_RESTART_CONTINUATION_PROMPT")
-    account = _calls_account(run, config) if run.tools else ""
-    parts = (note, f"<interrupted_task>\n{task}\n</interrupted_task>", account)
-    return "\n\n".join(part for part in parts if part)
+    head = " ".join(part for part in (note, guidance) if part)
+    return "\n\n".join(part for part in (head, f"<interrupted_task>\n{task}\n</interrupted_task>", account) if part)
 
 
-def _calls_account(run: RunRecord, config: Config) -> str:
-    """Render the cut-short run's calls as the bounded account a replayed reply's prompt gets of its stopped attempt.
-
-    The child's history replays the recovered run like any other turn, so its limits may leave the run's calls out;
-    the account names each call from its preview either way, and which ones were cut short.
-    """
+def checkpoint_tool_trace(run: RunRecord, config: Config) -> list[ToolTraceEntry]:
+    """Read bounded tool previews even when history limits leave a cut-short run's calls out."""
     preview_limits = config.defaults.tool_trace_preview.to_limits()
-    finished, cut_short = [], []
+    entries = []
     for tool in run.tools or ():
-        entry = replace(format_tool_completed_event(tool.call, preview_limits=preview_limits), call=None)
-        (cut_short if tool.result == INTERRUPTED_CALL_RESULT else finished).append(entry)
-    return render_stopped_attempt(partial_text="", completed_tools=finished, interrupted_tools=cut_short)
+        entry = format_tool_completed_event(tool.call, preview_limits=preview_limits)
+        kind = "tool_call_started" if tool.result == INTERRUPTED_CALL_RESULT else entry.type
+        entries.append(replace(entry, call=None, type=kind))
+    return entries

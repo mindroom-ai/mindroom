@@ -14,10 +14,9 @@ from dataclasses import dataclass, replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
-import nio
 import pytest
 from structlog.testing import capture_logs
 
@@ -98,7 +97,7 @@ from mindroom.tool_system.runtime_context import member_tool_scope, require_tool
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
 from tests.access_schema_support import with_current_room_member_access
-from tests.agent_tool_helpers import UnansweredCallTools, tool_policy
+from tests.agent_tool_helpers import tool_policy
 from tests.approval_continuation_helpers import RECEIPT_CALLS, RECEIPT_TEXT
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin, make_test_agent_bot, unique_room_send_responses
@@ -190,20 +189,11 @@ class _ProbeToolkit(Toolkit):
         return "remembered"
 
 
-class _ExternalProbeToolkit(UnansweredCallTools):
-    """The probe whose ``touch`` pauses for an answer from outside the loop, which nothing gives."""
-
-    unanswered = frozenset({"touch"})
-
-    def __init__(self) -> None:
-        super().__init__(name="probe", tools=[_ProbeToolkit().touch])
-
-
 @pytest.fixture
 def probe() -> Iterator[type[_ProbeToolkit]]:
     """Register the probe toolkits for the test and restore the built-in tools afterwards."""
     _ProbeToolkit.calls.clear()
-    with registered_toolkit(PROBE_TOOL, _ProbeToolkit), registered_toolkit(EXTERNAL_PROBE_TOOL, _ExternalProbeToolkit):
+    with registered_toolkit(PROBE_TOOL, _ProbeToolkit):
         yield _ProbeToolkit
 
 
@@ -524,43 +514,6 @@ async def test_an_approval_gated_call_pauses_the_run_before_it_executes(
     assert record.status is RunStatus.paused
     assert [requirement.needs_confirmation for requirement in record.requirements or []] == [True]
     assert reply.recorder.outcome == "suspended"
-
-
-@pytest.mark.asyncio
-async def test_a_pause_with_no_approval_to_ask_for_fails_the_reply(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    probe: type[_ProbeToolkit],
-) -> None:
-    """A run paused on an externally executed call that is not a delegation has nothing to resume it, so the reply fails.
-
-    The loop stores the ``PAUSED`` row; the turn driver records the failure on the turn recorder as an error and
-    writes it over the row, so the row no longer waits for an approval that never comes. The reply says why.
-    """
-    reply = _reply(
-        tmp_path,
-        monkeypatch,
-        [calls(tool_call("touch", "call_1", label="outside"))],
-        tools=(EXTERNAL_PROBE_TOOL,),
-    )
-    replaced = _runs_under_interrupted_records(monkeypatch, reply.storage)
-
-    text = await _respond(reply)
-
-    # Below the call it had shown, the reply ends with the failure's own paragraph.
-    assert text.split("\n\n")[-2:] == [
-        "🔧 `touch` [1] ⏳",
-        "⚠️ agent run 'run-1' paused on ['touch'] without an approval to ask for",
-    ]
-    assert probe.calls == []
-    [paused] = replaced
-    assert paused.status is RunStatus.paused
-    assert [requirement.needs_external_execution for requirement in paused.requirements or []] == [True]
-    record = _stored(reply)
-    assert is_interrupted_replay_run(record)
-    assert not record.requirements
-    assert reply.recorder.outcome == "interrupted"
-    assert reply.recorder.original_status is RunStatus.error
 
 
 @pytest.mark.asyncio
@@ -2256,48 +2209,6 @@ async def test_the_runner_leaves_a_paused_run_as_the_loop_stored_it(
     assert [requirement.needs_confirmation for requirement in record.requirements or []] == [True]
     [row] = usage_rows(reply.storage, paused.run_id)
     assert row["metrics"]["input_tokens"] == 7
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [True, False])
-async def test_the_runner_records_the_failure_over_a_pause_with_no_approval_to_ask_for(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    probe: type[_ProbeToolkit],
-    streaming: bool,
-) -> None:
-    """Through ``ResponseRunner``, a pause nothing can resume fails the reply, and the failure lands over the ``PAUSED`` row.
-
-    The loop stores the pause; the lifecycle owner then records the failure over the row as its interrupted-turn
-    record, so it no longer waits for an approval that never comes. The reply says why, streamed or delivered whole.
-    """
-    reply = _reply(
-        tmp_path,
-        monkeypatch,
-        [calls(tool_call("touch", "call_1", label="outside"), metrics=usage(7, 1))],
-        tools=(EXTERNAL_PROBE_TOOL,),
-    )
-    runner = _runner(reply)
-    presence = MagicMock(spec=nio.PresenceGetResponse)
-    presence.presence = "online" if streaming else "offline"
-    presence.last_active_ago = 0
-    runner.deps.runtime.client.get_presence = AsyncMock(return_value=presence)
-
-    await runner.generate_response(_request())
-
-    content = runner.deps.runtime.client.room_send.await_args.kwargs["content"]
-    body = content.get("m.new_content", content)["body"]
-    assert body.startswith("⚠️ agent run ")
-    assert body.endswith(" paused on ['touch'] without an approval to ask for")
-    assert probe.calls == []
-    session = reply.storage.load_session(SESSION_ID)
-    assert session is not None
-    [record] = session.runs
-    assert record.status is RunStatus.completed
-    assert record.metadata is not None
-    assert record.metadata["mindroom_original_status"] == "error"
-    assert record.metadata["mindroom_replay_state"] == "interrupted"
-    assert not record.requirements
 
 
 def _call_mirror(seen: list[tuple[str, bool, str | None]]) -> list[object]:

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -40,6 +39,7 @@ from mindroom.delivery_gateway import (
     StreamingDeliveryRequest,
     _reply_body,
     _segment_transaction_id,
+    _silent_run_trace,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
@@ -53,7 +53,6 @@ from mindroom.event_journal.matrix_delivery import (
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
 from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
-from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.final_delivery import (
     Cancelled,
     Completed,
@@ -67,6 +66,7 @@ from mindroom.final_delivery import (
 from mindroom.history.types import CompactionLifecycleFailure, CompactionLifecycleStart, CompactionOutcome
 from mindroom.hooks.context import AfterResponseContext, HookBindings, HookContextSupport, ResponseDraft, ResponseResult
 from mindroom.hooks.registry import HookRegistry
+from mindroom.llm.events import ReportedCall, ToolCompleted
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
 from mindroom.matrix.large_messages import (
@@ -94,13 +94,18 @@ from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutc
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, note_segment
-from mindroom.reply_scope import current_span, initial_write, terminal_write
+from mindroom.reply_scope import SpanHandle, current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
-from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
+from mindroom.tool_system.events import (
+    ToolTraceEntry,
+    message_tool_trace,
+    serialize_tool_trace,
+    tool_markers_out_of_text,
+)
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.turns.interactive_answers import bind_interactive_answers
@@ -125,14 +130,87 @@ from tests.test_turn_store import _in_room, _redact, _store
 from tests.tool_position_helpers import _SHELL, _marked
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
-    from mindroom.event_journal.backend import Transaction
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.runtime_protocols import OrchestratorRuntime
+
+
+async def test_silent_audit_projects_handoffs_without_moving_executions(journal_store: EventJournalStore) -> None:
+    """A displayed handoff keeps its earlier sibling; an undisplayed one stays where the journal recorded it."""
+    owner = journal_store.principal("test")
+    outer = ToolTraceEntry("tool_call_completed", "shell", tool_call_id="outer")
+    earlier = ToolTraceEntry("tool_call_completed", "demo", tool_call_id="earlier", result_preview="done")
+    handoff = ToolTraceEntry(
+        "tool_call_completed",
+        "demo",
+        tool_call_id="nested",
+        args_preview="mode=read",
+        background_job_id="a" * 16,
+    )
+    fallback = replace(handoff, tool_call_id="fallback", args_preview=None)
+    later = ToolTraceEntry("tool_call_completed", "demo", tool_call_id="nested", result_preview="ordinary result")
+    after = ToolTraceEntry("tool_call_completed", "demo", tool_call_id="after")
+    async with reply_span(owner, source_event_id="$silent", room_id=_ROOM_ID, show_tool_calls=False) as span:
+        for entry in (outer, later):
+            await owner.replies.record_tool_call(
+                span_id=span.span_id,
+                call_id=str(entry.tool_call_id),
+                entry_json=json.dumps(serialize_tool_trace((entry,))[0]),
+                now_ns=time.time_ns(),
+            )
+            if entry is outer:
+                await span.record_shell_handoffs(
+                    tuple(
+                        ToolCompleted(ReportedCall(call_id, "demo", {}, background_job_id=handoff.background_job_id))
+                        for call_id in ("nested", "fallback")
+                    ),
+                )
+        captured = (outer, earlier, handoff, later, after, handoff)
+        expected = (outer, fallback, later, earlier, handoff, after)
+        assert await _silent_run_trace(span, captured) == {
+            TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(expected))},
+        }
+
+
+@pytest.mark.parametrize("finished", [False, True], ids=["started", "success"])
+async def test_silent_audit_keeps_the_durable_retry_when_replay_cuts_its_card_short(
+    journal_store: EventJournalStore,
+    *,
+    finished: bool,
+) -> None:
+    """A refusal and its retry share an ID, so the interrupted card is not a durable outcome."""
+    owner = journal_store.principal("test")
+    retry = ToolTraceEntry("tool_call_started", "demo", tool_call_id="reused", args_preview="valid arguments")
+    refusal = ToolTraceEntry(
+        "tool_call_completed",
+        "demo",
+        tool_call_id="reused",
+        result_preview="denied",
+        is_error=True,
+    )
+    recorded = replace(retry, type="tool_call_completed", result_preview="done") if finished else retry
+    async with reply_span(owner, source_event_id="$silent", room_id=_ROOM_ID, placeholder_event_id="$progress") as span:
+        await owner.replies.record_tool_call(
+            span_id=span.span_id,
+            call_id="retry-row",
+            entry_json=json.dumps(serialize_tool_trace((recorded,))[0]),
+            now_ns=time.time_ns(),
+        )
+        shown = span.presentation("old work", (refusal, retry))
+        assert await span.runtime.write_ahead(span, shown) is ProgressPermission.SEND
+    restarted = replace(span.runtime, generation="restarted")
+    await restarted.start()
+    async with restarted.span_scope():
+        replay = await restarted.claim(sources=span.span.sources, room_id=_ROOM_ID, thread_id=None)
+        assert isinstance(replay, SpanHandle)
+        events = message_tool_trace(await _silent_run_trace(replay, ()))
+        assert events is not None
+        [outcome] = [entry for entry in events if entry.args_preview == retry.args_preview]
+        assert serialize_tool_trace((outcome,)) == serialize_tool_trace((recorded,))
 
 
 async def _empty_stream() -> AsyncIterator[str]:
@@ -147,7 +225,7 @@ _ROOM_ID = "!room:localhost"
 _AGENT_USER_ID = "@agent:localhost"
 _SEGMENT_PAYLOADS_RESULT_KEY = "io.mindroom.matrix_segment_payloads"
 # The drain timer the orderly shutdown tests set, not a hang bound: it sets both the wait for the response to finish
-# and the cleanup window after the cancel. The terminal publication's journal writes and the recovery proof can take
+# and the cleanup window after the cancel. The terminal publication's journal writes can take
 # over 0.4 s on a loaded host. The drain returns as soon as that work finishes, except in the repeated-cancel test,
 # whose publication waits for the cancel sent after the first window and so spends that whole window on every run.
 _SHUTDOWN_DRAIN_WINDOW_SECONDS = 2.0
@@ -199,6 +277,7 @@ def _delivered_event_response(
     event.event_id = event_id
     event.sender = _AGENT_USER_ID
     event.server_timestamp = timestamp
+    event.transaction_id = None
     event.source = {
         "event_id": event_id,
         "room_id": room_id,
@@ -221,7 +300,6 @@ def _gateway(
     tmp_path: Path,
     outbox: MatrixDeliveryView | None = None,
     *,
-    sending_device_id: str | None = "CURRENT-DEVICE",
     turn_handoff: Callable[[tuple[str, ...]], None] = ignore_final_delivery_handoff,
     large_message_strategy: _LargeMessageStrategy = "sidecar",
 ) -> DeliveryGateway:
@@ -261,7 +339,6 @@ def _gateway(
             response_hooks=TestTurnDeliveryGoesThroughTheOutbox._hooks(),
             outbox=outbox if outbox is not None else make_outbox_mock(),
             turn_handoff=turn_handoff,
-            sending_device_id=lambda: sending_device_id,
         ),
     )
 
@@ -1777,12 +1854,13 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         claimed = await outbox.load_matrix_delivery(delivery_id="$cause", stage=DeliveryStage.FINAL)
         assert claimed is not None
         gateway = _gateway(tmp_path, outbox)
-        gateway.deps.runtime.client.room_get_event.return_value = _delivered_event_response(
-            _ROOM_ID,
-            "$sent",
-            content=held,
-        )
-        gateway.deps.runtime.client.room_get_event.side_effect = None
+        # Only an agent's account sends its replies without their markers.
+        client = gateway.deps.runtime.client
+        client.user_id = "@mindroom_agent:localhost"
+        response = _delivered_event_response(_ROOM_ID, "$sent", content=held)
+        response.event.sender = client.user_id
+        client.room_get_event.return_value = response
+        client.room_get_event.side_effect = None
 
         projections = await gateway._observe_delivered(claimed, "$sent")
 
@@ -1988,6 +2066,31 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             outcome = await final_in_span(gateway, alice, self._final_request(interactive_text))
 
         assert outcome.event_id == "$sent"
+
+    async def test_a_delivery_that_comes_back_empty_acknowledges_and_projects_nothing(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """An event without content shows no message, so the outbox settles it and the conversation gains none."""
+        gateway = _gateway(tmp_path, alice)
+        gateway.deps.runtime.client.room_get_event.return_value = _delivered_event_response(
+            _ROOM_ID,
+            "$sent",
+            content={},
+        )
+        gateway.deps.runtime.client.room_get_event.side_effect = None
+        interactive_text = """```interactive
+{"question":"Pick","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}
+```"""
+        delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "Pick"})
+
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
+            await final_in_span(gateway, alice, self._final_request(interactive_text))
+
+        assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id == "$sent"
+        page = await alice.read_conversation(room_id=_ROOM_ID, thread_id=None, limit=10)
+        assert (page.messages, page.refresh_pending) == ((), ())
 
     async def test_a_send_with_no_turn_behind_it_stays_out_of_the_outbox(
         self,
@@ -3213,85 +3316,53 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert kept["text"] == lead + "…"
         assert kept["segments"] == segments[:1]
 
-    async def test_recovery_from_a_new_device_sends_only_the_missing_continuations(
+    async def test_recovery_resends_every_segment_under_its_first_transaction(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
     ) -> None:
-        """Adopting the primary event must not strand or duplicate continuations.
-
-        The earlier device crashed between the primary send and the
-        continuations, and one continuation did land. Transaction IDs are
-        scoped to the dead device, so the replacement device cannot resend
-        blindly: each segment is matched by its exact frozen content and only
-        the missing one goes out, under its stable derived transaction ID.
-        """
+        """A split reply interrupted between its segments is sent whole again, so Matrix drops the ones it already has."""
         gateway = _gateway(tmp_path, alice, large_message_strategy="split")
-        answer = "\n\n".join(f"## Part {index}\n\n" + "x" * 500 for index in range(200))
-
-        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=_failed_delivery())):
-            await final_in_span(gateway, alice, self._final_request(answer))
+        first_attempt = AsyncMock(
+            side_effect=[
+                DeliveredMatrixEvent("$primary", {}),
+                DeliveredMatrixEvent("$second", {}),
+                _failed_delivery(),
+            ],
+        )
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", first_attempt):
+            await final_in_span(gateway, alice, self._final_request("x" * 140_000))
+        assert first_attempt.await_count == 3
         row = await _turn_row(alice, DeliveryStage.FINAL)
-        assert row.acknowledged_event_id is None
-        assert row.result is not None
         continuations = row.result[_SEGMENT_PAYLOADS_RESULT_KEY]
-        assert isinstance(continuations, list)
-        assert len(continuations) >= 2
-
-        async def found_events(
-            _client: object,
-            _room_id: str,
-            *,
-            delivery_content: Mapping[str, object],
-            **_kwargs: object,
-        ) -> str | None:
-            if delivery_content == row.payload:
-                return "$primary"
-            return None
-
-        missing_indices = [index for index in range(len(continuations)) if index != 1]
-        recovered_gateway = _gateway(tmp_path, alice, sending_device_id="NEW-DEVICE", large_message_strategy="split")
-        delivered = DeliveredMatrixEvent("$continuation", {})
-        with (
-            patch(
-                "mindroom.delivery_gateway.find_outbox_delivery_event_id_via_room_messages",
-                AsyncMock(side_effect=found_events),
+        assert len(continuations) >= 3
+        frozen = [
+            (row.payload, row.transaction_id),
+            *(
+                (content, _segment_transaction_id(row.transaction_id, index))
+                for index, content in enumerate(continuations, start=1)
             ),
-            patch(
-                "mindroom.delivery_gateway.missing_outbox_delivery_copy_indices_via_room_messages",
-                AsyncMock(return_value=missing_indices),
-            ),
-            patch(
-                "mindroom.delivery_gateway.send_frozen_outcome",
-                AsyncMock(return_value=delivered),
-            ) as send,
-        ):
-            recovered = await recovered_gateway.recover_deliveries()
-
-        assert recovered.recovered == 1
-        assert [call.args[2] for call in send.await_args_list] == [continuations[i] for i in missing_indices]
-        assert [call.kwargs["transaction_id"] for call in send.await_args_list] == [
-            _segment_transaction_id(row.transaction_id, index + 1) for index in missing_indices
         ]
+
+        retry = AsyncMock(return_value=DeliveredMatrixEvent("$primary", {}))
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", retry):
+            assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
+
+        sent, resent = (
+            [(call.args[2], call.kwargs["transaction_id"]) for call in attempt.await_args_list]
+            for attempt in (first_attempt, retry)
+        )
+        assert sent == frozen[:3]
+        assert resent == frozen
+        assert len({transaction_id for _content, transaction_id in frozen}) == len(frozen)
         assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id == "$primary"
 
-    @pytest.mark.parametrize(
-        ("recovery_device", "leave_during_copy_scan"),
-        [
-            pytest.param("CURRENT-DEVICE", False, id="same-device"),
-            pytest.param("NEW-DEVICE", False, id="new-device"),
-            pytest.param("NEW-DEVICE", True, id="departure-during-copy-scan"),
-        ],
-    )
     async def test_stale_split_reply_adopts_only_the_primary(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
-        recovery_device: str,
-        *,
-        leave_during_copy_scan: bool,
     ) -> None:
-        """Recovery records the primary that landed but cannot repair tails after departure."""
+        """Recovery records the primary that landed but cannot send the missing tails after departure."""
         await admit_room_membership(alice, _ROOM_ID, "join")
         live = _gateway(tmp_path, alice, large_message_strategy="split")
         first_attempt = AsyncMock(side_effect=[DeliveredMatrixEvent("$primary", {}), _failed_delivery()])
@@ -3312,20 +3383,13 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         )
         assert isinstance(prior, nio.Event)
 
-        async def rejoin() -> None:
-            await admit_room_membership(alice, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
-            await admit_room_membership(alice, _ROOM_ID, "join")
-
-        async def read_history(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
-            if leave_during_copy_scan and history.await_count == 2:
-                await rejoin()
-            return nio.RoomMessagesResponse(room_id=_ROOM_ID, chunk=[prior], start="start", end=None)
-
-        recovery = _gateway(tmp_path, alice, sending_device_id=recovery_device, large_message_strategy="split")
-        history = AsyncMock(side_effect=read_history)
+        recovery = _gateway(tmp_path, alice, large_message_strategy="split")
+        history = AsyncMock(
+            return_value=nio.RoomMessagesResponse(room_id=_ROOM_ID, chunk=[prior], start="start", end=None),
+        )
         recovery.deps.runtime.client.room_messages = history
-        if not leave_during_copy_scan:
-            await rejoin()
+        await admit_room_membership(alice, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
+        await admit_room_membership(alice, _ROOM_ID, "join")
         sent = AsyncMock(return_value=DeliveredMatrixEvent("$unwanted-tail", {}))
         with patch("mindroom.delivery_gateway.send_frozen_outcome", sent):
             recovered = await recovery.recover_deliveries()
@@ -3335,7 +3399,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert adopted.acknowledged_event_id == "$primary"
         assert not adopted.retired
         sent.assert_not_awaited()
-        assert history.await_count == (2 if leave_during_copy_scan else 1)
+        history.assert_awaited_once()
 
     async def test_delivery_identity_is_included_in_the_validated_event_size(
         self,
@@ -3890,13 +3954,11 @@ class TestARacedAcknowledgementSpeaksForTheRow:
             store=alice,
             send=losing_send,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id="DEVICE1",
         )
         winning = MatrixDeliveryWorker(
             store=alice,
             send=winning_send,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id="DEVICE1",
         )
 
         loser = asyncio.create_task(losing.flush(delivery_id="turn-1", stage=DeliveryStage.FINAL))
@@ -3915,18 +3977,14 @@ class TestARacedAcknowledgementSpeaksForTheRow:
     ) -> None:
         """The same rule on the branch that adopts an answer instead of sending one.
 
-        A row attempted by a device this process is no longer logged in as
-        makes the frozen transaction ID stop being proof, so both flushes read
-        the room rather than send. Adoption is still an acknowledgement, and
-        still has exactly one winner.
+        A row attempted in an ended membership must not be sent again, so both
+        flushes read the room instead. Adoption is still an acknowledgement,
+        and still has exactly one winner.
         """
         await self._enqueue(alice)
         await alice.claim_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
-        await alice.record_matrix_delivery_device(
-            delivery_id="turn-1",
-            stage=DeliveryStage.FINAL,
-            device_id="OLD-DEVICE",
-        )
+        await admit_room_membership(alice, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
+        await admit_room_membership(alice, _ROOM_ID, "join")
 
         losing_lookup_started = asyncio.Event()
         finish_losing_lookup = asyncio.Event()
@@ -3947,14 +4005,12 @@ class TestARacedAcknowledgementSpeaksForTheRow:
             store=alice,
             send=never_sends,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id="NEW-DEVICE",
             resolve_delivered=losing_lookup,
         )
         winning = MatrixDeliveryWorker(
             store=alice,
             send=never_sends,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id="NEW-DEVICE",
             resolve_delivered=winning_lookup,
         )
 
@@ -3969,73 +4025,14 @@ class TestARacedAcknowledgementSpeaksForTheRow:
         assert stored.acknowledged_event_id == "$winner"
 
 
-async def test_process_shutdown_recovery_bypasses_saturated_ordinary_journal_reads(
-    journal_store: EventJournalStore,
-    alice: PrincipalStore,
-) -> None:
-    """A saturated ordinary read lane cannot starve an exact shutdown handoff proof."""
-    source_event_id = "$shutdown-owned:localhost"
-    turn = TurnRecord.create([source_event_id])
-    await alice.admit(
-        InboundEvent(
-            event_id=source_event_id,
-            room_id=_ROOM_ID,
-            thread_id=source_event_id,
-            kind=EventKind.MESSAGE,
-            event_class=EventClass.ACTIONABLE,
-            sender="@user:localhost",
-            origin_server_ts=1_000,
-            source={
-                "event_id": source_event_id,
-                "content": {"msgtype": "m.text", "body": "question"},
-            },
-        ),
-    )
-    turn_store = await _store(journal_store)
+class TestAttemptedDeliveryRecovery:
+    """Recovery resends an attempted row, or looks for what it left in the room when its membership has ended."""
 
-    backend = journal_store.backend
-    ordinary_capacity = (
-        backend._offload._executor._max_workers if isinstance(backend, SqliteBackend) else len(backend._pool)
-    )
-    ordinary_started = threading.Event()
-    release_ordinary = threading.Event()
-    started_count = 0
-    started_lock = threading.Lock()
-
-    def block_ordinary_read(transaction: Transaction) -> None:
-        nonlocal started_count
-        transaction.fetchone("SELECT 1 AS one")
-        with started_lock:
-            started_count += 1
-            if started_count == ordinary_capacity:
-                ordinary_started.set()
-        release_ordinary.wait()
-
-    ordinary_reads = tuple(asyncio.create_task(backend.read(block_ordinary_read)) for _ in range(ordinary_capacity))
-    proof: asyncio.Task[bool] | None = None
-    try:
-        assert await asyncio.to_thread(ordinary_started.wait, SETTLE_TIMEOUT_SECONDS), (
-            "ordinary journal reads did not saturate"
-        )
-        proof = asyncio.create_task(turn_store.response_recovery_ready(turn))
-        ready = await asyncio.wait_for(asyncio.shield(proof), timeout=SETTLE_TIMEOUT_SECONDS)
-    finally:
-        release_ordinary.set()
-        await asyncio.gather(*ordinary_reads)
-        if proof is not None and not proof.done():
-            await proof
-
-    assert ready is True
-
-
-class TestGenericDeliveryDeviceChangePolicy:
-    """Non-idempotent custom events retain debt when history cannot prove absence."""
-
-    async def test_first_claim_crash_replays_a_card_from_the_same_device(
+    async def test_first_claim_crash_replays_a_card(
         self,
         alice: PrincipalStore,
     ) -> None:
-        """Claim and device intent commit together before any process can die."""
+        """A card whose sender died between its claim and its send is still sent, without reading the room."""
         await alice.enqueue_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
@@ -4047,7 +4044,6 @@ class TestGenericDeliveryDeviceChangePolicy:
         await alice.claim_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
-            sending_device_id="DEVICE1",
         )
         sent: list[MatrixDelivery] = []
 
@@ -4055,187 +4051,17 @@ class TestGenericDeliveryDeviceChangePolicy:
             sent.append(delivery)
             return "$approval"
 
+        resolve = AsyncMock(return_value=None)
         worker = MatrixDeliveryWorker(
             store=alice,
             send=send,
             event_type="io.mindroom.tool_approval",
-            resend_after_reconciliation_miss=False,
-            sending_device_id="DEVICE1",
-            resolve_delivered=AsyncMock(return_value=None),
+            resolve_delivered=resolve,
         )
 
         assert await worker.flush(delivery_id="approval-card-1", stage=DeliveryStage.INITIAL) == "$approval"
         assert len(sent) == 1
-
-    async def test_reconciliation_miss_never_resends_a_clickable_event_from_a_new_device(
-        self,
-        alice: PrincipalStore,
-    ) -> None:
-        """A room-history miss is uncertainty, not proof that a prior card never landed."""
-        await alice.enqueue_matrix_delivery(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.INITIAL,
-            event_type="io.mindroom.tool_approval",
-            room_id=_ROOM_ID,
-            thread_id=None,
-            payload={"status": "pending"},
-        )
-        await alice.claim_matrix_delivery(delivery_id="approval-card-1", stage=DeliveryStage.INITIAL)
-        await alice.record_matrix_delivery_device(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id="OLD-DEVICE",
-        )
-        sent: list[MatrixDelivery] = []
-
-        async def send(delivery: MatrixDelivery) -> str:
-            sent.append(delivery)
-            return "$duplicate"
-
-        async def history_miss(_delivery: MatrixDelivery) -> str | None:
-            return None
-
-        worker = MatrixDeliveryWorker(
-            store=alice,
-            send=send,
-            event_type="io.mindroom.tool_approval",
-            resend_after_reconciliation_miss=False,
-            sending_device_id="NEW-DEVICE",
-            resolve_delivered=history_miss,
-        )
-
-        assert await worker.flush(delivery_id="approval-card-1", stage=DeliveryStage.INITIAL) is None
-        assert sent == []
-        retained = await alice.load_matrix_delivery(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.INITIAL,
-        )
-        assert retained is not None
-        assert retained.acknowledged_event_id is None
-        assert retained.sending_device_id == "OLD-DEVICE"
-
-    async def test_final_edit_is_adopted_instead_of_replayed_from_a_new_device(
-        self,
-        alice: PrincipalStore,
-    ) -> None:
-        """A delayed duplicate edit could otherwise overwrite a newer replacement."""
-        assert (
-            await alice.enqueue_matrix_delivery(
-                delivery_id="turn-1",
-                stage=DeliveryStage.FINAL,
-                room_id=_ROOM_ID,
-                thread_id=None,
-                payload={"msgtype": "m.text", "body": "* old answer"},
-                edits_event_id="$placeholder",
-            )
-            is not None
-        )
-        assert (
-            await alice.claim_matrix_delivery(
-                delivery_id="turn-1",
-                stage=DeliveryStage.FINAL,
-                sending_device_id="OLD-DEVICE",
-            )
-            is not None
-        )
-        send = AsyncMock(return_value="$duplicate-edit")
-        resolve = AsyncMock(return_value="$original-edit")
-        worker = MatrixDeliveryWorker(
-            store=alice,
-            send=send,
-            observe_delivered=ignore_delivered_projection,
-            sending_device_id="NEW-DEVICE",
-            resolve_delivered=resolve,
-        )
-
-        event_id = await worker.flush(delivery_id="turn-1", stage=DeliveryStage.FINAL)
-
-        assert event_id == "$original-edit"
-        resolve.assert_awaited_once()
-        send.assert_not_awaited()
-
-    async def test_an_absent_response_edit_replays_from_a_new_device(
-        self,
-        alice: PrincipalStore,
-    ) -> None:
-        """A response edit retains liveness when the prior device left no visible event."""
-        assert (
-            await alice.enqueue_matrix_delivery(
-                delivery_id="turn-1",
-                stage=DeliveryStage.FINAL,
-                room_id=_ROOM_ID,
-                thread_id=None,
-                payload={"msgtype": "m.text", "body": "* old answer"},
-                edits_event_id="$placeholder",
-            )
-            is not None
-        )
-        assert (
-            await alice.claim_matrix_delivery(
-                delivery_id="turn-1",
-                stage=DeliveryStage.FINAL,
-                sending_device_id="OLD-DEVICE",
-            )
-            is not None
-        )
-        send = AsyncMock(return_value="$duplicate-edit")
-        resolve = AsyncMock(return_value=None)
-        worker = MatrixDeliveryWorker(
-            store=alice,
-            send=send,
-            observe_delivered=ignore_delivered_projection,
-            sending_device_id="NEW-DEVICE",
-            resolve_delivered=resolve,
-        )
-
-        assert await worker.flush(delivery_id="turn-1", stage=DeliveryStage.FINAL) == "$duplicate-edit"
-        resolve.assert_awaited_once()
-        send.assert_awaited_once()
-        delivered = await alice.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
-        assert delivered is not None
-        assert delivered.acknowledged_event_id == "$duplicate-edit"
-        assert not delivered.retired
-
-    async def test_an_absent_terminal_approval_edit_replays_from_a_new_device(
-        self,
-        alice: PrincipalStore,
-    ) -> None:
-        """A terminal edit is safe to replay after its exact prior event is absent."""
-        await alice.enqueue_matrix_delivery(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.FINAL,
-            event_type="io.mindroom.tool_approval",
-            room_id=_ROOM_ID,
-            thread_id=None,
-            payload={"status": "approved"},
-            edits_event_id="$approval-card",
-        )
-        await alice.claim_matrix_delivery(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.FINAL,
-            sending_device_id="OLD-DEVICE",
-        )
-        send = AsyncMock(return_value="$duplicate-edit")
-        resolve = AsyncMock(return_value=None)
-        worker = MatrixDeliveryWorker(
-            store=alice,
-            send=send,
-            event_type="io.mindroom.tool_approval",
-            resend_after_reconciliation_miss=False,
-            sending_device_id="NEW-DEVICE",
-            resolve_delivered=resolve,
-        )
-
-        assert await worker.flush(delivery_id="approval-card-1", stage=DeliveryStage.FINAL) == "$duplicate-edit"
-        resolve.assert_awaited_once()
-        send.assert_awaited_once()
-        delivered = await alice.load_matrix_delivery(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.FINAL,
-        )
-        assert delivered is not None
-        assert delivered.acknowledged_event_id == "$duplicate-edit"
-        assert not delivered.retired
+        resolve.assert_not_awaited()
 
     async def test_a_stale_approval_edit_is_adopted_before_its_attempt_retires(
         self,
@@ -4254,7 +4080,6 @@ class TestGenericDeliveryDeviceChangePolicy:
         await alice.claim_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="OLD-DEVICE",
         )
         await admit_room_membership(alice, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
         await admit_room_membership(alice, _ROOM_ID, "join")
@@ -4264,8 +4089,6 @@ class TestGenericDeliveryDeviceChangePolicy:
             store=alice,
             send=send,
             event_type="io.mindroom.tool_approval",
-            resend_after_reconciliation_miss=False,
-            sending_device_id="NEW-DEVICE",
             resolve_delivered=resolve,
         )
 
@@ -4298,7 +4121,6 @@ class TestGenericDeliveryDeviceChangePolicy:
             await alice.claim_matrix_delivery(
                 delivery_id="turn-1",
                 stage=DeliveryStage.FINAL,
-                sending_device_id="DEVICE",
             )
             is not None
         )
@@ -4310,7 +4132,6 @@ class TestGenericDeliveryDeviceChangePolicy:
             store=alice,
             send=send,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id="DEVICE",
             resolve_delivered=resolve,
         )
 
@@ -4348,7 +4169,6 @@ class TestGenericDeliveryDeviceChangePolicy:
             store=alice,
             send=delayed_send,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id="DEVICE",
         )
         sending = asyncio.create_task(live.flush(delivery_id="turn-1", stage=DeliveryStage.FINAL))
         await send_started.wait()
@@ -4359,7 +4179,6 @@ class TestGenericDeliveryDeviceChangePolicy:
             store=alice,
             send=AsyncMock(return_value="$duplicate"),
             observe_delivered=ignore_delivered_projection,
-            sending_device_id="DEVICE",
             resolve_delivered=AsyncMock(return_value=None),
         )
         assert await recovery.flush(delivery_id="turn-1", stage=DeliveryStage.FINAL) is None
@@ -4370,74 +4189,6 @@ class TestGenericDeliveryDeviceChangePolicy:
         assert retired is not None
         assert retired.retired
         assert retired.acknowledged_event_id == "$late-answer"
-
-    @pytest.mark.parametrize("accepted_before_crash", [True, False], ids=["accepted", "history-miss"])
-    async def test_router_recovery_never_duplicates_an_unavailable_notice_after_device_change(
-        self,
-        tmp_path: Path,
-        alice: PrincipalStore,
-        *,
-        accepted_before_crash: bool,
-    ) -> None:
-        """Generic message recovery adopts the exact notice and treats a miss as uncertainty."""
-        delivery_id = "approval-unavailable:approval-1"
-        payload = {
-            "msgtype": "m.notice",
-            "body": "Requesting agent is unavailable.",
-            "io.mindroom.approval_unavailable_id": "approval-1",
-            "m.relates_to": {"m.in_reply_to": {"event_id": "$waiting"}},
-        }
-        await alice.enqueue_matrix_delivery(
-            delivery_id=delivery_id,
-            stage=DeliveryStage.FINAL,
-            room_id=_ROOM_ID,
-            thread_id=None,
-            payload=payload,
-        )
-        claimed = await alice.claim_matrix_delivery(
-            delivery_id=delivery_id,
-            stage=DeliveryStage.FINAL,
-            sending_device_id="OLD-DEVICE",
-        )
-        assert claimed is not None
-        prior_notice = nio.Event.parse_event(
-            {
-                "event_id": "$notice-old-device",
-                "room_id": _ROOM_ID,
-                "sender": _AGENT_USER_ID,
-                "origin_server_ts": 2_000,
-                "type": "m.room.message",
-                "content": dict(claimed.payload),
-            },
-        )
-        assert isinstance(prior_notice, nio.Event)
-        gateway = _gateway(tmp_path, alice, sending_device_id="NEW-DEVICE")
-        gateway.deps.runtime.client.room_messages = AsyncMock(
-            return_value=nio.RoomMessagesResponse(
-                room_id=_ROOM_ID,
-                chunk=[prior_notice] if accepted_before_crash else [],
-                start="start",
-                end=None,
-            ),
-        )
-        sent: list[MatrixDelivery] = []
-
-        async def send(delivery: MatrixDelivery) -> str:
-            sent.append(delivery)
-            return "$duplicate"
-
-        outcome = await gateway._response_delivery(send, handoff=None).recover()
-
-        recovered = await alice.load_matrix_delivery(delivery_id=delivery_id, stage=DeliveryStage.FINAL)
-        assert recovered is not None
-        if accepted_before_crash:
-            assert sent == []
-            assert outcome == RecoveryOutcome(recovered=1)
-            assert recovered.acknowledged_event_id == "$notice-old-device"
-        else:
-            assert len(sent) == 1
-            assert outcome == RecoveryOutcome(recovered=1)
-            assert recovered.acknowledged_event_id == "$duplicate"
 
     async def test_source_less_delivery_is_adopted_by_its_frozen_content(
         self,
@@ -4458,7 +4209,6 @@ class TestGenericDeliveryDeviceChangePolicy:
         claimed = await alice.claim_matrix_delivery(
             delivery_id="scheduled-turn",
             stage=DeliveryStage.FINAL,
-            sending_device_id="OLD-DEVICE",
         )
         assert claimed is not None
         prior = nio.Event.parse_event(
@@ -4472,7 +4222,7 @@ class TestGenericDeliveryDeviceChangePolicy:
             },
         )
         assert isinstance(prior, nio.Event)
-        gateway = _gateway(tmp_path, alice, sending_device_id="NEW-DEVICE")
+        gateway = _gateway(tmp_path, alice)
         gateway.deps.runtime.client.room_messages = AsyncMock(
             return_value=nio.RoomMessagesResponse(
                 room_id=_ROOM_ID,
@@ -4481,6 +4231,8 @@ class TestGenericDeliveryDeviceChangePolicy:
                 end=None,
             ),
         )
+        await admit_room_membership(alice, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
+        await admit_room_membership(alice, _ROOM_ID, "join")
         send = AsyncMock(return_value="$replacement")
 
         outcome = await gateway._response_delivery(send, handoff=None).recover()
@@ -4491,89 +4243,6 @@ class TestGenericDeliveryDeviceChangePolicy:
         assert stored is not None
         assert stored.acknowledged_event_id == "$prior"
         gateway.deps.runtime.client.room_messages.assert_awaited_once()
-
-    async def test_identical_continuations_reconcile_by_copy_count(
-        self,
-        tmp_path: Path,
-        alice: PrincipalStore,
-    ) -> None:
-        """One delivered copy must not satisfy two byte-identical continuations.
-
-        Long homogeneous responses can repeat a continuation payload exactly.
-        Existence-based reconciliation would see the first copy in the room and
-        acknowledge the row with the second copy never sent; counting copies
-        leaves exactly the missing positions to resend.
-        """
-        duplicate = {
-            "msgtype": "m.text",
-            "body": "z" * 1_000,
-            "format": "org.matrix.custom.html",
-            "formatted_body": "<p>zzz</p>\n",
-        }
-        tail = {**duplicate, "body": "the end", "formatted_body": "<p>the end</p>\n"}
-        await alice.enqueue_matrix_delivery(
-            delivery_id="segmented-turn",
-            stage=DeliveryStage.FINAL,
-            room_id=_ROOM_ID,
-            thread_id=None,
-            payload={"msgtype": "m.text", "body": "the start"},
-            result={_SEGMENT_PAYLOADS_RESULT_KEY: [duplicate, duplicate, tail]},
-        )
-        claimed = await alice.claim_matrix_delivery(
-            delivery_id="segmented-turn",
-            stage=DeliveryStage.FINAL,
-            sending_device_id="OLD-DEVICE",
-        )
-        assert claimed is not None
-        assert claimed.result is not None
-        continuations = claimed.result[_SEGMENT_PAYLOADS_RESULT_KEY]
-
-        def room_event(event_id: str, content: Mapping[str, object]) -> nio.Event:
-            event = nio.Event.parse_event(
-                {
-                    "event_id": event_id,
-                    "room_id": _ROOM_ID,
-                    "sender": _AGENT_USER_ID,
-                    "origin_server_ts": 1_000,
-                    "type": "m.room.message",
-                    "content": dict(content),
-                },
-            )
-            assert isinstance(event, nio.Event)
-            return event
-
-        # The earlier device delivered the primary and one copy of the
-        # duplicated continuation before crashing.
-        prior_primary = room_event("$prior-primary", dict(claimed.payload))
-        prior_continuation = room_event("$prior-continuation", dict(continuations[0]))
-        gateway = _gateway(tmp_path, alice, sending_device_id="NEW-DEVICE")
-        gateway.deps.runtime.client.room_messages = AsyncMock(
-            return_value=nio.RoomMessagesResponse(
-                room_id=_ROOM_ID,
-                chunk=[prior_continuation, prior_primary],
-                start="start",
-                end=None,
-            ),
-        )
-        sent = AsyncMock(return_value=DeliveredMatrixEvent("$resent", {}))
-
-        async def never_sends(_claimed: MatrixDelivery) -> str:
-            msg = "an adopted primary is never resent"
-            raise AssertionError(msg)
-
-        with patch("mindroom.delivery_gateway.send_frozen_outcome", sent):
-            outcome = await gateway._response_delivery(never_sends, handoff=None).recover()
-
-        stored = await alice.load_matrix_delivery(delivery_id="segmented-turn", stage=DeliveryStage.FINAL)
-        assert outcome == RecoveryOutcome(recovered=1)
-        assert stored is not None
-        assert stored.acknowledged_event_id == "$prior-primary"
-        # The second duplicate and the tail were missing: exactly those go out.
-        assert [call.args[2] for call in sent.await_args_list] == [continuations[1], continuations[2]]
-        assert [call.kwargs["transaction_id"] for call in sent.await_args_list] == [
-            _segment_transaction_id(claimed.transaction_id, 2),
-            _segment_transaction_id(claimed.transaction_id, 3),
-        ]
 
     async def test_final_marker_does_not_adopt_the_initial_placeholder(
         self,
@@ -4594,7 +4263,6 @@ class TestGenericDeliveryDeviceChangePolicy:
         claimed = await alice.claim_matrix_delivery(
             delivery_id="$source",
             stage=DeliveryStage.FINAL,
-            sending_device_id="OLD-DEVICE",
         )
         assert claimed is not None
         placeholder = nio.Event.parse_event(
@@ -4616,7 +4284,7 @@ class TestGenericDeliveryDeviceChangePolicy:
             },
         )
         assert isinstance(placeholder, nio.Event)
-        gateway = _gateway(tmp_path, alice, sending_device_id="NEW-DEVICE")
+        gateway = _gateway(tmp_path, alice)
         gateway.deps.runtime.client.room_messages = AsyncMock(
             return_value=nio.RoomMessagesResponse(
                 room_id=_ROOM_ID,
@@ -4625,15 +4293,18 @@ class TestGenericDeliveryDeviceChangePolicy:
                 end=None,
             ),
         )
+        await admit_room_membership(alice, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
+        await admit_room_membership(alice, _ROOM_ID, "join")
         send = AsyncMock(return_value="$replacement")
 
         outcome = await gateway._response_delivery(send, handoff=None).recover()
 
         stored = await alice.load_matrix_delivery(delivery_id="$source", stage=DeliveryStage.FINAL)
-        assert outcome == RecoveryOutcome(recovered=1)
-        send.assert_awaited_once()
+        assert outcome == RecoveryOutcome(recovered=0)
+        send.assert_not_awaited()
         assert stored is not None
-        assert stored.acknowledged_event_id == "$replacement"
+        assert stored.acknowledged_event_id is None
+        assert stored.retired
 
     async def test_permanent_refusal_is_not_returned_to_recovery(self, alice: PrincipalStore) -> None:
         """A definitive refusal is terminal state, not another failed recovery pass."""
@@ -4648,7 +4319,6 @@ class TestGenericDeliveryDeviceChangePolicy:
         worker = MatrixDeliveryWorker(
             store=alice,
             send=send,
-            sending_device_id="DEVICE",
         )
 
         first = await worker.recover()
@@ -4880,7 +4550,6 @@ class TestTurnDeliverySerialization:
                 turn_key=turn.turn_key,
             ),
             name="test_process_shutdown_completed_final",
-            recovery_proof_ready=lambda: turn_store.response_recovery_ready(turn),
             room_id=_ROOM_ID,
         )
         await send_started.wait()
@@ -4974,7 +4643,6 @@ class TestTurnDeliverySerialization:
                 turn_key=turn.turn_key,
             ),
             name="test_process_shutdown_completed_final_edit",
-            recovery_proof_ready=lambda: turn_store.response_recovery_ready(turn),
             room_id=_ROOM_ID,
         )
         await send_started.wait()
@@ -5088,10 +4756,10 @@ class TestTurnDeliverySerialization:
         assert await delivery.recover() == RecoveryOutcome(recovered=1)
         assert sent == [DeliveryStage.FINAL]
 
-    async def test_process_shutdown_during_recovery_marker_write_defers_matrix_send(
+    async def test_process_shutdown_after_a_recovery_claim_defers_matrix_send(
         self,
     ) -> None:
-        """Recovery completes its device marker but starts no new Matrix request."""
+        """Recovery leaves the row it claimed and starts no new Matrix request."""
         outbox = FakeOutbox()
         await outbox.enqueue_matrix_delivery(
             delivery_id="turn-1",
@@ -5100,24 +4768,17 @@ class TestTurnDeliverySerialization:
             thread_id=None,
             payload={"msgtype": "m.text", "body": "final"},
         )
-        device_write_started = asyncio.Event()
-        finish_device_write = asyncio.Event()
-        original_record_sending_device = outbox.record_matrix_delivery_device
+        membership_read_started = asyncio.Event()
+        finish_membership_read = asyncio.Event()
+        original_membership_epoch = outbox.membership_epoch
         sent: list[DeliveryStage] = []
 
-        async def record_device_then_wait(
-            *,
-            delivery_id: str,
-            stage: DeliveryStage,
-            device_id: str | None,
-        ) -> None:
-            device_write_started.set()
-            await finish_device_write.wait()
-            await original_record_sending_device(
-                delivery_id=delivery_id,
-                stage=stage,
-                device_id=device_id,
-            )
+        async def wait_then_read_membership(room_id: str) -> int:
+            row = await outbox.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
+            if row is not None and row.attempted:
+                membership_read_started.set()
+                await finish_membership_read.wait()
+            return await original_membership_epoch(room_id)
 
         async def send(delivery: MatrixDelivery) -> str:
             sent.append(delivery.stage)
@@ -5127,21 +4788,20 @@ class TestTurnDeliverySerialization:
             store=outbox,
             send=send,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id="DEVICE1",
             process_shutdown_requested=current_task_is_process_shutdown,
         )
-        with patch.object(outbox, "record_matrix_delivery_device", side_effect=record_device_then_wait):
+        with patch.object(outbox, "membership_epoch", side_effect=wait_then_read_membership):
             recovery = asyncio.create_task(delivery.recover())
-            await device_write_started.wait()
+            await membership_read_started.wait()
             request_task_cancel(recovery, process_shutdown=True)
-            finish_device_write.set()
+            finish_membership_read.set()
 
             with pytest.raises(asyncio.CancelledError):
                 await recovery
 
         stored = await outbox.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
         assert stored is not None
-        assert stored.sending_device_id == "DEVICE1"
+        assert stored.attempted
         assert stored.acknowledged_event_id is None
         assert sent == []
         assert await delivery.recover() == RecoveryOutcome(recovered=1)
@@ -5203,14 +4863,12 @@ class TestTurnDeliverySerialization:
             *,
             delivery_id: str,
             stage: DeliveryStage,
-            sending_device_id: str | None = None,
         ) -> MatrixDelivery | None:
             claim_started.set()
             await finish_claim.wait()
             return await original_claim(
                 delivery_id=delivery_id,
                 stage=stage,
-                sending_device_id=sending_device_id,
             )
 
         async def send(delivery: MatrixDelivery) -> str:
@@ -5255,14 +4913,12 @@ class TestTurnDeliverySerialization:
             *,
             delivery_id: str,
             stage: DeliveryStage,
-            sending_device_id: str | None = None,
         ) -> MatrixDelivery | None:
             claim_started.set()
             await finish_claim.wait()
             return await original_claim(
                 delivery_id=delivery_id,
                 stage=stage,
-                sending_device_id=sending_device_id,
             )
 
         async def send(delivery: MatrixDelivery) -> str:
@@ -5299,29 +4955,22 @@ class TestTurnDeliverySerialization:
         assert await delivery.recover() == RecoveryOutcome(recovered=1)
         assert sent == [DeliveryStage.FINAL]
 
-    async def test_process_shutdown_before_matrix_send_leaves_marked_row_for_recovery(
+    async def test_process_shutdown_before_matrix_send_leaves_claimed_row_for_recovery(
         self,
     ) -> None:
-        """A committed device marker is recoverable when shutdown precedes the send."""
+        """A committed claim is recoverable when shutdown precedes the send."""
         outbox = FakeOutbox()
-        device_write_started = asyncio.Event()
-        finish_device_write = asyncio.Event()
-        original_record_sending_device = outbox.record_matrix_delivery_device
+        membership_read_started = asyncio.Event()
+        finish_membership_read = asyncio.Event()
+        original_membership_epoch = outbox.membership_epoch
         sent: list[DeliveryStage] = []
 
-        async def record_device_then_wait(
-            *,
-            delivery_id: str,
-            stage: DeliveryStage,
-            device_id: str | None,
-        ) -> None:
-            device_write_started.set()
-            await finish_device_write.wait()
-            await original_record_sending_device(
-                delivery_id=delivery_id,
-                stage=stage,
-                device_id=device_id,
-            )
+        async def wait_then_read_membership(room_id: str) -> int:
+            row = await outbox.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
+            if row is not None and row.attempted:
+                membership_read_started.set()
+                await finish_membership_read.wait()
+            return await original_membership_epoch(room_id)
 
         async def send(delivery: MatrixDelivery) -> str:
             sent.append(delivery.stage)
@@ -5331,10 +4980,9 @@ class TestTurnDeliverySerialization:
             store=outbox,
             send=send,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id="DEVICE1",
             process_shutdown_requested=current_task_is_process_shutdown,
         )
-        with patch.object(outbox, "record_matrix_delivery_device", side_effect=record_device_then_wait):
+        with patch.object(outbox, "membership_epoch", side_effect=wait_then_read_membership):
             final = asyncio.create_task(
                 delivery.deliver(
                     delivery_id="turn-1",
@@ -5344,17 +4992,17 @@ class TestTurnDeliverySerialization:
                     payload={"msgtype": "m.text", "body": "final"},
                 ),
             )
-            await device_write_started.wait()
+            await membership_read_started.wait()
             request_task_cancel(final, process_shutdown=True)
-            finish_device_write.set()
+            finish_membership_read.set()
 
             with pytest.raises(asyncio.CancelledError):
                 await final
 
         stored = await outbox.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
         assert stored is not None
+        assert stored.attempted
         assert stored.acknowledged_event_id is None
-        assert stored.sending_device_id == "DEVICE1"
         assert sent == []
         assert await delivery.recover() == RecoveryOutcome(recovered=1)
         assert sent == [DeliveryStage.FINAL]
@@ -5449,7 +5097,7 @@ async def test_a_late_bound_reply_edit_is_found_by_what_it_sent(
     alice: PrincipalStore,
     journal_store: EventJournalStore,
 ) -> None:
-    """After a device change, recover a legacy plain-text edit by matching its historical HTML fallback."""
+    """After a rejoin, recover a legacy plain-text edit by matching its historical HTML fallback."""
     async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
         initial = initial_write(handle, Presentation(), placeholder_only=True)
         created = await alice.enqueue_reply_row(
@@ -5482,7 +5130,6 @@ async def test_a_late_bound_reply_edit_is_found_by_what_it_sent(
     claimed = await alice.claim_matrix_delivery(
         delivery_id="$cause",
         stage=DeliveryStage.FINAL,
-        sending_device_id="OLD-DEVICE",
     )
     assert claimed is not None
     assert claimed.edits_event_id == "$reply"
@@ -5505,7 +5152,9 @@ async def test_a_late_bound_reply_edit_is_found_by_what_it_sent(
             },
         },
     )
-    gateway = _gateway(tmp_path, alice, sending_device_id="NEW-DEVICE")
+    await admit_room_membership(alice, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
+    await admit_room_membership(alice, _ROOM_ID, "join")
+    gateway = _gateway(tmp_path, alice)
     client = gateway.deps.runtime.client
     client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM_ID, [prior], start="start", end=None)
     assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)

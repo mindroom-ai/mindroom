@@ -482,8 +482,10 @@ def test_pairing_receiver_registration_owns_desktop_enablement_check(tmp_path: P
     assert event_type is AuthenticatedToDeviceEvent
 
 
+@pytest.mark.parametrize("public_override", [{}, {"MATRIX_PUBLIC_HOMESERVER": "https://matrix.example.org"}])
 def test_setup_command_uses_public_homeserver_and_access_flag(
     tmp_path: Path,
+    public_override: dict[str, str],
 ) -> None:
     """Terminal and legacy Mac setup agree on reachable Desktop settings."""
     runtime_paths = test_runtime_paths(tmp_path)
@@ -528,7 +530,10 @@ def test_setup_command_uses_public_homeserver_and_access_flag(
         runtime_paths,
         process_env={
             **runtime_paths.process_env,
-            "MINDROOM_DESKTOP_MATRIX_HOMESERVER": "https://matrix.example.org",
+            "MINDROOM_DESKTOP_MATRIX_HOMESERVER": "https://legacy.example.org"
+            if public_override
+            else "https://matrix.example.org",
+            **public_override,
             "MINDROOM_DESKTOP_CLOUDFLARE_ACCESS": "true",
         },
     )
@@ -1062,7 +1067,7 @@ async def test_olm_pairing_happy_path_setup_claim_confirm(
         test_runtime_paths(tmp_path),
         process_env={
             "MATRIX_HOMESERVER": "http://localhost:8008",
-            "MINDROOM_DESKTOP_MATRIX_HOMESERVER": "https://matrix.example.org",
+            "MATRIX_PUBLIC_HOMESERVER": "https://matrix.example.org",
             "MINDROOM_DESKTOP_CLOUDFLARE_ACCESS": "true",
         },
     )

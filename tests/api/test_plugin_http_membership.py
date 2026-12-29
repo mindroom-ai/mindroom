@@ -407,12 +407,14 @@ def test_bind_then_unbind_clears() -> None:
     state = ensure_app_state(app)
     assert None not in (
         state.room_members,
+        state.room_members_for_listing,
         state.room_state,
         state.room_power_state,
         state.room_direct,
         state.room_history,
     )
     unbind_room_members(app)
+    assert state.room_members_for_listing is None
     assert (state.room_members, state.room_state, state.room_power_state, state.room_direct, state.room_history) == (
         None,
         None,

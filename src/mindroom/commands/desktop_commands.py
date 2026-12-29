@@ -10,7 +10,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.constants import runtime_matrix_homeserver
+from mindroom.constants import runtime_matrix_homeserver, runtime_matrix_public_homeserver
 from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.configuration import (
@@ -265,7 +265,7 @@ def _setup_response(
         agent_name=scope.agent_name,
         rotate_pairing_ref=rotation.pairing_ref if rotation is not None else None,
     )
-    homeserver = scope.runtime_paths.env_value("MINDROOM_DESKTOP_MATRIX_HOMESERVER") or runtime_matrix_homeserver(
+    homeserver = runtime_matrix_public_homeserver(scope.runtime_paths) or runtime_matrix_homeserver(
         scope.runtime_paths,
     )
     cloudflare_access = scope.runtime_paths.env_flag("MINDROOM_DESKTOP_CLOUDFLARE_ACCESS")

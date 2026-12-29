@@ -99,9 +99,9 @@ def test_only_the_bootstrap_and_required_context_reach_the_provider(tmp_path: Pa
     assert "Copy the exact toolkit and function names from discovery." in system
     assert "See `mindroom-agent python --help` for more." in system
     assert "Assigned task: rotate the logs." in system
-    # The build's turn context, such as the current date, stays inline.
     assert build.prompt.turn_context
-    assert build.prompt.turn_context in system
+    assert build.prompt.turn_context not in system
+    assert build.prompt.turn_context in turn.transient_context
     for hidden in ("Keep the build machine healthy.", "Check the disk", "nearly full", "sunny", "lunch"):
         assert hidden not in system
     assert "Reply in the thread." in turn.transient_context

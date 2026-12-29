@@ -428,7 +428,7 @@ def test_history_preparation_logs_the_history_prepare_label() -> None:
             "with suppress(LookupError), patch.object(target_module, 'request_sizer', side_effect=LookupError): "
             "asyncio.run(target_module.prepare_execution_context(Mock(), scope_context=None, model=Mock(), "
             "runtime_model=Mock(), request_template=Mock(), system_messages=(), history_settings=Mock(), prompt='', "
-            "transient_context_messages=(), response_sender_id=None, current_event_id=None, config=Mock(), "
+            "transient_context_messages=(), response_sender_id=None, config=Mock(), "
             "runtime_paths=Mock(), timezone='UTC', pruned_tool_output_version=1))"
         ),
         patch_target="mindroom.execution_preparation.turn_disallows_tools",

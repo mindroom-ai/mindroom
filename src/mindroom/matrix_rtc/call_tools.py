@@ -7,7 +7,7 @@ workspace-aware base dirs, and worker routing) and wraps every function the
 build offers as a raw livekit function tool that runs under the build's
 tool-call policy. Tool calls run inside the standard MindRoom tool runtime
 context for the call's room and sole Matrix requester. Tools needing
-confirmation, external execution, or approval are omitted because voice has
+confirmation or approval are omitted because voice has
 no approval UI.
 
 The cascaded backend delegates each transcript to the normal ``ai_response``
@@ -136,11 +136,13 @@ type _CallAuthorizationGuard = Callable[[], AbstractAsyncContextManager[bool]]
 logger = get_logger(__name__)
 
 _TEXT_CHAT_REQUIRED_MESSAGE = (
-    "This tool needs an interactive or external execution flow that is unavailable during a voice call. "
+    "This tool needs an interactive approval flow that is unavailable during a voice call. "
     "Tell the user to ask for it in the text chat instead."
 )
 
 _MAX_TOOL_RESULT_CHARS = 8000
+# The published index with five guides and up to 25 hits measured up to 35k characters with typical bound links.
+_MAX_FIND_UI_RESULT_CHARS = 40_000
 _CALL_UNAVAILABLE_COMPOSITE_FUNCTIONS = frozenset({"run_workflow"})
 _ROOM_INSTRUCTIONS_TIMEOUT_SECONDS = 5.0
 _SET_SPEAKING_RATE_TOOL_NAME = "set_speaking_rate"
@@ -616,7 +618,6 @@ class _CallAgentCache:
             owns_run_tools=False,
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
-                run_direct_child=run_delegated_child_response,
             ),
         )
         for toolkit in self.extra_toolkits:
@@ -784,7 +785,9 @@ async def build_call_tools(
                 knowledge=knowledge_resolution.knowledge,
                 plugins=context.plugins,
                 include_interactive_questions=False,
-                tool_function_filter=lambda fn: not fn.requires_native_run and call_function_filter(fn),
+                tool_function_filter=lambda fn: (
+                    not fn.requires_native_run and fn.name != "run_worker_command" and call_function_filter(fn)
+                ),
                 refresh_scheduler=refresh_scheduler,
                 eager_deferred_tools=True,
                 inline_tools=True,
@@ -793,7 +796,6 @@ async def build_call_tools(
                 provider=_TOOLS_ONLY_MODEL,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
-                    run_direct_child=run_delegated_child_response,
                 ),
             ),
         ),
@@ -1266,7 +1268,7 @@ def _call_instructions(build: AgentBuild, system_enrichment: str = "") -> str:
     return content
 
 
-def _normalize_tool_result(result: object) -> str:
+def _normalize_tool_result(result: object, function: ToolFunction) -> str:
     if isinstance(result, str):
         text = result
     else:
@@ -1274,6 +1276,10 @@ def _normalize_tool_result(result: object) -> str:
             text = json.dumps(result, default=str)
         except (TypeError, ValueError):
             text = str(result)
+    if function.registered_toolkit == "chat_ui" and function.name == "find_ui":
+        if len(text) > _MAX_FIND_UI_RESULT_CHARS:
+            return "This Chat UI lookup is too large for voice. Try a lower limit or an exact guide question."
+        return text
     if len(text) > _MAX_TOOL_RESULT_CHARS:
         return text[:_MAX_TOOL_RESULT_CHARS] + " …(truncated)"
     return text
@@ -1305,9 +1311,6 @@ def _refuse_text_chat_functions(
     passthrough_aliases: dict[str, ApprovalAlias] = {}
 
     def callable_in_a_call(function: ToolFunction) -> ToolFunction:
-        if function.gate is ToolGate.DELEGATION:
-            # Chat hands delegation to its driver; calls run the child turn directly.
-            function = replace(function, gate=None)
         if not _function_requires_text_chat(function, config, agent_name=agent_name):
             return function
         if (
@@ -1439,6 +1442,6 @@ def _wrap_tool_function(
             if result.error is not None:
                 logger.warning("call_tool_failed", tool=function.name, agent=agent_name, error=str(result.error))
                 return f"Tool {function.name} failed: {result.failure_text}"
-        return _normalize_tool_result(client_tool_result(result.value, structured=False))
+        return _normalize_tool_result(client_tool_result(result.value, structured=False), function)
 
     return llm.function_tool(_handler, raw_schema=raw_schema)

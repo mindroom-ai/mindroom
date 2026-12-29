@@ -286,7 +286,7 @@ async def test_job_output_path_is_validated_before_claiming_result(output_agent:
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-async def test_native_delegation_job_wait_redirects_saved_result(output_agent: _OutputAgent, explicit: bool) -> None:
+async def test_delegation_job_wait_redirects_saved_result(output_agent: _OutputAgent, explicit: bool) -> None:
     """Retrieving a subagent's saved result applies the retrieval output policy."""
     case = output_agent
     child = prepare_child_turn(

@@ -80,6 +80,8 @@ _EXPORTS = [
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_AFTER_ANSWER",
+    "EVENT_TURN_BEFORE_REQUEST",
     "EVENT_TURN_ENDED",
     "EVENT_TURN_PAUSED",
     "EVENT_TURN_RESOLVE_PLAN",
@@ -89,6 +91,7 @@ _EXPORTS = [
     "ROUTER_AGENT_NAME",
     "TRUSTED_INTERNAL_RELAY_SOURCE_KIND",
     "VOICE_PREFIX",
+    "AfterAnswerContext",
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalAlias",
@@ -101,6 +104,7 @@ _EXPORTS = [
     "AtlassianConnectionConfig",
     "Audio",
     "AutomationContext",
+    "BeforeRequestContext",
     "BeforeResponseContext",
     "BoundTurnRerunner",
     "CancelledResponseContext",
@@ -161,13 +165,17 @@ _EXPORTS = [
     "MemoryProvider",
     "MemoryResult",
     "MemorySearchOutcome",
+    "Message",
     "MessageEnrichContext",
     "MessageEnvelope",
     "MessageReceivedContext",
     "MessageTarget",
     "ModelProvider",
+    "ModelRequest",
     "ModelScope",
     "ModelSelectionSource",
+    "ModelStage",
+    "ModelStageError",
     "OAuthAccessVerificationContext",
     "OAuthAccessVerificationResult",
     "OAuthConnectionRequired",
@@ -181,6 +189,11 @@ _EXPORTS = [
     "PublicFetchError",
     "PublicFetchResult",
     "ReactionReceivedContext",
+    "ReasoningDelta",
+    "ReasoningReset",
+    "RequestMessage",
+    "RequestProjection",
+    "RequestToolCall",
     "ResolvedWorkerTarget",
     "ResponseDraft",
     "ResponseResult",
@@ -193,7 +206,10 @@ _EXPORTS = [
     "SenderKind",
     "SessionHookContext",
     "SetupType",
+    "StreamEvent",
+    "StreamProgress",
     "SystemEnrichContext",
+    "TextDelta",
     "TokenCounts",
     "ToolAfterCallContext",
     "ToolApprovalDecisionRefusedError",
@@ -202,6 +218,7 @@ _EXPORTS = [
     "ToolBatchCall",
     "ToolBeforeBatchContext",
     "ToolBeforeCallContext",
+    "ToolCallReady",
     "ToolCategory",
     "ToolEnvironmentContext",
     "ToolExecutionIdentity",
@@ -216,6 +233,7 @@ _EXPORTS = [
     "Toolkit",
     "TranscriptLine",
     "TurnAgentMode",
+    "TurnCompleted",
     "TurnIntent",
     "TurnLifecycleContext",
     "TurnOrigin",
@@ -233,6 +251,7 @@ _EXPORTS = [
     "WorkerServiceState",
     "WorkflowPlan",
     "answer_interactive_question",
+    "arguments_object",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
@@ -254,6 +273,7 @@ _EXPORTS = [
     "equivalent_requester_ids",
     "fetch_public_url",
     "fetch_public_url_sync",
+    "file_text",
     "get_logger",
     "get_tool_by_name",
     "get_tool_runtime_context",
@@ -263,6 +283,7 @@ _EXPORTS = [
     "is_access_checked_requester_id",
     "is_human_user",
     "is_platform_administrator",
+    "is_text_mime_type",
     "load_worker_target",
     "oauth_connect_url",
     "oauth_runtime_bootstrapper",
@@ -391,6 +412,12 @@ _SIGNATURES = {
     "MemoryNotFoundError": "(memory_id)",
     "MemoryPolicyError": "()",
     "MemorySearchOutcome": "(results, degraded_reason)",
+    "Message": (
+        "(*, role, content, id, compressed_content, name, tool_call_id, tool_calls, tool_name, tool_args, "
+        "tool_call_error, stop_after_tool_call, images, audio, videos, files, reasoning_content, "
+        "redacted_reasoning_content, provider_data, meta, metrics, created_at, from_history, is_turn_context, "
+        "ephemeral, history_content, saved_tool_output)"
+    ),
     "MessageEnrichContext": f"({_HOOK}, envelope, target_entity_name, target_member_names, *, {_HOOK_HELPERS})",
     "MessageEnvelope": (
         "(source_event_id, target, body, attachment_ids, mentioned_agents, agent_name, hook_source, "
@@ -398,6 +425,13 @@ _SIGNATURES = {
     ),
     "MessageReceivedContext": f"({_HOOK}, envelope, skip_plugin_names, suppress, *, {_HOOK_HELPERS})",
     "MessageTarget": "(room_id, source_thread_id, resolved_thread_id, reply_to_event_id, session_id)",
+    "ModelRequest": (
+        "(*, messages, tools, tool_choice, tool_free_text, output_schema, overrides, deferred_tools, portable_replay, "
+        "native_compaction, compact_on_demand, strip_encrypted_replay, fallback_model, retry_budget, live_vision, "
+        "check_dispatch, on_send, provider_call_sink, deadline_error, force_fresh_allowance, refused_routes, "
+        "rejected_inline_files, stamp_inline_retry_route, cache_anchor_id, prompt_hold, prompt_hold_pin, "
+        "optional_tail_id, requires_optional_tail)"
+    ),
     "ModelScope": "(entity, room_id, thread_id, explicit, explicit_context_window, planned)",
     "OAuthAccessVerificationContext": "(access_token, tool_settings, is_callback, *, egress_flow)",
     "OAuthAccessVerificationResult": "(status, detail)",
@@ -421,7 +455,7 @@ _SIGNATURES = {
     "ProviderCall": (
         "(*, provider_attempt_id, provider, started_at, duration_ms, outcome, model_name, model_id, run_id, "
         "parent_run_id, workflow_run_id, tokens, time_to_first_token_ms, cost_usd, cost_unknown, node_name, request_tokens, "
-        "codex_usage_scope)"
+        "codex_usage_scope, claude_explicit_profile)"
     ),
     "PublicFetchError": "(message, *, code, status_code)",
     "PublicFetchResult": "(url, content_type, content)",
@@ -455,7 +489,9 @@ _SIGNATURES = {
         f"({_HOOK}, task_id, workflow, room_id, thread_id, created_by, message_text, suppress, *, {_HOOK_HELPERS})"
     ),
     "SessionHookContext": f"({_HOOK}, agent_name, scope, session_id, room_id, thread_id, *, {_HOOK_HELPERS})",
+    "StreamProgress": "(commits, produced_work, hosted_tool, tool_args, tool_call_key)",
     "SystemEnrichContext": f"({_HOOK}, envelope, target_entity_name, target_member_names, *, {_HOOK_HELPERS})",
+    "TextDelta": "(text, separate)",
     "TokenCounts": (
         "(*, input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, "
         "audio_input_tokens, audio_output_tokens, audio_total_tokens)"
@@ -467,7 +503,15 @@ _SIGNATURES = {
     "InteractiveAnswerResult": "(status)",
     "InteractivePrompt": "(creator_agent, question_text, options, option_labels, source_event_id, recommended_key)",
     "ToolApprovalDecisionResult": "(status)",
+    "AfterAnswerContext": f"({_TOOL_HOOK}, agent_name, room_id, thread_id, requester_id, session_id, messages, message_received_depth, answer, continuations)",
+    "BeforeRequestContext": f"({_TOOL_HOOK}, agent_name, room_id, thread_id, requester_id, session_id, messages, message_received_depth, model_name, token_limit)",
+    "ReasoningDelta": "(text, started_at)",
+    "ReasoningReset": "()",
+    "RequestMessage": "(*, role, text, id, tool_calls, tool_call_id, tool_name, has_media, is_context)",
+    "RequestProjection": "(rewrite, inputs)",
+    "RequestToolCall": "(*, id, name, arguments)",
     "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
+    "ToolCallReady": "(call)",
     "ToolBeforeBatchContext": (
         f"({_TOOL_HOOK}, calls, agent_name, room_id, thread_id, requester_id, session_id, message_received_depth, shown)"
     ),
@@ -494,6 +538,7 @@ _SIGNATURES = {
     "ToolValue": "(*, content, structured_content, images, audios, videos, files)",
     "Toolkit": "(*, name, tools, instructions)",
     "TranscriptLine": "(role, sender, display_name, text)",
+    "TurnCompleted": "(*, message, stop_reason, raw_stop_reason, omitted_optional_tail, live_image_received)",
     "TurnLifecycleContext": f"({_HOOK}, envelope, outcome, *, {_HOOK_HELPERS}, run, routing_metadata)",
     "TurnPlan": "(model_name, agent_mode, routing_metadata, workflow)",
     "WorkflowPlan": "(*, name, args, max_cost_usd)",
@@ -512,6 +557,7 @@ _SIGNATURES = {
         "(transport_sender_id, requester_id, sender_entity_name, requester_entity_name, sender_kind, requester_kind, "
         "intent, source_kind, trust, acts_for_requester, automation_origin, restrictions, silent)"
     ),
+    "arguments_object": "(value)",
     "atlassian_connection_oauth_provider": "(connection)",
     "automation": "(name, *, requires_file_memory)",
     "automation_threads": "(runtime_paths)",
@@ -534,6 +580,7 @@ _SIGNATURES = {
     "equivalent_requester_ids": "(user_id, config, runtime_paths)",
     "fetch_public_url": "(url, *, max_bytes, use_env_proxy, user_agent)",
     "fetch_public_url_sync": "(url, *, max_bytes, use_env_proxy, user_agent)",
+    "file_text": "(data)",
     "get_logger": "(name)",
     "get_tool_by_name": (
         "(tool_name, runtime_paths, *, tools, runs_in_worker, credential_overrides, credentials_manager, "
@@ -549,6 +596,7 @@ _SIGNATURES = {
     "is_access_checked_requester_id": "(user_id, config, runtime_paths)",
     "is_human_user": "(user_id, config, runtime_paths)",
     "is_platform_administrator": "(user_id, config, runtime_paths)",
+    "is_text_mime_type": "(mime_type)",
     "load_worker_target": "(data)",
     "oauth_connect_url": "(provider, runtime_paths, *, worker_target, include_optional_scopes)",
     "oauth_runtime_bootstrapper": "(config)",
@@ -583,14 +631,15 @@ _SIGNATURES = {
     "write_file_within_root": "(root, relative_path, payload, *, file_mode, dir_mode, exclusive)",
 }
 
-# Classes plugins receive from MindRoom and only annotate with, never construct, so each is pinned by its name alone:
-# pinning a constructor's parameters would make every new config, path, or trace field a plugin API change.
+# Classes plugins annotate with or catch, and exceptions without an introspectable constructor, are pinned by name.
+# Pinning every constructor would make each new config, path, or trace field a plugin API change.
 _ANNOTATION_TYPES = [
     "Config",
     "EventSourceInactiveError",
     "EventSourceReceiptReadError",
     "MemoryCallContext",
     "MemoryResult",
+    "ModelStageError",
     "InteractiveAnswerRefusedError",
     "OAuthConnectionRequired",
     "OAuthProviderError",
@@ -698,6 +747,8 @@ _MEMBERS = {
     "mindroom.plugin_api.ScheduleFiredContext": {"send_message": _SEND_MESSAGE},
     "mindroom.plugin_api.MessageEnrichContext": {"add_metadata": "(self, key, text, *, cache_policy, persist)"},
     "mindroom.plugin_api.SystemEnrichContext": {"add_instruction": "(self, key, text, *, cache_policy)"},
+    "mindroom.plugin_api.AfterAnswerContext": {"continue_with": "(self, text)", "stop": "(self)"},
+    "mindroom.plugin_api.BeforeRequestContext": {"count_tokens": "(self, messages)"},
     "mindroom.plugin_api.ToolBatchCall": {"decline": "(self, reason)", "set_stage": "(self, stage)"},
     "mindroom.plugin_api.ToolBeforeCallContext": {"chat_preview": "(self)", "decline": "(self, reason)"},
     "mindroom.plugin_api.ToolAfterCallContext": {"chat_preview": "(self)"},
@@ -719,6 +770,7 @@ _MEMBERS = {
         "sender_id": "property",
         "source_kind": "property",
     },
+    "mindroom.plugin_api.ModelProvider": {"stream": "(self, request)"},
     "mindroom.plugin_api.TurnOrigin": {
         "may_dispatch_without_mention": "property",
         "may_answer_interactive_prompt": "property",
@@ -863,6 +915,8 @@ _CONSTANTS = {
     "EVENT_TOOL_BEFORE_CALL": "tool:before_call",
     "EVENT_TOOL_ENVIRONMENT": "tool:environment",
     "EVENT_TOOL_RESULT_TRANSFORM": "tool:result_transform",
+    "EVENT_TURN_AFTER_ANSWER": "turn:after_answer",
+    "EVENT_TURN_BEFORE_REQUEST": "turn:before_request",
     "EVENT_TURN_ENDED": "turn:ended",
     "EVENT_TURN_PAUSED": "turn:paused",
     "EVENT_TURN_RESOLVE_PLAN": "turn:resolve_plan",
@@ -885,6 +939,7 @@ _MANIFEST = {
     "routes_module": "routes.py",
     "lifecycle_module": "lifecycle.py",
     "origin_module": "origin.py",
+    "model_module": "model.py",
     "skills": ["skills"],
     "reserved_namespaces": ["com.example.demo."],
 }
@@ -963,7 +1018,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 73), "5b8de50e47491882b6b5727d349816a9d88f0f89fc21a2bf1d656c973ede851c")
+_PINNED_VERSION = ((1, 76), "68af0651002bfa9f13aaa4a86bcc0554ff7944fb67e55a872b1f562a05a2c140")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1206,7 +1261,7 @@ def test_observability_fields_preserve_positional_hook_construction() -> None:
 def test_each_exported_callable_keeps_its_parameter_names_and_kinds() -> None:
     """A plugin calls these by position or keyword as documented, so each parameter's name and kind stay put.
 
-    A protocol, such as `ModelProvider`, and each of `_ANNOTATION_TYPES` is a type plugins annotate with and never call.
+    Protocols and classes pinned by name in `_ANNOTATION_TYPES` have no pinned constructor.
     """
     exported = {name: getattr(plugin_api, name) for name in plugin_api.__all__}
     shapes = {
@@ -1274,6 +1329,7 @@ def test_each_documented_manifest_field_is_read(tmp_path: Path) -> None:
         plugin.routes_module_path,
         plugin.lifecycle_module_path,
         plugin.origin_module_path,
+        plugin.model_module_path,
     )
     assert plugin.name == "demo"
     assert modules == tuple(root / module for module in module_files)

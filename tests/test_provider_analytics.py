@@ -17,6 +17,7 @@ from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
+from mindroom.providers.identity import model_identity
 from mindroom.providers.openai.codex_auth import user_codex_usage_scope
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -59,6 +60,40 @@ def test_analytics_attribute_precomputed_costs_without_repricing_report_buckets(
     before = _usage_sources_signature(config)
     config.models["long"].pricing = pricing.model_copy(update={"tiers": []})
     assert _usage_sources_signature(config) != before
+
+
+@pytest.mark.parametrize("change", ["remove-alias", "repoint-alias", "ambient-and-explicit"])
+def test_claude_history_stays_unattributed_after_profile_changes(tmp_path: Path, change: str) -> None:
+    """The sole current profile cannot lay claim to rows that do not identify their original profile."""
+    primary = ModelConfig(provider="claude_code", id="claude-invented", extra_kwargs={"config_dir": "/profiles/one"})
+    backup = primary.model_copy(update={"extra_kwargs": {"config_dir": "/profiles/two"}})
+    before = Config(models={"default": primary, "backup": backup})
+    current = {
+        "remove-alias": primary,
+        "repoint-alias": primary.model_copy(update={"extra_kwargs": {"config_dir": "/profiles/three"}}),
+        "ambient-and-explicit": primary.model_copy(update={"extra_kwargs": {}}),
+    }[change]
+    after = Config(models={"default": current, **({"backup": backup} if change == "ambient-and-explicit" else {})})
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    identity = model_identity(primary)
+    totals = TokenCounts(input_tokens=100_000, total_tokens=100_000)
+    model = UsageModelBreakdownRow(identity.provider, identity.id, totals, 2, cost_usd=0.1)
+    day = UsageDailyBreakdownRow(now.date().isoformat(), totals, 2, (model,))
+    report = (day,), {"agent": (day,)}
+
+    paths = test_runtime_paths(tmp_path)
+    for config in (before, after):
+        result = attribute_7d_usage(discover_accounts(config, paths), report, config, now)
+        assert result.tokens_by_account == {}
+        assert all(cost is None for cost in result.cost_by_account.values())
+        assert not result.mix_by_account
+        assert (result.unattributed_tokens_7d, result.unattributed_cost_usd_7d) == (100_000, 0.1)
+        (daily,) = result.daily_7d
+        assert not daily.by_account
+        assert not daily.cost_by_account
+        assert (daily.unattributed_tokens, daily.unattributed_cost_usd) == (100_000, 0.1)
+        (rollup,) = result.top_models_7d
+        assert (rollup.account_id, rollup.tokens_7d, rollup.cost_usd_7d) == (None, 100_000, 0.1)
 
 
 @pytest.mark.parametrize("same_bucket", [True, False], ids=["same-model-day", "different-models-days"])
@@ -233,8 +268,8 @@ async def test_removed_personal_codex_still_prevents_shared_account_attribution(
         report = await provider_limits._ensure_usage_refresh(config, paths, key, 0, provider_limits._CACHE_EPOCH[0])
         days, _ = report
         assert [day.totals.total_tokens for day in days] == [60_000, 60_000]
-        assert days[0].personal_codex_keys == {("OpenAI Codex", "mixed")}
-        assert not days[1].personal_codex_keys
+        assert days[0].ambiguous_account_keys == {("OpenAI Codex", "mixed")}
+        assert not days[1].ambiguous_account_keys
         for day in days:
             assert set(day.to_dict()) == {"date", "totals", "run_count", "model_breakdown"}
             assert scope not in repr(day.to_dict())

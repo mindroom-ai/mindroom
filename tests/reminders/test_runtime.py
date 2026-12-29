@@ -70,7 +70,9 @@ async def test_room_setup_keeps_the_internal_user_out_of_unmanaged_reminder_dms(
     await orch._rooms._ensure_room_invitations({})
 
     expected_rooms = [ROOM, group] if storage_available else [ROOM]
-    assert client.room_invite.await_args_list == [call(room, "@mindroom_user:localhost") for room in expected_rooms]
+    assert client.room_invite.await_args_list == [
+        call(room, "@mindroom_user:localhost", reason=None) for room in expected_rooms
+    ]
 
 
 async def test_room_setup_skips_internal_user_invite_when_dm_check_is_inconclusive(

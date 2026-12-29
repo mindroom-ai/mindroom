@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation
-from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
+from mindroom.api.connections_api_session import connections_account_user, require_connections_api_mutation
 from mindroom.config.models import valid_codex_connection
 from mindroom.providers.openai.codex_login import CODEX_LOGINS, CodexLoginChallenge, CodexLoginUnavailableError
 from mindroom.requester_identity import canonical_human_requester_id
@@ -20,7 +20,6 @@ from mindroom.usage.codex_connections import configured_codex_connections
 from mindroom.usage.limit_store import PassiveWindow  # noqa: TC001 - FastAPI response model
 
 if TYPE_CHECKING:
-    from mindroom.api.auth_user import SignedMatrixUser
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -105,19 +104,9 @@ class ModelAccountUsage:
     stale: bool
 
 
-async def _portal_user(request: Request) -> SignedMatrixUser:
-    try:
-        return await require_connections_api_user(request)
-    except HTTPException as error:
-        headers = {**(error.headers or {}), **CONNECTIONS_HEADERS}
-        raise HTTPException(error.status_code, error.detail, headers=headers) from None
-
-
 async def _owner(request: Request, response: Response) -> _Owner:
     response.headers.update(CONNECTIONS_HEADERS)
-    auth_user = await _portal_user(request)
-    if request.query_params:
-        raise HTTPException(400, "Connection target overrides are not accepted", headers=CONNECTIONS_HEADERS)
+    auth_user = await connections_account_user(request)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     config, paths = snapshot.runtime_config, snapshot.runtime_paths
     if config is None:
@@ -187,7 +176,7 @@ def _owner_is_current(request: Request, owner: _Owner, authenticated_id: str) ->
 
 
 async def _revalidate_owner(request: Request, owner: _Owner) -> None:
-    auth_user = await _portal_user(request)
+    auth_user = await connections_account_user(request)
     if not _owner_is_current(request, owner, auth_user.matrix_user_id):
         raise HTTPException(409, "Codex account configuration changed", headers=CONNECTIONS_HEADERS)
 

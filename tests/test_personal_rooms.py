@@ -235,8 +235,9 @@ class MatrixServer:
         )
         return nio.JoinedMembersResponse([nio.RoomMember(user_id, None, None) for user_id in users], room_id)
 
-    async def room_invite(self, room_id: str, user_id: str) -> object:
+    async def room_invite(self, room_id: str, user_id: str, *, reason: str | None = None) -> object:
         """Record an invitation or simulate an unavailable server."""
+        del reason
         if self.fail_invite or user_id in self.refused_invites:
             return nio.RoomInviteError("retry", "M_UNKNOWN")
         self.set_member(room_id, user_id, "invite")
@@ -1175,7 +1176,7 @@ async def test_alias_creation_response_loss_is_recovered(tmp_path: Path, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tamper", ["creator", "marker", "join_rule", "history"])
+@pytest.mark.parametrize("tamper", ["creator", "marker_sender", "marker", "join_rule", "history"])
 async def test_alias_adoption_rejects_unrelated_or_exposed_rooms(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1187,12 +1188,13 @@ async def test_alias_adoption_rejects_unrelated_or_exposed_rooms(
     room_id = await owner.ensure("@alice:localhost", "!lobby:localhost", server)
     kinds = {
         "creator": "m.room.create",
+        "marker_sender": "org.mindroom.personal_room",
         "marker": "org.mindroom.personal_room",
         "join_rule": "m.room.join_rules",
         "history": "m.room.history_visibility",
     }
     event = next(item for item in server.state[room_id] if item["type"] == kinds[tamper])
-    if tamper == "creator":
+    if tamper in {"creator", "marker_sender"}:
         event["sender"] = "@eve:localhost"
     else:
         event["content"] = {}
@@ -1380,8 +1382,8 @@ async def test_access_revoke_during_invite_prevents_admin_grant(
     owner = service(tmp_path, server, monkeypatch, requester_admin=True)
     original = server.room_invite
 
-    async def invite(room_id: str, user_id: str) -> object:
-        result = await original(room_id, user_id)
+    async def invite(room_id: str, user_id: str, *, reason: str | None = None) -> object:
+        result = await original(room_id, user_id, reason=reason)
         owner.runtime.config.agents["helper"].access.users = []
         return result
 
@@ -1444,10 +1446,10 @@ async def test_cleanup_waits_for_an_in_flight_create_but_not_the_rest_of_onboard
         await create_returns.wait()
         return response
 
-    async def stalled_invite(room_id: str, user_id: str) -> object:
+    async def stalled_invite(room_id: str, user_id: str, *, reason: str | None = None) -> object:
         invite_started.set()
         await invite_returns.wait()
-        return await invite(room_id, user_id)
+        return await invite(room_id, user_id, reason=reason)
 
     monkeypatch.setattr(server, "room_create", join_before_alias_resolves)
     monkeypatch.setattr(server, "room_invite", stalled_invite)
@@ -2542,7 +2544,8 @@ async def test_operator_seed_preserves_room_identity_with_strict_validation(
     path.write_text(json.dumps(data))
     restarted = service(tmp_path, server, monkeypatch)
     if tamper:
-        with pytest.raises(RuntimeError, match="ownership"):
+        error = "adopted ownership identity does not match" if tamper in {"agent", "router"} else "ownership"
+        with pytest.raises(PersonalRoomValidationError, match=error):
             await restarted.ensure("@alice:localhost", "!lobby:localhost", server)
     else:
         assert await restarted.ensure("@alice:localhost", "!lobby:localhost", server) == room_id
@@ -2661,6 +2664,34 @@ def test_operator_seed_cannot_authorize_alias_only() -> None:
         )
 
 
+@pytest.mark.parametrize("history", [None, "invited", "joined", "shared"])
+def test_personal_room_identity_matches(history: str | None) -> None:
+    """Both record kinds require every identity fact; only adopted rooms attest the agent separately."""
+    user, agent, wrong = "@alice:localhost", "@helper:localhost", "@other:localhost"
+    creator = user if history is not None else agent
+    record = PersonalRoomRecord(user_id=user, alias="#existing:localhost", source_room_id="!lobby:localhost")
+    if history is not None:
+        record.room_id = "!existing:localhost"
+        record.adoption = PersonalRoomAdoption(
+            creator_user_id=creator,
+            agent_user_id=agent,
+            expected_history_visibility=history,
+        )
+    marker = {"sender": agent, "content": {"user_id": user, "agent_user_id": agent}}
+    assert record.matches_identity(agent, creator, marker)
+    assert not record.matches_identity(agent, wrong, marker)
+    assert not record.matches_identity(agent, creator, {**marker, "sender": wrong})
+    assert not record.matches_identity(agent, creator, {**marker, "content": {"user_id": user}})
+    if record.adoption is not None:
+        record.adoption.agent_user_id = wrong
+        assert not record.matches_identity(agent, creator, marker)
+    join = {"join_rule": "invite"}
+    visibility = {"history_visibility": history or "invited"}
+    assert record.matches_join_and_history(join, visibility)
+    assert not record.matches_join_and_history({"join_rule": "public"}, visibility)
+    assert not record.matches_join_and_history(join, {"history_visibility": "world_readable"})
+
+
 @pytest.mark.parametrize("history", ["shared", "joined"])
 @pytest.mark.asyncio
 async def test_imported_private_policy_accepts_only_attested_members(
@@ -2672,15 +2703,14 @@ async def test_imported_private_policy_accepts_only_attested_members(
     server = MatrixServer()
     owner = service(tmp_path, server, monkeypatch, welcome="")
     room_id = await owner.ensure("@alice:localhost", "!lobby:localhost", server)
-    # An imported room never had the router, which its record does not list.
-    server.state[room_id] = [
-        event for event in server.state[room_id] if event["state_key"] != "@mindroom_router:localhost"
-    ]
+    creator = next(event for event in server.state[room_id] if event["type"] == "m.room.create")
+    creator["sender"] = creator["content"]["creator"] = "@alice:localhost"
+    server.set_member(room_id, "@alice:localhost", "join")
     path = personal_room_record_path(owner.runtime_paths, "helper", "@alice:localhost")
     record = read_personal_room(path)
     record.welcome_completed = True
     record.adoption = PersonalRoomAdoption(
-        creator_user_id=server.user_id,
+        creator_user_id="@alice:localhost",
         agent_user_id=server.user_id,
         expected_history_visibility=history,
         additional_user_ids=["@guest:localhost"],
@@ -3059,8 +3089,8 @@ async def test_initial_join_rechecks_history_after_invitation(tmp_path: Path, mo
     original_invite = server.room_invite
     admin_calls = 0
 
-    async def expose_after_invite(room_id: str, user_id: str) -> object:
-        response = await original_invite(room_id, user_id)
+    async def expose_after_invite(room_id: str, user_id: str, *, reason: str | None = None) -> object:
+        response = await original_invite(room_id, user_id, reason=reason)
         await server.room_put_state(room_id, "m.room.history_visibility", {"history_visibility": "world_readable"})
         return response
 
@@ -3119,8 +3149,8 @@ async def test_initial_join_preserves_departure_during_invitation(
     original_invite = server.room_invite
     admin_calls = 0
 
-    async def depart_after_invite(room_id: str, user_id: str) -> object:
-        response = await original_invite(room_id, user_id)
+    async def depart_after_invite(room_id: str, user_id: str, *, reason: str | None = None) -> object:
+        response = await original_invite(room_id, user_id, reason=reason)
         server.set_member(room_id, user_id, "leave")
         return response
 

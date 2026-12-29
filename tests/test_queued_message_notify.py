@@ -3379,6 +3379,38 @@ async def _judge_a_completed_batch() -> None:
 
 
 @pytest.mark.asyncio
+async def test_only_waiting_sources_outside_the_active_batch_are_news() -> None:
+    """A duplicate stays reserved for later replies; a mixed route and an edit still signal now."""
+    lifecycle = ResponseLifecycleCoordinator()
+    requester = "@alice:localhost"
+    target = MessageTarget.resolve("!room:localhost", "$thread", "$last")
+    queue = lifecycle._conversation_for(target)
+    assert queue.add_waiting_human_message("$route", visible_event_ids=("$first", "$last"), is_route=True)
+
+    async def answering_batch() -> None:
+        assert not queue.has_pending_human_messages()
+        assert queue.pending_mid_turn_snapshot() == ()
+        assert queue.add_waiting_human_message("$mixed", visible_event_ids=("$first", "$new"), is_route=True)
+        # The edit displays a badge on $first but signals with its own event ID.
+        assert queue.add_waiting_human_message("$edit", visible_event_ids=("$first",))
+        assert [message.event_id for message in queue.interrupting_snapshot()] == ["$mixed", "$edit"]
+
+    await lifecycle.run_locked_response(
+        target=target,
+        response_envelope=_envelope(
+            source_event_id="$last",
+            target=target,
+            requester_id=requester,
+            sender_id=requester,
+        ),
+        pipeline_timing=None,
+        locked_operation=answering_batch,
+        source_event_ids=("$first", "$last"),
+    )
+    assert [message.event_id for message in queue.interrupting_snapshot()] == ["$route", "$mixed", "$edit"]
+
+
+@pytest.mark.asyncio
 async def test_explicit_steer_mark_survives_disarm_and_edit_but_auto_verdict_does_not() -> None:  # noqa: PLR0915
     """A requester's Steer keeps its bypass through disarm and edits; a judge's verdict covers only the text it read.
 

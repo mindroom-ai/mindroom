@@ -26,19 +26,19 @@ __all__ = ["normalize_legacy_indexing_settings"]
 # Legacy format: Knowledge-index metadata omitted the effective non-Git skip_hidden gate.
 # Last legacy release: v2026.7.162; replacement: v2026.7.163 persisted the gate in the corpus identity.
 # Handling: Keep absence empty so a currently hidden-filtered corpus rebuilds while Git identity remains stable.
-# Coverage: tests/test_knowledge_indexing_config.py::test_skip_hidden_changes_corpus_key_but_not_query_key.
+# Coverage: tests/test_knowledge_indexing_config.py::test_skip_hidden_change_makes_index_incompatible.
 
 # LEGACY_COMPAT: Knowledge metadata without the content-publication gate.
 # Legacy format: Knowledge-index metadata omitted require_content_before_publish.
 # Last legacy release: v2026.7.328; replacement: v2026.7.329 persisted the publication gate.
 # Handling: Keep absence empty so gated runtime overlays invalidate old empty indexes; false stays compatible.
-# Coverage: tests/test_knowledge_indexing_config.py::test_content_publication_gate_round_trips_and_changes_corpus_key.
+# Coverage: tests/test_knowledge_indexing_config.py::test_content_publication_gate_round_trips_and_makes_index_incompatible.
 
 
 # LEGACY_COMPAT: Knowledge metadata from the Chroma-backed store.
 # Legacy format: Knowledge-index metadata omitted vector_store; its semantic vectors lived in Chroma.
 # Last legacy release: v2026.10.568; replacement: v2026.10.569 stores semantic indexes in owned SQLite files.
-# Handling: Keep absence empty so the query key no longer matches; the next refresh copies the vectors out of Chroma.
+# Handling: Keep absence empty so the index is no longer compatible; the next refresh copies the vectors out of Chroma.
 # Coverage: tests/test_knowledge_indexing_config.py::test_chroma_era_metadata_rebuilds_in_the_owned_store.
 
 # LEGACY_COMPAT: Knowledge metadata without contextual chunk headers.

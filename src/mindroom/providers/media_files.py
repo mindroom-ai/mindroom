@@ -1,8 +1,9 @@
 """Read the local attachment files a request carries, with one rule for a file that cannot be read.
 
-Every wire reads attachment files here. A missing or unreadable file raises ``InvalidRequest`` naming its media item,
-so the media fallback replaces that attachment with its note instead of the model answering about an attachment it
-never saw, and an empty file is left out of the request with a warning, as a part without content would be rejected.
+Adapters that use this reader share its local file handling. A missing or unreadable file raises ``InvalidRequest``
+naming its media item, so the media fallback replaces that attachment with its note instead of the model answering
+about an attachment it never saw, and an empty file is left out of the request with a warning, as a part without
+content would be rejected.
 """
 
 from __future__ import annotations

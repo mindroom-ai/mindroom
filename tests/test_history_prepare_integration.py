@@ -440,7 +440,6 @@ async def test_prepare_agent_and_prompt_uses_full_thread_fallback_for_threaded_m
             runtime_paths=runtime_paths,
             config=config,
             thread_history=thread_history,
-            current_event_id="$current",
         )
 
     assert prepared_run.execution.prepared_history.replays_persisted_history is False

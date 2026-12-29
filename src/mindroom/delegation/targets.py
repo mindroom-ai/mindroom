@@ -1,8 +1,4 @@
-"""Turn a ``run_subagent`` or ``continue_subagent`` call into the child it starts or continues, for both adapters.
-
-The direct adapter runs the child inside the caller's tool call and the native driver runs it durably, but both read
-a call's arguments the same way; authorizing the resolved target stays with each adapter.
-"""
+"""Resolve the child a subagent call starts or continues, before authorizing the turn."""
 
 from __future__ import annotations
 
@@ -24,20 +20,23 @@ from mindroom.delegation.personas import (
 from mindroom.delegation.recovery import load_settled_subagent
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,
-    SUBAGENT_PREFIX_PATTERN,
     SubagentSessionError,
     resolve_subagent_id,
 )
-from mindroom.delegation.state import CONTINUE_SUBAGENT, TERMINAL_CHILD_STATUSES, display_title
+from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, display_title
 from mindroom.delegation.workers import (
+    LOCAL_SANDBOX_ACCESS_REQUIRED,
     dedicated_worker_refusal,
+    local_sandbox_eligible,
+    local_sandbox_request,
     parse_delegation_sandbox,
     sandbox_persona_refusal,
     validate_sandbox_child,
 )
-from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_detached_requester_context
 from mindroom.tool_system.runtime_context import live_plugins
+from mindroom.workers.models import WorkerSandboxConfig
+from mindroom.workers.sandbox_mounts import validate_sandbox_option_types
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -48,17 +47,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.state import DelegationChild, SubagentPersona
-    from mindroom.llm.runs import ToolExecution
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-    from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
+    from mindroom.workers.models import ScriptResourceProfileName
 
 __all__ = [
     "DelegationTarget",
     "lookup_follow_up_target",
     "minimal_mode_refusal",
-    "resolve_delegation_target",
-    "resolve_follow_up_target",
     "resolve_fresh_target",
     "resolve_run_subagent_target",
 ]
@@ -121,59 +117,6 @@ def minimal_mode_refusal(
     )
 
 
-async def resolve_delegation_target(
-    tool: ToolExecution,
-    retained: DelegationChild | None,
-    *,
-    caller_identity: ToolExecutionIdentity,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    depth: int,
-) -> DelegationTarget | str:
-    """Resolve a delegation call the native driver runs, as ``caller_identity`` makes it, or return a refusal.
-
-    ``retained`` is the child a resumed call already started, which keeps what it was started with. A fresh child's
-    profile and skills come from the caller's workspace, and the persona of the authored child making the call, which
-    its tool context carries, caps the copies it authors.
-    """
-    args = tool.tool_args or {}
-    context = get_tool_runtime_context()
-    if tool.tool_name == CONTINUE_SUBAGENT:
-        resolved = await resolve_follow_up_target(
-            args,
-            retained=retained,
-            owner=caller_identity,
-            config=config,
-            runtime_paths=runtime_paths,
-            depth=depth,
-        )
-    else:
-
-        def caller_workspace_root() -> Path:
-            return resolve_agent_runtime(
-                caller_identity.agent_name,
-                config,
-                runtime_paths,
-                execution_identity=caller_identity,
-            ).workspace.root
-
-        resolved = await resolve_run_subagent_target(
-            args,
-            retained=retained,
-            caller_name=caller_identity.agent_name,
-            owner=caller_identity,
-            config=config,
-            runtime_paths=runtime_paths,
-            depth=depth,
-            workspace_root=caller_workspace_root,
-            cap=context.persona if context is not None else None,
-        )
-    if isinstance(resolved, str) or retained is not None:
-        return resolved
-    effective_mode = resolved.previous_child.agent_mode if resolved.previous_child is not None else resolved.agent_mode
-    return minimal_mode_refusal(effective_mode, execution_identity=caller_identity, runtime_context=context) or resolved
-
-
 async def _load_settled_target(
     subagent_id: str,
     owner: ToolExecutionIdentity,
@@ -188,7 +131,6 @@ async def _load_settled_target(
 async def lookup_follow_up_target(
     args: Mapping[str, object],
     *,
-    retained: DelegationChild | None = None,
     owner: ToolExecutionIdentity,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -200,37 +142,30 @@ async def lookup_follow_up_target(
     if not isinstance(subagent_id, str) or not isinstance(task, str):
         return _FollowUpLookup(refusal="Cannot continue: subagent_id and message must be strings.")
     live_config = live_delegation_config(config)
-    if (previous_child := retained) is not None:
-        # A resumed call continues the child it started, whatever the caller's tools are now.
-        if previous_child.subagent_id != subagent_id and not (
-            SUBAGENT_PREFIX_PATTERN.fullmatch(subagent_id) and previous_child.subagent_id.startswith(subagent_id)
-        ):
-            msg = "Subagent ID no longer matches its retained requirement"
-            raise RuntimeError(msg)
-    else:
-        try:
-            previous_child = await _load_settled_target(subagent_id, owner, live_config, runtime_paths, depth)
-        except SubagentSessionError as error:
-            return _FollowUpLookup(refusal=str(error), unavailable=error.unavailable)
+    try:
+        previous_child = await _load_settled_target(subagent_id, owner, live_config, runtime_paths, depth)
+    except SubagentSessionError as error:
+        return _FollowUpLookup(refusal=str(error), unavailable=error.unavailable)
+    if _local_child(previous_child) and workflow_run_id is not None:
+        return _FollowUpLookup(refusal="Cannot continue a local directory sandbox in a workflow.")
     if refusal := previous_child.fork_follow_up_refusal(workflow_run_id):
         return _FollowUpLookup(refusal=refusal)
-    if retained is None:
-        refusal = follow_up_refusal(
-            previous_child.persona,
-            owner.agent_name,
-            live_config,
-            live_plugins(live_config, runtime_paths).tools,
-            delegation_depth=depth,
-        ) or validate_sandbox_child(
-            previous_child,
-            live_config,
-            runtime_paths,
-            caller_name=owner.agent_name,
-            # Full validation runs on the authorized turn, not while resolving its handle.
-            check_mount=False,
-        )
-        if refusal is not None:
-            return _FollowUpLookup(refusal=refusal)
+    refusal = follow_up_refusal(
+        previous_child.persona,
+        owner.agent_name,
+        live_config,
+        live_plugins(live_config, runtime_paths).tools,
+        delegation_depth=depth,
+    ) or validate_sandbox_child(
+        previous_child,
+        live_config,
+        runtime_paths,
+        caller_name=owner.agent_name,
+        # Full validation runs on the authorized turn, not while resolving its handle.
+        check_mount=False,
+    )
+    if refusal is not None:
+        return _FollowUpLookup(refusal=refusal)
     return _FollowUpLookup(
         target=DelegationTarget(
             previous_child.child_agent_name,
@@ -244,34 +179,13 @@ async def lookup_follow_up_target(
     )
 
 
-async def resolve_follow_up_target(
-    args: Mapping[str, object],
-    *,
-    retained: DelegationChild | None = None,
-    owner: ToolExecutionIdentity,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    depth: int,
-) -> DelegationTarget | str:
-    """Resolve a follow-up to the child ``owner`` continues, which keeps its mode, persona, and sandbox."""
-    lookup = await lookup_follow_up_target(
-        args,
-        retained=retained,
-        owner=owner,
-        config=config,
-        runtime_paths=runtime_paths,
-        depth=depth,
-    )
-    if lookup.target is not None:
-        return lookup.target
-    assert lookup.refusal is not None
-    return lookup.refusal
+def _local_child(child: DelegationChild) -> bool:
+    return child.worker_sandbox is not None and child.worker_sandbox.network is not None
 
 
-async def resolve_run_subagent_target(  # noqa: C901, PLR0911
+async def resolve_run_subagent_target(  # noqa: C901, PLR0911, PLR0912
     args: Mapping[str, object],
     *,
-    retained: DelegationChild | None = None,
     caller_name: str,
     owner: ToolExecutionIdentity | None,
     config: Config,
@@ -286,7 +200,7 @@ async def resolve_run_subagent_target(  # noqa: C901, PLR0911
     config = live_delegation_config(config)
     if fork_of is None and at_turn is not None:
         return "Cannot delegate: at_turn requires fork_of."
-    if fork_of is not None and retained is None:
+    if fork_of is not None:
         if owner is None:
             return "Cannot fork subagent: requester authorization is unavailable."
         if not isinstance(fork_of, str) or not fork_of.strip():
@@ -297,6 +211,8 @@ async def resolve_run_subagent_target(  # noqa: C901, PLR0911
             source = await _load_settled_target(fork_of.strip(), owner, config, runtime_paths, depth)
         except SubagentSessionError as exc:
             return str(exc)
+        if _local_child(source):
+            return "Cannot fork a local directory sandbox."
         if refusal := source.fork_follow_up_refusal(None) or workflow_participant_refusal(source.persona):
             return refusal
         if source.status not in TERMINAL_CHILD_STATUSES:
@@ -306,8 +222,8 @@ async def resolve_run_subagent_target(  # noqa: C901, PLR0911
             return f"Cannot fork subagent: it runs as '{agent}'; pass agent_name=\"{agent}\"."
     target = resolve_fresh_target(
         args,
-        retained=retained,
         source=source,
+        owner=owner,
         caller_name=caller_name,
         config=config,
         runtime_paths=runtime_paths,
@@ -336,8 +252,8 @@ async def resolve_run_subagent_target(  # noqa: C901, PLR0911
 def resolve_fresh_target(
     args: Mapping[str, object],
     *,
-    retained: DelegationChild | None = None,
     source: DelegationChild | None = None,
+    owner: ToolExecutionIdentity | None = None,
     caller_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -345,11 +261,9 @@ def resolve_fresh_target(
     workspace_root: Callable[[], Path],
     cap: SubagentPersona | None,
 ) -> DelegationTarget | str:
-    """Resolve a fresh child and any persona it authors; a started child keeps its frozen persona.
+    """Resolve a fresh child and any persona it authors.
 
-    ``workspace_root`` returns the caller's workspace, resolved only to read a profile or the caller's skills, and
-    ``cap`` is the persona of the authored subagent making the call, if any. On-disk ``mount_dir`` existence is
-    intentionally not checked here; callers validate it via ``validate_sandbox_target`` after authorization.
+    ``cap`` is the calling subagent's authored persona, if any. Mounts are resolved only after authorization.
     """
     child_name, task, minimal = args.get("agent_name"), args.get("task"), args.get("minimal")
     model, title = cast("str | None", args.get("model")), args.get("title")
@@ -357,20 +271,15 @@ def resolve_fresh_target(
         child_name = caller_name
     if (refusal := _option_refusal(minimal, title)) or not isinstance(child_name, str) or not isinstance(task, str):
         return refusal or "Cannot delegate: task must be a string and agent_name must be a string or null."
-    parsed = parse_delegation_sandbox(args, runtime_paths=runtime_paths)
+    local = local_sandbox_request(args, runtime_paths)
+    parsed = _local_sandbox_options(args) if local else parse_delegation_sandbox(args, runtime_paths=runtime_paths)
     if isinstance(parsed, str):
         return parsed
     dedicated_worker, resource_profile, sandbox = parsed
-    if retained is not None:
-        # A resumed call never rereads a profile the worker could have changed, while preserving its request placement.
-        return DelegationTarget(
-            child_name,
-            task,
-            model=model,
-            dedicated_worker=dedicated_worker,
-            resource_profile=resource_profile,
-            sandbox=sandbox,
-        )
+    if local and (
+        owner is None or not local_sandbox_eligible(caller_name, child_name, config, runtime_paths, owner, cap)
+    ):
+        return LOCAL_SANDBOX_ACCESS_REQUIRED
     if dedicated_worker and (
         refusal := dedicated_worker_refusal(
             caller_name,
@@ -391,7 +300,7 @@ def resolve_fresh_target(
         knowledge=args.get("knowledge"),
         profile=args.get("profile"),
         model=model,
-        minimal=cast("bool | None", minimal),
+        minimal=True if local else cast("bool | None", minimal),
         workspace_root=workspace_root,
         # The copy runs one level deeper, where delegate may no longer be offered.
         available_toolkits=lambda: caller_toolkit_names(
@@ -430,13 +339,32 @@ def resolve_fresh_target(
         task,
         # Stored, copied to follow-ups, and shown as the same short value.
         title=display_title(title),
-        agent_mode=request.agent_mode,
+        agent_mode="standard" if local else request.agent_mode,
         persona=request.persona,
         model=model,
         dedicated_worker=dedicated_worker,
         resource_profile=resource_profile,
         sandbox=sandbox,
     )
+
+
+def _local_sandbox_options(args: Mapping[str, object]) -> tuple[bool, None, WorkerSandboxConfig] | str:
+    if args.get("fork_of") is not None:
+        return "Cannot fork into a local directory sandbox."
+    if args.get("resource_profile") is not None or any(
+        args.get(key) is not None and args[key] is not False for key in ("sandbox", "dedicated_worker")
+    ):
+        return "Cannot combine a local directory sandbox with dedicated worker options."
+    network = args.get("network")
+    if network is not None and type(network) is not bool:
+        return "Local sandbox network must be a boolean."
+    try:
+        _, mount, read_only = validate_sandbox_option_types(None, args.get("mount_dir"), args.get("mount_read_only"))
+    except ValueError as exc:
+        return str(exc)
+    if not mount or not mount.strip():
+        return "Local sandbox network and mount_read_only require mount_dir."
+    return False, None, WorkerSandboxConfig(mount, bool(read_only), network is not False)
 
 
 def _option_refusal(minimal: object, title: object) -> str | None:

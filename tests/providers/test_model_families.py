@@ -108,6 +108,12 @@ def test_openai_gpt_version(model_id: str, version: tuple[int, int] | None) -> N
     ("model_id", "version"),
     [
         ("gemini-5-pro", (5, 0)),
+        ("gemini-helium", (4, 0)),
+        ("models/gemini-helium-001", (4, 0)),
+        ("google/gemini-helium.preview", (4, 0)),
+        ("publishers/google/models/gemini-helium", (4, 0)),
+        ("gemini-heliumx", None),
+        ("openai/gemini-helium", None),
         ("models/gemini-4-neon-preview", (4, 0)),
         ("google/gemini-4-neon@preset/gemini-4-neon", None),
         ("GOOGLE/Gemini-3.5-Flash-Lite-001", (3, 5)),

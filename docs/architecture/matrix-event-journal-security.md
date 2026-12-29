@@ -34,14 +34,14 @@ A redaction one login observes is applied to the projection, pending journal row
   A redaction clears, in the transaction that admits it, the prompt and checkpoint of the source it deletes and of a source whose selected edit it is, and every later write is checked against it, so text written after a deletion is never stored.
   Turns follow age and count retention once no unsettled source or unfinished turn fact protects them.
 - `event_redactions` holds only the ids of each redacted event and its room, per agent, and is kept indefinitely, because history cleanup and replay derive from it; `legacy_summary_revisions` holds only ids an upgrade copied from older turn records.
-- `matrix_delivery_outbox.payload_json` holds each frozen response, tool-approval event, or silent scheduled-run audit (including bounded prompt and tool previews) before it is sent, `response_intent_json` holds the unmaterialized response (including any encrypted inline-media descriptors) until its wire payload is installed, `result_json` holds local completion facts, which can include final response text and interactive metadata, and `reply_row_json` can hold the reply text that delivery writes.
+- `matrix_delivery_outbox.payload_json` holds each frozen response, tool-approval event, or silent scheduled-run audit (including bounded prompt and tool previews) before it is sent, `response_intent_json` holds the unmaterialized response (including any encrypted inline-media descriptors) until its wire payload is installed, `result_json` holds local completion facts, which can include final response text and interactive metadata, and `reply_row_json` holds only whether the row shows just the reply's placeholder.
   Before rolling back to a binary that expects every outbox row to have a wire payload, verify there are no `payload_json IS NULL` rows, including permanently failed or retired rows that recovery skips.
-  Rows an earlier release wrote can also hold source prompts inside a serialized prepared edit turn record.
+  Rows an earlier release wrote can also hold source prompts inside a serialized prepared edit turn record, and reply text in `reply_row_json`.
 - `approval_continuations.context_json` can hold the original `request_body`, `memory_prompt`, and `memory_thread_history[*].body` needed to resume an approved call, and `failure_detail` can hold the unredacted text of the error that failed a paused reply, which is redacted only where it is shown; both are deleted with the continuation after terminal delivery or cleanup.
   The same context can hold `memory_exposures` in plaintext until the continuation is deleted, so providers must use non-secret references, never memory text or credentials.
   The context also keeps IDs of retained files produced in the paused turn so approval can resume with those files, but stores no file bytes or ephemeral media handles and does not publish those IDs as reply attachment metadata.
 - `approval_calls.reason` can hold the text of a human's denial reply to any approval card, and `tool_name`, `invoking_agent`, `approver_user_id`, and `resolved_by` name the call and the people involved.
-  A paused reply's call is deleted with its continuation, or when the last card that shows it retires if that is later; a scheduled call's goes with its binding, and a script or job run's when retention prunes the run, never before its cards retire.
+  A paused reply's call is deleted with its continuation, or when the last card that shows it retires if that is later; a scheduled call's goes with its binding, a script or job run's when retention prunes the run, never before its cards retire, and an API run's in the transaction that deletes the run.
 - `conversation_goals` holds the current or last completed objective, requester and owner, thread and reply identifiers, wake counters, outcome, and wait, pause or completion text until cleared, replaced or redacted.
   Goal status and control metadata are shared across responders, but `/goal` shows the objective only to the owner or a bot whose own projection has readable content for every source.
   Only the owner shows the reason because it may contain text from a later turn.
@@ -62,7 +62,12 @@ A redaction one login observes is applied to the projection, pending journal row
   `tool_jobs.result_payload_json` keeps the job's full result, including returned media bytes, up to 64 MiB of encoded JSON.
   An ended job, read or not, is deleted 30 days after its last change, or one day after it when the call that started the job returned its result inline, once its turn has finished and no approval in its session is pending; redacting the message that started it or the bot leaving the room does not delete it sooner.
   `tool_job_owner` holds only the runtime generation that owns the jobs.
-- `room_event_claims` holds room and event IDs with the name of the entity that runs one per-event job, such as a member hook, and no message text; a claim write removes the rows older than seven days.
+- `room_event_claims` holds room and event IDs with the name of the entity that runs one per-event job, such as a member hook, and no message text; a claim write removes the rows older than seven days, except command claims, which are kept.
+- `api_runs` holds each API run's prompt in `input`, its answer in `output`, its failure text in `error`, the client's `Idempotency-Key` exactly as sent, and its caller, requester, and agent; without a mapped requester, the caller is a SHA-256 digest of the bearer key.
+  `api_run_events.data` holds each finished message of the answer, redacted previews of tool arguments and results, approval requests with their arguments, approval decisions with their reasons, and the final output and error again.
+  In approval arguments, only the values of fields whose names mark them as secret and tokens in known credential formats are hidden, so any other sensitive text is stored readable.
+  Arguments too large or too deeply nested to review are not stored.
+  Submitting a new run deletes every run that ended more than 30 days earlier, with its events and `approval_calls` rows; no timer does this, so an idle install keeps them longer.
 
 There is no plaintext table keyed by media URL, and no runtime-wide process-local plaintext cache shared across bots.
 

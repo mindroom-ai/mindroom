@@ -8,7 +8,7 @@ import ipaddress
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from mindroom.config.legacy_fields import retired_tool_message
 from mindroom.config.schema_hints import dashboard_hint
@@ -44,7 +44,15 @@ def _validate_non_empty_list_items(values: list[str], *, field_name: str) -> lis
     return [_strip_non_empty(item, field_name=field_name) for item in values]
 
 
+def _validate_field_items(values: list[str], info: ValidationInfo) -> list[str]:
+    return _validate_non_empty_list_items(values, field_name=f"{info.field_name} entry")
+
+
+_NonEmptyItems = Annotated[list[str], AfterValidator(_validate_field_items)]
+
+
 def _validate_secret_env_name(value: str) -> str:
+    """Require a valid uppercase environment variable name, never a secret value."""
     stripped = _strip_non_empty(value, field_name="secret_env")
     if _ENV_VAR_NAME_PATTERN.fullmatch(stripped) is None:
         msg = "secret_env must match ^[A-Z_][A-Z0-9_]*$"
@@ -52,12 +60,19 @@ def _validate_secret_env_name(value: str) -> str:
     return stripped
 
 
-def _validate_header_name(value: str, *, field_name: str) -> str:
-    stripped = _strip_non_empty(value, field_name=field_name)
+_SecretEnvName = Annotated[str, AfterValidator(_validate_secret_env_name)]
+
+
+def _validate_header_name(value: str, info: ValidationInfo) -> str:
+    assert info.field_name is not None
+    stripped = _strip_non_empty(value, field_name=info.field_name)
     if _HTTP_HEADER_NAME_PATTERN.fullmatch(stripped) is None:
-        msg = f"{field_name} must be a valid ASCII HTTP header name without whitespace or colons"
+        msg = f"{info.field_name} must be a valid ASCII HTTP header name without whitespace or colons"
         raise ValueError(msg)
     return stripped
+
+
+_HeaderName = Annotated[str, AfterValidator(_validate_header_name)]
 
 
 def _is_valid_port(port: str) -> bool:
@@ -111,15 +126,18 @@ def _is_valid_matrix_user_id(user_id: str) -> bool:
     return _is_valid_matrix_server_name(server_name)
 
 
-def _validate_matrix_user_ids(values: list[str], *, field_name: str) -> list[str]:
+def _validate_subscriber_ids(values: list[str]) -> list[str]:
     normalized: list[str] = []
     for raw in values:
-        user_id = _strip_non_empty(raw, field_name=field_name)
+        user_id = _strip_non_empty(raw, field_name="subscribers entry")
         if not _is_valid_matrix_user_id(user_id):
-            msg = f"Invalid Matrix user ID in {field_name}: {raw!r}"
+            msg = f"Invalid Matrix user ID in subscribers entry: {raw!r}"
             raise ValueError(msg)
         normalized.append(user_id)
     return normalized
+
+
+_SubscriberIds = Annotated[list[str], AfterValidator(_validate_subscriber_ids)]
 
 
 def _decode_strict_base64(value: str) -> bytes | None:
@@ -198,9 +216,9 @@ class GitHubEventSourceConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["github"] = Field(default="github", description="Event source type for GitHub webhooks")
-    secret_env: str = Field(description="Environment variable name holding the GitHub webhook secret")
+    secret_env: _SecretEnvName = Field(description="Environment variable name holding the GitHub webhook secret")
     allowed_repos: list[str] = Field(description="Allowlisted owner/repo repositories for this source")
-    allowed_events: list[str] = Field(
+    allowed_events: _NonEmptyItems = Field(
         default_factory=lambda: [
             "pull_request",
             "pull_request_review",
@@ -215,7 +233,7 @@ class GitHubEventSourceConfig(BaseModel):
         ],
         description="Allowlisted GitHub X-GitHub-Event names",
     )
-    subscribers: list[str] = Field(
+    subscribers: _SubscriberIds = Field(
         default_factory=list,
         description="Matrix user IDs allowed to subscribe reactive triggers to this source",
     )
@@ -225,12 +243,6 @@ class GitHubEventSourceConfig(BaseModel):
         le=1048576,
         description="Maximum accepted webhook body size in bytes",
     )
-
-    @field_validator("secret_env")
-    @classmethod
-    def validate_secret_env(cls, value: str) -> str:
-        """Require a valid uppercase environment variable name, never a secret value."""
-        return _validate_secret_env_name(value)
 
     @field_validator("allowed_repos")
     @classmethod
@@ -252,18 +264,6 @@ class GitHubEventSourceConfig(BaseModel):
             normalized.append(repo)
         return normalized
 
-    @field_validator("allowed_events")
-    @classmethod
-    def validate_allowed_events(cls, values: list[str]) -> list[str]:
-        """Reject empty GitHub event names."""
-        return _validate_non_empty_list_items(values, field_name="allowed_events entry")
-
-    @field_validator("subscribers")
-    @classmethod
-    def validate_subscribers(cls, values: list[str]) -> list[str]:
-        """Require valid Matrix user IDs for subscribers."""
-        return _validate_matrix_user_ids(values, field_name="subscribers entry")
-
 
 class Ed25519EventSourceConfig(BaseModel):
     """Shared Ed25519-signed external event source configuration."""
@@ -278,11 +278,11 @@ class Ed25519EventSourceConfig(BaseModel):
         max_length=128,
         description="Expected signing key identifier",
     )
-    allowed_kinds: list[str] = Field(
+    allowed_kinds: _NonEmptyItems = Field(
         default_factory=list,
         description="Optional allowlist of accepted event kinds",
     )
-    subscribers: list[str] = Field(
+    subscribers: _SubscriberIds = Field(
         default_factory=list,
         description="Matrix user IDs allowed to subscribe reactive triggers to this source",
     )
@@ -311,18 +311,6 @@ class Ed25519EventSourceConfig(BaseModel):
         """Require a non-empty stripped key_id."""
         return _strip_non_empty(value, field_name="key_id")
 
-    @field_validator("allowed_kinds")
-    @classmethod
-    def validate_allowed_kinds(cls, values: list[str]) -> list[str]:
-        """Reject empty allowed_kinds entries."""
-        return _validate_non_empty_list_items(values, field_name="allowed_kinds entry")
-
-    @field_validator("subscribers")
-    @classmethod
-    def validate_subscribers(cls, values: list[str]) -> list[str]:
-        """Require valid Matrix user IDs for subscribers."""
-        return _validate_matrix_user_ids(values, field_name="subscribers entry")
-
 
 class HmacEventSourceConfig(BaseModel):
     """Generic HMAC-SHA256 webhook event source configuration."""
@@ -330,8 +318,8 @@ class HmacEventSourceConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["hmac"] = Field(default="hmac", description="Event source type for generic HMAC-SHA256 webhooks")
-    secret_env: str = Field(description="Environment variable name holding the HMAC webhook secret")
-    signature_header: str = Field(
+    secret_env: _SecretEnvName = Field(description="Environment variable name holding the HMAC webhook secret")
+    signature_header: _HeaderName = Field(
         default="X-Webhook-Signature-256",
         description="HTTP header name carrying the HMAC-SHA256 signature",
     )
@@ -339,7 +327,7 @@ class HmacEventSourceConfig(BaseModel):
         default="sha256=",
         description="Optional prefix before the hex digest; empty string means bare hex",
     )
-    kind_header: str | None = Field(
+    kind_header: _HeaderName | None = Field(
         default=None,
         description="Optional HTTP header name carrying the event kind",
     )
@@ -347,15 +335,15 @@ class HmacEventSourceConfig(BaseModel):
         default="kind",
         description="JSON field or dot-path carrying the event kind when kind_header is unset",
     )
-    event_id_header: str | None = Field(
+    event_id_header: _HeaderName | None = Field(
         default=None,
         description="Optional HTTP header name carrying a deduplication event ID",
     )
-    allowed_kinds: list[str] = Field(
+    allowed_kinds: _NonEmptyItems = Field(
         default_factory=list,
         description="Optional allowlist of accepted event kinds",
     )
-    subscribers: list[str] = Field(
+    subscribers: _SubscriberIds = Field(
         default_factory=list,
         description="Matrix user IDs allowed to subscribe reactive triggers to this source",
     )
@@ -366,30 +354,6 @@ class HmacEventSourceConfig(BaseModel):
         description="Maximum accepted webhook body size in bytes",
     )
 
-    @field_validator("secret_env")
-    @classmethod
-    def validate_secret_env(cls, value: str) -> str:
-        """Require a valid uppercase environment variable name, never a secret value."""
-        return _validate_secret_env_name(value)
-
-    @field_validator("signature_header")
-    @classmethod
-    def validate_signature_header(cls, value: str) -> str:
-        """Require a valid ASCII HTTP header name."""
-        return _validate_header_name(value, field_name="signature_header")
-
-    @field_validator("kind_header")
-    @classmethod
-    def validate_kind_header(cls, value: str | None) -> str | None:
-        """Require a valid ASCII HTTP header name when specified."""
-        return None if value is None else _validate_header_name(value, field_name="kind_header")
-
-    @field_validator("event_id_header")
-    @classmethod
-    def validate_event_id_header(cls, value: str | None) -> str | None:
-        """Require a valid ASCII HTTP header name when specified."""
-        return None if value is None else _validate_header_name(value, field_name="event_id_header")
-
     @field_validator("kind_field")
     @classmethod
     def validate_kind_field(cls, value: str) -> str:
@@ -399,18 +363,6 @@ class HmacEventSourceConfig(BaseModel):
             msg = "kind_field must not contain empty path segments"
             raise ValueError(msg)
         return stripped
-
-    @field_validator("allowed_kinds")
-    @classmethod
-    def validate_allowed_kinds(cls, values: list[str]) -> list[str]:
-        """Reject empty allowed_kinds entries."""
-        return _validate_non_empty_list_items(values, field_name="allowed_kinds entry")
-
-    @field_validator("subscribers")
-    @classmethod
-    def validate_subscribers(cls, values: list[str]) -> list[str]:
-        """Require valid Matrix user IDs for subscribers."""
-        return _validate_matrix_user_ids(values, field_name="subscribers entry")
 
 
 ExternalEventSourceConfig = Annotated[

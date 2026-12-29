@@ -69,7 +69,6 @@ async def _runner_with_source(tmp_path: Path) -> tuple[AgentBot, ResponseRunner]
             sender="@user:localhost",
             origin_server_ts=1,
             content={"body": "Read the reports"},
-            replaces_event_id=None,
             redacts_event_id=None,
         ),
     )

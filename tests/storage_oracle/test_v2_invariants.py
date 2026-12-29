@@ -23,7 +23,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from mindroom.history.run_visibility import replays_in_scope
-from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.llm.runs import TeamRunRecord
 from mindroom.session_storage.codec import seen_event_ids, source_event_ids
 from mindroom.session_storage.schema import NON_VISIBLE_RUN_STATUS_VALUES, quote_identifier
 from tests.storage_oracle.actions import KIND_WEIGHTS, NAMED, OPENING_KINDS, Action, Scenario
@@ -32,7 +32,6 @@ from tests.storage_oracle.determinism import deterministic
 from tests.storage_oracle.store_backend import StoreBackend
 
 if TYPE_CHECKING:
-    from mindroom.delegation.state import DelegationState
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import SaveOutcome
@@ -174,11 +173,6 @@ class _InvariantBackend(StoreBackend):
         # A running turn is the only writer of its row until it ends (spec 3.7), so no late copy lands on it.
         if self._live(record.run_id):
             return "live-turn"
-        # No writer saves a running record whole (spec 3.6): a minimal-mode delegation only patches its key onto the
-        # checkpoint row, so no late writer holds a running copy. The driver keeps the live record among its versions
-        # because the Agno-layout store, which made the recordings, saved it whole.
-        if record.status is RunStatus.running:
-            return "running-copy"
         return super().save_stale(session, record)
 
     @override
@@ -210,19 +204,6 @@ class _InvariantBackend(StoreBackend):
         if outcome == ["written"]:
             self._placed(record.run_id, record.parent_run_id, before, record.status.value)
         return outcome
-
-    @override
-    def _persist_delegation(
-        self,
-        session: ConversationSession,
-        record: AnyRunRecord,
-        state: DelegationState,
-    ) -> SaveOutcome | bool:
-        before = self._stored_status(record.run_id)
-        result = super()._persist_delegation(session, record, state)
-        if result == "written":
-            self._placed(record.run_id, record.parent_run_id, before, record.status.value)
-        return result
 
     @override
     def _save_interrupted(
@@ -437,10 +418,11 @@ def _scenarios(draw: st.DrawFn) -> Scenario:
     return Scenario(kind, tuple(actions))
 
 
-def _drive(scenario: Scenario) -> list[object]:
+def _drive(scenario: Scenario) -> None:
     with tempfile.TemporaryDirectory() as root, deterministic() as determinism:
         backend = _InvariantBackend(Path(root), scenario.kind, determinism)
-        return [backend.apply(action) for action in scenario.actions]
+        for action in scenario.actions:
+            backend.apply(action)
 
 
 @pytest.mark.timeout(600)
@@ -474,7 +456,6 @@ def _drive(scenario: Scenario) -> list[object]:
     # Neither an interrupted record nor a stale copy lands on a running CLI turn's row, which its fold then moves.
     scenario=Scenario("agent", (Action("checkpoint"), Action("interrupted"), Action("fold"))),
 )
-@example(scenario=Scenario("agent", (Action("cli_delegate"), Action("stale_save", index=3), Action("fold"))))
 @example(
     # A legacy summary in force retires at the third row; redacting the paused turn before it then cuts the second row
     # and keeps the barrier, whose through now sits above the row left before it.
@@ -516,30 +497,6 @@ def test_the_v2_invariants_hold_after_every_action(scenario: Scenario) -> None:
 def test_the_v2_invariants_hold_for_every_named_sequence(name: str) -> None:
     """The named sequences of spec v4 4.7 keep the invariants too."""
     _drive(NAMED[name])
-
-
-def test_a_late_copy_of_a_crashed_cli_turns_live_record_writes_nothing() -> None:
-    """A minimal-mode turn delegates, folds, and crashes; a late copy of its live record then writes nothing.
-
-    The delegation stored only its key on the turn's checkpoint row, so the copy is one no writer saves whole. The
-    interrupted record that recovery saves next makes the run visible, and it stays as that record left it.
-    """
-    outcomes = _drive(
-        Scenario(
-            "agent",
-            (
-                Action("fold_first_turn", index=2),
-                Action("cli_delegate"),
-                Action("add"),
-                Action("add"),
-                Action("checkpoint"),
-                Action("crash_after_fold"),
-                Action("stale_save", index=24),
-                Action("interrupted", index=27),
-            ),
-        ),
-    )
-    assert outcomes[6] == {"run_id": "r1", "saved": "running-copy"}
 
 
 def test_a_cut_at_a_fold_row_takes_the_late_member_of_its_run_that_ended_as_no_turn() -> None:

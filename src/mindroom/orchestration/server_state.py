@@ -15,6 +15,8 @@ from mindroom.matrix_openid import openid_audience
 from mindroom.worker_computer.provider import worker_computer_provider
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -40,6 +42,7 @@ def server_state_content(
     what an earlier process published.
     An active Olm device provides an independent, untrusted discovery hint even without an origin, but the hint is
     omitted when the API or `MINDROOM_MATRIX_HTTP_ENABLED` is off.
+    The untrusted recall hint is only included with an API origin and does not grant access to the direct recall API.
     The configured role of an agent or team, which Chat shows under its name, is there whenever it is set.
     """
     content: dict[str, object] = {}
@@ -49,6 +52,8 @@ def server_state_content(
             "api_origin": origin,
             "computer": worker_computer_provider(entity_name, config, runtime_paths) is not None,
         }
+        if config.recall.enabled:
+            content["recall"] = {"v": 1}
     if (
         api_enabled
         and matrix_http_device_id
@@ -63,9 +68,14 @@ def server_state_content(
     return content
 
 
-async def publish_server_state(client: nio.AsyncClient, room_id: str, content: dict[str, object]) -> None:
-    """Write the entity's server state in one room unless the room already holds it.
+async def publish_server_state(
+    client: nio.AsyncClient,
+    room_id: str,
+    get_content: Callable[[], dict[str, object]],
+) -> None:
+    """Write the entity's current server state in one room unless the room already holds it.
 
+    The caller serializes publications; the content is read after the GET so it reflects any reload during the read.
     Room state is not encrypted, so every room member and the homeserver can read the origin and the role.
     A failure only leaves Chat without the address or role, so it is logged and never stops or long delays the join or reload.
     """
@@ -73,6 +83,7 @@ async def publish_server_state(client: nio.AsyncClient, room_id: str, content: d
     try:
         async with asyncio.timeout(_PUBLISH_TIMEOUT_SECONDS):
             current = await client.room_get_state_event(room_id, MINDROOM_SERVER_EVENT_TYPE, user_id)
+            content = get_content()
             published = current.content if isinstance(current, nio.RoomGetStateEventResponse) else None
             absent = isinstance(current, nio.RoomGetStateEventError) and state_failure(current) is StateFailure.MISSING
             # Only a confirmed state skips the write; after a failed read the write still clears a stale address.

@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, cast
 from mindroom.event_journal import journal
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, RoomMembershipPosition
 from mindroom.event_journal.schema import SQLITE_DIALECT, render, schema_statements
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -36,7 +37,7 @@ async def admit_dispatch_event(
     store = cast("PrincipalStore", dispatcher.store)
     await store.admit(
         _inbound_event(room.room_id, event, kind, event_class),
-        _projected_event(room.room_id, event, kind, self_sender=room.own_user_id),
+        projected_event(room.room_id, event),
     )
     dispatcher.wake()
 
@@ -95,6 +96,11 @@ class PlanRecorder:
         rows = self._database.execute("EXPLAIN QUERY PLAN " + render(sql, SQLITE_DIALECT), tuple(params))
         self.plans.append(" | ".join(row[-1] for row in rows))
         return ()
+
+    def fetchset(self, sql: str, params: Sequence[object] = ()) -> frozenset[tuple[object, ...]]:
+        """Record the query plan for *sql* and return an empty set."""
+        self.fetchall(sql, params)
+        return frozenset()
 
     def fetchone(self, sql: str, params: Sequence[object] = ()) -> Mapping[str, object] | None:
         """Record the query plan for *sql* and return *fetchone_result*."""

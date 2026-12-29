@@ -16,7 +16,6 @@ import pytest
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.main import Config
-from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import ModelMetrics, RunMetrics, TokenCounts
 from mindroom.requester_identity import resolve_human_requester_alias
@@ -39,9 +38,12 @@ from mindroom.usage.stats_storage import (
 )
 from tests.session_storage.agno_layout import recorded_owner
 from tests.support.sessions import create_agno_2_sessions_db, persist_runs, persist_session, seed_session_metrics
+from tests.support.usage import usage_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
+
+    from mindroom.constants import RuntimePaths
 
 
 def _config() -> Config:
@@ -51,14 +53,6 @@ def _config() -> Config:
         authorization=AuthorizationConfig(
             aliases={"@alice:example.test": ["@telegram-alice:example.test"]},
         ),
-    )
-
-
-def _paths(tmp_path: Path) -> RuntimePaths:
-    return resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={},
     )
 
 
@@ -249,7 +243,7 @@ def test_admin_exports_reconciled_cumulative_models_separately_from_retained_run
         },
     )
 
-    payload = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path)).to_dict()
+    payload = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path)).to_dict()
 
     assert payload["totals"] == session_totals
     assert payload["model_breakdown"] == [
@@ -330,7 +324,7 @@ def test_admin_keeps_cumulative_totals_under_unknown_when_model_detail_is_unusab
     baseline = replace(_baseline(_metrics(80)), model_metrics=model_metrics)
     _wire(monkeypatch, (source,), {source.path_label: (_row(source, _run(total_tokens=20), baseline),)})
 
-    payload = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path)).to_dict()
+    payload = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path)).to_dict()
 
     assert payload["totals"]["total_tokens"] == 100
     assert payload["model_breakdown"][0]["totals"]["total_tokens"] == 20
@@ -372,7 +366,7 @@ def test_admin_attributes_cumulative_usage_beside_a_model_that_reported_none(
     )
     _wire(monkeypatch, (source,), {source.path_label: (_row(source, _run(total_tokens=20), baseline),)})
 
-    payload = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path)).to_dict()
+    payload = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path)).to_dict()
 
     assert [
         (entry["provider"], entry["model"], entry["totals"]["total_tokens"])
@@ -390,7 +384,7 @@ def test_ledger_attribution_wins_over_contradictory_stored_attribution(
 
     That release reported model A's 10, or 10 under unknown when its details did not reconcile.
     """
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     storage = create_agent_state_storage("code", paths.storage_root / "agent_state" / "agents" / "code")
     run = RunRecord(
         run_id="b",
@@ -477,7 +471,7 @@ def test_admin_groups_canonical_users_and_models_without_counting_duplicate_runs
 
     payload = collect_admin_usage(
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         include_daily=include_daily,
     ).to_dict()
 
@@ -557,7 +551,7 @@ def test_entity_requesters_group_the_same_retained_runs_as_the_report(
 
     payload = collect_admin_usage(
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         include_daily=include_daily,
     ).to_dict()
     code, other_entity = payload["breakdown"]
@@ -608,7 +602,7 @@ def test_daily_usage_groups_utc_dates_and_deduplicates_runs(tmp_path: Path, monk
     config = _config()
     config.timezone = "America/Los_Angeles"
 
-    payload = collect_admin_usage(config=config, runtime_paths=_paths(tmp_path), include_daily=True).to_dict()
+    payload = collect_admin_usage(config=config, runtime_paths=usage_paths(tmp_path), include_daily=True).to_dict()
 
     assert [(row["date"], row["totals"]["total_tokens"], row["run_count"]) for row in payload["daily_breakdown"]] == [
         ("2026-09-14", 20, 2),
@@ -657,7 +651,7 @@ def test_admin_usage_since_reads_only_runs_from_that_time(tmp_path: Path, monkey
 
     payload = collect_admin_usage(
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         include_daily=True,
         since=since,
     ).to_dict()
@@ -669,7 +663,7 @@ def test_admin_usage_since_reads_only_runs_from_that_time(tmp_path: Path, monkey
 
 def test_dated_admin_usage_totals_are_the_dated_ledger_rows(tmp_path: Path) -> None:
     """A dated admin report totals the usage rows written in range, per entity, not only per user and day."""
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     storage = create_agent_state_storage("code", paths.storage_root / "agent_state" / "agents" / "code")
     september = int(datetime(2026, 9, 15, tzinfo=UTC).timestamp())
     october = int(datetime(2026, 10, 2, tzinfo=UTC).timestamp())
@@ -700,7 +694,7 @@ def test_dated_admin_usage_totals_are_the_dated_ledger_rows(tmp_path: Path) -> N
 
     report = collect_admin_usage(
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         include_daily=True,
         since=datetime(2026, 10, 1, tzinfo=UTC).timestamp(),
     )
@@ -744,7 +738,7 @@ def test_daily_self_usage_keeps_requester_scope(
         agent_name="code",
         requester_id="@alice:example.test",
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         execution_identity=_identity(),
         include_daily=True,
     ).to_dict()
@@ -781,7 +775,7 @@ def test_daily_usage_skips_undatable_runs_without_losing_other_totals(
         },
     )
 
-    payload = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path), include_daily=True).to_dict()
+    payload = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path), include_daily=True).to_dict()
 
     assert payload["daily_breakdown"][0]["totals"]["total_tokens"] == 10
     assert payload["daily_breakdown"][0]["run_count"] == 1
@@ -802,7 +796,7 @@ def test_daily_usage_returns_empty_breakdown_without_retained_runs(
     source = _source()
     _wire(monkeypatch, (source,), {source.path_label: (_row(source, _baseline(_metrics(100))),)})
 
-    payload = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path), include_daily=True).to_dict()
+    payload = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path), include_daily=True).to_dict()
 
     assert payload["daily_breakdown"] == []
     assert payload["daily_coverage"]["scanned_sources"] == 1
@@ -811,7 +805,7 @@ def test_daily_usage_returns_empty_breakdown_without_retained_runs(
 
 @pytest.mark.parametrize("admin", [False, True])
 def test_daily_and_combined_models_use_the_per_model_metrics_details(tmp_path: Path, admin: bool) -> None:
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     config = Config(agents={"code": AgentConfig(display_name="Code")})
     storage = create_agent_state_storage("code", paths.storage_root / "agent_state" / "agents" / "code")
     first_day = int(datetime(2026, 9, 14, tzinfo=UTC).timestamp())
@@ -971,7 +965,7 @@ def test_daily_and_combined_models_use_the_per_model_metrics_details(tmp_path: P
 
 @pytest.mark.parametrize("double_encoded", [False, True])
 def test_daily_models_read_real_agno_2_history(tmp_path: Path, double_encoded: bool) -> None:
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     database = create_agno_2_sessions_db(
         paths.storage_root / "agent_state" / "agents" / "code" / "sessions" / "code.db",
     )
@@ -1006,7 +1000,7 @@ def test_daily_models_read_real_agno_2_history(tmp_path: Path, double_encoded: b
 
 def test_migration_keeps_valid_usage_beside_a_malformed_counter(tmp_path: Path) -> None:
     """A damaged historical metric must flag incomplete coverage without hiding usable neighbors."""
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     database = create_agno_2_sessions_db(paths.storage_root / "agent_state/agents/code/sessions/code.db")
     with sqlite3.connect(database) as connection:
         connection.execute(
@@ -1052,7 +1046,7 @@ def test_migration_keeps_valid_usage_beside_a_malformed_counter(tmp_path: Path) 
     ],
 )
 def test_unusable_model_details_preserve_daily_totals(tmp_path: Path, details: object) -> None:
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     config = Config(agents={"code": AgentConfig(display_name="Code")})
     storage = create_agent_state_storage("code", paths.storage_root / "agent_state" / "agents" / "code")
     persist_runs(
@@ -1113,10 +1107,10 @@ def test_admin_resolves_repeated_requesters_once_per_report(tmp_path: Path, monk
         return resolve_human_requester_alias(user_id, config, runtime_paths)
 
     monkeypatch.setattr("mindroom.usage.stats.resolve_human_requester_alias", resolve)
-    first = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    first = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
     changed_config = _config()
     changed_config.authorization.aliases = {"@bob:example.test": ["@telegram-alice:example.test"]}
-    second = collect_admin_usage(config=changed_config, runtime_paths=_paths(tmp_path))
+    second = collect_admin_usage(config=changed_config, runtime_paths=usage_paths(tmp_path))
 
     assert first.user_breakdown[0].user_id == "@alice:example.test"
     assert second.user_breakdown[0].user_id == "@bob:example.test"
@@ -1130,7 +1124,7 @@ def test_self_report_does_not_expose_user_breakdown(tmp_path: Path, monkeypatch:
         agent_name="code",
         requester_id="@alice:example.test",
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         execution_identity=_identity(),
     ).to_dict()
     assert "user_breakdown" not in payload
@@ -1163,7 +1157,7 @@ def test_self_usage_is_requester_scoped_and_small(tmp_path: Path, monkeypatch: p
         agent_name="code",
         requester_id="@alice:example.test",
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         execution_identity=_identity(),
     )
 
@@ -1215,7 +1209,7 @@ def test_shared_self_reads_each_source_once_for_totals_and_models(
         agent_name="code",
         requester_id="@alice:example.test",
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         execution_identity=_identity(),
     )
 
@@ -1235,7 +1229,7 @@ def test_self_usage_accepts_missing_requester_in_exact_private_store(
         agent_name="code",
         requester_id="@alice:example.test",
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         execution_identity=_identity(),
     )
 
@@ -1257,7 +1251,7 @@ def test_private_self_usage_counts_usage_from_before_per_run_snapshots(
         agent_name="code",
         requester_id="@alice:example.test",
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         execution_identity=_identity(),
     )
 
@@ -1285,7 +1279,7 @@ def test_self_usage_marks_missing_shared_requester_incomplete(
         agent_name="code",
         requester_id="@alice:example.test",
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         execution_identity=_identity(),
     )
 
@@ -1307,7 +1301,7 @@ def test_shared_self_usage_with_an_unattributed_helper_is_incomplete(
         agent_name="code",
         requester_id="@alice:example.test",
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         execution_identity=_identity(),
     )
 
@@ -1339,7 +1333,7 @@ def test_self_usage_rejects_row_with_invalid_own_run_metrics(
         agent_name="code",
         requester_id="@alice:example.test",
         config=_config(),
-        runtime_paths=_paths(tmp_path),
+        runtime_paths=usage_paths(tmp_path),
         execution_identity=_identity(),
         include_daily=True,
     )
@@ -1381,7 +1375,7 @@ def test_admin_usage_uses_member_inclusive_session_totals(
         },
     )
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert report.totals.total_tokens == 40
     assert report.session_count == 2
@@ -1415,7 +1409,7 @@ def test_admin_reads_each_source_once_for_session_and_model_views(
         calls,
     )
 
-    collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert calls == [source.path_label]
 
@@ -1440,7 +1434,7 @@ def test_model_breakdown_groups_runs_and_uses_unknown_for_missing_identity(
         },
     )
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert [
         (row.model_provider, row.model, row.totals.total_tokens, row.run_count) for row in report.model_breakdown
@@ -1469,7 +1463,7 @@ def test_model_breakdown_deduplicates_repeated_retained_run_ids(
         },
     )
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert [(row.totals.total_tokens, row.run_count) for row in report.model_breakdown] == [(8, 1)]
 
@@ -1493,7 +1487,7 @@ def test_model_breakdown_uses_provider_and_model_as_equal_token_tiebreakers(
         },
     )
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert [(row.model_provider, row.model) for row in report.model_breakdown] == [
         ("alpha", "zeta"),
@@ -1508,7 +1502,7 @@ def test_admin_usage_rejects_unconfigured_entity_attribution(
     source = _source(agent_name="rogue")
     _wire(monkeypatch, (source,), {source.path_label: (_row(source, _baseline(_metrics())),)})
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert report.totals.total_tokens == 0
     assert report.session_count == 0
@@ -1528,7 +1522,7 @@ def test_usage_from_before_per_run_snapshots_leaves_request_detail_incomplete(
     rows = (run, _baseline(_metrics(5))) if baseline else (run,)
     _wire(monkeypatch, (source,), {source.path_label: (_row(source, *rows),)})
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path), include_requests=True)
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path), include_requests=True)
 
     assert [(row.model, row.totals.total_tokens) for row in report.request_breakdown] == [("gpt-6-astra", 10)]
     assert report.request_coverage is not None
@@ -1545,7 +1539,7 @@ def test_a_whole_float_or_digit_string_counter_counts(tmp_path: Path, monkeypatc
         {source.path_label: (_row(source, _baseline({"input_tokens": "12", "total_tokens": 12.0})),)},
     )
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert (report.totals.input_tokens, report.totals.total_tokens) == (12, 12)
     assert report.coverage.unavailable_sources == 0
@@ -1562,7 +1556,7 @@ def test_an_invalid_usage_row_marks_the_admin_source_incomplete(
         {source.path_label: (_row(source, _baseline({"total_tokens": -1})),)},
     )
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert report.totals.total_tokens == 0
     assert report.coverage.unavailable_sources == 1
@@ -1588,7 +1582,7 @@ def test_an_invalid_run_counter_keeps_the_other_rows_totals_and_marks_them_incom
         {source.path_label: (_row(source, invalid_run, _baseline(_metrics(20))),)},
     )
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert report.totals.total_tokens == 20
     assert report.coverage.unavailable_sources == 1
@@ -1620,7 +1614,7 @@ def test_an_unreadable_usage_row_keeps_the_other_rows_totals(
         },
     )
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert report.totals.total_tokens == 20
     assert report.coverage.unavailable_sources == 1
@@ -1648,7 +1642,7 @@ def test_totals_unavailable_below_the_ledger_totals_version_keep_model_attributi
         },
     )
 
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert report.totals.total_tokens == 0
     assert report.coverage.unavailable_sources == 1
@@ -1677,7 +1671,7 @@ def test_admin_usage_reads_every_retained_session(
             ),
         },
     )
-    report = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path))
+    report = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path))
 
     assert report.totals.total_tokens == 20
     assert report.session_count == 2
@@ -1688,7 +1682,7 @@ def test_unavailable_source_is_content_free(tmp_path: Path, monkeypatch: pytest.
     diagnostic = UsageStorageDiagnostic(path_label="secret/path.db", status="busy", detail="database busy")
     _wire(monkeypatch, (diagnostic,), {})
 
-    payload = collect_admin_usage(config=_config(), runtime_paths=_paths(tmp_path)).to_dict()
+    payload = collect_admin_usage(config=_config(), runtime_paths=usage_paths(tmp_path)).to_dict()
 
     assert payload["coverage"]["unavailable_sources"] == 1  # type: ignore[index]
     assert "secret" not in str(payload)
@@ -1743,7 +1737,7 @@ def test_collect_admin_daily_usage_with_entities_matches_admin_usage_and_partiti
     )
 
     config = _config()
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     report = collect_admin_usage(config=config, runtime_paths=paths, include_daily=True, since=day1)
     daily, by_entity = collect_admin_daily_usage_with_entities(
         sources=(code_source, other_source, team_source, diagnostic),

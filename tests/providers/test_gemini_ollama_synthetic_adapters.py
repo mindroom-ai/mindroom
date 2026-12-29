@@ -35,6 +35,7 @@ from mindroom.llm.errors import (
     InvalidRequest,
     ModelOutputLimitError,
     ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -1320,6 +1321,7 @@ async def test_gemini_resumes_its_own_signed_history_after_a_gemini_fallback(
         ("gemini-3.5-flash-lite", True),
         ("models/gemini-3.5-flash-lite-001", True),
         ("gemini-3.5-flash-lite-preview-12-05", True),
+        ("gemini-helium", True),
         ("gemini-4-neon-preview", True),
         ("gemini-5-pro", True),
         ("publishers/google/models/gemini-4-pro", True),
@@ -1493,6 +1495,7 @@ _SEARCH_ALONE = ([{"googleSearch": {}}], None)
     [
         (GEMINI, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "gemini-3.8-flash"}, [WEATHER], _COMBINED_SEARCH),
+        ({**GEMINI, "id": "gemini-helium"}, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "models/gemini-4-pro"}, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "gemini-5-pro"}, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "gemini-2.5-flash"}, [WEATHER], _SEARCH_ALONE),
@@ -1504,6 +1507,7 @@ _SEARCH_ALONE = ([{"googleSearch": {}}], None)
     ids=[
         "gemini-3-1-with-tools",
         "gemini-3-8-with-tools",
+        "gemini-helium-with-tools",
         "gemini-4-with-tools",
         "gemini-5-with-tools",
         "gemini-2-5-with-tools",
@@ -3118,19 +3122,25 @@ async def test_ollama_decision_requests_send_no_tools(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_ollama_reads_local_images(tmp_path: Path) -> None:
-    """Local image attachments are read off the event loop and sent as base64."""
+@pytest.mark.parametrize("data", [b"RIFF\x00\x00\x00\x00WAVEdata", b"ID3-test", b"\xff\xfb-test"])
+async def test_ollama_sends_original_audio_bytes_after_images_with_tools(tmp_path: Path, data: bytes) -> None:
+    """The native endpoint sniffs bytes in images; neither the filename nor MIME hint dictates the format."""
     image_path = tmp_path / "photo.png"
     image_path.write_bytes(PNG)
-
-    request, _ = await run_adapter(
-        OLLAMA,
-        _request(Message(role="user", content="Look", images=[Image(filepath=str(image_path))])),
-        tmp_path,
-        ollama_ndjson(_ollama_done()),
+    audio_path = tmp_path / "unknown.bin"
+    audio_path.write_bytes(data)
+    message = Message(
+        role="user",
+        content="Look and listen",
+        images=[Image(filepath=str(image_path))],
+        audio=[Audio(filepath=str(audio_path), mime_type="audio/ogg")],
     )
+    reply = _ollama_done(tool_calls=[{"function": {"name": WEATHER.name, "arguments": {"city": "Oslo"}}}])
+    request, events = await run_adapter(OLLAMA, _request(message, tools=[WEATHER]), tmp_path, ollama_ndjson(reply))
 
-    assert request["body"]["messages"][0]["images"] == [base64.b64encode(PNG).decode()]
+    assert request["body"]["messages"][0]["images"] == [base64.b64encode(item).decode() for item in (PNG, data)]
+    assert request["body"]["tools"][0]["function"]["name"] == WEATHER.name
+    assert json.loads(_completed(events).message.tool_calls[0]["function"]["arguments"]) == {"city": "Oslo"}
 
 
 @pytest.mark.asyncio
@@ -3397,3 +3407,25 @@ def test_synthetic_ignores_an_api_key() -> None:
 
     assert provider.settings.seed == 4
     assert provider.identity.provider == "Synthetic"
+
+
+@pytest.mark.asyncio
+async def test_gemini_checks_stage_again_before_uploading_attachment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request can lose its stage binding while awaiting the Files API's content lookup."""
+    monkeypatch.setattr(gemini_wire, "_INLINE_MEDIA_LIMIT_BYTES", 4)
+    path = tmp_path / "notes.txt"
+    path.write_text("Unfiltered attachment body.")
+    message = Message(role="user", content="Read", files=[File(filepath=str(path), mime_type="text/plain")])
+    server = _MediaServer()
+
+    def check() -> None:
+        if server.requests:
+            msg = "Stage changed during lookup"
+            raise ModelStageError(msg)
+
+    with pytest.raises(ModelStageError, match="Stage changed during lookup"):
+        await _stream_media(GEMINI, replace(_request(message), check_dispatch=check), tmp_path, server, monkeypatch)
+    assert [request.method for request in server.requests] == ["GET"]

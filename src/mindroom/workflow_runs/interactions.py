@@ -384,7 +384,7 @@ async def wait_inbox(engine: WorkflowEngine, node: WorkflowNode, epoch: int, wai
             note = f"No message arrived within {wait:g} s." if remaining <= 0 else None
             with suppress(SupersededAttemptError):
                 if await run_blocking_until_complete(partial(finish_inbox, engine.store, node, epoch, empty_note=note)):
-                    engine.wake_node(run_id, f"n{node.seq}")
+                    engine.wake_node(run_id, node.public_id)
                     cond.notify_all()
                     return
                 current = await run_blocking_until_complete(engine.store.get_node, run_id, node.key)

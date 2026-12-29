@@ -59,6 +59,7 @@ _NON_CATALOG_CONFIG_FIELDS = frozenset(
         "matrix_space",
         "models",
         "prompts",
+        "recall",
         "room_defaults",
         "room_models",
         "room_thread_summary_models",

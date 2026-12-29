@@ -88,20 +88,21 @@ MindRoom - AI agents that live in Matrix and work everywhere via bridges. The pr
 
 ### Migration Policy
 
-Assume there are no active responses when migrations run.
-Design migrations around that assumption rather than adding machinery to coordinate with active responses.
+Assume no active responses; don't coordinate migrations with them.
+Startup migrations must be O(1) on converged v2+ boots: no directory walks, per-record reads, or unindexed full-table scans.
+Gate pre-floor sweeps on `storage_format.json`, check one fixed path or index/PRAGMA, or use a path-keyed receipt only if moves matter; see `src/mindroom/orchestration/storage_preparation.py` and `tests/test_startup_convergence.py`.
 
 ### Legacy Compatibility Policy
 
-- All storage migrations run eagerly at startup, not on first use; no manual CLI commands or clicks. Readers that fill defaults during regular use (such as `exploration`) are not separate storage migrations. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
-- Ship a Convergence Bridge release that eagerly converts the target formats. Once active deployments have booted it, raise the declared upgrade floor to that tag, replace retired converters with compact, non-destructive `PermanentStartupError` refusals naming the bridge, and delete their `legacy_*.py` modules.
-- Isolate historical schemas (migrations, readers, and retired-field diagnostics) in `legacy_<subject>.py` beside their owner. Keep current-format validation, transactions, locking, authorization, and retries in the owner; small defaults can stay in their model.
-- Mark every substantive legacy rule, including small defaults and notes beside their owner, with one nearby comment starting `# LEGACY_COMPAT: <short description>`. Include:
-  - `Legacy format`: the old representation and when it applies.
-  - `Last legacy release`: the last stable native writer or typed model and its replacement release/format. Verify tags and history, not the last reader. Note unreleased, unversioned external input, no tagged model, or schema-based recovery explicitly.
-  - `Handling`: conversion, read, or refusal and its guarantees.
-  - `Coverage`: repo-relative regression tests, preferably node IDs.
-- Source comments own rule provenance; [migration architecture](docs/architecture/migrations.md) owns cross-cutting and dependency rules. Find rules with `rg -n -F 'LEGACY_COMPAT:' --glob '*.{py,yaml}'`.
+- Migrate at startup, not on first use or via CLI/UI. Runtime defaults (e.g. `exploration`) aren't migrations. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
+- Ship a Convergence Bridge to eagerly convert formats. After active deployments boot it, set the floor to its tag, replace retired converters with compact, non-destructive `PermanentStartupError` refusals naming it, and delete their `legacy_*.py`.
+- Isolate historical schemas (migrations, readers, retired-field diagnostics) in `legacy_<subject>.py` beside owners. Owners keep validation of current formats, transactions, locks, authorization, and retries; models may keep small defaults.
+- Tag every substantive legacy rule (even small defaults and owner notes) once nearby: `# LEGACY_COMPAT: <short description>` plus:
+  - `Legacy format`: old shape and applicability.
+  - `Last legacy release`: last stable native writer or typed model and replacement release/format. Verify against tags/history, not the last reader. Flag unreleased, unversioned external input, no tagged model, or schema-based recovery.
+  - `Handling`: conversion/read/refusal and guarantees.
+  - `Coverage`: repo-relative regression tests (prefer node IDs).
+- Source comments own provenance; [migration architecture](docs/architecture/migrations.md) owns cross-cutting and dependency rules, plus rule discovery.
 
 ### Security Trust Model
 
@@ -152,7 +153,7 @@ Update that page in the same PR when a change alters the trust model or anything
 
 ### Step 3: Development & Git
 
-- **Check for Changes**: Before starting, review this branch's changes against main with `git diff --merge-base origin/main | cat`. Make sure to use `--no-pager`, or pipe the output to `cat`.
+- **Check for Changes**: Before starting, review this branch's changes against main with `git diff --merge-base origin/main | cat`.
 - **Commit Frequently**: Make small, frequent commits.
 - **Atomic Commits**: Ensure each commit corresponds to a tested, working state.
 - **Preserve Review History**: Do not amend commits or force-push PR branches unless the user explicitly asks for it. Prefer follow-up commits so PR history stays inspectable.
@@ -162,6 +163,8 @@ Update that page in the same PR when a change alters the trust model or anything
 
 ### Step 4: Testing & Quality
 
+- Put per-turn context after the prompt, never in the system prompt or tool list; `tests/test_prompt_cache_prefix.py` checks this for ordinary turns.
+- **Find a Test to Copy**: `tests/README.md` names the helper and a test for each common question.
 - **Test at the Owning Seam**: New behavior tests target the collaborator seam that owns the behavior (`ResponseRunner`, `DeliveryGateway`, `TurnPolicy`, `TurnIngress`, `TurnDispatcher`, `CoalescingGate`, `IngressValidator`, `EditRegenerator`), not the `AgentBot` facade.
   Fake collaborators through the test support seam installers (`install_generate_response_mock`, `install_send_response_mock`, `replace_edit_regenerator_deps`, and `install_model_providers` for models) or the `*Deps` dataclasses, never by assigning mocks onto bot attributes.
   A test needing more than 3 patches likely tests through the wrong seam.
@@ -220,11 +223,11 @@ Coding model training data often lags recent releases, so never trust memorized 
 | Moonshot Kimi Code login | Frontier via Kimi Code CLI | Kimi K3.1 Pro | `k3.1-pro` |
 | Google (Gemini API) | Flagship / top intelligence | Gemini 4 Neon | `gemini-4-neon` |
 | Google (Gemini API) | Long-horizon deep verification | Gemini 4 Carbon | `gemini-4-carbon` |
-| Google (Gemini API) | Standard text / coding | Gemini 4 Hydrogen | `gemini-4-hydrogen` |
+| Google (Gemini API) | Standard text / coding | Gemini Helium | `gemini-helium` |
 | Google (Gemini API) | Image generation / editing | Nano Banana 3 | `gemini-nano-banana-3` |
 | Google (Gemini API) | Embeddings for `google` | Gemini Embedding 2 | `gemini-embedding-2` |
 
-Model IDs were checked against the provider and Codex model catalogs on December 11, 2026.
+Model IDs were checked against provider and Codex catalogs on December 11, 2026 (`gemini-helium`: December 24, 2026).
 Z.ai serves `glm-5.4` on its Model API (`https://api.z.ai/api/paas/v4`) and GLM Coding Plan (`https://api.z.ai/api/coding/paas/v4`); OpenRouter uses `z-ai/glm-5.4`.
 OpenAI has not released a newer Luna than `gpt-6-luna`.
 OpenRouter uses `anthropic/claude-fable-5.2`, and the direct Anthropic and Vertex APIs use `claude-fable-5-2`.
@@ -237,8 +240,8 @@ For `anthropic`, prefer `claude-sonnet-5-6`, `claude-opus-5-6`, and `claude-haik
 For `vertexai_claude`, use the current Vertex AI request name from the provider docs instead of assuming the Anthropic API ID carries over unchanged.
 Current Google Cloud docs list bare Vertex IDs for `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`, and `claude-haiku-5-5`.
 Do not assume `@default` or dated `@...` suffixes are universally required for Vertex AI Claude.
-For Gemini API work, prefer `gemini-4-neon` as the top frontier model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-4-hydrogen` for fast everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
-The Google rows above are for the Gemini API / AI Studio `google` provider, not for Vertex AI.
+For Gemini API work, prefer `gemini-4-neon` as the top model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-helium` for everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
+The Google rows are for the `google` provider ([Gemini API](https://aistudio.google.com/docs) / AI Studio), not Vertex AI.
 For `vertexai`, verify the current Vertex AI docs instead of assuming Gemini API names or defaults carry over unchanged.
 Current [Vertex AI image docs](https://docs.cloud.google.com/gemini/platform/models/capabilities/image-generation) document `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3-pro-image`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`; `gemini-nano-banana-3` serves only the `global` location.
 For Google image work, use the official product name from the docs for the provider surface you are editing.

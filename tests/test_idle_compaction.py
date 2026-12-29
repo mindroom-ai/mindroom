@@ -1573,7 +1573,6 @@ async def test_interactive_selection_waiting_on_idle_compaction_publishes_workin
                 SimpleNamespace(
                     attach_response_context=lambda record, **_kw: record,
                     response_history_scope=lambda _action: SimpleNamespace(),
-                    response_recovery_ready=lambda _turn: True,
                 ),
             ),
             visible_responses=cast("Any", Mock()),

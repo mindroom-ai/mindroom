@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
+from mindroom.matrix import message_builder
 from mindroom.matrix.message_builder import (
     build_matrix_edit_content,
     build_message_content,
@@ -382,4 +385,49 @@ def test_duplicate_footnote_definitions_fall_back_so_no_source_vanishes() -> Non
     assert '<sup class="footnote-ref"><a href="#fn1" id="fnref1">[1]</a></sup>' in single
     assert (
         '<li id="fn1" class="footnote-item"><p>Detail. <a href="#fnref1" class="footnote-backref">↩︎</a></p>' in single
+    )
+
+
+def test_chat_destination_link_survives_matrix_message_rendering() -> None:
+    """A shareable link keeps its original Markdown and formats as an ordinary anchor."""
+    url = "mindroom://ui/settings/notifications?setting=notificationSound"
+    body = f"[Notification sound]({url})"
+    content = build_message_content(body)
+    assert content["body"] == body
+    assert f'<a href="{url}">Notification sound</a>' in content["formatted_body"]
+
+
+def test_chat_destination_scheme_is_not_allowed_for_images_or_auth() -> None:
+    """Allow only well-formed UI anchors; keep login callbacks and media blocked."""
+    html = markdown_to_html(
+        "[Login](mindroom://auth/login?loginToken=example) "
+        "[Wrong authority](mindroom://ui:443/settings) "
+        '<img src="mindroom://ui/settings" alt="Settings">',
+    )
+    assert "<a>Login</a>" in html
+    assert "<a>Wrong authority</a>" in html
+    assert "mindroom:" not in html
+
+
+@pytest.mark.parametrize(("prefix", "scans"), [("First\r\nline", 0), ("<div>First</div>\r\n**line**", 1)])
+def test_html_preprocessing_scans_for_fences_at_most_once(prefix: str, scans: int) -> None:
+    """Escaping and block boundaries share one view of code, including an unfinished final fence."""
+    source = f"{prefix}\r\n~~~\r\n**literal**"
+    with patch.object(
+        message_builder,
+        "markdown_fenced_code_ranges",
+        wraps=message_builder.markdown_fenced_code_ranges,
+    ) as find:
+        html = markdown_to_html(source)
+    assert html.endswith("<pre><code>**literal**</code></pre>\n")
+    assert find.call_count == scans
+
+
+def test_html_boundaries_and_escaping_apply_only_outside_fences() -> None:
+    """A raw block needs a boundary before a fence, and an unknown tag must not swallow later Markdown."""
+    html = markdown_to_html("<div>First</div>\r~~~\r<unknown>\r<hr>\rtext\r~~~\r<unknown>\r**last**")
+    assert html == (
+        "<div>First</div>\n"
+        "<pre><code>&lt;unknown&gt;\n&lt;hr&gt;\ntext\n</code></pre>\n"
+        "<p>&lt;unknown&gt;<br>\n<strong>last</strong></p>\n"
     )

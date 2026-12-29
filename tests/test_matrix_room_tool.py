@@ -1804,10 +1804,14 @@ async def test_threads_omit_summary_when_thread_history_is_incomplete(failure: s
     tool = MatrixRoomTools()
     ctx = _make_context()
     history = [_summary_notice("$auto", "Automatic title", 3000)]
-    serve_conversation_reader(ctx.conversation_reader, history, room_id="!room:localhost", thread_id="$thread1")
-    if failure == "truncated":
-        ctx.conversation_reader.hydration_was_truncated.return_value = True
-    else:
+    serve_conversation_reader(
+        ctx.conversation_reader,
+        history,
+        room_id="!room:localhost",
+        thread_id="$thread1",
+        hydration_truncated=failure == "truncated",
+    )
+    if failure == "read-error":
         ctx.conversation_reader.read_strict.side_effect = RuntimeError("history unavailable")
 
     with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None, False)):

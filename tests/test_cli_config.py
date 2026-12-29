@@ -713,6 +713,7 @@ class TestConfigInit:
             {"name": "thread_summary", "defer": True},
             {"name": "thread_resolution", "defer": True},
             {"name": "thread_snooze", "defer": True},
+            {"name": "personal_status", "defer": True},
             {"name": "compact_context", "defer": True},
             {"name": "triggers", "defer": True},
             {"name": "callback_manager", "defer": True},

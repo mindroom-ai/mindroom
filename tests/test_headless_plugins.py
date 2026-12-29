@@ -12,17 +12,20 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom import headless, logging_config, plugin_worker_services
+from mindroom import headless, logging_config, plugin_api, plugin_worker_services
 from mindroom.ai import ai_response
 from mindroom.constants import resolve_runtime_paths
-from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
+from mindroom.headless import HeadlessConfigError, HeadlessSession, run_turn, run_workflow, validate_config
 from mindroom.hooks.decorators import hook
 from mindroom.memory.contracts import MemoryBackendUnavailableError
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator, _StagedPlugins
+from mindroom.plugin_api import RequestMessage, RequestToolCall
+from mindroom.session_storage.store import ConversationStore
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.plugin_identity import plugin_state_root
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.runtime_context import emit_custom_event
 from mindroom.workflow_runs.models import WorkflowRunState
@@ -31,6 +34,15 @@ from tests.memory_plugin_support import LIFECYCLE_SOURCE, memory_events, write_m
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.config_reload import initialize_from_config_file
+from tests.support.loop_hook_examples import (
+    FIRST_REQUEST,
+    NEXT_REQUEST,
+    assert_compacted_review,
+    capture_summary_provider,
+    loop_hook_examples,
+    review_steps,
+    summary_model,
+)
 from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _last_tool_result
 from tests.test_headless_mcp_minimal import _cli, _config, _forbidden
@@ -44,6 +56,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import (
+        AfterAnswerContext,
+        BeforeRequestContext,
         CustomEventContext,
         ToolAfterCallContext,
         ToolBeforeBatchContext,
@@ -54,6 +68,7 @@ if TYPE_CHECKING:
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.tool_system.registry import ToolRegistry
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 pytestmark = pytest.mark.asyncio
 
@@ -806,3 +821,268 @@ async def test_workflow_owns_private_memory(tmp_path: Path, monkeypatch: pytest.
     assert result.state == WorkflowRunState.COMPLETED, result.error
     assert memory_events(tmp_path) == ["import:notes", "open:workflow", "close:workflow"]
     assert plugins._PUBLISHED.memory is None
+
+
+@pytest.mark.parametrize("mode", ["standard", "minimal", "delegated", "workflow"])
+async def test_turn_hooks_run_as_the_configured_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Both hooks follow agent identity through each kind of headless loop."""
+    agent = "helper" if mode == "delegated" else "coder"
+    tools = {"minimal": ["shell"], "workflow": ["workflow"]}.get(mode, [])
+    config = _config(*tools, delegate_to=[agent] if mode == "delegated" else [])
+    turns = [answer("finished")]
+    if mode == "delegated":
+        config["agents"][agent] = {"display_name": "Helper", "model": "default", "tools": []}
+        turns = [calls(tool_call("run_subagent", "child", agent_name=agent, task="Ask")), *turns, answer("parent")]
+    model = ScriptedModel(turns)
+    install_model_providers(monkeypatch, {"default": model})
+    seen: list[tuple[str, str]] = []
+    identities: list[ToolExecutionIdentity | None] = []
+
+    @hook("turn:before_request", agents=[agent])
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        seen.append(("before", ctx.agent_name))
+        identities.append(plugin_api.current_execution_identity())
+        return (*ctx.messages, RequestMessage(role="user", text="Plugin input"))
+
+    @hook("turn:after_answer", agents=[agent])
+    async def finished(ctx: AfterAnswerContext) -> None:
+        seen.append((ctx.answer, ctx.agent_name))
+
+    options = {"agent": "coder", "storage": tmp_path, "hooks": [rewrite, finished], "requester_id": "@alice:localhost"}
+    if mode == "workflow":
+        result = await run_workflow(
+            config,
+            source="from mindroom.workflow import agent\ndef main(args):\n    return agent('Ask')\n",
+            **options,
+        )
+        assert result.state == WorkflowRunState.COMPLETED, result.error
+    else:
+        reply = await run_turn(config, prompt="Ask", minimal=mode == "minimal", **options)
+        assert reply.completed
+    assert seen == [("before", agent), ("finished", agent)]
+    [identity] = identities
+    assert identity is not None
+    assert (identity.agent_name, identity.requester_id) == (agent, "@alice:localhost")
+    assert [request.messages[-1].content == "Plugin input" for request in model.requests] == (
+        [False, True, False] if mode == "delegated" else [True]
+    )
+
+
+@pytest.mark.parametrize("failure", ["raise", "timeout", "invalid", "orphan_call", "orphan_result", "none"])
+async def test_request_rewrites_chain_without_changing_the_next_turn(  # noqa: C901 - plugin failure cases
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Each failed rewrite preserves the previous rewrite; stored conversation retains the original prompt."""
+    model = ScriptedModel([answer("first"), answer("second")])
+    install_model_providers(monkeypatch, {"default": model})
+    originals: list[tuple[str, ...]] = []
+
+    @hook("turn:before_request", priority=10)
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...] | None:
+        originals.append(tuple(message.text for message in ctx.messages))
+        if len(originals) == 1:
+            return (*ctx.messages[:-1], replace(ctx.messages[-1], text="changed"))
+        return None
+
+    @hook("turn:before_request", priority=20, timeout_ms=5)
+    async def bad(ctx: BeforeRequestContext) -> object:
+        if ctx.messages[-1].text != "changed":
+            return None
+        if failure == "raise":
+            raise ValueError(ctx.messages[-1].text)
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "invalid":
+            return "not a sequence of messages"
+        if failure == "orphan_call":
+            call = RequestToolCall(id="one", name="read", arguments="{}")
+            return (*ctx.messages, RequestMessage(role="assistant", tool_calls=(call,)))
+        if failure == "orphan_result":
+            return (*ctx.messages, RequestMessage(role="tool", tool_call_id="one", text="found"))
+        return None
+
+    @hook("turn:before_request", priority=30)
+    async def chain(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...] | None:
+        if ctx.messages[-1].text == "changed":
+            return (*ctx.messages[:-1], replace(ctx.messages[-1], text="changed twice"))
+        return None
+
+    async with HeadlessSession(_config(), agent="coder", hooks=[rewrite, bad, chain]) as session:
+        assert (await session.send("original")).text == "first"
+        assert (await session.send("follow-up")).text == "second"
+    assert model.requests[0].messages[-1].content == "changed twice"
+    assert originals[1][-3:] == ("original", "first", "follow-up")
+    assert [m.content for m in model.requests[1].messages[-3:]] == ["original", "first", "follow-up"]
+
+
+@pytest.mark.parametrize("plugin", ["observe", "append", "failed_summary", "blank_summary"])
+async def test_rewrite_observes_history_outside_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plugin: str,
+) -> None:
+    """A hook sees restored history, but cannot send it back oversized if it leaves it intact."""
+    seen: list[str] = []
+    sizes: list[tuple[int | None, int]] = []
+
+    @hook("turn:before_request", priority=10)
+    async def see(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...] | None:
+        sizes.append((ctx.token_limit, await ctx.count_tokens()))
+        seen.extend(message.text for message in ctx.messages)
+        if plugin == "append":
+            return (*ctx.messages, RequestMessage(role="user", text="Read carefully."))
+        return None
+
+    async def fail() -> None:
+        msg = "Summary provider unavailable"
+        raise RuntimeError(msg)
+
+    config = _config(compaction={"enabled": False, "reserve_tokens": 1024})
+    config["agents"]["general"] = config["agents"].pop("coder")
+    config["models"]["default"]["context_window"] = 3072
+    uses_summary = plugin in {"failed_summary", "blank_summary"}
+    if uses_summary:
+        source = _plugin(tmp_path / "example", mindroom_plugin_api="1.73")
+        source.write_text(loop_hook_examples())
+        config["plugins"] = [{"path": str(source.parent), "required": True}]
+    helper = ScriptedModel([answer(" \n ") if plugin == "blank_summary" else [Await(fail)]])
+    monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args, **_kwargs: helper)
+    long_answer = "Review passed. " + "old answer " * 6000
+    model = ScriptedModel([answer(long_answer, chunk=len(long_answer)), answer("Review passed.")])
+    install_model_providers(monkeypatch, {"default": model})
+    storage = tmp_path / "state"
+    async with HeadlessSession(config, agent="general", storage=storage, hooks=[see]) as session:
+        assert (await session.send("start")).completed
+        assert (await session.send("follow-up")).completed
+    assert len(sizes) == 2
+    assert all(limit == 2048 and size > 0 for limit, size in sizes)
+    assert long_answer in seen
+    assert len(helper.requests) == int(uses_summary)
+    if uses_summary:
+        assert not list(plugin_state_root(storage, "example").glob("*.json"))
+    assert [m.authored_text() for m in model.requests[-1].messages if m.role != "system"] == ["follow-up"]
+
+
+@pytest.mark.parametrize("limit", ["finish", "model", "tool", "goal"])
+async def test_after_answer_continuations_respect_decisions_and_caps(
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+) -> None:
+    """A continuation can ask again, but cannot exceed the model or tool request allowance."""
+    model = ScriptedModel([answer("progress"), answer("finished"), answer("extra")])
+    install_model_providers(monkeypatch, {"default": model})
+    seen: list[int] = []
+    answers: list[tuple[str, str]] = []
+
+    @hook("turn:after_answer")
+    async def decide(ctx: AfterAnswerContext) -> None:
+        answers.append((ctx.messages[-1].text, ctx.answer))
+        seen.append(ctx.continuations)
+        if limit == "goal" or (limit == "finish" and ctx.continuations == 1):
+            ctx.stop()
+        else:
+            ctx.continue_with("Keep working")
+
+    result = await run_turn(
+        _config(**({"max_tool_calls_per_turn": 1} if limit == "tool" else {})),
+        agent="coder",
+        prompt="Start",
+        hooks=[decide],
+        goal=limit == "goal",
+        max_model_calls=2 if limit == "model" else None,
+    )
+    requests = {"finish": 2, "model": 2, "tool": 3, "goal": 1}[limit]
+    assert result.model_calls == requests
+    assert seen == ([0, 1] if limit in {"finish", "tool"} else [0])
+    assert all(last == answer_text for last, answer_text in answers)
+    if requests > 1:
+        assert "Keep working" in model.requests[1].messages[-1].authored_text()
+
+
+@pytest.mark.parametrize("split_second_fold", [False, True], ids=["single-part", "two-parts"])
+async def test_docs_loop_plugins_in_headless_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    split_second_fold: bool,
+) -> None:
+    """Load the published examples as a plugin and keep their summary cost out of the goal reply."""
+    source = _plugin(tmp_path / "example", mindroom_plugin_api="1.73")
+    source.write_text(loop_hook_examples())
+    config = _config(compaction={"enabled": False, "reserve_tokens": 1024})
+    config["agents"]["general"] = config["agents"].pop("coder")
+    config["plugins"] = [{"path": str(source.parent), "required": True}]
+    config["models"]["default"]["context_window"] = 4096
+    model = ScriptedModel(review_steps(split_second_fold=split_second_fold))
+    helper = summary_model(split_second_fold=split_second_fold)
+    install_model_providers(monkeypatch, {"default": model})
+    identities: list[tuple[str, str | None] | None] = []
+    monkeypatch.setattr(plugin_api, "build_model_provider", capture_summary_provider(helper, identities))
+
+    async def echo(text: str) -> str:
+        """Return the supplied text."""
+        return text
+
+    async with HeadlessSession(
+        config,
+        agent="general",
+        storage=tmp_path / "state",
+        toolkits=[Toolkit(name="readings", tools=[echo])],
+        goal=True,
+        requester_id="@alice:localhost",
+    ) as session:
+        result = await session.send(FIRST_REQUEST)
+        next_result = await session.send(NEXT_REQUEST)
+    assert identities == [("general", "@alice:localhost")] * 2
+    assert result.completed
+    assert next_result.completed
+    assert (result.model_calls, next_result.model_calls) == (5, 1)
+    assert_compacted_review(model.requests, helper, split_second_fold=split_second_fold)
+
+
+@pytest.mark.parametrize("action", ["steer", "interrupt"])
+async def test_after_answer_delivers_control_received_during_the_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A late Steer beats the hook's stop, and a late Stop leaves no unsent notice in history."""
+    entered, released = asyncio.Event(), asyncio.Event()
+    model = ScriptedModel([answer("Draft"), answer("Updated")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    @hook("turn:after_answer")
+    async def hold(ctx: AfterAnswerContext) -> None:
+        if ctx.answer != "Draft":
+            return
+        entered.set()
+        await released.wait()
+        if action == "steer":
+            ctx.stop()
+        else:
+            ctx.continue_with("Unsent plugin instruction")
+
+    async with HeadlessSession(_config(), agent="coder", storage=tmp_path, hooks=[hold]) as session:
+        task = asyncio.create_task(session.send("Write a draft"))
+        await asyncio.wait_for(entered.wait(), 10)
+        if action == "steer":
+            session.steer("Use the latest notes")
+        else:
+            assert session.interrupt()
+        released.set()
+        result = await task
+        if action == "steer":
+            assert result.model_calls == 2
+            assert not result.undelivered_steers
+            assert "Use the latest notes" in model.requests[1].messages[-1].authored_text()
+        else:
+            assert result.stop_reason == "interrupted"
+            store = ConversationStore(tmp_path / "agent_state/agents/coder/sessions/coder.db", read_only=True)
+            [run] = store.list_runs(session.session_id)
+            assert all("Unsent plugin instruction" not in m.authored_text() for m in run.messages)
+            assert (await session.send("New question")).completed
+            assert not any("Unsent plugin instruction" in m.authored_text() for m in model.requests[1].messages)

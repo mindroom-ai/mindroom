@@ -64,7 +64,13 @@ jobs:
     # Helper build code runs on its own runner, never beside the signing and release secrets.
     # It starts after PyPI publishing so it cannot touch this run's wheel artifact before it is published.
     needs: deploy
-    runs-on: macos-latest
+    runs-on: >-
+      ${{
+        github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && 'blacksmith-6vcpu-macos-latest'
+        || 'macos-latest'
+      }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -95,7 +101,13 @@ jobs:
     # The app installs the runtime release matching its own version, so publish
     # it only after that version is on PyPI, which the helper job waits for.
     needs: build_macos_helper
-    runs-on: macos-latest
+    runs-on: >-
+      ${{
+        github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && 'blacksmith-6vcpu-macos-latest'
+        || 'macos-latest'
+      }}
     timeout-minutes: 45
     permissions:
       contents: write

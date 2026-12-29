@@ -11,6 +11,7 @@ from mindroom.matrix_content_keys import (
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_KEY,
     is_member_notification,
+    is_tool_approval_notice,
 )
 from mindroom.thread_snooze import THREAD_SNOOZE_CONTENT_KEY
 
@@ -40,6 +41,8 @@ def _qualifies_event_kind(event_type: object, content: Mapping[str, object], is_
         if isinstance(msgtype, str) and msgtype in _QUALIFYING_MESSAGE_TYPES:
             return True
         if msgtype == "m.notice":
+            if is_tool_approval_notice(content):
+                return is_managed()
             status = content.get(STREAM_STATUS_KEY)
             is_actionable_card = any(
                 isinstance(card := content.get(key), dict) and card.get("status") == expected_status

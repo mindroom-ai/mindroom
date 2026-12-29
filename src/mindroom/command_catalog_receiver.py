@@ -137,7 +137,7 @@ class _Receiver:
         if not authenticated_sender_matches(self.client, event, target):
             raise ToDeviceDroppedError(reason="sender_device_changed")
         config = self.config_getter()
-        after = await read_joined_room(self.client, request.room_id)
+        after = await read_joined_room(self.client, request.room_id, plain=True)
         if after is None or not {event.sender, self.client.user_id}.issubset(after.users):
             raise ToDeviceDroppedError(reason="not_joined")
         candidates = responder_candidate_entities_from_cached_room(
@@ -173,7 +173,7 @@ class _Receiver:
         if not authenticated_sender_matches(self.client, event, target):
             raise ToDeviceDroppedError(reason="sender_device_changed")
         timing.enter("encrypted_send")
-        await send_encrypted_to_device(self.client, target, event_type=_RESPONSE_TYPE, content=content)
+        await send_encrypted_to_device(self.client, target, event_type=_RESPONSE_TYPE, content=content, volatile=True)
 
     async def on_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
         if (request := _parse(event)) is None:

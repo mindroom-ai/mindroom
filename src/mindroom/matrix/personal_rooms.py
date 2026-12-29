@@ -570,7 +570,7 @@ class PersonalRoomService:
             msg = "Personal-room directory must remain private"
             raise (PersonalRoomValidationError if public else RuntimeError)(msg)
         state = {(event["type"], event.get("state_key", "")): event for event in response.events}
-        creator = state.get(("m.room.create", ""), {}).get("sender")
+        create = state.get(("m.room.create", ""), {})
         marker = state.get((PERSONAL_ROOM_OWNERSHIP_EVENT, ""), {})
         roster = {
             key: event.get("content", {}).get("membership", "")
@@ -581,8 +581,6 @@ class PersonalRoomService:
             user_id for user_id, membership in roster.items() if membership in {"join", "invite", "knock"}
         }
         agent_id = self._client().user_id
-        expected_creator = agent_id
-        expected_history = "invited"
         permitted_members = {record.user_id, agent_id}
         if record.adoption is None:
             # The owner may bring in any MindRoom agent: history visibility keeps
@@ -591,11 +589,9 @@ class PersonalRoomService:
             # its attested roster is removed instead.
             permitted_members.update(filter(self._is_agent, joined_or_invited))
         else:
-            expected_creator = record.adoption.creator_user_id
-            expected_history = record.adoption.expected_history_visibility
             permitted_members.update(record.adoption.additional_user_ids)
             router_id = record.adoption.router_user_id
-            if record.adoption.agent_user_id != agent_id or (
+            if not record.matches_agent(agent_id) or (
                 router_id is not None and router_id != persisted_owner_matrix_id(self.runtime_paths)
             ):
                 msg = "Personal-room adopted ownership identity does not match"
@@ -604,17 +600,15 @@ class PersonalRoomService:
                 permitted_members.add(router_id)
         power = state.get(("m.room.power_levels", ""), {}).get("content", {})
         # Room version 12 never lists the creating agent, whose power is unlimited.
-        creators = privileged_creators(state.get(("m.room.create", ""), {}))
-        agent_power = user_power_level(power, agent_id, creators)
+        agent_power = user_power_level(power, agent_id, privileged_creators(create))
         if (
-            creator != expected_creator
-            or marker.get("sender") != self._client().user_id
-            or marker.get("content") != personal_room_ownership(record.user_id, agent_id)
-            or roster.get(self._client().user_id) != "join"
+            not record.matches_identity(agent_id, create.get("sender"), marker)
+            or roster.get(agent_id) != "join"
             or agent_power < max(100, power.get("state_default", 50), power.get("invite", 0))
-            or state.get(("m.room.join_rules", ""), {}).get("content", {}).get("join_rule") != "invite"
-            or state.get(("m.room.history_visibility", ""), {}).get("content", {}).get("history_visibility")
-            != expected_history
+            or not record.matches_join_and_history(
+                state.get(("m.room.join_rules", ""), {}).get("content", {}),
+                state.get(("m.room.history_visibility", ""), {}).get("content", {}),
+            )
         ):
             msg = "Personal-room ownership or membership does not match"
             raise PersonalRoomValidationError(msg)

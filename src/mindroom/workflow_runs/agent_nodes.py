@@ -19,7 +19,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding, run_cost_budget_scope
-from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.fork_policy import SessionForkError, fork_policy, validate_fork_policy
@@ -38,11 +38,11 @@ from mindroom.delegation.lifecycle import (
 from mindroom.delegation.recovery import read_child_checkpoint, read_child_evidence
 from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,
+    DELEGATION_VETOED_KEY,
     RESTART_INTERRUPTION_REASON,
     RUN_SUBAGENT,
     SPENT_RUNS_KEY,
     DelegationChild,
-    DelegationState,
     SubagentPersona,
 )
 from mindroom.delegation.targets import DelegationTarget, lookup_follow_up_target, resolve_fresh_target
@@ -1371,9 +1371,7 @@ async def _received_runs(
 ) -> list[RunRecord]:
     """Read descendants whose results a turn received, not jobs it merely started."""
     received = received_delegation_ids(run.metadata) | stored_receipts(run.metadata).keys()
-    children: list[DelegationChild | DirectChildRun] = [
-        child for child in DelegationState.from_metadata(run.metadata).children if child.delegation_id in received
-    ]
+    children: list[DelegationChild | DirectChildRun] = []
     for job in await runtime.jobs.delegation_jobs(tuple(received)):
         children.extend(_job_turns(job))
     children.extend(stored_direct_runs(run.metadata).values())
@@ -1462,7 +1460,7 @@ async def _spent(
 def _started_mutating_tool(tool: ToolExecution) -> bool:
     """Return whether a write had started, rather than still waiting for a decision when the turn paused or ended."""
     awaiting_approval = not tool.confirmed and (tool.is_paused or tool.result == RESTART_INTERRUPTION_REASON)
-    return not tool.read_only and (tool.external_execution_required or not (tool.never_started or awaiting_approval))
+    return not tool.read_only and not (tool.never_started or awaiting_approval)
 
 
 def _with_partial(message: str, partial_diagnostic: str | None) -> str:

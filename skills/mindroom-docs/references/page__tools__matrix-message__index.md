@@ -108,7 +108,7 @@ A new thread may not appear in `matrix_room(action="threads")` until it has a re
 The tool also takes the standard [`mindroom_output_path`](https://docs.mindroom.chat/tools/execution-and-coding/#workspace-and-tool-output-files) argument, which saves the tool result to a file; it does not change where the message goes.
 
 `send` requires text, attachments, or both.
-After a fresh successful send from one thread to another, MindRoom tries to link the two threads if the [link privacy checks](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links) allow it.
+After a fresh successful send from one thread to another, MindRoom tries to link the two threads under the same [access rules as `thread_links`](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links).
 This applies to new threads and attachment sends.
 Linking does not change message delivery or its receipt.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.

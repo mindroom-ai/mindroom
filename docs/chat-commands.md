@@ -91,7 +91,8 @@ An agent can also propose `start_goal` for your explicit approval.
 Normal tool approvals still apply.
 Your follow-ups to the same agent or team continue the goal without changing the objective.
 The owner can call `complete_goal` with an outcome, `wait_goal` to wait without spending tokens, or `pause_goal` to require an explicit resume.
-A waiting goal wakes on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
+If the owner asks for input and waits for your reply, answer it in the same conversation to continue the original goal without `/goal resume` or granting tool approval.
+An event wait ends on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
 `defaults.max_automatic_wakes` limits automated wakes per start or resume (default 10); exceeding it pauses the goal.
 
 - `/goal` shows the objective, owner, requester, status and wake count.
@@ -103,7 +104,7 @@ A waiting goal wakes on your reply or, in a thread, an eligible scheduled check,
 Only the requester can resume; room and platform administrators can also pause or clear.
 Use the controls above to stop work reliably; ordinary messages are conversation, not commands.
 The words `pause`, `resume`, `clear`, `edit` and `done` are reserved at the start of a task.
-Only starting or resuming calls a model.
+Of the `/goal` commands, only starting or resuming calls a model.
 
 ## `/hi`
 

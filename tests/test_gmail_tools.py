@@ -1370,6 +1370,55 @@ def test_gmail_manage_label_actions_reject_message_id_without_api_call(
     service.users.assert_not_called()
 
 
+def test_gmail_apply_label_looks_up_an_existing_label_once(runtime_paths: RuntimePaths) -> None:
+    """apply_label finds a label by name in any case and asks Gmail for the labels only the first time."""
+    gmail_tools, service = _filter_tools(runtime_paths)
+    users = service.users.return_value
+    messages = users.messages.return_value
+
+    messages.list.return_value.execute.return_value = {}
+    result = gmail_tools.gmail_manage(action="apply_label", query="from:shop@example.com", label_name="receipts")
+    assert result == "No emails found matching: 'from:shop@example.com'"
+    users.labels.return_value.list.assert_not_called()
+
+    messages.list.return_value.execute.return_value = {"messages": [{"id": "msg-1"}]}
+    for _ in range(2):
+        result = gmail_tools.gmail_manage(action="apply_label", query="from:shop@example.com", label_name="receipts")
+        assert result == "Applied label 'receipts' to 1 emails matching 'from:shop@example.com'."
+        messages.modify.assert_called_with(userId="me", id="msg-1", body={"addLabelIds": ["Label_1"]})
+
+    assert messages.modify.call_count == 2
+    users.labels.return_value.list.assert_called_once_with(userId="me")
+    users.labels.return_value.create.assert_not_called()
+
+
+def test_gmail_apply_label_creates_a_missing_label(runtime_paths: RuntimePaths) -> None:
+    """apply_label creates a label that does not exist yet and applies the new label's ID."""
+    gmail_tools, service = _filter_tools(runtime_paths)
+    users = service.users.return_value
+    users.messages.return_value.list.return_value.execute.return_value = {"messages": [{"id": "msg-1"}]}
+    users.labels.return_value.create.return_value.execute.return_value = {"id": "Label_2", "name": "Travel"}
+
+    gmail_tools.gmail_manage(action="apply_label", query="itinerary", label_name="Travel")
+
+    users.labels.return_value.create.assert_called_once()
+    users.messages.return_value.modify.assert_called_once_with(
+        userId="me",
+        id="msg-1",
+        body={"addLabelIds": ["Label_2"]},
+    )
+
+
+def test_gmail_remove_label_reports_an_unknown_label(runtime_paths: RuntimePaths) -> None:
+    """remove_label stops at an unknown label without searching for messages."""
+    gmail_tools, service = _filter_tools(runtime_paths)
+
+    result = gmail_tools.gmail_manage(action="remove_label", query="itinerary", label_name="Travel")
+
+    assert result == "Label 'Travel' not found."
+    service.users.return_value.messages.assert_not_called()
+
+
 def test_gmail_send_reply_rejects_bcc_without_api_call(
     mock_credentials_manager: CredentialsManager,
     runtime_paths: RuntimePaths,

@@ -7,14 +7,6 @@ transaction ID, which makes a resend a no-op on the homeserver. The second is
 handled by claiming: the row's payload becomes immutable at the moment it is
 first attempted.
 
-That first guarantee has a boundary, and the row records where it ends. A
-Matrix transaction ID is idempotent within the device that used it, so a row
-attempted before a re-login carries an ID the homeserver has never seen from
-the device now retrying, and the "no-op" resend posts a second answer. The
-claim therefore stores the sending device alongside the attempt, which is what
-lets delivery notice that the guarantee no longer holds and go and look
-instead.
-
 Claiming is what closes the dangerous case. Without it, a restarted turn could
 regenerate different content, send it under the transaction ID the homeserver
 already accepted, and have it silently discarded — leaving the durable result
@@ -54,7 +46,6 @@ __all__ = [
     "load",
     "materialize_intent",
     "matrix_delivery_payload",
-    "record_matrix_delivery_device",
     "record_permanent_failure",
     "retire",
     "retire_unattempted_intent",
@@ -69,7 +60,7 @@ RUN_SUCCEEDED_RESULT_KEY = "run_succeeded"
 _OUTBOX_COLUMNS = """
     delivery_id, stage, event_type, room_id, membership_epoch, thread_id, transaction_id,
     payload_json, response_intent_json, result_json, edits_event_id, edit_target_pending, acknowledged_event_id,
-    created_at_ns, attempted, retired, permanent_failure_reason, sending_device_id,
+    created_at_ns, attempted, retired, permanent_failure_reason,
     reply_id, span_id, reply_sequence, reply_row_json
 """
 _DELIVERY_STAGE_VALUES = frozenset(item.value for item in DeliveryStage)
@@ -162,7 +153,6 @@ def enqueue(
     edits_event_id: str | None,
     result: Mapping[str, object] | None = None,
     edit_target_pending: bool = False,
-    permanent_failure_reason: str | None = None,
     reply_id: str | None = None,
     span_id: str | None = None,
     reply_sequence: int | None = None,
@@ -171,9 +161,6 @@ def enqueue(
     """Record delivery intent without changing its durable membership owner."""
     if (payload is None) == (response_intent is None):
         msg = "A Matrix delivery requires exactly one of payload or response_intent"
-        raise ValueError(msg)
-    if permanent_failure_reason is not None and not permanent_failure_reason:
-        msg = "A permanent Matrix delivery failure requires a reason"
         raise ValueError(msg)
     _lock_delivery_stages(transaction, principal_id, delivery_id)
     existing_owner = transaction.fetchone(
@@ -190,6 +177,7 @@ def enqueue(
         or int(existing_owner["membership_epoch"]) != membership_epoch
     ):
         return None
+    permanent_failure_reason: str | None = None
     if stage is DeliveryStage.FINAL and edit_target_pending:
         initial = transaction.fetchone(
             """
@@ -202,9 +190,7 @@ def enqueue(
             # A reply row takes its edit target from its reply when it is claimed.
             edits_event_id = str(initial["acknowledged_event_id"])
             edit_target_pending = False
-        elif (
-            permanent_failure_reason is None and initial is not None and initial["permanent_failure_reason"] is not None
-        ):
+        elif initial is not None and initial["permanent_failure_reason"] is not None:
             permanent_failure_reason = "required edit target was permanently refused: " + str(
                 initial["permanent_failure_reason"],
             )
@@ -379,14 +365,8 @@ def claim(  # noqa: C901, PLR0911
     *,
     delivery_id: str,
     stage: DeliveryStage,
-    sending_device_id: str | None,
 ) -> MatrixDelivery | None:
-    """Freeze one delivery and atomically record its first device intent.
-
-    The conditional update is the PostgreSQL-safe claim winner: only its caller
-    sees ``attempted=False``. It also records that winner's device before a
-    process can die between this commit and the send. Later claims preserve the
-    original marker so a changed device still owes history reconciliation.
+    """Freeze one delivery before it is sent, or return the row an earlier claim froze.
 
     INITIAL and FINAL are also one durable ordering decision. An unattempted
     INITIAL is withdrawn once FINAL exists. An attempted, unacknowledged
@@ -462,43 +442,14 @@ def claim(  # noqa: C901, PLR0911
         )
         if unresolved_initial is not None:
             return None
-    marked = transaction.fetchone(
-        """
-        UPDATE matrix_delivery_outbox SET attempted = 1, sending_device_id = ?
-        WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND attempted = 0
-        RETURNING delivery_id
-        """,
-        (sending_device_id, principal_id, delivery_id, stage.value),
-    )
-    delivery = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
-    return None if delivery is None else replace(delivery, attempted=marked is None)
-
-
-def record_matrix_delivery_device(
-    transaction: Transaction,
-    principal_id: str,
-    *,
-    delivery_id: str,
-    stage: DeliveryStage,
-    device_id: str | None,
-) -> None:
-    """Record the device whose transaction-ID namespace is about to be used.
-
-    Committed before the network call, for the reason ``attempted`` is: a crash
-    mid-send has to leave behind the fact that this device may already hold the
-    ID, so the next attempt resends rather than reading the room.
-
-    Only ever called on the path that is about to send. A pass that could not
-    determine whether an earlier device's answer reached the room leaves the
-    marker alone, so the lookup stays owed.
-    """
     transaction.execute(
         """
-        UPDATE matrix_delivery_outbox SET sending_device_id = ?
+        UPDATE matrix_delivery_outbox SET attempted = 1
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
         """,
-        (device_id, principal_id, delivery_id, stage.value),
+        (principal_id, delivery_id, stage.value),
     )
+    return load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
 
 
 def acknowledge(
@@ -1048,7 +999,6 @@ def _delivery(row: Row) -> MatrixDelivery:
         attempted=bool(row["attempted"]),
         retired=bool(row["retired"]),
         permanent_failure_reason=row["permanent_failure_reason"],
-        sending_device_id=row["sending_device_id"],
         reply_id=row["reply_id"],
         span_id=row["span_id"],
         reply_sequence=None if row["reply_sequence"] is None else int(row["reply_sequence"]),

@@ -161,12 +161,13 @@ async def flush_child_audit(audit: ChildAudit) -> DelegationRecordHandle:
 def _steering_event(delegation_id: str, note: SteeringNote, *, delivered: bool) -> DelegationEvent:
     delivery = "delivered" if delivered else "undelivered"
     return DelegationEvent(
-        kind="parent_steering",
+        kind="peer_message" if note.sender_id else "parent_steering",
         event_id=f"steer:{delegation_id}:{note.seq}:{delivery}",
         timestamp=note.created_at,
         data={
             "seq": note.seq,
             "caller_agent_name": note.caller_agent_name,
+            **({"sender_id": note.sender_id, "sender_title": note.sender_title} if note.sender_id else {}),
             "message": note.message,
             "delivered": delivered,
         },
@@ -183,7 +184,7 @@ async def record_child_steering(audit: ChildAudit, notes: Sequence[SteeringNote]
         for note in notes:
             await audit.owner.append_event(handle, _steering_event(delegation_id, note, delivered=delivered))
     except Exception:
-        logger.exception("Could not audit parent steering", delegation_id=delegation_id)
+        logger.exception("Could not audit steering", delegation_id=delegation_id)
 
 
 async def record_undelivered_child_steering(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 __all__ = [
     "GOAL_CONTINUATION_NOTICE_TEXT",
     "GOAL_INSTRUCTIONS",
+    "REFUSED_GOAL_START_TOOL_OFFER",
     "START_GOAL_TOOL_OFFER",
     "GoalTools",
     "is_goal_action",
@@ -118,6 +119,23 @@ START_GOAL_TOOL_OFFER = OwnerToolOffer(
 )
 
 
+def _refuse_goal_start(goal: str) -> ToolOutcome:  # noqa: ARG001 - same parameters as the real goal tool
+    return ToolOutcome(content="This turn cannot start a goal. Continue without one.", is_error=True)
+
+
+_GOAL_START_TOOLKIT = START_GOAL_TOOL_OFFER.toolkit
+_REFUSED_GOAL_START = replace(
+    _GOAL_START_TOOLKIT.functions[0],
+    entrypoint=_refuse_goal_start,
+    gate=None,
+    may_stop_run=False,
+)
+REFUSED_GOAL_START_TOOL_OFFER = replace(
+    START_GOAL_TOOL_OFFER,
+    toolkit=replace(_GOAL_START_TOOLKIT, functions=(_REFUSED_GOAL_START,)),
+)
+
+
 def is_goal_start(function: ToolFunction | None) -> bool:
     """Identify the owner's built-in offer, not a plugin with the same function name."""
     return function is not None and function.entrypoint is _start_goal
@@ -142,14 +160,16 @@ class GoalTools:
             return f"Goal closed as {status}"
         return _rejected()
 
-    async def wait_goal(self, reason: str) -> str | ToolOutcome:
-        """Park until a check-in or requester reply. Confirm the wake source first. Call alone."""
-        if await self.change("wait", reason, None):
+    async def wait_goal(self, reason: str, requester_only: bool = False) -> str | ToolOutcome:
+        """Call alone with a reason. Set requester_only to ask for input; otherwise confirm an event wake source."""
+        if await self.change("wait_requester" if requester_only else "wait", reason, None):
+            if requester_only:
+                return "Goal waiting for the requester. Ask the concrete question in your reply."
             return "Goal waiting. Send a checkpoint or NO_REPLY for a silent check-in."
         return _rejected()
 
     async def pause_goal(self, reason: str) -> str | ToolOutcome:
-        """Pause on cancellation, task switch, or a blocker requiring human intervention."""
+        """Require explicit resume after a hard stop, such as cancellation, a task switch, or a safety blocker."""
         if await self.change("pause", reason, None):
             return "Goal paused until /goal resume."
         return _rejected()

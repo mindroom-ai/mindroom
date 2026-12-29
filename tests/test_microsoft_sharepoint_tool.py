@@ -11,7 +11,6 @@ import pytest
 
 from mindroom.custom_tools import microsoft_sharepoint
 from mindroom.custom_tools.microsoft_sharepoint import MicrosoftSharePointTools
-from mindroom.oauth.microsoft import microsoft_oauth_provider
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_access import validate_tool_arguments
@@ -19,12 +18,9 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.microsoft_graph_test_support import (
     FakeGraph,
     assert_refused_by_call_validation,
+    connected_toolkit,
     model_description,
-    publish_grant,
     raw_path,
-    runtime_paths,
-    save_client_config,
-    worker_target,
 )
 
 if TYPE_CHECKING:
@@ -106,18 +102,14 @@ def _tools(
     *,
     write: bool = True,
 ) -> tuple[MicrosoftSharePointTools, FakeGraph]:
-    graph = FakeGraph(handler).install(monkeypatch)
-    paths = runtime_paths(tmp_path)
-    manager = save_client_config(paths)
-    publish_grant(microsoft_oauth_provider("microsoft_sharepoint"), manager)
-    tools = MicrosoftSharePointTools(
-        runtime_paths=paths,
-        credentials_manager=manager,
-        worker_target=worker_target(),
-        runtime_config=None,
+    return connected_toolkit(
+        MicrosoftSharePointTools,
+        "microsoft_sharepoint",
+        tmp_path,
+        monkeypatch,
+        handler,
         write=write,
     )
-    return tools, graph
 
 
 def test_registered_metadata_declares_a_requester_scoped_tool_without_file_access() -> None:

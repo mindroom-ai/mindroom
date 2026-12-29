@@ -464,6 +464,22 @@ it("cancels sign-in and aborts an in-flight poll before reloading status", async
   expect(requests()).toHaveLength(3);
 });
 
+it("polls through two pending Codex statuses before completing", async () => {
+  await show();
+  await click("Connect Codex");
+  for (let i = 0; i < 2; i++) {
+    await advance(2500);
+    expect(screen.getByText("Waiting for sign-in…")).toBeVisible();
+  }
+  expect(requests().filter(([, init]) => init?.method === "GET")).toHaveLength(
+    3,
+  );
+  account = { ...connected, challenge: { ...pending(), status: "completed" } };
+  await advance(2500);
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  expect(screen.queryByText("Waiting for sign-in…")).not.toBeInTheDocument();
+});
+
 it.each(["cancelled", "completed", "absent"] as const)(
   "keeps the existing Codex account connected while polling a reconnect (%s)",
   async (outcome) => {

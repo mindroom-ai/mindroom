@@ -2760,7 +2760,7 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: PLR0915
             target = entry["targetId"]
             tab = browser.registry.tabs[target]
             if path == "cdp":
-                monkeypatch.setattr("mindroom.browser.cdp_targeting._cdp_fill", fill_and_open_dialog)
+                monkeypatch.setattr("mindroom.browser.cdp_targeting.cdp_fill", fill_and_open_dialog)
                 tab.ref_targets["e1"] = cdp_targeting.ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1)
                 ref, submit = "e1", ("press", "Enter")
             else:

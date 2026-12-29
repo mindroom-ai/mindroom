@@ -60,7 +60,8 @@ On every other model, an agent with a tool deferred to search (`defer: true`) ge
 Voice calls and turns with an explicit tool list can load `defer: true` toolkits up front instead; `defer: "code_mode"` toolkits stay out of direct calls.
 The system prompt lists the deferred toolkits with their descriptions.
 `tool_search` ranks function names, toolkit names, descriptions, and parameter names with BM25, and returns the full definitions of up to `max_results` functions (default 5, at most 20) with the instructions they and their toolkit would otherwise add to the system prompt.
-Within a single model run, repeat keyword searches return compact `already_returned: true` stubs for functions already shown earlier in that run and omit duplicate toolkit instructions; searching by a function's exact bare or `toolkit.function` name always re-fetches its full definition and instructions.
+Within a single model run, repeat keyword searches return compact `already_returned: true` stubs for functions already shown earlier in that run and omit duplicate toolkit instructions.
+A search by exact function name re-fetches its full definition and instructions, usually without other matches; use `toolkit.function` when the bare name is also the name or alias of a toolkit with other functions.
 Without a query, `tool_search` lists each deferred function's name, toolkit, and description, without definitions; when they do not fit in one result it leaves out the descriptions, and if the names still do not fit it says how many functions it left out.
 The agent then calls a function with `call_tool`, passing its arguments as a JSON object; approval rules, hooks, and the chat display treat the call as a call of that function.
 Discovering and calling deferred tools never changes the tool list or the system prompt, so it does not invalidate the provider's prompt cache.
@@ -69,5 +70,5 @@ When two toolkits define a function with the same name, the one listed first in 
 
 ## Minimal Mode
 
-In CLI-enabled [minimal mode](agent-cli.md), every request still exposes only Bash.
+In CLI-enabled [minimal mode](agent-cli.md), Bash is the entry point for configured tools; native controls such as goal tools can still appear directly.
 The agent lists and calls its deferred tools through `mindroom-agent` like its other tools.

@@ -39,7 +39,8 @@ from mindroom.matrix.conversation_reads import (
     projected_thread_history,
     refetched_thread_history,
 )
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
 from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
@@ -62,7 +63,7 @@ if TYPE_CHECKING:
 
     from nio.api import RelationshipType
 
-    from mindroom.event_journal.models import RefreshRequest
+    from mindroom.event_journal.models import ConversationPage, RefreshRequest
     from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
@@ -476,7 +477,7 @@ async def admit_all(store: PrincipalStore, sources: Iterable[dict[str, Any]]) ->
         event = parse(source)
         await store.admit(
             _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, event),
         )
 
 
@@ -491,7 +492,7 @@ async def redact_current_edit(store: PrincipalStore, *, edited_body: str = "seco
     deletion = parse(redaction("$r", "$e", ts=3_000))
     await store.admit(
         _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
-        _projected_event(ROOM, deletion, EventKind.REDACTION, self_sender=BOT),
+        projected_event(ROOM, deletion),
     )
 
 
@@ -997,7 +998,7 @@ class TestThreadHydrationBounds:
         await hydrator(alice, client, prompt_window_messages=50).ensure_hydrated(room_id=ROOM, thread_id="$root")
 
         assert await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
-        assert not await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$root")
+        assert not (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
 
     async def test_a_truncated_walk_is_the_only_thing_that_proves_a_page_is_a_suffix(
         self,
@@ -1013,11 +1014,11 @@ class TestThreadHydrationBounds:
         """
         client = edited_thread(answers=4, edits=1)
 
-        assert not await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$root")
+        assert not (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
 
         await hydrator(alice, client, prompt_window_messages=2).ensure_hydrated(room_id=ROOM, thread_id="$root")
 
-        assert await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$root")
+        assert (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
 
 
 class TestCompletenessRequirement:
@@ -1041,7 +1042,7 @@ class TestCompletenessRequirement:
         """
         client = edited_thread(answers=4, edits=1)
         await hydrator(alice, client, prompt_window_messages=2).ensure_hydrated(room_id=ROOM, thread_id="$root")
-        assert await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$root")
+        assert (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
         walked = client.relation_calls
 
         await hydrator(alice, client, prompt_window_messages=2).ensure_hydrated(room_id=ROOM, thread_id="$root")
@@ -1084,7 +1085,7 @@ class TestCompletenessRequirement:
         """A wider caller must spend its room budget before refusing a thread.
 
         A skipped sync interval is room-wide, so a complete relation walk cannot
-        make one thread trustworthy while that interval remains truncated. The
+        certify an export while that interval remains truncated. The
         prompt caller may legitimately stop its repair at a small bound, but an
         exporter has a larger bound precisely so it can finish that same walk.
         """
@@ -1114,6 +1115,79 @@ class TestCompletenessRequirement:
         assert await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
         assert client.history_pages == 2
         assert client.relation_calls == relation_calls
+
+    async def test_a_thread_proves_itself_once_per_truncated_gap(self, alice: PrincipalStore) -> None:
+        """A complete walk before a gap cannot certify a bounded walk after it, or vice versa."""
+        client = edited_thread(answers=4, edits=1)
+        client.endless_history = True
+        await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
+        for window, truncated in ((2, True), (50, False)):
+            await record_room_history_recovery(alice, ROOM)
+            await hydrator(alice, client, max_requests=1).ensure_hydrated(room_id=ROOM, thread_id=None)
+            assert (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
+            walked = client.relation_calls
+            await hydrator(alice, client, prompt_window_messages=window).ensure_hydrated(
+                room_id=ROOM,
+                thread_id="$root",
+            )
+            assert client.relation_calls > walked
+            assert (
+                await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)
+            ).hydration_truncated is truncated
+            assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
+            walked = client.relation_calls
+            await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
+            assert client.relation_calls == walked
+
+    async def test_a_wider_walk_cannot_certify_a_page_read_before_it_finished(
+        self,
+        alice: PrincipalStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Do not count participants from a partial snapshot using the next snapshot's marker."""
+        client = edited_thread(answers=4, edits=1)
+        client.endless_history = True
+        await record_room_history_recovery(alice, ROOM)
+        await hydrator(alice, client, max_requests=1).ensure_hydrated(room_id=ROOM, thread_id=None)
+        await hydrator(alice, client, prompt_window_messages=2).ensure_hydrated(room_id=ROOM, thread_id="$root")
+        reader = conversation_reader(alice, client)
+        read = ConversationReader.read_strict
+
+        async def read_then_finish_walk(
+            self: ConversationReader,
+            *,
+            room_id: str,
+            thread_id: str,
+            limit: int,
+        ) -> ConversationPage:
+            page = await read(self, room_id=room_id, thread_id=thread_id, limit=limit)
+            await self.hydrator.rewalk(room_id=room_id, thread_id=thread_id, unreadable_is_missing=False)
+            return page
+
+        monkeypatch.setattr(ConversationReader, "read_strict", read_then_finish_walk)
+        history = await complete_thread_history(reader, ROOM, "$root", allow_truncated_room_recovery=True)
+        assert not history.is_full_history
+        assert not (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
+
+    async def test_a_walk_started_before_a_gap_cannot_certify_a_later_partial_thread(
+        self,
+        alice: PrincipalStore,
+    ) -> None:
+        """The older walk finishes last but cannot lend its completeness to the newer one."""
+        client = HeldFirstWalk(events={"$root": raw("$root", "root", ts=500)})
+        pending = asyncio.create_task(hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root"))
+        await client.started.wait()
+        try:
+            await record_room_history_recovery(alice, ROOM)
+            newer = edited_thread(answers=4, edits=1)
+            newer.endless_history = True
+            await hydrator(alice, newer, max_requests=1).ensure_hydrated(room_id=ROOM, thread_id=None)
+            await hydrator(alice, newer, prompt_window_messages=2).ensure_hydrated(room_id=ROOM, thread_id="$root")
+        finally:
+            client.release.set()
+            await pending
+        assert (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
+        assert client.relation_calls == 1
 
     async def test_a_new_gap_does_not_inherit_an_older_recovery_policy(
         self,
@@ -1240,7 +1314,7 @@ class TestCompletenessRequirement:
         # Still refused, which is the other half: not re-walking must not
         # become quietly calling a truncated thread whole.
         assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
-        assert await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$root")
+        assert (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
 
     async def test_a_narrower_walk_finishing_last_does_not_unsay_a_wider_one(
         self,
@@ -1280,7 +1354,7 @@ class TestCompletenessRequirement:
             "answer 4 v0",
         ]
         assert await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
-        assert not await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$root")
+        assert not (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
 
     async def test_a_narrower_walk_finishing_last_does_not_unspend_a_wider_bound(
         self,
@@ -1685,7 +1759,7 @@ class TestStreamingProgressIsTransport:
         deletion = parse(redaction("$redact", "$terminal", ts=2_300, sender=BOT))
         await alice.admit(
             _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(ROOM, deletion, EventKind.REDACTION, self_sender=BOT),
+            projected_event(ROOM, deletion),
         )
         client = FakeClient(events={"$answer": answer}, relations={"$answer": [progress]})
 
@@ -2326,7 +2400,7 @@ class TestMarkersFromAnOlderWalk:
 def _projected(source: dict[str, Any]) -> ProjectedEvent:
     """Return the projection view of one raw event source."""
     event = parse(source)
-    projected = _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT)
+    projected = projected_event(ROOM, event)
     assert projected is not None
     return projected
 
@@ -2842,7 +2916,7 @@ class TestPointRefetch:
         deletion = parse(redaction("$r", "$e2", ts=4_000))
         await alice.admit(
             _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(ROOM, deletion, EventKind.REDACTION, self_sender=BOT),
+            projected_event(ROOM, deletion),
         )
         client = FakeClient(
             events={"$m": raw("$m", "first")},
@@ -2889,7 +2963,7 @@ class TestPointRefetch:
         deletion = parse(redaction("$r", "$e2", ts=4_000))
         await alice.admit(
             _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(ROOM, deletion, EventKind.REDACTION, self_sender=BOT),
+            projected_event(ROOM, deletion),
         )
         client = FakeClient(
             events={"$m": raw("$m", "first")},
@@ -3007,9 +3081,12 @@ class TestEncryptedRelations:
         client.repeat_last = True
         return client
 
+    @pytest.mark.parametrize("truncated_room", [False, True])
     async def test_a_thread_whose_replies_could_not_be_read_is_not_complete(
         self,
         alice: PrincipalStore,
+        *,
+        truncated_room: bool,
     ) -> None:
         """A walk that dropped every reply unread must not call the thread whole.
 
@@ -3020,9 +3097,14 @@ class TestEncryptedRelations:
         without anything ever having failed.
         """
         client = self._thread_of_encrypted_replies(readable=False)
+        if truncated_room:
+            client.endless_history = True
+            await record_room_history_recovery(alice, ROOM)
+            await hydrator(alice, client, max_requests=1).ensure_hydrated(room_id=ROOM, thread_id=None)
 
         await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
 
+        assert (await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)).hydration_truncated
         assert await bodies(alice, "$root") == ["root"]
         assert not await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
 

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime  # noqa: TC003 - public approval payload annotations are resolved at runtime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
 from mindroom.interactive_models import InteractivePrompt  # noqa: TC001 - resolve public hook annotations at runtime
@@ -47,6 +48,8 @@ from .types import (
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
+    EVENT_TURN_AFTER_ANSWER,
+    EVENT_TURN_BEFORE_REQUEST,
     ApprovalOutcome,
     EnrichmentCachePolicy,
     EnrichmentItem,
@@ -107,12 +110,14 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "AfterAnswerContext",
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalDecidedContext",
     "ApprovalDecisionInfo",
     "ApprovalRequestInfo",
     "ApprovalRequestedContext",
+    "BeforeRequestContext",
     "BeforeResponseContext",
     "CallHookContext",
     "CancelledResponseContext",
@@ -131,6 +136,8 @@ __all__ = [
     "MessageEnvelope",
     "MessageReceivedContext",
     "ReactionReceivedContext",
+    "RequestMessage",
+    "RequestToolCall",
     "ResponseDraft",
     "ResponseResult",
     "RoomMemberJoinedContext",
@@ -712,7 +719,7 @@ class SystemEnrichContext(HookContext):
         *,
         cache_policy: EnrichmentCachePolicy = "volatile",
     ) -> None:
-        """Append one system-prompt enrichment item."""
+        """Append one instruction to this turn."""
         self._items.append(EnrichmentItem(key=key, text=text, cache_policy=cache_policy))
 
 
@@ -1045,6 +1052,75 @@ class CustomEventContext(HookContext):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class RequestToolCall:
+    """A tool call in a model request, with arguments as JSON text."""
+
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RequestMessage:
+    """An immutable view of a request message, or a new message for a request rewrite."""
+
+    role: Literal["system", "user", "assistant", "tool"]
+    text: str = ""
+    id: str = field(default_factory=lambda: str(uuid4()))
+    tool_calls: tuple[RequestToolCall, ...] = ()
+    tool_call_id: str | None = None
+    tool_name: str | None = None
+    has_media: bool = False
+    is_context: bool = False
+
+
+@dataclass(slots=True, kw_only=True)
+class _LoopHookContext(HookContext):
+    agent_name: str
+    room_id: str | None
+    thread_id: str | None
+    requester_id: str | None
+    session_id: str | None
+    messages: tuple[RequestMessage, ...]
+    message_received_depth: int = 0
+
+
+@dataclass(slots=True, kw_only=True)
+class BeforeRequestContext(_LoopHookContext):
+    """The input of one model request, before a plugin chooses what to send."""
+
+    event_name: str = EVENT_TURN_BEFORE_REQUEST
+    model_name: str
+    token_limit: int | None
+    _count_tokens: Callable[[Sequence[RequestMessage]], Awaitable[int]] = field(repr=False)
+
+    async def count_tokens(self, messages: Sequence[RequestMessage] | None = None) -> int:
+        """Estimate the size of the request with these messages and the offered tools."""
+        return await self._count_tokens(self.messages if messages is None else messages)
+
+
+@dataclass(slots=True, kw_only=True)
+class AfterAnswerContext(_LoopHookContext):
+    """An accepted text answer and the decision whether to request more work."""
+
+    event_name: str = EVENT_TURN_AFTER_ANSWER
+    answer: str
+    continuations: int
+    _decision: str | Literal[False] | None = field(default=None, init=False, repr=False)
+
+    def continue_with(self, text: str) -> None:
+        """Continue the reply with an instruction to the model."""
+        if not isinstance(text, str) or not text.strip():
+            msg = "A continuation needs non-empty text"
+            raise ValueError(msg)
+        self._decision = text
+
+    def stop(self) -> None:
+        """End the reply here unless newer input is waiting."""
+        self._decision = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ToolBatchCall:
     """An admitted tool call at its original batch index, with a detached snapshot of its arguments."""
 
@@ -1264,9 +1340,10 @@ class ContactBeforeSendContext(HookContext):
         self.feedback = reason
 
 
-# The contexts of hooks that run during one of an agent's tool calls, which name its agent, room, and requester.
+# Contexts that carry their agent, room, and requester outside a message envelope.
 CallHookContext = (
-    ToolBeforeBatchContext
+    _LoopHookContext
+    | ToolBeforeBatchContext
     | ToolBeforeCallContext
     | ToolAfterCallContext
     | ToolResultTransformContext

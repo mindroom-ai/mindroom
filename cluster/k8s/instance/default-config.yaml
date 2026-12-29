@@ -36,9 +36,9 @@ models:
     provider: openrouter
     id: anthropic/claude-haiku-5.5
     context_window: 1000000
-  gemini_hydrogen:
+  gemini_helium:
     provider: openrouter
-    id: google/gemini-4-hydrogen
+    id: google/gemini-helium
     context_window: 1048576
   deepseek:
     provider: openrouter
@@ -183,6 +183,8 @@ personal_agents:
       - name: thread_resolution
         defer: true
       - name: thread_snooze
+        defer: true
+      - name: personal_status
         defer: true
       - name: compact_context
         defer: true

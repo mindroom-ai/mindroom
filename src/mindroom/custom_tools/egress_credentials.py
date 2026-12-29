@@ -9,8 +9,8 @@ the administrator defined it (``source: "config"``) or the user added it in
 this scope (``source: "user"``). The tool reports names and flags only; it
 never reads a secret, access token, or connect link into its output.
 For a missing key the agent calls ``request_secret``, which posts a card in the
-conversation; the requester's key goes from MindRoom Chat straight to the Agent
-Keys store and never passes through the tool, Matrix, or the model.
+conversation. MindRoom Chat sends the key to the backend over HTTPS or inline
+Matrix Olm for storage in Agent Keys, never through a room event, the tool, or the model.
 Use ``edit_egress_service`` to propose changing a personal API-key service's
 name, description, or restriction flag without touching its key or rules.
 """

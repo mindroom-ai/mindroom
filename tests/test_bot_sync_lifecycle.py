@@ -197,7 +197,7 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
                 AsyncMock(return_value=SimpleNamespace(client=client, session=session)),
             ),
             patch.object(bot, "refresh_presence", AsyncMock()),
-            pytest.raises(RuntimeError, match="Required startup hook") as error,
+            pytest.raises(RuntimeError, match="Required startup hook room-owner:retain_rooms failed") as error,
         ):
             await bot.start()
 
@@ -214,14 +214,12 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
         """A recovery-only FINAL reuses restored owned state and releases both ownership lanes."""
         bot.client = None
         client = _make_client_mock(user_id=bot.agent_user.user_id)
-        client.device_id = "RECOVERY_DEVICE"
         session = AsyncMock()
         order: list[str] = []
 
         async def recover(_approval_id: str) -> bool:
             assert bot.client is client
             assert bot._ingestion_session is session
-            assert bot._sending_device_id == "RECOVERY_DEVICE"
             order.append("final")
             return True
 
@@ -245,7 +243,6 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
         assert order == ["final", "session", "client"]
         assert bot.client is None
         assert bot._ingestion_session is None
-        assert bot._sending_device_id is None
         client.sync.assert_not_awaited()
 
     @pytest.mark.asyncio

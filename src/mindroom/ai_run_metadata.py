@@ -151,6 +151,8 @@ def _prepared_history_payload(prepared_history: PreparedHistoryState) -> dict[st
     if prepared_history.prepared_context_tokens is not None:
         payload["prepared_context"] = {"tokens": prepared_history.prepared_context_tokens}
     decision = prepared_history.compaction_decision
+    if decision is None:
+        return payload
     compaction: dict[str, Any] = {
         "decision": decision.mode,
         "outcome": prepared_history.compaction_reply_outcome,

@@ -16,7 +16,6 @@ from mindroom import constants
 from mindroom import response_turn as response_turn_module
 from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild, DelegationPendingTool, DelegationState
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history import storage as history_storage
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
@@ -27,6 +26,7 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.participation import ParticipationGate
 from mindroom.participation_hook import _external_decision_messages
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
@@ -57,6 +57,7 @@ from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.events import FailedReply, ToolTraceEntry
+from mindroom.turn_model import TurnModel
 from tests.approval_continuation_helpers import answered_calls
 from tests.support.sessions import seed_session
 
@@ -178,18 +179,6 @@ def _ctx(**overrides: object) -> ResponseTurnContext:
     return ResponseTurnContext(**values)
 
 
-def _continuation(prompt: str = "hello") -> TurnContinuationRunState:
-    return TurnContinuationRunState.initial(
-        prompt=prompt,
-        model_prompt=None,
-        current_timestamp_ms=None,
-        current_prompt_is_structured=False,
-        current_event_id=None,
-        run_id="run-1",
-        continuation_model_prompt_tail="",
-    )
-
-
 # The reply a failed attempt hands the driver, which the driver yields as the turn's last chunk.
 _FRIENDLY_ERROR = FailedReply("friendly error", RuntimeError("friendly error"))
 
@@ -266,54 +255,6 @@ def test_a_paused_run_without_a_session_fails_instead_of_losing_its_pause() -> N
 
     with pytest.raises(RuntimeError, match="names no session"):
         response_turn_module.paused_attempt_from_response(record, toolkit_owners={})
-
-
-@pytest.mark.parametrize(
-    ("recorded", "owners"),
-    [("files", {("worker", "write"): "files"}), (None, {})],
-)
-def test_a_paused_child_s_toolkit_owners_are_the_toolkits_its_sources_recorded(
-    recorded: str | None,
-    owners: dict[tuple[str, str], str],
-) -> None:
-    """A source that recorded no toolkit leaves its call unowned, so the owner map never holds a missing owner."""
-    tool = ToolExecution(tool_call_id="child-card", tool_name="write", tool_args={}, requires_confirmation=True)
-    child = DelegationChild(
-        delegation_id="delegation",
-        parent_tool_call_id="parent-call",
-        caller_agent_name="leader",
-        child_agent_name="worker",
-        task="write it",
-        session_id="child-session",
-        run_id="child-run",
-        model_name="default",
-        requested_model_name="default",
-        depth=1,
-        execution_identity={},
-        subagent_id="delegation",
-        agent_mode="standard",
-        persona=None,
-    )
-    state = DelegationState(
-        pending_tools=[tool.to_dict()],
-        pending_tool_sources={"child-card": DelegationPendingTool(child, "child-call", toolkit_name=recorded)},
-        pending_child_id="delegation",
-    )
-    response = RunRecord(
-        run_id="parent-run",
-        session_id="parent-session",
-        status=RunStatus.paused,
-        metadata={DELEGATION_STATE_KEY: state.to_dict()},
-    )
-
-    paused = response_turn_module.paused_attempt_from_response(
-        response,
-        toolkit_owners={},
-    )
-
-    assert paused is not None
-    assert (paused.session_id, paused.run_id) == ("parent-session", "parent-run")
-    assert paused.toolkit_owners == owners
 
 
 @pytest.mark.parametrize(
@@ -425,7 +366,6 @@ async def _collect_turn(
     *,
     ctx: ResponseTurnContext | None = None,
     sinks: TurnSinks | None = None,
-    continuation: TurnContinuationRunState | None = None,
     resume: TurnResume | None = None,
     runtime_paths: constants.RuntimePaths | None = None,
     **adapter_options: object,
@@ -436,7 +376,6 @@ async def _collect_turn(
             ctx or _ctx(),
             _streaming_adapter(attempt, **adapter_options),
             sinks or TurnSinks(),
-            continuation=continuation or _continuation(),
             resume=resume,
             runtime_paths=runtime_paths,
         ),
@@ -500,7 +439,6 @@ async def test_helper_usage_owner_stays_inside_attempt_across_task_handoff(finis
         _ctx(),
         _streaming_adapter(streamed_attempt, load_scope=lambda: scope),
         TurnSinks(),
-        continuation=_continuation(),
     )
     try:
         assert await anext(stream) == "first"
@@ -585,7 +523,6 @@ async def test_stopping_a_wake_during_scope_load_keeps_its_runtime_provenance(
                 ctx,
                 replace(adapter, user_message=ctx.prompt),
                 TurnSinks(stopped_by_user=lambda: True),
-                continuation=_continuation(ctx.prompt),
             ),
         ),
     )
@@ -1027,7 +964,6 @@ async def test_a_second_cancel_waits_for_the_interrupted_record_store(monkeypatc
                 _ctx(),
                 _streaming_adapter(_streamed(_attempt)),
                 TurnSinks(),
-                continuation=_continuation(),
             ),
         ),
     )
@@ -1042,11 +978,10 @@ async def test_a_second_cancel_waits_for_the_interrupted_record_store(monkeypatc
     assert stored == ["run-1"]
 
 
-@pytest.mark.parametrize("wake_folded", [False, True])
-def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
-    """A model-switch attempt is dropped, and the turn reruns with the continuation prompt."""
+def test_continuation_advances_and_resets_turn_state() -> None:
+    """A model switch drops the spent attempt and carries its finished tools and the switch notice forward."""
     recorder = _FakeTurnRecorder()
-    prompts: list[str] = []
+    notices: list[str | None] = []
     live_at_start: list[object] = []
     prior_tools_at_start: list[tuple[ToolTraceEntry, ...]] = []
     first_trace = _trace("thread_model")
@@ -1058,9 +993,8 @@ def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
         live_at_start.append(run.attempt)
         prior_tools_at_start.append(run.prior_completed_tools)
         run.attempt = _FixedAttempt()
-        prompts.append(continuation.active_prompt)
-        if len(prompts) == 1:
-            run.record.record_folded_tool_calls((), prompt_folded=wake_folded)
+        notices.append(continuation.notice)
+        if len(notices) == 1:
             return CompletedAttempt(
                 attempt_run_id="run-1",
                 tool_executions=(_model_switch_execution("after-toolcall"),),
@@ -1076,20 +1010,27 @@ def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
     chunks = _run_turn(
         _streamed(_attempt),
         sinks=TurnSinks(turn_recorder=recorder),
-        continuation=_continuation("original ask"),
     )
 
     assert chunks == ["notice:final"]
-    assert len(prompts) == 2
-    assert prompts[0] == "original ask"
-    notice = "[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]"
-    assert prompts[1].startswith(notice if wake_folded else f"original ask\n\n{notice}")
-    assert ("original ask" in prompts[1]) is not wake_folded
+    assert len(notices) == 2
+    assert notices[0] is None
+    assert (notices[1] or "").startswith("[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]")
     assert live_at_start == [None, None]
     # The continuation dropped the spent attempt and carries its finished tools into the next one.
     assert prior_tools_at_start == [(), (first_trace,)]
     # The final recording carries the first attempt's tools plus the second's.
     assert recorder.completed_calls[-1]["completed_tools"] == [first_trace, _trace("sleep")]
+
+
+def test_a_folded_goal_attempt_gets_the_shared_stand_in() -> None:
+    """An active goal does not suppress the runtime's replacement for a folded wake."""
+    owner = OwnerRun(OwnerRunOption.GOAL, "invocation", objective="Review the notes.")
+    ctx = _ctx(prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT, owner_run=owner)
+    attempt = TurnContinuationRunState(ctx.run_id, owner_run=owner).attempt_context(ctx, folded=True)
+    assert attempt.prompt.startswith("[SYSTEM NOTICE - HISTORY COMPACTED]")
+    assert attempt.current_prompt_is_structured
+    assert attempt.owner_run == owner
 
 
 def test_a_stop_between_continuation_attempts_records_the_turn_under_the_attempt_it_was_starting(
@@ -1119,7 +1060,7 @@ def test_a_stop_between_continuation_attempts_records_the_turn_under_the_attempt
 
     monkeypatch.setattr(response_turn_module, "persist_interrupted_replay_snapshot", _persist)
     with pytest.raises(asyncio.CancelledError):
-        _run_turn(_streamed(_attempt), continuation=_continuation("original ask"))
+        _run_turn(_streamed(_attempt))
 
     first, second, starting = run_ids
     assert first == "run-1"
@@ -1165,7 +1106,6 @@ def test_a_stop_before_the_next_attempt_keeps_the_thread_messages_no_stored_turn
         _run_turn(
             _streamed(_attempt),
             ctx=_ctx(prompt_meta=MessageMeta(runtime_event="wake" if wake else None)),
-            continuation=_continuation("original ask"),
         )
 
     [(_run_id, snapshot)] = persisted
@@ -1180,7 +1120,7 @@ def test_an_interrupted_retry_keeps_its_stored_prompt_verbatim_after_the_wake_fo
     recorder = TurnRecorder(
         user_message=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
         prompt_folded=True,
-        turn_input=TurnInput(prompt_text=saved_prompt),
+        turn_input=TurnInput(prompt=Message(role="user", content=saved_prompt)),
     )
 
     snapshot = recorder.interrupted_snapshot()
@@ -1192,38 +1132,27 @@ def test_an_interrupted_retry_keeps_its_stored_prompt_verbatim_after_the_wake_fo
 def test_an_empty_run_s_retry_runs_under_a_run_id_of_its_own() -> None:
     """The retry never reuses the empty attempt's run id, whose usage the retry's save would replace.
 
-    A scoped fold changes the retry's prompt, but not its history boundary. The turn records the run that answered.
+    The turn records the run that answered.
     """
     recorder = _FakeTurnRecorder()
     attempts: list[TurnContinuationRunState] = []
 
-    async def _attempt(run: TurnRunState, continuation: TurnContinuationRunState) -> CompletedAttempt:
+    async def _attempt(_run: TurnRunState, continuation: TurnContinuationRunState) -> CompletedAttempt:
         attempts.append(continuation)
         if len(attempts) == 1:
-            run.record.record_folded_tool_calls((), prompt_folded=True)
             return CompletedAttempt(is_empty=True, attempt_run_id=continuation.active_run_id)
         return CompletedAttempt(response_text="Answer.", attempt_run_id=continuation.active_run_id)
 
     chunks = _run_turn(
         _streamed(_attempt),
         sinks=TurnSinks(turn_recorder=recorder),
-        continuation=TurnContinuationRunState.initial(
-            prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
-            model_prompt=None,
-            current_timestamp_ms=1_700_000_000_000,
-            current_prompt_is_structured=True,
-            current_event_id="$wake",
-            run_id="run-1",
-            continuation_model_prompt_tail="",
-        ),
     )
 
     assert chunks == ["notice:Answer."]
     first, retry = attempts
     assert first.active_run_id == "run-1"
     assert retry.active_run_id not in (None, "run-1")
-    assert retry.active_prompt.startswith("[SYSTEM NOTICE - EMPTY RESPONSE RETRY]")
-    assert replace(retry, active_run_id=first.active_run_id, active_prompt=first.active_prompt) == first
+    assert replace(retry, active_run_id=first.active_run_id) == first
     assert recorder.run_id == retry.active_run_id
 
 
@@ -1245,7 +1174,7 @@ def test_after_toolcall_switch_selects_new_continuation_model(hidden: bool) -> N
             )
         return CompletedAttempt(response_text="final", replayable_text="final", has_visible_content=True)
 
-    chunks = _run_turn(_streamed(_attempt), continuation=_continuation("original ask"))
+    chunks = _run_turn(_streamed(_attempt))
 
     assert chunks == ["notice:final"]
     assert active_models == [None, "large"]
@@ -1451,7 +1380,6 @@ def test_streaming_external_cancel_records_snapshot_partials(
             _ctx(),
             _streaming_adapter(_attempt),
             TurnSinks(turn_recorder=recorder),
-            continuation=_continuation(),
         ):
             # A comprehension would lose the chunks yielded before the cancel.
             collected.append(chunk)  # noqa: PERF401
@@ -1536,7 +1464,7 @@ def test_streaming_no_report_empty_run_signals_empty_completion_without_retry() 
 @pytest.mark.parametrize("hidden", [False, True])
 def test_streaming_continuation_advances_then_finishes(hidden: bool) -> None:
     """A streamed model-switch attempt is dropped, and the turn continues and streams the second attempt."""
-    prompts: list[str] = []
+    notices: list[str | None] = []
     live_at_start: list[object] = []
 
     async def _attempt(
@@ -1545,8 +1473,8 @@ def test_streaming_continuation_advances_then_finishes(hidden: bool) -> None:
     ) -> AsyncGenerator[str | AttemptResolved]:
         live_at_start.append(run.attempt)
         run.attempt = _FixedAttempt()
-        prompts.append(continuation.active_prompt)
-        if len(prompts) == 1:
+        notices.append(continuation.notice)
+        if len(notices) == 1:
             yield "switching models"
             yield AttemptResolved(
                 CompletedAttempt(
@@ -1559,11 +1487,11 @@ def test_streaming_continuation_advances_then_finishes(hidden: bool) -> None:
         yield "final answer"
         yield AttemptResolved(CompletedAttempt(replayable_text="final answer", has_visible_content=True))
 
-    chunks = _run_turn(_attempt, continuation=_continuation("original ask"))
+    chunks = _run_turn(_attempt)
 
     assert chunks == ["switching models", "final answer"]
-    assert len(prompts) == 2
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in prompts[1]
+    assert len(notices) == 2
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in (notices[1] or "")
     assert live_at_start == [None, None]
 
 
@@ -1629,17 +1557,35 @@ def test_streaming_continuation_limit_yields_limit_message() -> None:
     assert "did not produce a final answer" in chunks[0]
 
 
+def _paused_resume(continuation_count: int) -> TurnResume:
+    return TurnResume(
+        paused=response_turn_module.PausedRun(
+            record=RunRecord(run_id="saved", status=RunStatus.paused),
+            model=TurnModel("default", "default", None, False),
+            calls=(),
+            required_tool_names=(),
+            answer=response_turn_module.PausedAnswer(),
+            replay_history=True,
+        ),
+        continuation_count=continuation_count,
+    )
+
+
 @pytest.mark.parametrize(("saved_count", "expected_attempts"), [(0, 4), (2, 2), (4, 0)])
 def test_resumed_continuation_uses_remaining_budget(saved_count: int, expected_attempts: int) -> None:
     """Restoring a model-switch continuation cannot reset the logical turn budget or leak stale text."""
-    prompts: list[str] = []
+    notices: list[str | None] = []
     completed: list[CompletedAttempt] = []
 
     async def attempt(
         _run: TurnRunState,
         continuation: TurnContinuationRunState,
     ) -> AsyncGenerator[str | AttemptResolved]:
-        prompts.append(continuation.active_prompt)
+        if _run.paused is not None:
+            assert not notices
+            yield AttemptResolved(restored)
+            return
+        notices.append(continuation.notice)
         yield AttemptResolved(
             CompletedAttempt(attempt_run_id="fresh", tool_executions=(_model_switch_execution("after-toolcall"),)),
         )
@@ -1652,10 +1598,10 @@ def test_resumed_continuation_uses_remaining_budget(saved_count: int, expected_a
     chunks = _run_turn(
         attempt,
         sinks=TurnSinks(on_completed=completed.append),
-        resume=TurnResume(attempt=restored, continuation_count=saved_count),
+        resume=_paused_resume(saved_count),
     )
-    assert len(prompts) == expected_attempts
-    assert all("MODEL SWITCH TOOL CALL COMPLETED" in prompt for prompt in prompts)
+    assert len(notices) == expected_attempts
+    assert all("MODEL SWITCH TOOL CALL COMPLETED" in (notice or "") for notice in notices)
     assert len(chunks) == 1
     assert "did not produce a final answer" in chunks[0]
     assert "stale" not in chunks[0]
@@ -1672,6 +1618,9 @@ def test_resumed_continuation_preserves_count_on_next_pause() -> None:
         _run: TurnRunState,
         _continuation: TurnContinuationRunState,
     ) -> AsyncGenerator[str | AttemptResolved]:
+        if _run.paused is not None:
+            yield AttemptResolved(CompletedAttempt(tool_executions=(_model_switch_execution("after-toolcall"),)))
+            return
         yield AttemptResolved(
             response_turn_module.PausedAttempt(
                 session_id="session",
@@ -1685,10 +1634,7 @@ def test_resumed_continuation_preserves_count_on_next_pause() -> None:
         _run_turn(
             attempt,
             sinks=TurnSinks(on_completed=completed.append),
-            resume=TurnResume(
-                attempt=CompletedAttempt(tool_executions=(_model_switch_execution("after-toolcall"),)),
-                continuation_count=2,
-            ),
+            resume=_paused_resume(2),
         )
     assert raised.value.paused.continuation_count == 3
     assert completed == []
@@ -1894,7 +1840,6 @@ def test_streaming_aclose_runs_cleanup_and_records_the_stopped_turn(
             _ctx(),
             _streaming_adapter(_attempt),
             TurnSinks(turn_recorder=recorder),
-            continuation=_continuation(),
         )
         assert await anext(stream) == "first"
         await stream.aclose()

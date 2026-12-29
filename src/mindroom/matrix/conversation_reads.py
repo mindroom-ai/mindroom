@@ -24,6 +24,7 @@ from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAG
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.thread_diagnostics import (
     THREAD_HISTORY_DEGRADED_DIAGNOSTIC,
+    THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC,
     THREAD_HISTORY_SOURCE_DEGRADED,
     THREAD_HISTORY_SOURCE_DIAGNOSTIC,
 )
@@ -121,10 +122,9 @@ def projected_thread_history(
 ) -> ThreadHistoryResult:
     """Render one projected page as the history shape the prompt path consumes.
 
-    ``complete`` is the caller's guarantee, not something the page can report:
-    a strict read has hydrated and resolved every refresh, a non-blocking read
-    has done neither. It stays separate because a page that omitted a message
-    and a conversation that never had one look identical from here.
+    ``complete`` applies the caller's history requirements to the page's
+    hydration state and any known source degradation. Pending refreshes and
+    pagination make the result incomplete for every caller.
     """
     messages = projected_visible_messages(page)
     diagnostics = (
@@ -133,12 +133,14 @@ def projected_thread_history(
             THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True,
         }
         if source_degraded
-        else None
+        else {}
     )
     if page.refresh_pending:
         # A withheld revision is repairable. Dispatch must resolve it before
         # counting participants, even when the rest of the source is current.
-        diagnostics = {**(diagnostics or {}), THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True}
+        diagnostics[THREAD_HISTORY_DEGRADED_DIAGNOSTIC] = True
+    if page.room_recovery_truncated:
+        diagnostics[THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC] = True
     return thread_history_result(
         messages,
         # A page with more behind it is not the whole conversation, however
@@ -247,21 +249,6 @@ class ConversationReader:
         event lands in it.
         """
         return not await self.store.conversation_is_hydrated(room_id=room_id, thread_id=thread_id)
-
-    async def hydration_was_truncated(self, *, room_id: str, thread_id: str | None) -> bool:
-        """Return whether a walk ran for this conversation and gave up early.
-
-        A bounded walk that stopped at a ceiling installs a hydration marker
-        over a partial conversation, and its last page is shaped exactly like
-        the last page of a whole one. Nothing about the page distinguishes
-        them, so a caller reporting completeness has to ask.
-
-        Asked this way round on purpose. A conversation with no hydration row
-        is not complete, but nothing is missing from it either -- there was
-        never anything to walk, which is every brand-new room. Only a walk that
-        ran and gave up proves the page is a suffix.
-        """
-        return await self.store.conversation_hydration_was_truncated(room_id=room_id, thread_id=thread_id)
 
     async def latest_thread_event_id(
         self,
@@ -514,24 +501,24 @@ async def complete_thread_history(
     reader: ConversationReader,
     room_id: str,
     thread_id: str,
+    *,
+    allow_truncated_room_recovery: bool = False,
 ) -> ThreadHistoryResult:
-    """Return one thread's history, strictly read and bounded, for a caller outside the turn path.
+    """Return one thread's history, strictly read and bounded.
 
     ``is_full_history`` says whether the page is the whole thread.
 
-    Summaries, schedulers, and Matrix tools all want the same thing the prompt
-    path wants -- a conversation with nothing missing from it -- without also
-    wanting the resolver's thread-identity machinery.
+    Turns can rely on a complete thread walk after the gap. Copies and
+    summaries must also rule out missed redactions: a thread walk can find
+    surviving messages, but cannot tell which cached messages were deleted.
     """
     page = await reader.read_strict(
         room_id=room_id,
         thread_id=thread_id,
         limit=HYDRATED_PROMPT_WINDOW_MESSAGES,
     )
-    # A strict read proves nothing is pending. It does not prove the walk that
-    # populated the conversation reached the beginning of it.
-    truncated = await reader.hydration_was_truncated(room_id=room_id, thread_id=thread_id)
-    return projected_thread_history(page, complete=not truncated)
+    recovery_blocks_history = page.room_recovery_truncated and not allow_truncated_room_recovery
+    return projected_thread_history(page, complete=not (page.hydration_truncated or recovery_blocks_history))
 
 
 async def refetched_thread_history(

@@ -372,7 +372,6 @@ def install_approval_store(turn: TurnHarness) -> None:
         resolve_approval_delivery=AsyncMock(return_value=None),
         cards=turn.bot._journal_store.principal("router@shared"),
         sender_bot=lambda _entity_name, _room_id: object(),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
 
 

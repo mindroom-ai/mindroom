@@ -18,7 +18,7 @@ MAX_OBJECTIVE = 4000
 
 Outcome = Literal["achieved", "partial", "blocked"]
 OUTCOMES = get_args(Outcome)
-type Action = Literal["complete", "wait", "pause"]
+type Action = Literal["complete", "wait", "wait_requester", "pause"]
 
 
 def objective_error(objective: str) -> str | None:

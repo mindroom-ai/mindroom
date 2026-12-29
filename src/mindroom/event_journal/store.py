@@ -26,6 +26,7 @@ from . import (
     tool_jobs,
     turn_rows,
 )
+from .api_runs import ApiRunStore
 from .approval_signals import ApprovalSignals
 from .goals import GoalStore
 from .identity import agent_of_principal
@@ -49,7 +50,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
-    from mindroom.turn_record import TurnRecord
     from mindroom.turn_restrictions import TurnRestrictions
 
     from .approval_continuations import ApprovalContinuation
@@ -58,7 +58,6 @@ if TYPE_CHECKING:
     from .models import (
         AdmissionResult,
         InboundEvent,
-        ResponseRecoveryState,
         RoomMembershipPosition,
     )
     from .projection import ProjectedEvent
@@ -148,10 +147,6 @@ class PrincipalStore(
         """Persist and return the combined restrictions for a pending job follow-up."""
         return await self._write(journal.record_follow_up_turn_restrictions, event_id, restrictions)
 
-    async def response_recovery_state(self, turn_record: TurnRecord) -> ResponseRecoveryState:
-        """Read one response's durable handoff through the reserved recovery lane."""
-        return await self._recovery_read(journal.response_recovery_state, turn_record)
-
     async def ingestion_membership_position(self, room_id: str) -> RoomMembershipPosition | None:
         """Return the producer position, or None until its first membership admission."""
         return await self._read(journal.ingestion_membership_position, room_id)
@@ -231,6 +226,11 @@ class EventJournalStore:
     def goals(self) -> GoalStore:
         """The conversation slot is shared across all responders."""
         return GoalStore(self.backend)
+
+    @property
+    def api_runs(self) -> ApiRunStore:
+        """The journal tables owned by the detached run API."""
+        return ApiRunStore(self.backend)
 
     def principal(self, principal_id: str) -> PrincipalStore:
         """Return the bound view for one bot."""

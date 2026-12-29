@@ -18,10 +18,13 @@ import pytest
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, ResponsePausedForApproval
 from mindroom.teams.members import resolve_exact_team_members
 from mindroom.thread_models import resolve_thread_model_override
@@ -168,7 +171,10 @@ async def test_a_continuation_on_the_session_s_first_turn_replays_the_first_atte
     [first_prompt] = [str(message.content) for message in first.messages if message.role == "user"]
     assert first_prompt in contents[:-1]
     assert "Switching." in contents
-    assert CONTINUATION_MARK in contents[-1]
+    current, notice = continued.messages[-2:]
+    assert current.get_content_string() == first_prompt
+    assert notice.meta.runtime_event == "attempt"
+    assert CONTINUATION_MARK in notice.get_content_string()
     session = team.storage.load_session(SESSION_ID)
     assert session is not None
     run_ids = [run.run_id for run in session.runs if isinstance(run, TeamRunRecord)]
@@ -288,14 +294,37 @@ async def test_a_switch_after_an_approval_applies_from_the_next_message_and_says
     team.config.tool_approval = ToolApprovalConfig(
         rules=[ApprovalRuleConfig(match="touch", action="require_approval")],
     )
+    sender, event_id, body = "@user:localhost", "$old", "Read this before the approval."
+    context = ResolvedVisibleMessage.synthetic(sender=sender, event_id=event_id, body=body)
     with pytest.raises(ResponsePausedForApproval) as raised:
-        await team.stream(message=PROMPT)
+        await team.stream(message=PROMPT, thread_history=[context])
     paused = raised.value.paused
     assert probe.calls == []
 
     runner.deps.runtime.orchestrator.config = team.config
     store = runner.deps.replies.store
     await admit_approval_source(store)
+    await store.admit(
+        InboundEvent(
+            event_id="$delete",
+            room_id=ROOM_ID,
+            thread_id=THREAD_ID,
+            sender=sender,
+            origin_server_ts=2,
+            kind=EventKind.REDACTION,
+            event_class=EventClass.CONTEXT_ONLY,
+            source={"redacts": event_id},
+        ),
+        ProjectedEvent(
+            event_id="$delete",
+            room_id=ROOM_ID,
+            thread_id=THREAD_ID,
+            sender=sender,
+            origin_server_ts=2,
+            content={},
+            redacts_event_id=event_id,
+        ),
+    )
     continuation = approval_continuation(
         run_id=paused.run_id,
         session_id=SESSION_ID,
@@ -330,6 +359,13 @@ async def test_a_switch_after_an_approval_applies_from_the_next_message_and_says
     assert "Member finished." in result.response_text
     assert probe.calls == ["approved"]
     assert team.models["large"].requests == []
+    before, after = [
+        "\n".join(message.get_content_string() for message in request.messages)
+        for request in team.models["default"].requests
+    ]
+    assert body in before
+    assert body not in after
+    assert "[message deleted]" in after
     [switched] = [
         message
         for message in team.models["general-model"].requests[-1].messages
@@ -487,7 +523,7 @@ async def test_each_attempt_logs_the_prompt_it_sent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The request log of a continuation attempt names the continuation prompt, not the original message."""
+    """The request log names the same user request in both attempts, separately from the switch notice."""
     logged: list[object] = []
 
     async def log_prompt() -> None:
@@ -503,8 +539,7 @@ async def test_each_attempt_logs_the_prompt_it_sent(
 
     await team.respond(message=PROMPT)
 
-    assert logged[0] == PROMPT
-    assert CONTINUATION_MARK in str(logged[1])
+    assert logged == [PROMPT, PROMPT]
 
 
 @pytest.mark.asyncio

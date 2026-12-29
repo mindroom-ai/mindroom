@@ -72,7 +72,6 @@ def enqueue_delivery(
     response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
-    permanent_failure_reason: str | None = None,
     edit_target_pending: bool = False,
     reply_id: str | None = None,
     span_id: str | None = None,
@@ -93,10 +92,8 @@ def enqueue_delivery(
     An already-attempted row remains recoverable, and deliberately so. Its
     outcome is unknown -- the homeserver may be holding it -- and refusing the
     retry would strand it unacknowledged forever while leaving whatever it
-    sent visible. Same-device recovery can reuse the frozen transaction ID;
-    changed-device recovery first reconciles exact room history and then
-    follows the delivery type's explicit replay-or-retain policy.
-
+    sent visible. Recovery looks in the room for what an ended membership's
+    attempt left, adopts it, or retires the row.
     """
     admitted_owner = journal.admitted_membership_owner(transaction, principal_id, admitted_event_id)
     attempted = outbox.is_attempted(
@@ -149,7 +146,6 @@ def enqueue_delivery(
         result=result,
         edits_event_id=edits_event_id,
         edit_target_pending=edit_target_pending,
-        permanent_failure_reason=permanent_failure_reason,
         reply_id=reply_id,
         span_id=span_id,
         reply_sequence=reply_sequence,
@@ -169,7 +165,6 @@ def enqueue_final_answer(
     response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
-    permanent_failure_reason: str | None,
     turn_key: str | None,
 ) -> FinalAnswerEnqueue | None:
     """Record a FINAL answer and settle what its bound turn answers; a refusal settles nothing.
@@ -190,7 +185,6 @@ def enqueue_final_answer(
         response_intent=response_intent,
         result=result,
         edits_event_id=edits_event_id,
-        permanent_failure_reason=permanent_failure_reason,
     )
     if transaction_id is None:
         return None
@@ -353,6 +347,14 @@ def retire_delivery(
     )
     if delivery is None:
         return None
+    if delivery.retired and delivery.stage is DeliveryStage.FINAL and delivery.acknowledged_event_id is None:
+        replies.retired_final(
+            transaction,
+            principal_id,
+            delivery.reply_id,
+            delivery.span_id,
+            delivery.reply_sequence,
+        )
     if delivery.retired and delivery.edits_event_id is not None:
         discard_delivery_event(
             transaction,

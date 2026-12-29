@@ -27,7 +27,7 @@ def test_default_mcp_fields_preserve_existing_grant_binding() -> None:
             "tool_approval": {"rules": [{"match": "demo_*", "action": "require_approval"}]},
         },
     )
-    legacy = json.loads(config.model_dump_json())
+    legacy = json.loads(config.model_dump_json(exclude={"recall"}))
     legacy["tool_approval"]["rules"][0].pop("mcp_read_only", None)
     legacy["mcp_servers"]["demo"]["auth"].pop("client_registration", None)
     old_binding = hashlib.sha256(json.dumps(legacy, separators=(",", ":")).encode()).hexdigest()
@@ -50,7 +50,7 @@ def test_disabled_thread_workers_preserve_existing_grant_binding() -> None:
     agent: dict[str, str | bool] = {"display_name": "Helper"}
     data = {"agents": {"helper": agent}}
     config = Config.model_validate(data)
-    legacy = json.loads(config.model_dump_json())
+    legacy = json.loads(config.model_dump_json(exclude={"recall"}))
     legacy["agents"]["helper"].pop("thread_workers", None)
     old_binding = hashlib.sha256(json.dumps(legacy, separators=(",", ":")).encode()).hexdigest()
     assert approval_binding(config) == old_binding
@@ -59,6 +59,19 @@ def test_disabled_thread_workers_preserve_existing_grant_binding() -> None:
     assert approval_binding(Config.model_validate(data)) == old_binding
     agent["thread_workers"] = True
     assert approval_binding(Config.model_validate(data)) != old_binding
+
+
+def test_disabled_recall_preserves_existing_grant_binding() -> None:
+    """Stored timed grants and offers still match the config that created them unless recall is enabled."""
+    data = {"agents": {"helper": {"display_name": "Helper"}}}
+    config = Config.model_validate(data)
+    old_binding = hashlib.sha256(config.model_dump_json(exclude={"recall"}).encode()).hexdigest()
+    assert approval_binding(config) == old_binding
+    assert approval_binding(Config.model_validate({**data, "recall": {"enabled": False}})) == old_binding
+
+    enabled = Config.model_validate({**data, "recall": {"enabled": True}})
+    assert approval_binding(enabled) == hashlib.sha256(enabled.model_dump_json().encode()).hexdigest()
+    assert approval_binding(enabled) != old_binding
 
 
 def test_read_only_wildcard_does_not_mask_retired_builtin_rule(tmp_path: Path) -> None:

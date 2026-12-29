@@ -3537,7 +3537,6 @@ async def test_namespace_resets_across_approval_pause_resume_and_never_persists(
             build_resume_request(paused=stored.messages, summary=None, history=[]),
             approved=approved,
             denied={},
-            external_results={},
             context=lambda run_id: replace(context(run_id=run_id), user_id=authority.requester_id, session=session),
             hooks=NO_HOOKS,
             persist=None,

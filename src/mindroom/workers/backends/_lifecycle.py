@@ -1,6 +1,6 @@
 """Backend-neutral worker lifecycle state transitions.
 
-The dedicated (docker, kubernetes, local) and shared (static) worker backends persist
+The dedicated (docker, kubernetes) and shared (static) worker backends persist
 the same lifecycle fields and apply the same status-transition rules. This module is
 the single source of truth for those rules; each backend keeps one :class:`WorkerLifecycleState`
 on its worker record (Kubernetes: converts Deployment annotations to and from it at the edge).

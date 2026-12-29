@@ -19,11 +19,10 @@ from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.prompt import CONTEXT_METER_INSTRUCTIONS, join_sections
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
-from mindroom.llm.messages import Message, render_transient_context, system_text
+from mindroom.llm.messages import Message, is_transient_context, render_transient_context, system_text
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
@@ -35,9 +34,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.spec import AgentSpec, RunContext
-    from mindroom.delegation.state import ChildResponseRunner
     from mindroom.hooks.types import EnrichmentItem
-    from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
@@ -150,14 +147,23 @@ def minimal_turn(
     transient_memory: str,
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
+    stored_turn_context: Sequence[Message] = (),
+    meter_instructions: str | None = None,
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
-    Only enrichment marked ``minimal_required`` reaches the model directly: system items in the turn part after the
-    date and session context, transient ones in the transient context. Everything else, memory included, is a context
-    document. Sandboxed minimal turns render only the allowlisted sandbox prompt and drop all ambient context.
+    System enrichment marked ``minimal_required`` goes in the system prompt; transient items marked the same way
+    go in the transient context alongside the date, unless that exact session context already stands on replay.
+    Everything else, memory included, is a context document.
+    Sandboxed minimal turns send the allowlisted sandbox prompt and the date, but drop other ambient context.
     """
     surface = build.surface
+    session_context = build.prompt.turn_context or ""
+    if session_context and any(
+        is_transient_context(text := message.get_content_string()) and f"\n{session_context}\n" in text
+        for message in stored_turn_context
+    ):
+        session_context = ""
     if surface.worker_sandbox is not None:
         bootstrap = minimal_system_message(
             agent_name=build.spec.id,
@@ -168,10 +174,9 @@ def minimal_turn(
             sandbox_note=_minimal_sandbox_note(build),
             subagent_context=surface.subagent_context,
         )
-        turn = build.prompt.turn_context or ""
         return MinimalTurn(
-            system_messages=_minimal_system_messages(bootstrap, turn),
-            transient_context="",
+            system_messages=_minimal_system_messages(bootstrap, "", meter_instructions),
+            transient_context=render_transient_context((session_context,)),
             context_documents={},
         )
     bootstrap = minimal_system_message(
@@ -188,11 +193,14 @@ def minimal_turn(
         subagent_context=surface.subagent_context,
     )
     required = [item for item in system_enrichment if item.minimal_required]
-    turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(required)))
+    turn = render_system_enrichment_block(required)
     return MinimalTurn(
-        system_messages=_minimal_system_messages(bootstrap, turn),
+        system_messages=_minimal_system_messages(bootstrap, turn, meter_instructions),
         transient_context=render_transient_context(
-            (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),
+            (
+                session_context,
+                render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),
+            ),
         ),
         context_documents=minimal_context_documents(
             build,
@@ -202,8 +210,8 @@ def minimal_turn(
     )
 
 
-def _minimal_system_messages(bootstrap: str, turn: str) -> tuple[Message, ...]:
-    stable = f"{bootstrap}\n\n{CONTEXT_METER_INSTRUCTIONS}"
+def _minimal_system_messages(bootstrap: str, turn: str, meter_instructions: str | None) -> tuple[Message, ...]:
+    stable = f"{bootstrap}\n\n{meter_instructions}" if meter_instructions else bootstrap
     return tuple(Message(role="system", content=text) for text in (stable, turn) if text)
 
 
@@ -306,8 +314,6 @@ def bind_minimal_owner(
     response_context: ResponseTurnContext,
     context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    run_child: ChildResponseRunner | None = None,
 ) -> LiveTurnTools:
     """Bind the real managed turn to ``catalog``: its owner and grant on the first attempt, its catalog afterwards."""
     sandbox_only = build.surface.worker_sandbox is not None
@@ -322,10 +328,8 @@ def bind_minimal_owner(
         context_documents=context_documents,
         output_file_policy=build.surface.output_file_policy,
         delegation_depth=delegation_depth,
-        refresh_scheduler=refresh_scheduler,
         reload_ends_run=True,
         sandbox_only=sandbox_only,
-        run_child=run_child,
     )
 
 
@@ -339,8 +343,6 @@ async def minimal_attempt(
     response_context: ResponseTurnContext,
     context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    run_child: ChildResponseRunner | None = None,
 ) -> tuple[AgentSpec, LoopHooks]:
     """Bind the attempt's CLI owner, then return the spec and hooks with the provider-facing tools.
 
@@ -366,8 +368,6 @@ async def minimal_attempt(
             response_context=response_context,
             context_documents=context_documents,
             delegation_depth=delegation_depth,
-            refresh_scheduler=refresh_scheduler,
-            run_child=run_child,
         )
     except BaseException as exc:
         await catalog.close()
@@ -375,5 +375,6 @@ async def minimal_attempt(
     bash = minimal_bash_toolkit(owner.execute_bash, sandboxed=sandbox_only)
     return (
         replace(spec, toolkits=_minimal_wire_toolkits(build, bash, hooks.tool_middleware)),
-        replace(hooks, tool_middleware=(), before_dispatch=owner.checkpoint.capture),
+        # The Bash owner saves its own batch, before it runs and while one of its calls waits for approval.
+        replace(hooks, tool_middleware=(), before_dispatch=owner.checkpoint.capture, after_partial_dispatch=None),
     )

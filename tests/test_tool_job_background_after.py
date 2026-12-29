@@ -16,6 +16,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.calculator import CalculatorTools
+from mindroom.custom_tools.chat_ui import ChatUITools
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.job import JobTools
@@ -839,6 +840,7 @@ async def test_offer_background_after_false_hides_schema_while_keeping_job_gate_
         **toolkit_job_tools(dyn, authored_name="dynamic_tools"),
         **toolkit_job_tools(att, authored_name="attachments"),
         **toolkit_job_tools(shell, authored_name="shell"),
+        **toolkit_job_tools(ChatUITools(), authored_name="chat_ui"),
     }
     # Opting out of schema projection must never disable ToolGate.JOB async approvals or managed execution.
     assert approval_can_run_as_job(job_tools["calculate"].function, calc)
@@ -853,9 +855,15 @@ async def test_offer_background_after_false_hides_schema_while_keeping_job_gate_
             with tool_runtime_context(context):
                 projected = {defn.name: defn for defn in offered_definitions(actor, raw_defs)}
                 assert wait_mode(gated_add, depth=0, context=context) == "managed"
-        for hidden in ("calculate", "write_file", "read_file", "tool_search", "view_file"):
+        for hidden in ("calculate", "write_file", "read_file", "tool_search", "view_file", "find_ui", "open_ui"):
             assert "background_after" not in projected[hidden].parameters["properties"]
-        for shown in ("grep", "find_files", "call_tool", "attachment", "run_shell_command"):
+        for shown in (
+            "grep",
+            "find_files",
+            "call_tool",
+            "attachment",
+            "run_shell_command",
+        ):
             assert "background_after" in projected[shown].parameters["properties"]
             assert "background_after" not in projected[shown].parameters.get("required", [])
 

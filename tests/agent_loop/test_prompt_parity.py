@@ -15,7 +15,6 @@ from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import (
     _MATRIX_MARKDOWN_OUTPUT_FORMAT,
     _MATRIX_TOOL_FOLDING_FORMAT,
-    CONTEXT_METER_INSTRUCTIONS,
     MARKDOWN_OUTPUT_FORMAT,
     PromptSpec,
     _render_instructions,
@@ -97,7 +96,7 @@ def test_sections_render_as_a_stable_part_and_a_turn_part() -> None:
         role="Role.",
         instructions=("One.", "Two."),
         markdown=True,
-        meter_enabled=True,
+        meter_instructions="Meter guidance.",
         tool_instructions=("Toolkit guidance.\n", "More guidance."),
         turn_context="<context>\n",
         skills_block="<skills_system>\n</skills_system>",
@@ -107,7 +106,7 @@ def test_sections_render_as_a_stable_part_and_a_turn_part() -> None:
     stable, turn = render_system_messages(spec)
     assert stable.content == (
         f"Persona.\n\n<your_role>\nRole.\n</your_role>\n\n{MARKDOWN_OUTPUT_FORMAT}\n\n- One.\n- Two.\n\n"
-        f"{CONTEXT_METER_INSTRUCTIONS}\n\nToolkit guidance.\n\nMore guidance.\n\n<skills_system>\n</skills_system>\n\n"
+        "Meter guidance.\n\nToolkit guidance.\n\nMore guidance.\n\n<skills_system>\n</skills_system>\n\n"
         "<knowledge_base>\n</knowledge_base>"
     )
     assert (stable.role, turn.role, turn.content) == ("system", "system", "<context>")

@@ -39,6 +39,7 @@ __all__ = [
     "estimate_prompt_visible_history_tokens",
     "estimate_summary_text_tokens",
     "estimate_summary_tokens",
+    "estimate_summary_wrapper_tokens",
     "has_effective_persisted_replay",
     "log_replay_plan",
     "plan_replay_that_fits",
@@ -128,6 +129,14 @@ def estimate_summary_text_tokens(summary: str, model: ModelProvider, *, upper_bo
     return max(tokens, _added_tokens(model, (message,)))
 
 
+def estimate_summary_wrapper_tokens(model: ModelProvider) -> int | None:
+    """Return the empty replay message's size when its text counter is available."""
+    wrapper = compaction_summary_message("", run_local=False)
+    if model.token_counter.estimate(str(wrapper.content)) is None:
+        return None
+    return estimate_summary_text_tokens("", model, upper_bound=True)
+
+
 def scope_visible_runs(session: ConversationSession) -> list[AnyRunRecord]:
     """Return the model-history-visible runs of the scope owning ``session``, in stored order."""
     scope = owner_scope(session)
@@ -195,6 +204,7 @@ def plan_replay_that_fits(
             add_history_to_context=True,
             num_history_runs=policy.num_history_runs,
             num_history_messages=policy.num_history_messages,
+            cut_to_fit=True,
         )
 
     # Zero raw runs still replays history, which is what places the summary before the prompt.
@@ -203,6 +213,7 @@ def plan_replay_that_fits(
         estimated_tokens=summary_tokens,
         add_history_to_context=True,
         num_history_runs=0,
+        cut_to_fit=True,
     )
 
 

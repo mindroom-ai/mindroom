@@ -452,39 +452,6 @@ async def test_snapshot_fitting_serializes_once_and_steady_reuses_cache(
 
 
 @pytest.mark.asyncio
-async def test_class_level_fits_monkeypatch_uses_bisect_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Class-level LivePublisher._fits overrides bypass the fast size path and use bisect."""
-    harness = _Harness(monkeypatch)
-    publisher = LivePublisher(client=_client(), room_id=_ROOM)
-    docs = LiveDocs(
-        "summary",
-        "",
-        events_module.serialize_tool_trace([_entry(i) for i in range(12)]),
-        "streaming",
-        "",
-    )
-    fast_path_calls = _count(monkeypatch, publisher_module, "frame_plaintext_size")
-    fits_calls = 0
-
-    def custom_fits(_self: LivePublisher, frame: dict[str, object]) -> bool:
-        nonlocal fits_calls
-        fits_calls += 1
-        snapshot = frame.get("snapshot")
-        if not isinstance(snapshot, dict):
-            return True
-        tools = snapshot["tools"]
-        assert isinstance(tools, list)
-        return sum(1 for entry in tools if "args_preview" in entry) <= 5
-
-    monkeypatch.setattr(LivePublisher, "_fits", custom_fits)
-    assert await publisher._send_next("$reply", docs) is LiveSendOutcome.SENT
-    assert fast_path_calls[0] == 0
-    assert fits_calls > 1
-    assert publisher.bare == 7
-    assert len(harness.sent) == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("bare", [0, 1], ids=["tool-free", "already-bare"])
 async def test_mandatory_snapshot_sizes_only_if_there_are_previews_to_strip(
     bare: int,

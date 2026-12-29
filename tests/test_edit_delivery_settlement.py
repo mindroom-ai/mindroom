@@ -17,7 +17,8 @@ from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.types import HistoryScope
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
@@ -94,7 +95,7 @@ async def test_delivered_edit_survives_shutdown_during_post_response(  # noqa: P
     )
     await principal.admit(
         _inbound_event(room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-        _projected_event(room_id, event, EventKind.MESSAGE, self_sender=bot.matrix_id.full_id),
+        projected_event(room_id, event),
     )
     gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
     gateway = replace(

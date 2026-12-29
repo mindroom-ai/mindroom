@@ -238,7 +238,7 @@ async def test_approval_expired_before_card_ack_has_no_preview_after_redaction(t
     try:
         await agent.admit(
             InboundEvent("$source", ROOM, "$thread", EventKind.MESSAGE, EventClass.ACTIONABLE, ALICE, stamp, {}),
-            ProjectedEvent("$source", ROOM, "$thread", ALICE, stamp, {"body": "Read notes"}, None, None),
+            ProjectedEvent("$source", ROOM, "$thread", ALICE, stamp, {"body": "Read notes"}, None),
         )
         assert await paused_for_approval(agent, continuation) is not None
         assert await router.approvals.reserve_reply_cards(
@@ -283,7 +283,7 @@ async def test_approval_expired_before_card_ack_has_no_preview_after_redaction(t
         shown.assert_not_called()
         await agent.admit(
             InboundEvent("$redaction", ROOM, None, EventKind.REDACTION, EventClass.ACTIONABLE, ALICE, stamp + 1, {}),
-            ProjectedEvent("$redaction", ROOM, None, ALICE, stamp + 1, {}, None, "$card"),
+            ProjectedEvent("$redaction", ROOM, None, ALICE, stamp + 1, {}, "$card"),
         )
         assert await journal.redacted_event_ids([(ROOM, "$card")]) == {(ROOM, "$card")}
     finally:

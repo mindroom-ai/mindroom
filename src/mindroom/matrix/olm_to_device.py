@@ -88,8 +88,15 @@ async def send_encrypted_to_device(
     content: Mapping[str, object],
     authorize: Callable[[], bool] | None = None,
     delivery_key: str | None = None,
+    volatile: bool = False,
 ) -> None:
-    """Let NIO own pinned encryption and retries, optionally gated by live policy."""
+    """Let NIO own pinned encryption and retries, optionally gated by live policy.
+
+    ``volatile`` is for short-lived replies: faster when an Olm session exists, but a crash can lose them.
+    """
+    if volatile and (authorize is not None or delivery_key is not None):
+        msg = "volatile=True cannot be combined with authorize or delivery_key."
+        raise OlmToDeviceError(msg)
     message = nio.ToDeviceMessage(event_type, target.user_id, target.device_id, dict(content))
     scope: AbstractContextManager[str | None] = nullcontext(None)
     if authorize is not None:
@@ -107,8 +114,8 @@ async def send_encrypted_to_device(
         scope = client.scoped_to_device_send(authorize, delivery_digest=digest)
     try:
         with scope as tx_id:
-            transaction = {} if tx_id is None else {"tx_id": tx_id}
-            response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, **transaction)
+            kwargs = {"tx_id": tx_id} if tx_id is not None else {"volatile": True} if volatile else {}
+            response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, **kwargs)
     except MatrixToDeviceSendAbortedError as exc:
         msg = "Live authorization changed before encrypted Matrix delivery."
         raise OlmToDeviceSendAbortedError(msg) from exc
@@ -170,18 +177,22 @@ type _WorkPhase = Literal["scope", "preparation", "revalidation", "encrypted_sen
 
 @dataclass(slots=True)
 class ToDevicePhaseTiming:
-    """Track where this request's callback was interrupted, not what caused the stall."""
+    """Track time spent in receiver phases, without attributing the cause of a stall."""
 
     _phase: Literal["queue"] | _WorkPhase = field(default="queue", init=False)
     _work_started: float | None = field(default=None, init=False)
     _phase_started: float | None = field(default=None, init=False)
+    _completed_ms: dict[str, int] = field(default_factory=dict, init=False)
 
     def enter(self, phase: _WorkPhase) -> None:
         """Mark a receiver phase, up to the handoff to the encrypted transport."""
-        self._phase = phase
-        self._phase_started = time.monotonic()
+        now = time.monotonic()
+        if self._phase_started is not None:
+            self._completed_ms[f"{self._phase}_ms"] = round((now - self._phase_started) * 1000)
         if self._work_started is None:
-            self._work_started = self._phase_started
+            self._work_started = now
+        self._phase = phase
+        self._phase_started = now
 
     def timeout_fields(self, received: float) -> dict[str, object]:
         """Time spent queued, in the interrupted phase, and in the receiver overall."""
@@ -194,6 +205,12 @@ class ToDevicePhaseTiming:
             "phase_ms": round((now - phase_started) * 1000),
             "elapsed_ms": round((now - received) * 1000),
         }
+
+    def answered_fields(self, received: float) -> dict[str, object]:
+        """Return queue, receiver, and individual phase durations for an answered request."""
+        fields = self.timeout_fields(received)
+        phase, phase_ms = fields.pop("phase"), fields.pop("phase_ms")
+        return {**self._completed_ms, **fields, f"{phase}_ms": phase_ms}
 
 
 @dataclass(kw_only=True)
@@ -234,12 +251,23 @@ class ToDeviceAdmission[Request: Hashable]:
         self.active[key] = (now + self.window_seconds, target)
         return None
 
+    def user_window_wait_seconds(self, user_id: str) -> float:
+        """Return the time until a slot opens, immediately after a user-window refusal."""
+        cutoff = time.monotonic() - self.window_seconds
+        return max(0.0, self.rates[user_id][-self.max_user_requests] - cutoff)
+
     def _duplicate_reason(self, key: tuple[str, str, Request], target: PinnedMatrixDevice, now: float) -> str | None:
         if key in self.active:
             return "duplicate_in_flight"
         while self._expired and next(iter(self._expired.values())) <= now:
             self._expired.popitem(last=False)
         return "duplicate_expired" if self._expired and (key[2], target) in self._expired else None
+
+    def suppress_duplicates(self, request: Request, target: PinnedMatrixDevice, *, limit: int) -> None:
+        """Ignore copies from this device for one window, evicting the oldest entry at capacity."""
+        self._expired[request, target] = time.monotonic() + self.window_seconds
+        if len(self._expired) > limit:
+            self._expired.popitem(last=False)
 
     def _report_timeout(
         self,
@@ -251,9 +279,7 @@ class ToDeviceAdmission[Request: Hashable]:
     ) -> None:
         if self.suppress_expired_duplicates:
             # Keep at most one wave of expired reservations, without extending it on retries.
-            self._expired[request, target] = time.monotonic() + self.window_seconds
-            if len(self._expired) > self.max_in_flight:
-                self._expired.popitem(last=False)
+            self.suppress_duplicates(request, target, limit=self.max_in_flight)
         if on_timeout is None:
             on_drop("timeout", received)
         else:

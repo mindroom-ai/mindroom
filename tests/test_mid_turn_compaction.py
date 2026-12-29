@@ -31,7 +31,7 @@ from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
-from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
+from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import (
@@ -117,7 +117,6 @@ from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
-from mindroom.teams.leader import LeaderRun
 from mindroom.token_counting.counts import count, utf8_byte_bound
 from mindroom.tool_jobs import notices as job_notices
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
@@ -352,7 +351,6 @@ async def _run(
             before_dispatch=checkpoint.before_dispatch if checkpoint else None,
             optional_input=optional_input,
             after_turn=(consume,),
-            on_run_start=carry_live_compaction_request,
             on_loop_end=settle_compaction_at_loop_end,
         ),
         persist=persist,
@@ -1151,10 +1149,12 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
         events = [message.meta.runtime_event for message in request.messages if is_consumable_runtime_event(message)]
         assert events == ([] if scoped else ["wake", "handoff"])
         texts = [message.get_content_string() for message in request.messages]
-        [prompt] = [text for text in texts if "MODEL SWITCH" in text]
-        assert (BACKGROUND_JOBS_FOLLOW_UP_PROMPT in prompt) is not scoped
+        [notice] = [m for m in request.messages if '<item key="model_switch"' in m.get_content_string()]
+        assert notice.meta.runtime_event == "attempt"
+        assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in notice.get_content_string()
+        assert any(BACKGROUND_JOBS_FOLLOW_UP_PROMPT in text for text in texts) is not scoped
         assert any(handoff in text for text in texts) is not scoped
-        assert all("EMPTY RESPONSE RETRY" not in text for text in texts)
+        assert any("HISTORY COMPACTED" in text for text in texts) is scoped
 
 
 @pytest.mark.asyncio
@@ -1197,16 +1197,21 @@ async def test_interrupted_switch_attempt_keeps_its_own_compacted_prompt(
         await ai_response(ctx, paths, config, sinks=TurnSinks(turn_recorder=recorder))
 
     assert recorder.prompt_folded
-    _, compacted = alternate.requests
-    prompt, standing, summary, *_ = [message for message in compacted.messages if message.role != "system"]
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in prompt.get_content_string()
+    switched, compacted = alternate.requests
+    assert switched.messages[-1].meta.runtime_event == "attempt"
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in switched.messages[-1].get_content_string()
+    stand_in, standing, switch_note, summary, *_ = [m for m in compacted.messages if m.role != "system"]
+    assert "HISTORY COMPACTED" in stand_in.get_content_string()
+    assert summary_follows(stand_in)
     assert standing.is_turn_context
-    assert summary_follows(prompt)
     assert summary_follows(standing)
     assert is_scope_summary(summary)
+    assert switch_note.content == switched.messages[-1].content
+    assert summary_follows(switch_note)
     snapshot = recorder.interrupted_snapshot()
-    assert snapshot.user_message == prompt.get_content_string()
+    assert snapshot.user_message == stand_in.get_content_string()
     assert snapshot.user_message_is_structured
+    assert snapshot.turn_input.standing_before_summary == (standing, switch_note)
     assert snapshot.turn_input.scope_summary_follows
     assert not snapshot.turn_input.prompt_folded
 
@@ -1255,10 +1260,12 @@ async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the
     assert any(is_scope_summary(message) for message in retry.messages)
     prompt = retry.messages[-1]
     text = prompt.get_content_string()
-    assert "EMPTY RESPONSE RETRY" in text
-    assert "Use short prose." in text
+    assert (
+        text == "[SYSTEM NOTICE - HISTORY COMPACTED] Continue and complete your reply from the compacted history above."
+    )
+    assert "Use short prose." not in text
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in text
-    assert 'event_id="$wake"' in text
+    assert "<msg" not in text
     assert prompt.meta == EMPTY_META
     assert not any(is_consumable_runtime_event(message) for message in retry.messages)
     assert all("A message after the wake." not in message.get_content_string() for message in retry.messages)
@@ -1352,11 +1359,9 @@ async def test_approval_resume_consumes_seen_wake_but_not_its_new_receipt(
                 build_resume_request(paused=paused.messages, summary=None, history=[]),
                 approved=[approval],
                 denied={},
-                external_results={},
                 context=lambda run_id: loop_context(run_id=run_id),
                 hooks=LoopHooks(
                     before_request=(approval_receipt_hook, _before_each_request(force), hook),
-                    on_run_start=carry_live_compaction_request,
                     on_loop_end=settle_compaction_at_loop_end,
                 ),
                 persist=None,
@@ -1457,12 +1462,21 @@ async def test_the_first_request_anchors_on_the_previous_reply_s_answer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "summary_text"),
+    [("p" * 16_000, "Short handoff"), ("Do the task", "x" * 20_000)],
+    ids=["oversized-prompt", "oversized-summary"],
+)
 async def test_rewritten_request_over_the_limit_raises_the_summary_budget_error(
     tmp_path: Path,
-    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt: str,
+    summary_text: str,
 ) -> None:
-    """A run-local fold, which stores no summary, fails the turn when its rewritten request exceeds the model's window."""
+    """A run-local fold that cannot fit the rewritten request fails the turn without a corrective retry."""
     config, paths = _config(tmp_path)
+    summary = summary_model(summary_text, default=None)
+    install_model_providers(monkeypatch, {"summary": summary})
     model = ToolLoopModel(tool_rounds=5)
     agent = _Agent(model, config, paths)
 
@@ -1470,9 +1484,10 @@ async def test_rewritten_request_over_the_limit_raises_the_summary_budget_error(
         HistorySummaryBudgetError,
         match="Saved conversation summary exceeds the available history budget",
     ):
-        await _run(agent, [Message(role="user", content="p" * 16_000)])
+        await _run(agent, prompt)
 
-    assert summary_calls.inputs
+    assert len(summary.requests) == 1
+    assert not any(is_compaction_summary(message) for request in model.requests for message in request.messages)
     assert [record.status for record in agent.records] == [RunStatus.error]
 
 
@@ -1561,7 +1576,8 @@ async def test_a_fold_whose_summary_the_next_reply_cannot_replay_is_not_stored(
 
     output = await _run(agent, f"Do the task. {context}" if context_in == "prompt" else "Do the task")
     # The active model can try the same fold if it has a larger input window than the summary model's usable budget.
-    attempts_per_fold = 2 if replay_window_tokens is not None else 1
+    # Each eligible route also retries once when its completed summary exceeds the destination budget.
+    attempts_per_fold = 4 if replay_window_tokens is not None else 2
     assert len(summary_calls.inputs) == attempts_per_fold
     # The next reply's static prompt carries the same context, here in its prompt.
     next_reply = await prepare_history_for_run_for_test(
@@ -3018,7 +3034,8 @@ async def test_manual_run_local_compaction_reports_a_rewrite_that_does_not_fit(
 ) -> None:
     config, paths = _config(tmp_path, enabled=False)
     model = ScriptedModel([calls(tool_call("compact_context", "fold")), answer("Done")])
-    summary = summary_model("x" * 20_000)
+    oversized = "x" * 20_000
+    summary = summary_model(oversized, default=None)
     install_model_providers(monkeypatch, {"summary": summary})
     hook_context, _ = _observed_compaction_hooks(config, paths)
 
@@ -3043,7 +3060,8 @@ async def test_run_local_oversized_rewrite_falls_back_to_active_model(
     manual: bool,
 ) -> None:
     config, paths = _config(tmp_path, enabled=not manual, context_window=8000, replay_window_tokens=4000)
-    primary = summary_model("x" * 32_000)
+    oversized = "x" * 32_000
+    primary = summary_model(oversized, default=None)
     install_model_providers(monkeypatch, {"summary": primary})
     # Larger than the replay window, but small enough for the active model's window.
     recovered = "fact " * 3600
@@ -3413,6 +3431,98 @@ async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, n
     [text, result] = after[-1]["parts"]
     assert text == {"text": notice.content}
     assert result["function_response"]["id"] == "one"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("window", "compaction", "surface", "budget"),
+    [
+        (200_000, CompactionConfig(), "none", "160k/184k"),
+        (1_000_000, CompactionConfig(), "direct", "800k/984k"),
+        (200_000, CompactionConfig(), "deferred", "160k/184k"),
+        (200_000, CompactionConfig(), "filtered", "160k/184k"),
+        (200_000, CompactionConfig(threshold_tokens=199_000), "none", "184k"),
+        (200_000, CompactionConfig(threshold_tokens=183_600), "none", "184k"),
+        (200_000, CompactionConfig(enabled=False), "direct", ""),
+        (None, CompactionConfig(), "direct", ""),
+        (4_000, CompactionConfig(), "none", ""),
+    ],
+)
+async def test_reply_explains_automatic_compaction_only_when_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    window: int | None,
+    compaction: CompactionConfig,
+    surface: str,
+    budget: str,
+) -> None:
+    """The first request describes the scope's real budget and only recommends reachable tools."""
+    config, paths = _make_config(tmp_path, context_window=window, defaults_compaction=compaction)
+    config.memory.backend = "none"
+    ctx = make_turn_context("test_agent")
+    if surface != "none":
+        config.agents["test_agent"].tools = [ToolConfigEntry(name="compact_context", defer=surface != "direct")]
+    if surface == "filtered":
+        ctx = replace(ctx, tool_function_filter=lambda fn: fn.name != "call_tool")
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    assert (await ai_response(ctx, paths, config)).text == "Done."
+    [request] = model.requests
+    if surface == "filtered":
+        assert request.deferred_tools.portable
+        assert "compact_context" in request.deferred_tools.names
+        assert "call_tool" not in {tool.name for tool in request.tools}
+    stable = request.messages[0].get_content_string()
+    if not budget:
+        assert "MindRoom compacts your context" not in stable
+        return
+    trigger, _, limit = budget.partition("/")
+    thresholds = (
+        f"between {trigger} (the second number after `ctx`) and {limit} tokens"
+        if limit
+        else f"at {trigger} tokens (the second number after `ctx`)"
+    )
+    assert (
+        f"never reply to them.\n\nMindRoom compacts your context automatically {thresholds}, "
+        "also in the middle of a turn: earlier messages become a summary and you go on with the same work. "
+        "So a filling context is never a reason to end your turn, wrap up, hand work over or skip steps."
+    ) in stable
+    assert ("compact sooner with `compact_context`" in stable) == (surface in {"direct", "deferred"})
+
+
+@pytest.mark.asyncio
+async def test_reply_keeps_system_prompt_through_automatic_mid_turn_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Several replies and a fold in the middle of one send the same system prompt."""
+    config, paths = _meter_config(tmp_path)
+    config.agents["test_agent"].tools = ["calculator"]
+    model = ScriptedModel(
+        [
+            answer("background " * 5_000, chunk=55_000),
+            answer("Second."),
+            calls(_calc("sum"), content="detail " * 21_000, metrics=usage(15_000, 36_750)),
+            answer("Done."),
+            answer("Fourth."),
+        ],
+    )
+    summary = summary_model("Earlier work summarized.", default=None)
+    install_model_providers(monkeypatch, {"default": model, "summary": summary})
+    for prompt in ("First question", "Second question", "Calculate", "Continue"):
+        await ai_response(
+            replace(make_turn_context("test_agent", session_id="session-1"), prompt=prompt),
+            paths,
+            config,
+        )
+
+    assert len(model.requests) == 5
+    assert len(summary.requests) == 1
+    assert any(is_compaction_summary(message) for message in model.requests[3].messages)
+    systems = [tuple(m.get_content_string() for m in req.messages if m.role == "system") for req in model.requests]
+    assert "MindRoom compacts your context" in systems[0][0]
+    assert all(system == systems[0] for system in systems)
 
 
 @pytest.mark.asyncio
@@ -4026,6 +4136,7 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     )
     team.config.agents["writer"].tools = ["compact_context"]
     team.config.agents["checker"].tools = []
+    team.config.models["default"].context_window = 100_000
 
     assert team.config.defaults.compaction is not None
     team.config.defaults.compaction.threshold_tokens = 20_000
@@ -4062,6 +4173,9 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     assert len(summary_calls.inputs) == 1
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 2
+    member_prompt = writer_requests[0].messages[0].get_content_string()
+    assert "and 48k tokens, also in the middle of a turn:" in member_prompt
+    assert "compact sooner" not in member_prompt
     [meter] = [m for request in writer_requests for m in request.messages if is_consumable_runtime_event(m)]
     assert "[meter] ctx ~12k/20k 60% (lim 48k) |" in meter.get_content_string()
     assert not any(is_compaction_summary(message) for request in writer_requests for message in request.messages)
@@ -4071,6 +4185,9 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     )
     leader_requests = team.models["default"].requests
     assert len(leader_requests) == 2
+    leader_prompt = leader_requests[0].messages[0].get_content_string()
+    assert "and 100k tokens, also in the middle of a turn:" in leader_prompt
+    assert "compact sooner" not in leader_prompt
     assert any(message.meta.runtime_event == "wake" for message in leader_requests[0].messages)
     assert not any(is_consumable_runtime_event(message) for message in leader_requests[1].messages)
     tail = leader_requests[1].messages[-1]
@@ -4090,12 +4207,12 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("squad_probe")
-async def test_compact_context_in_team_member_preserved_across_member_delegation_resume(
+async def test_member_compaction_request_survives_an_inline_delegation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
 ) -> None:
-    """LeaderRun preserves a team member's compaction request across a member delegation pause and resume."""
+    """The leader acts on a member's compaction request after the member delegates inline and finishes."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
@@ -4114,21 +4231,9 @@ async def test_compact_context_in_team_member_preserved_across_member_delegation
     team.config.agents["writer"].tools = ["compact_context"]
     team.config.agents["checker"].tools = []
     team.config.agents["helper"].tools = []
-    original_resume = LeaderRun.resume
-    resumed_runs: list[str] = []
-
-    def spy_resume(self: LeaderRun, paused: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        assert summary_calls.inputs == []
-        assert self.compaction_requests == {team.scope: MidTurnCompactionRequest(tool_call_ids=("call-compact",))}
-        resumed_runs.append(paused.run_id)
-        return original_resume(self, paused, *args, **kwargs)
-
-    monkeypatch.setattr(LeaderRun, "resume", spy_resume)
-
     chunks = await team.stream()
 
     assert chunks[-1].content.endswith("Leader finished.")
-    assert len(resumed_runs) == 1
     assert len(summary_calls.inputs) == 1
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 3

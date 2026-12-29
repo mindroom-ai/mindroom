@@ -21,6 +21,7 @@ from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
+from mindroom.config.models import CompactionConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.compaction_status import report_compaction_status
@@ -28,13 +29,15 @@ from mindroom.history.storage import remove_history_of_redacted_events, update_p
 from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputReader, bind_tool_output_reader
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import HistoryScope, with_pruned_tool_outputs
+from mindroom.hooks.decorators import hook
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, NativeCompactionReplay, TurnCompleted
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.tool_search import portable_tool_search_request, resolve_call_tool_calls
 from mindroom.loop_hooks import offered_tool_output_version
+from mindroom.plugin_api import RequestMessage
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import store as store_module
@@ -51,6 +54,7 @@ from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import TEST_AGENT_SCOPE, _make_config, _session, seed_folded_tool_output
 from tests.session_storage.test_store import _summary
+from tests.support.plugins import publish_hook_plugin
 from tests.support.sessions import record_store_threads, seed_session
 from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.team_turn_helpers import SESSION_ID, TEAM_SCOPE, squad_turn
@@ -71,7 +75,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import LoopState
-    from mindroom.llm.runs import RunRecord
+    from mindroom.hooks.context import BeforeRequestContext
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -715,7 +719,6 @@ async def test_live_lookup_does_not_adopt_paused_input(tmp_path: Path, store: Co
             request,
             approved=[approval],
             denied={},
-            external_results={},
             context=recovery_context,
             hooks=LoopHooks(),
             persist=None,
@@ -885,3 +888,51 @@ async def test_sandbox_lookup_is_scoped_to_its_session(
             guard.setattr(open_function, forbid_file_open)
         for call_id in ("../sessions/code.db", "/etc/passwd", "../../secret"):
             assert await read(call_id) == not_found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_scheduled_replay_cap_is_not_widened_for_plugins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oversized: bool,
+) -> None:
+    """A plugin appends to the scheduled slice, even when the window guard had to drop it entirely."""
+    config, paths = _make_config(tmp_path)
+    config.memory.backend = "none"
+    config.defaults.compaction = CompactionConfig(enabled=False, reserve_tokens=512)
+    config.models["default"].context_window = 4096
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    runs = [
+        RunRecord(
+            run_id=f"prior-{i}",
+            agent_id="test_agent",
+            session_id=SESSION_ID,
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content=f"Question {i}"),
+                Message(role="assistant", content=f"Answer {i}" + (" large" * 6000 if oversized and i == 9 else "")),
+            ],
+        )
+        for i in range(10)
+    ]
+    store = create_session_storage("test_agent", config, paths, execution_identity=None)
+    seed_session(store, _session(SESSION_ID, agent_id="test_agent", runs=runs))
+
+    @hook("turn:before_request")
+    async def append(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        return (*ctx.messages, RequestMessage(role="user", text="Plugin tail"))
+
+    publish_hook_plugin(config, paths, "scheduled-input", [append])
+    ctx = make_turn_context(
+        "test_agent",
+        session_id=SESSION_ID,
+        scheduled_history_budget=ScheduledHistoryBudget(limit=2, source_event_id="$scheduled"),
+    )
+    result = await ai_response(replace(ctx, prompt="Scheduled check"), paths, config)
+    assert result.text.endswith("Done.")
+    assert [m.authored_text() for m in model.requests[0].messages if m.from_history] == (
+        [] if oversized else ["Question 9", "Answer 9"]
+    )
+    assert [m.authored_text() for m in model.requests[0].messages[-2:]] == ["Scheduled check", "Plugin tail"]

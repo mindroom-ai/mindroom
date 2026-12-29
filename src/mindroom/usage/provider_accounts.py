@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import hashlib
-import shutil
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.config.schema_hints import ENV_PLACEHOLDER_PATTERN
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.credentials.sync import get_api_key_for_provider
+from mindroom.providers.claude_code.settings import ClaudeCodeTarget
 from mindroom.providers.credentials import (
     model_api_key,
     model_with_dashboard_key,
@@ -70,7 +69,7 @@ class AccountSpec:
     usage_keys: frozenset[tuple[str, str]]
     probe_kind: _ProbeKind
     scope_key: str = ""
-    target: str | None = None
+    target: str | ClaudeCodeTarget | None = None
     managed_credentials: bool = False
 
 
@@ -193,16 +192,6 @@ def _resolve_openrouter_key(
     return header_token if header_token is not None else resolved_key
 
 
-def _resolve_cli_scope(cli_path: str | None) -> tuple[str | None, str]:
-    effective = cli_path.strip() if isinstance(cli_path, str) and cli_path.strip() else shutil.which("claude")
-    if not effective:
-        return None, "default"
-    if resolved := shutil.which(effective):
-        absolute = str(Path(resolved).absolute())
-        return absolute, absolute
-    return effective, str(Path(effective).expanduser().resolve(strict=False))
-
-
 def _spec(
     account_id: str,
     provider: str,
@@ -210,7 +199,7 @@ def _spec(
     ukeys: set[tuple[str, str]],
     probe_kind: _ProbeKind,
     scope_key: str = "",
-    target: str | None = None,
+    target: str | ClaudeCodeTarget | None = None,
     *,
     managed_credentials: bool = False,
 ) -> AccountSpec:
@@ -239,8 +228,8 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
                 credentials_manager=get_runtime_credentials_manager(runtime_paths),
             )
     shared_scope = normalize_codex_scope_key(shared.codex_home, generation)
-    defaults = {"claude_code": _resolve_cli_scope(None)[1], "codex": shared_scope}
-    grouped: dict[str, dict[str, tuple[str | None, list[str], set[tuple[str, str]]]]] = {
+    defaults = {"claude_code": ClaudeCodeTarget.resolve().scope_key, "codex": shared_scope}
+    grouped: dict[str, dict[str, tuple[str | ClaudeCodeTarget | None, list[str], set[tuple[str, str]]]]] = {
         k: {} for k in ("claude_code", "codex", "openrouter")
     }
     unprobed: dict[tuple[str, str], tuple[list[str], set[tuple[str, str]]]] = {}
@@ -261,9 +250,8 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
                 scope = normalize_codex_scope_key(target)
             _, keys, ukeys = grouped["codex"].setdefault(scope, (target, [], set()))
         elif route == "claude_code":
-            raw_cli = extra.get("cli_path") if isinstance(extra.get("cli_path"), str) else None
-            target, scope = _resolve_cli_scope(raw_cli)
-            _, keys, ukeys = grouped["claude_code"].setdefault(scope, (target, [], set()))
+            claude = ClaudeCodeTarget.resolve(extra)
+            _, keys, ukeys = grouped["claude_code"].setdefault(claude.scope_key, (claude, [], set()))
         elif route in {"openrouter", "openai", "anthropic"} and model_uses_probe_origin(
             mc,
             "openrouter",

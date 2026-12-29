@@ -70,7 +70,9 @@ When the Matrix invite does not clearly succeed (a refusal, a timeout or an unex
 When the account that stopped while sending is no longer configured, a joined MindRoom account that can post in the room revokes the link and posts the notice at startup.
 The link is revoked before its notice is sent, and a notice that fails to send is logged and not retried, so the thread can miss it.
 
-In an encrypted room, the newcomer does not see messages sent before they joined; the mail says so.
+Whoever uses the link can see earlier messages in `shared` or `world_readable` rooms.
+For encrypted messages, the inviter must have shareable keys, and only devices already cross-signed at invitation time receive them; see [encrypted history](matrix.md#encrypt) for the limits.
+They cannot read earlier messages in `invited` or `joined` rooms.
 Whether agents answer the newcomer follows the normal [access rules](authorization.md): in a room that is not one of an agent's managed rooms, the agent may stay silent for them.
 A homeserver that needs a registration token cannot be used to sign up; the newcomer needs an account on another homeserver that federates with yours.
 

@@ -32,7 +32,8 @@ from mindroom.event_journal.models import DepartureSource, EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.pending_event_worker import PendingEventWorker
@@ -81,7 +82,7 @@ async def admit(store: PrincipalStore, *events: nio.Event) -> None:
     for event in events:
         await store.admit(
             _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, event),
         )
 
 
@@ -101,7 +102,7 @@ async def admit_redaction(store: PrincipalStore, event_id: str, *, redacts: str)
     assert isinstance(parsed, nio.Event)
     await store.admit(
         _inbound_event(ROOM, parsed, EventKind.REDACTION, EventClass.ACTIONABLE),
-        _projected_event(ROOM, parsed, EventKind.REDACTION, self_sender=BOT),
+        projected_event(ROOM, parsed),
     )
 
 

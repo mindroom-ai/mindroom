@@ -4,9 +4,8 @@ Before layout version 4, every session row named its kind and owner (Agno's ``se
 ``team_id``) and kept ``session_state`` inside the ``session_data`` object beside the session's usage totals. Version 4
 records the database's owner once, in its meta row, and gives the state a column of its own. The conversion of an
 Agno-layout database (``legacy_agno3_conversion``) ends here too, and so does a database at version 2, whose agent rows
-first take their agent's name (``legacy_agent_session_owners``). ``upgrade_layout`` also takes a database at version 4
-the rest of the way: the delegation snapshots' rewrite of version 5, the paused-run rewrite of version 6, the history
-metadata and pre-ledger usage of version 7, then the paused calls stored once of version 8.
+first take their agent's name (``legacy_agent_session_owners``). Later steps rewrite paused runs, flatten history
+metadata, add pre-ledger usage baselines, and fold duplicate confirmation records into their tool rows.
 """
 
 from __future__ import annotations
@@ -15,7 +14,6 @@ import json
 import time
 from typing import TYPE_CHECKING
 
-from mindroom.delegation.legacy_snapshots import rewrite_run_snapshots
 from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.codec import decoded_mapping
@@ -48,8 +46,6 @@ logger = get_logger(__name__)
 
 # The version whose agent rows name their agent (``legacy_agent_session_owners``).
 _AGENT_OWNERS_VERSION = 3
-# The version whose runs' delegation children have the current shape (``delegation.legacy_snapshots``).
-_SNAPSHOTS_VERSION = 5
 # The version the paused-run rewrite brings a database to (``legacy_paused_runs``).
 _PAUSED_RUNS_VERSION = 6
 # The suffix of the backup a database below layout version 4 gets before its conversion.
@@ -123,14 +119,10 @@ def upgrade_layout(
 def finish_layout(connection: sqlite3.Connection, names: TableNames, version: int) -> None:
     """Take a database's rows, already in version 4's shape, through the steps every conversion ends with.
 
-    ``version`` is the layout version the file started at, 2 or later, or 4 for an Agno database just converted. Each
-    step runs when it is below the step's: the delegation snapshots' rewrite of version 5 (``rewrite_run_snapshots``),
-    the paused-run rewrite of version 6 (``rewrite_paused_runs``), the history metadata (``flatten_history_metadata``)
-    and pre-ledger usage (``add_pre_ledger_baselines``) of version 7, and the fold of paused calls stored twice of
-    version 8 (``fold_run_requirements``). The caller records the version.
+    ``version`` is the file's starting layout, or 4 for a freshly converted Agno database. Below version 6, rewrite
+    paused runs; below version 7, flatten history metadata and add pre-ledger usage baselines. Fold legacy paused
+    tool requirements regardless of the starting version. The caller records the new version.
     """
-    if version < _SNAPSHOTS_VERSION:
-        rewrite_run_snapshots(connection, names)
     if version < _PAUSED_RUNS_VERSION:
         rewrite_paused_runs(connection, names)
     if version < LEDGER_TOTALS_VERSION:

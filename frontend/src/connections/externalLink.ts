@@ -9,6 +9,7 @@ export function safeExternalLink(value: unknown): string | null {
     return url.protocol === "http:" &&
       (host === "localhost" ||
         host === "[::1]" ||
+        /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host) ||
         /^127(?:\.\d+){3}$/.test(host))
       ? url.href
       : null;

@@ -531,7 +531,8 @@ Usage: `/encrypt [confirm]` - Enable end-to-end encryption for the current room
 
 How it works:
 - Enabling encryption is **irreversible**; a room can never go back to unencrypted
-- People joining later cannot read messages sent before they joined
+- People invited later can read earlier messages if the room's history setting is `shared` or `world_readable`;
+  people who join another way cannot
 - Managed rooms can also be encrypted from config via `room_defaults.encrypted: true`
   or `rooms.<key>.encrypted: true`""",
     ("thread_mode", "thread-mode", "threadmode"): """**Thread Mode Command**
@@ -581,7 +582,8 @@ How it works:
     (CommandType.GOAL.value,): """**Conversation goals**
 
 Use `/goal <task>` to start a persistent goal, or `/goal` for status. `!goal` works too.
-The owner works until `complete_goal`, or parks for an event with `wait_goal`.
+The owner works until `complete_goal` or waits with `wait_goal`.
+If the owner asks a question and waits for you, reply normally to it here to continue the goal.
 Use `/goal pause` to stop work, `/goal resume` to continue, or `/goal clear` before starting a different task.
 Only the requester can resume. Admins can also pause or clear.""",
 }

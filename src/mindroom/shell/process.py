@@ -366,6 +366,7 @@ class ManagedProcess:
         *,
         stdin: int | None,
         stderr: int = asyncio.subprocess.PIPE,
+        pass_fds: tuple[int, ...] = (),
     ) -> ManagedProcess:
         """Start one command at idle priority as the leader of its own session, with its stdout on a pipe."""
         launch = await asyncio.to_thread(_idle_launch_argv, argv, env, cwd)
@@ -377,6 +378,7 @@ class ManagedProcess:
             cwd=cwd,
             env=launch.env,
             start_new_session=True,
+            pass_fds=pass_fds,
         )
         # A busy command, such as a build, must not take the CPU from the process that runs MindRoom; processes the
         # command starts later inherit the priority.

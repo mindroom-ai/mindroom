@@ -18,6 +18,7 @@ from mindroom.event_journal import turn_rows, upgrades
 from mindroom.event_journal.models import (
     EventClass,
     EventKind,
+    HydrationPolicy,
     IngestionBatchAdmission,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
@@ -25,6 +26,7 @@ from mindroom.event_journal.models import (
 from mindroom.event_journal.schema import schema_statements
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from tests.journal_helpers import record_room_history_recovery
 from tests.support.postgres import postgres_journal_schema_url
 from tests.test_event_journal_store import admit, message
 
@@ -394,7 +396,7 @@ async def test_outbox_response_intent_upgrade(legacy_database: _LegacyDatabase) 
         thread_id=None,
         payload={"body": "old"},
     )
-    assert await principal.claim_matrix_delivery(**identity, sending_device_id="DEVICE")
+    assert await principal.claim_matrix_delivery(**identity)
     legacy = await principal.load_matrix_delivery(**identity)
     await store.close()
 
@@ -421,7 +423,6 @@ async def test_outbox_response_intent_upgrade(legacy_database: _LegacyDatabase) 
             assert row.payload == legacy.payload
             assert row.response_intent is None
             assert row.attempted
-            assert row.sending_device_id == "DEVICE"
             assert (row.reply_id, row.span_id, row.reply_sequence) == ("reply-1", "span-1", 5)
             if not reopening:
                 await principal.enqueue_matrix_delivery(
@@ -467,6 +468,7 @@ async def test_unversioned_hydration_markers_no_longer_stand(legacy_database: _L
     finally:
         await store.close()
     legacy_database.execute("ALTER TABLE conversation_hydration DROP COLUMN walk_version")
+    legacy_database.execute("ALTER TABLE conversation_hydration DROP COLUMN recovery_revision")
 
     for _ in range(2):
         store = legacy_database.open()
@@ -476,3 +478,92 @@ async def test_unversioned_hydration_markers_no_longer_stand(legacy_database: _L
             assert not await principal.conversation_is_hydrated(room_id=room_id, thread_id=None)
         finally:
             await store.close()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_adds_room_history_generation(legacy_database: _LegacyDatabase) -> None:
+    """Existing room tenures start with no history imports on either backend."""
+    await legacy_database.open().close()
+    legacy_database.execute("""
+        ALTER TABLE room_membership DROP COLUMN history_generation;
+        INSERT INTO room_membership (principal_id, room_id, membership_epoch)
+        VALUES ('@bot:example.org', '!room:example.org', 7);
+    """)
+    for _ in range(2):
+        await legacy_database.open().close()
+        assert legacy_database.query("SELECT membership_epoch, history_generation FROM room_membership") == [(7, 0)]
+
+
+@pytest.mark.asyncio
+async def test_upgrade_preserves_legacy_goal_states(legacy_database: _LegacyDatabase) -> None:
+    """An event wait and a deliberate pause retain their reasons and wake counts over two opens."""
+    await legacy_database.open().close()
+    legacy_database.execute("""
+        ALTER TABLE conversation_goals DROP COLUMN requester_wait_after_receipt;
+        ALTER TABLE conversation_goals DROP COLUMN requester_wait_reply_sequence;
+        INSERT INTO conversation_goals (
+            room_id, thread_id, goal_id, owner_entity, owner_entity_kind, requester_id,
+            objective, origin_invocation, bound_reply_id, created_at, updated_at, status, reason, auto_wake_count
+        ) VALUES
+            ('!room:example.org', '', 'event-goal', 'bot', 'agent', '@user:example.org',
+             'Monitor the deployment', '$start', 'waiting-reply', '2026-12-01', '2026-12-02', 'waiting', 'Watch deployment', 2),
+            ('!room:example.org', '$thread', 'paused-goal', 'bot', 'agent', '@user:example.org',
+             'Review the deployment', '$task', 'paused-reply', '2026-12-01', '2026-12-02', 'paused', 'user_paused', 1);
+    """)
+    for _ in range(2):
+        store = legacy_database.open()
+        try:
+            waiting = await store.goals.get("!room:example.org", None)
+            paused = await store.goals.get("!room:example.org", "$thread")
+            assert waiting is not None
+            assert paused is not None
+            assert (waiting.status, waiting.reason, waiting.auto_wake_count) == ("waiting", "Watch deployment", 2)
+            assert (paused.status, paused.reason, paused.auto_wake_count) == ("paused", "user_paused", 1)
+            assert waiting.requester_wait_after_receipt is paused.requester_wait_after_receipt is None
+            assert waiting.requester_wait_reply_sequence is paused.requester_wait_reply_sequence is None
+            assert not waiting.waiting_for_requester
+        finally:
+            await store.close()
+
+
+@pytest.mark.asyncio
+async def test_hydration_upgrade_preserves_markers_only_outside_a_gap(legacy_database: _LegacyDatabase) -> None:
+    """A legacy walk version still stands, but cannot prove a walk followed the outstanding gap."""
+    healthy_room, gapped_room = "!healthy:example.org", "!gapped:example.org"
+    store = legacy_database.open()
+    try:
+        principal = store.principal("agent@alice")
+        recovery = await record_room_history_recovery(principal, gapped_room)
+        assert recovery is not None
+        await principal.settle_room_history_recovery(
+            recovery,
+            exhausted_server=False,
+            unreadable=False,
+            attempted_policy_rank=HydrationPolicy.PROMPT,
+            expected_membership_epoch=await principal.membership_epoch(gapped_room),
+        )
+        for room_id, thread_id in ((healthy_room, None), (healthy_room, "$thread"), (gapped_room, "$thread")):
+            assert await principal.install_hydrated_conversation(
+                room_id=room_id,
+                thread_id=thread_id,
+                events=(),
+                complete=True,
+                expected_membership_epoch=await principal.membership_epoch(room_id),
+                recovery_revision=recovery.revision if room_id == gapped_room else None,
+            )
+            assert await principal.conversation_is_hydrated(room_id=room_id, thread_id=thread_id)
+    finally:
+        await store.close()
+    legacy_database.execute("ALTER TABLE conversation_hydration DROP COLUMN recovery_revision")
+
+    store = legacy_database.open()
+    try:
+        principal = store.principal("agent@alice")
+        assert await principal.conversation_is_complete(room_id=healthy_room, thread_id=None)
+        assert await principal.conversation_is_complete(room_id=healthy_room, thread_id="$thread")
+        assert not await principal.conversation_is_hydrated(room_id=gapped_room, thread_id="$thread")
+        page = await principal.read_conversation(room_id=gapped_room, thread_id="$thread", limit=1)
+        assert page.hydration_truncated
+        assert page.room_recovery_truncated
+    finally:
+        await store.close()

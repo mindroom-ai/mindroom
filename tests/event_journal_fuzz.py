@@ -84,7 +84,6 @@ class _Event:
                 sender=self.sender,
                 origin_server_ts=self.timestamp,
                 content=content,
-                replaces_event_id=self.target,
                 redacts_event_id=self.redacts,
             )
         )

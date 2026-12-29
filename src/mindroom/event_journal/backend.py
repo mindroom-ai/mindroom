@@ -36,6 +36,10 @@ class Transaction(Protocol):
         """Run one query and return every row."""
         ...
 
+    def fetchset(self, sql: str, params: _Params = ()) -> frozenset[tuple[Any, ...]]:
+        """Return distinct result tuples in SELECT column order, without named row wrappers."""
+        ...
+
     def signal(self, value: object) -> None:
         """Record what this operation's commit tells in-process listeners; an operation that rolls back tells nothing.
 
@@ -60,11 +64,7 @@ class TransactionBackend(Protocol):
 
 
 class Backend(TransactionBackend, Protocol):
-    """A durable journal with runtime ownership and independent recovery reads."""
-
-    async def recovery_read[T](self, operation: Operation[T]) -> T:
-        """Run one shutdown handoff read independently of ordinary backlog."""
-        ...
+    """A durable journal with runtime ownership."""
 
     async def hold_exclusively(self, identity: str) -> bool:
         """Claim the journal named ``identity`` for this runtime until close; ``False`` when another runtime holds it."""

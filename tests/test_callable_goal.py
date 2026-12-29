@@ -8,7 +8,7 @@ import asyncio
 import functools
 import json
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -31,16 +31,17 @@ from mindroom.approval.auto_approve_windows import end_auto_approve, start_auto_
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import AwaitingApproval, Completed, FinalDeliveryOutcome, TurnProgress
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import is_draft_run
-from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
+from mindroom.history.run_checkpoint import is_recovered_run, link_response_event, recover_interrupted_turn
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.types import EVENT_SYSTEM_ENRICH, EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
+from mindroom.hooks.types import EVENT_SYSTEM_ENRICH, EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.messages import system_text
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -51,7 +52,8 @@ from mindroom.owner_run_options import (
 )
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_scope import current_span
-from mindroom.response_sources import ResponseSources
+from mindroom.response_runner import _paused_with_committed_presentation
+from mindroom.response_sources import Owned, ResponseSources
 from mindroom.response_turn import (
     CompletedApprovalRun,
     PausedAnswer,
@@ -63,9 +65,10 @@ from mindroom.response_turn import (
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
-from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
+from mindroom.turn_restrictions import DENY_ALL, NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from tests.approval_continuation_helpers import (
     approval_continuation,
     resumed_approval,
@@ -84,24 +87,29 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
 )
 from tests.reply_span_helpers import response_span, seed_finished_reply
 from tests.response_attempt_helpers import install_direct_response_admission
-from tests.response_runner_helpers import _plain_request
+from tests.response_runner_helpers import _plain_request, _target
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.common import TEST_PASSWORD
 from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
-from tests.support.turn_inputs import request_envelope
+from tests.support.turn_inputs import message_origin, request_envelope
 from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _turn_context
 from tests.test_cli_approval_recovery import _approval_execution, _helper_runtime
+from tests.test_reply_records_turns import _streaming_bot
+from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
+    from mindroom.ai import AIStreamChunk
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.hooks.context import SystemEnrichContext, ToolAfterCallContext, ToolBeforeCallContext
     from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.response_turn import TurnSinks
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -256,8 +264,8 @@ async def _publish_goal_proposal(
     published = card_publication(bot)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     with tool_runtime_context(runtime), pytest.raises(ResponsePausedForApproval) as raised:
-        await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
-    paused = raised.value.paused
+        await ai.ai_response(replace(ctx, show_tool_calls=False), runtime.runtime_paths, runtime.config)
+    paused = _paused_with_committed_presentation(raised.value, show_tool_calls=False)
     assert paused.cli_call is None
     if resume_restrictions is not None:
         envelope = request.response_envelope
@@ -296,6 +304,41 @@ async def _publish_goal_proposal(
     if before_decision is not None:
         before_decision()
     return bot, await _accept_published_call(bot, waiting, approved=approved), ctx, published
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["scheduled", "wildcard-approval", "denies-all", "inside-job"])
+async def test_a_turn_without_goal_authority_refuses_without_a_card(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    case: str,
+) -> None:
+    """The tool surface stays available without granting authority to propose a goal."""
+    bot = await _streaming_bot(tmp_path)
+    if case == "wildcard-approval":
+        bot.config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="*", action="require_approval")])
+    cards = card_publication(bot)
+    model = ScriptedModel([calls(tool_call("start_goal", "proposal", goal="Check the deployment.")), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    request = _plain_request(_target())
+    origin = request.response_envelope.origin
+    if case in {"scheduled", "wildcard-approval"}:
+        origin = message_origin(source_kind=SCHEDULED_SOURCE_KIND)
+    elif case == "denies-all":
+        origin = replace(origin, restrictions=DENY_ALL)
+    request = replace(request, response_envelope=replace(request.response_envelope, origin=origin))
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+
+    with job_control_context(JobControl()) if case == "inside-job" else nullcontext():
+        assert await runner.generate_response(request) == Owned()
+    first, second = model.requests
+    assert "start_goal" in offered_tools(first)
+    assert any(
+        "This turn cannot start a goal. Continue without one." in m.get_content_string() for m in second.messages
+    )
+    assert cards.empty()
+    assert await bot.journal_principal().goals.get(request.room_id, request.thread_id) is None
 
 
 @pytest.mark.asyncio
@@ -355,7 +398,8 @@ async def test_interruption_before_goal_tool_runs_never_activates_it(
                         await task
             row = store.get_run(claimed.run_id)
             assert isinstance(row, RunRecord)
-            assert row.status is RunStatus.cancelled
+            assert row.status is (RunStatus.completed if stopped else RunStatus.cancelled)
+            assert is_recovered_run(row) is stopped
             assert not row.requirements
         elif stopped:
             await stop_reply()
@@ -439,9 +483,7 @@ async def test_minimal_native_goal_resume_respects_tool_policy(
         assert ready.cli_call is None
         assert ready.origin.restrictions.no_tools
         prepare_cli = AsyncMock(side_effect=AssertionError("A tool-free recovery must not prepare a catalog"))
-        open_cli = Mock(side_effect=AssertionError("A tool-free recovery must not need a CLI owner"))
-        monkeypatch.setattr(approval_execution, "minimal_attempt", prepare_cli)
-        monkeypatch.setattr(approval_execution, "response_cli_lifetime", open_cli)
+        monkeypatch.setattr(ai, "minimal_attempt", prepare_cli)
         result = await _resume_claimed(bot, ready, runtime)
 
         assert isinstance(result.ending, Completed)
@@ -457,7 +499,6 @@ async def test_minimal_native_goal_resume_respects_tool_policy(
             message.get_content_string() for message in request.messages if message.role == "tool"
         ]
         prepare_cli.assert_not_called()
-        open_cli.assert_not_called()
         assert cards.empty()
         return
 
@@ -614,20 +655,49 @@ async def _resume_claimed(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_denied_minimal_goal_resume_can_read_enrichment(
+async def test_minimal_silent_turn_gets_quiet_delivery_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Minimal mode must still put the quiet guidance on the wire, outside its system prompt."""
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell"])
+    model = ScriptedModel([answer("Found a change.")])
+    bot, request, ctx = _approval_reply(runtime, model, "minimal", monkeypatch)
+    paths = runtime.runtime_paths
+    state_root = resolve_agent_storage("helper", runtime.config, paths, runtime.execution_identity).state_root
+    set_agent_mode(paths, state_root, "helper", ctx.session_id, "minimal")
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    origin = message_origin(sender_id=runtime.requester_id, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    request = replace(
+        request,
+        correlation_id=runtime.correlation_id,
+        response_envelope=replace(request.response_envelope, origin=origin),
+    )
+
+    assert await runner.generate_response(request) == Owned()
+    [sent] = model.requests
+    assert "bash" in offered_tools(sent)
+    assert 'key="silent_schedule_delivery"' not in system_text(sent.messages)
+    assert sum(m.get_content_string().count('key="silent_schedule_delivery"') for m in sent.messages) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("cache_policy", ["stable", "volatile"])
+async def test_denied_minimal_goal_resume_enrichment_document(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    cache_policy: Literal["stable", "volatile"],
 ) -> None:
-    """The resumed Bash can read optional hook context that stays out of the stored system prompt."""
+    """The resumed Bash can read optional hook instructions; required ones are already inline."""
     registry = TurnToolRegistry()
     runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell"])
     marker = "The deployment log is in the workspace."
+    required = "Report from the deployment log."
     command = "mindroom-agent context read enrichment"
 
     @hook(EVENT_SYSTEM_ENRICH)
-    async def add_context(ctx: SystemEnrichContext) -> None:
-        ctx.add_instruction("deployment_log", marker)  # Optional in minimal mode.
+    async def add_context(ctx: SystemEnrichContext) -> EnrichmentItem:
+        ctx.add_instruction("deployment_log", marker, cache_policy=cache_policy)
+        return EnrichmentItem(key="deployment_report", text=required, minimal_required=True)
 
     async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         assert args == command
@@ -664,8 +734,54 @@ async def test_denied_minimal_goal_resume_can_read_enrichment(
 
     tool_results = "\n".join(m.get_content_string() for m in model.requests[-1].messages if m.role == "tool")
     assert marker in tool_results
+    assert required not in tool_results
+    assert sum(m.get_content_string().count(required) for m in model.requests[-1].messages) == 1
     assert all(marker not in system_text(sent.messages) for sent in model.requests)
     assert isinstance(result.ending, Completed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [False, True], ids=["resumed", "new-goal"])
+async def test_volatile_hook_context_in_resumed_and_new_goal_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    *,
+    approved: bool,
+) -> None:
+    """Both an approved goal run and a resumed run keep the turn's original hook note once."""
+    runtime = _helper_runtime(tmp_path, tools=["calculator"])
+    model = ScriptedModel(
+        [
+            calls(tool_call("start_goal", "goal", goal="Check the deployment.")),
+            *([calls(tool_call("complete_goal", "receipt", status="achieved"))] if approved else []),
+            answer("Done."),
+        ],
+    )
+    bot, request, _ctx = _approval_reply(runtime, model, "standard", monkeypatch)
+    notes = iter(("Original hook note.", "Refreshed hook note."))
+
+    @hook(EVENT_SYSTEM_ENRICH)
+    async def add_context(ctx: SystemEnrichContext) -> None:
+        ctx.add_instruction("goal_note", next(notes))
+
+    hooks = bot.orchestrator.hook_registry_state
+    hooks.registry = hooks.registry.with_callbacks((add_context,))
+    cards = card_publication(bot)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    await runner.generate_response(replace(request, correlation_id=runtime.correlation_id))
+    assert cards.get_nowait()[1]["tool_name"] == "start_goal"
+    waiting = await bot.journal_principal().approvals.approval_continuation_for_source("$goal-source")
+    assert waiting is not None
+    ready = await _accept_published_call(bot, waiting, approved=approved)
+    result = await _resume_claimed(bot, ready, runtime)
+
+    assert isinstance(result.ending, Completed)
+    assert len(model.requests) == (3 if approved else 2)
+    for sent in model.requests:
+        [context] = [message for message in sent.messages if 'key="goal_note"' in message.get_content_string()]
+        assert context.is_turn_context
+        assert context.get_content_string().count("Original hook note.") == 1
 
 
 @pytest.mark.asyncio
@@ -766,40 +882,51 @@ async def test_minimal_reply_fails_before_request_when_shell_is_removed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("limit", "offered"), [(1, False), (2, True)])
+@pytest.mark.parametrize("limit", [1, 2])
 async def test_goal_proposal_requires_budget_for_a_followup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     limit: int,
-    *,
-    offered: bool,
 ) -> None:
-    """One model call must remain after the request that proposes a goal."""
+    """Both requests advertise start_goal, but only a turn with budget left may ask for approval."""
     runtime = _helper_runtime(tmp_path, tools=["calculator"], max_model_calls_per_turn=limit)
-    model = ScriptedModel([answer("Done.")])
+    model = ScriptedModel([calls(tool_call("start_goal", "proposal", goal="Check the deployment."))])
     _bot, _request, ctx = _approval_reply(runtime, model, "standard", monkeypatch)
-    with tool_runtime_context(runtime):
-        await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+    approval = pytest.raises(ResponsePausedForApproval) if limit == 2 else nullcontext()
+    with tool_runtime_context(runtime), approval:
+        result = await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+        assert result.completed is not None
+        assert any(call.is_error and call.tool_name == "start_goal" for call in result.completed.tool_executions)
     [request] = model.requests
-    assert "calculate" in offered_tools(request)
-    assert ("start_goal" in offered_tools(request)) is offered
+    assert "start_goal" in offered_tools(request)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("check_delivery", [True, False])
+@pytest.mark.parametrize(
+    ("check_delivery", "limit"),
+    [(True, "model-call"), (False, "model-call"), (True, "continuation")],
+)
 async def test_goal_approval_reports_model_budget_lowered_while_waiting(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
     *,
     check_delivery: bool,
+    limit: str,
 ) -> None:
     """A pending proposal can be accepted after a reload, even if no follow-up request is now allowed."""
     runtime = _helper_runtime(tmp_path, tools=["calculator"], max_model_calls_per_turn=2)
-    model = ScriptedModel([calls(tool_call("start_goal", "goal", goal="Check the totals."))])
+    model = ScriptedModel(
+        [
+            calls(tool_call("start_goal", "goal", goal="Check the totals."), content="I can check the totals."),
+        ],
+    )
 
-    def lower_budget() -> None:
-        runtime.config.agents["helper"].max_model_calls_per_turn = 1
+    def lower_limit() -> None:
+        if limit == "continuation":
+            monkeypatch.setattr("mindroom.turn_continuation.TURN_CONTINUATION_LIMIT", 0)
+        else:
+            runtime.config.agents["helper"].max_model_calls_per_turn = 1
 
     bot, ready, _ctx, _cards = await _publish_goal_proposal(
         runtime,
@@ -807,11 +934,13 @@ async def test_goal_approval_reports_model_budget_lowered_while_waiting(
         "standard",
         monkeypatch,
         card_publication,
-        before_decision=lower_budget,
+        before_decision=lower_limit,
     )
     if check_delivery:
         result = await _resume_claimed(bot, ready, runtime)
-        assert result.final_visible_body == "Goal mode was approved, but this turn reached its model-call limit."
+        assert result.final_visible_body == (
+            f"I can check the totals.\n\nGoal mode was approved, but this turn reached its {limit} limit."
+        )
     else:
         runner = unwrap_extracted_collaborator(bot._response_runner)
         async with resumed_approval(bot, ready) as claimed:
@@ -824,13 +953,41 @@ async def test_goal_approval_reports_model_budget_lowered_while_waiting(
 
 
 @pytest.mark.asyncio
-async def test_goal_proposal_is_hidden_when_the_turn_cannot_continue(
+async def test_goal_offer_stays_unchanged_when_a_later_attempt_loses_proposal_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep ordinary tools available without offering goal mode at the continuation limit."""
+    """The final attempt after a model switch still offers the same schema but refuses a goal proposal."""
+    runtime = _helper_runtime(tmp_path, tools=["thread_model"], max_model_calls_per_turn=2)
+    model = ScriptedModel(
+        [
+            calls(tool_call("thread_model", "switch", action="switch", model_name="default", when="after-toolcall")),
+            calls(tool_call("start_goal", "proposal", goal="Check the deployment.")),
+        ],
+    )
+    _bot, _request, ctx = _approval_reply(runtime, model, "standard", monkeypatch)
+    config, paths = runtime.config, runtime.runtime_paths
+    with tool_runtime_context(runtime):
+        runtime_model = turn_model(config, paths, "helper")
+        build = ai.build_turn_agent(ctx, config, paths, runtime_model=runtime_model, provider=model)
+        result = await ai.ai_response(replace(ctx, reusable_build=build, active_model_name="default"), paths, config)
+    first, last = model.requests
+    assert "start_goal" in offered_tools(first)
+    assert first.tools == last.tools
+    assert result.completed is not None
+    [call] = result.completed.tool_executions
+    assert call.tool_name == "start_goal"
+    assert call.is_error
+
+
+@pytest.mark.asyncio
+async def test_goal_proposal_is_refused_at_the_continuation_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reaching the continuation limit keeps the schema but cannot authorize a goal."""
     runtime = _helper_runtime(tmp_path, tools=["calculator"])
-    model = ScriptedModel([answer("Final reply.")])
+    model = ScriptedModel([calls(tool_call("start_goal", "proposal", goal="Check.")), answer("Final reply.")])
     _bot, _request, ctx = _approval_reply(runtime, model, "standard", monkeypatch)
     with tool_runtime_context(runtime):
         await ai.ai_response(
@@ -839,9 +996,9 @@ async def test_goal_proposal_is_hidden_when_the_turn_cannot_continue(
             runtime.config,
             resume=TurnResume(continuation_count=TURN_CONTINUATION_LIMIT),
         )
-    [request] = model.requests
-    assert "calculate" in offered_tools(request)
-    assert "start_goal" not in offered_tools(request)
+    [first, last] = model.requests
+    assert "start_goal" in offered_tools(first)
+    assert any("This turn cannot start a goal. Continue without one." in m.get_content_string() for m in last.messages)
 
 
 @pytest.mark.asyncio
@@ -1074,13 +1231,30 @@ async def test_native_goal_proposal_resume(  # noqa: C901 - follow one reply acr
         with pytest.raises(RuntimeError, match="no longer matches"):
             await resume(replace(continuation, calls=(tampered,)))
         assert recover().owner_run is None
-        # Interrupt the handoff to the next attempt, after the native receipt and owner state have been saved.
-        with monkeypatch.context() as patches:
-            patches.setattr(
-                approval_execution,
-                "_stream_continuation_turn",
-                AsyncMock(side_effect=asyncio.CancelledError),
+
+        # Interrupt the next attempt before it can send a request, after the consent row was saved.
+        def interrupt_followup(
+            ctx: ResponseTurnContext,
+            runtime_paths: RuntimePaths,
+            config: Config,
+            *,
+            sinks: TurnSinks,
+            resume: TurnResume,
+        ) -> AsyncIterator[AIStreamChunk]:
+            async def interrupt(run_id: str, _model_name: str) -> None:
+                if run_id != paused.run_id:
+                    raise asyncio.CancelledError
+
+            return ai.stream_agent_response(
+                ctx,
+                runtime_paths,
+                config,
+                sinks=replace(sinks, on_attempt_start=interrupt),
+                resume=resume,
             )
+
+        with monkeypatch.context() as patches:
+            patches.setattr(approval_execution, "stream_agent_response", interrupt_followup)
             with pytest.raises(asyncio.CancelledError):
                 await resume(continuation)
         row = store.get_run(paused.run_id)

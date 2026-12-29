@@ -9,13 +9,16 @@ from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 
 from mindroom import workflow as sdk
+from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentPrivateConfig
-from mindroom.config.approval import ToolApprovalConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import WORKER_CONFIGURATION_CHANGED
@@ -40,7 +43,16 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.replay import node_digest
+from tests.fakes.scripted_model import answer, calls, tool_call
+from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
+    agent_cli_api,
+    cli_window,
+    install_scripted_shell,
+    settled_receipt,
+    shell_cli_owner,
+)
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.approvals import approval_manager_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_named_workers import _FakeBackend
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
@@ -73,6 +85,7 @@ def _k8s_shell_harness(
     runtime_class_name: str | None = None,
     runtime_class_preserves_inodes: bool = False,
     scratch: bool = False,
+    auxiliary: bool = False,
     proxy_handler: Callable[..., object] | None = None,
 ) -> Iterator[tuple[_FakeBackend, list[dict[str, Any]], Path]]:
     """Configure *stack* for K8s named/sandboxed shell proxy routing backed by _FakeBackend."""
@@ -86,7 +99,9 @@ def _k8s_shell_harness(
         "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
         "MINDROOM_SANDBOX_PROXY_URL": "http://127.0.0.1:8766",
     }
-    if scratch:
+    if auxiliary:
+        env |= {"MINDROOM_SCRATCH_WORKER_BACKEND": "kubernetes", "MINDROOM_SCRATCH_WORKER_AUTH_TOKEN": "test-scratch"}
+    if scratch or auxiliary:
         env[KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"]] = "https://{worker}.example.org"
     if runtime_class_name is not None:
         env[KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["runtime_class_name"]] = runtime_class_name
@@ -96,10 +111,12 @@ def _k8s_shell_harness(
         update={
             "worker_scope": "user_agent",
             "named_workers": named_workers,
-            "worker_tools": [] if scratch else agent.worker_tools,
+            "worker_tools": [] if scratch or auxiliary else agent.worker_tools,
         },
     )
     cfg = stack.context.config.model_copy(update={"agents": {**stack.context.config.agents, "watcher": watcher}})
+    if auxiliary:
+        cfg.defaults.allow_shell_without_worker = True
     ctx = replace(stack.context, config=cfg, runtime_paths=paths)
     stack.context = stack.resolver.context = ctx
     stack.engine.runtime_paths = paths
@@ -128,7 +145,9 @@ def _k8s_shell_harness(
     monkeypatch.setattr("mindroom.tool_system.sandbox_proxy.lease_worker_manager", _lease)
     monkeypatch.setattr("mindroom.workers.named.lease_configured_primary_worker_manager", _lease)
     monkeypatch.setattr("mindroom.tool_system.sandbox_proxy.execute_worker_proxy_request", _fake_execute)
-    with idle_worker_cleanup_owner():
+    if auxiliary:
+        monkeypatch.setattr("mindroom.tool_system.sandbox_proxy.lease_primary_worker_manager", _lease)
+    with idle_worker_cleanup_owner(auxiliary_scratch=auxiliary):
         yield backend, requests, workspace
 
 
@@ -157,16 +176,110 @@ def _persisted_lock(db: WorkflowRunStore, run_id: str, name: str) -> WorkflowRun
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_workflow_agent_uses_auxiliary_scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A workflow child with a local Bash can use its exact worker command through the CLI."""
+    with (
+        workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack,
+        _k8s_shell_harness(stack, monkeypatch, auxiliary=True, backend_kind="docker") as (backend, requests, _),
+    ):
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        orchestrator = stack.context.orchestrator
+        assert orchestrator is not None
+
+        async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
+            owner = shell_cli_owner(orchestrator.agent_cli_registry)
+            call_id = uuid4()
+            await owner.operation(
+                window=cli_window(),
+                operation=ToolCallOperation(
+                    operation="tools.call",
+                    toolkit="shell",
+                    function="run_worker_command",
+                    arguments={"worker": "build", "args": "true"},
+                    call_id=call_id,
+                ),
+            )
+            receipt = await settled_receipt(owner, str(call_id))
+            assert receipt["status"] == "completed", receipt
+            return str(receipt["outcome"])
+
+        install_scripted_shell(monkeypatch, run_shell_command)
+        model = stack.child_script(
+            calls(tool_call("bash", "b1", command="mindroom-agent workers run build -- true")),
+            answer("Done"),
+        )
+        try:
+            assert await stack.result("@0", "agent", {"prompt": "Build", "minimal": True}) == "Done"
+            assert len(requests) == 1, [m.content for m in model.requests[-1].messages if m.role == "tool"]
+            [request] = requests
+            assert request["request"].sandbox
+            await _wait_retired(backend, {backend.specs[0].worker_key})
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+async def test_standard_workflow_agent_keeps_scratch_across_approval_pauses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow agent's turn uses one worker until its job settles, even if policy rebuilds it."""
+    with (
+        workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack,
+        _k8s_shell_harness(stack, monkeypatch, auxiliary=True, backend_kind="docker") as (backend, requests, _),
+    ):
+        stack.context.config.tool_approval.rules = [
+            ApprovalRuleConfig(match="run_shell_command", action="require_approval", arguments={"args": "false"}),
+        ]
+        jobs = await stack.open_jobs()
+        approvals = approval_manager_for_test(
+            stack.context.runtime_paths,
+            cards=jobs.journal.principal("router@shared"),
+        )
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: approvals)
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        model = stack.child_script(
+            calls(tool_call("run_worker_command", "first", worker="build", args="true")),
+            calls(tool_call("run_worker_command", "second", worker="build", args="true")),
+            answer("Done"),
+        )
+        try:
+            assert await stack.result("@0", "agent", {"prompt": "Build"}) == "Done"
+            assert not stack.resolver.asks
+            assert len(requests) == 2, [
+                message.content for message in model.requests[-1].messages if message.role == "tool"
+            ]
+            first, second = backend.specs
+            assert first.worker_key == second.worker_key
+            await _wait_retired(backend, {first.worker_key})
+        finally:
+            await approvals.shutdown()
+            await stack.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shell_allowlisted", [False, True])
+@pytest.mark.parametrize("auxiliary", [False, True], ids=["exclusive", "auxiliary"])
 async def test_named_shell_scratch_approval_survives_same_mode_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     shell_allowlisted: bool,
+    auxiliary: bool,
 ) -> None:
     """The saved sandbox and the broker's approval arguments agree even when the run worker is already locked."""
     with (
         workflow_stack(tmp_path) as stack,
-        _k8s_shell_harness(stack, monkeypatch, scratch=True) as (backend, requests, _),
+        _k8s_shell_harness(
+            stack,
+            monkeypatch,
+            scratch=not auxiliary,
+            auxiliary=auxiliary,
+            backend_kind="docker" if auxiliary else "kubernetes",
+        ) as (backend, requests, _),
     ):
         if shell_allowlisted:
             stack.context.config.agents["watcher"].tools = [{"shell": {"include_tools": ["run_shell_command"]}}]

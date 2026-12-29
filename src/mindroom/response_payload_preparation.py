@@ -26,13 +26,17 @@ from mindroom.inbound_turn_normalizer import (
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_items, personal_status_items
+from mindroom.reply_turn.enrichment import (
+    absent_mentioned_entities_items,
+    personal_status_items,
+    with_silent_schedule_delivery,
+)
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
 from mindroom.thread_utils import unjoined_mentions_in_sources
 from mindroom.timing import elapsed_ms_between, emit_elapsed_timing
 from mindroom.turn_restrictions import TurnRestrictions
-from mindroom.turns.facts import source_disposition_for
+from mindroom.turns.facts import command_for, source_disposition_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -160,6 +164,7 @@ class ResponsePayloadPreparer:
         unjoined = unjoined_mentions_in_sources(sources.values(), preparation.room, runtime.config, deps.runtime_paths)
         return replace(
             request,
+            routed_requester_reply=preparation.human_route and self._is_routed_requester_reply(request, sources),
             payload_preparation=replace(
                 preparation,
                 dispatch=replace(
@@ -168,6 +173,28 @@ class ResponsePayloadPreparer:
                 ),
             ),
         )
+
+    def _is_routed_requester_reply(
+        self,
+        request: ResponseRequest,
+        sources: Mapping[str, ResolvedVisibleMessage],
+    ) -> bool:
+        # The hidden event authenticates the handoff, not the authorship of its prompt.
+        if not sources or len(sources) != len(request.prompt_source_event_ids):
+            return False
+        for source in sources.values():
+            if carries_agent_authored_marker(source.content):
+                return False
+            facts = self.ingress.classify_source(source.sender, {"content": source.content}, room_id=request.room_id)
+            if (
+                not facts.origin._human_authored
+                or facts.run_requester_id != request.response_envelope.requester_id
+                or facts.aimed_at_owner
+                or command_for(facts, source.body) is not None
+                or source_disposition_for(facts, source.body) is not None
+            ):
+                return False
+        return True
 
     async def _with_routed_edit(
         self,
@@ -333,9 +360,14 @@ class ResponsePayloadPreparer:
             )
         else:
             items, instructions_item = await hook_coro, None
-        filtered = tuple(item for item in (*items, *request.system_enrichment_items) if item.key != "room_instructions")
+        hook_items, caller_items = (
+            tuple(item for item in group if item.key != "room_instructions")
+            for group in (items, request.system_enrichment_items)
+        )
+        volatile = tuple(item for item in hook_items if item.cache_policy == "volatile")
+        system_items = (*(item for item in hook_items if item.cache_policy == "stable"), *caller_items)
         if instructions_item is not None:
-            filtered = (*filtered, instructions_item)
+            system_items = (*system_items, instructions_item)
         status_items = personal_status_items(
             request.response_envelope,
             entity_name=self.agent_name,
@@ -344,8 +376,13 @@ class ResponsePayloadPreparer:
         )
         return replace(
             request,
-            system_enrichment_items=filtered,
-            transient_enrichment_items=(*request.transient_enrichment_items, *status_items),
+            system_enrichment_items=system_items,
+            transient_enrichment_items=(*request.transient_enrichment_items, *status_items, *volatile),
+            member_enrichment_items=(
+                with_silent_schedule_delivery(volatile, request.response_envelope)
+                if target_member_names is not None
+                else ()
+            ),
         )
 
     async def _build_payload(

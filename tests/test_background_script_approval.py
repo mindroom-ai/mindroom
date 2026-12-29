@@ -6,7 +6,6 @@ import asyncio
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -152,7 +151,6 @@ async def _approval_manager(
         send_approval_delivery=send,
         cards=cards,
         sender_bot=lambda _entity_name, _room_id: object(),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
     return manager, journal, initial_sent
 

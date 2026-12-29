@@ -39,7 +39,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, M
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.large_messages import content_fits_normal_event
+from mindroom.matrix.large_messages import _MATRIX_EVENT_HARD_LIMIT, _calculate_delivery_event_size, fits_one_event
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import ApprovalFailureKind
@@ -152,6 +152,9 @@ async def test_terminal_wire_edits_preserve_thread_scope_for_grant_and_revocatio
             assert content["m.new_content"]["auto_approval"]["grant_id"] == grant.grant_id
         assert edits[0]["m.new_content"]["auto_approval"]["revoked_at"] is None
         assert edits[1]["m.new_content"]["auto_approval"]["revoked_at"] is not None
+        revoked_card = edits[1]["m.new_content"]
+        assert revoked_card["io.mindroom.tool_approval"] is True
+        assert revoked_card["body"] == revoked_card["formatted_body"] == "✅ Approved: shell · Auto-approval stopped"
     finally:
         await manager.shutdown()
 
@@ -424,14 +427,26 @@ async def test_grant_batch_terminal_edits_fit_after_large_inline_argument_cards(
         initial = [delivery for delivery in sent if delivery.stage is DeliveryStage.INITIAL]
         assert len(initial) == 2
         assert all("full_arguments" in delivery.payload for delivery in initial)
-        assert all(content_fits_normal_event(_approval_delivery_content(delivery)) for delivery in initial)
+        client = MagicMock(spec=nio.AsyncClient, olm=None, device_id="DEVICE")
+        assert all(
+            fits_one_event(client, delivery.room_id, _approval_delivery_content(delivery), room_encrypted=True)
+            for delivery in initial
+        )
 
         assert (await _approve(manager, first)).consumed
         finals = [delivery for delivery in sent if delivery.stage is DeliveryStage.FINAL]
         assert {delivery.delivery_id for delivery in finals} == {"card-first", "card-sibling"}
         for delivery in finals:
             wire = _approval_delivery_content(delivery)
-            assert content_fits_normal_event(wire)
+            assert (
+                _calculate_delivery_event_size(
+                    wire,
+                    room_id=delivery.room_id,
+                    room_encrypted=True,
+                    device_id="DEVICE",
+                )
+                <= _MATRIX_EVENT_HARD_LIMIT
+            )
             assert wire["m.new_content"]["status"] == "approved"
             assert wire["m.new_content"]["thread_id"] == "$thread"
             assert wire["m.new_content"]["arguments_truncated"] is True
@@ -563,10 +578,9 @@ async def test_republished_receipt_aliases_remain_terminal(
     tmp_path: Path,
     retire_before_reply: bool,
 ) -> None:
-    """Both physical copies remain approval actions after a changed-device resend."""
+    """Both physical copies remain approval actions when the homeserver no longer deduplicates a resend."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    manager.transport.sender_device_id = AsyncMock(return_value="original-device")
     owner = journal.principal("router@shared")
     try:
         first = await _card(journal, manager, "first")
@@ -578,8 +592,6 @@ async def test_republished_receipt_aliases_remain_terminal(
 
         manager.transport.send_approval_delivery = lose_acknowledgement
         old_event_id = await _card(journal, manager, "subsequent")
-        manager.transport.sender_device_id = AsyncMock(return_value="replacement-device")
-        manager.transport.resolve_approval_delivery = AsyncMock(return_value=None)
         manager.transport.send_approval_delivery = AsyncMock(return_value="$replacement-receipt")
         assert (
             await (await manager._worker("card-subsequent")).flush(
@@ -713,16 +725,13 @@ async def test_approval_receipts_preserve_scope_and_original_timed_decision(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery_device", ["test-device", "replacement-device"])
 async def test_automatic_receipt_recovery_retires_only_acknowledged_payload(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    recovery_device: str,
 ) -> None:
     """A failed receipt send survives recovery and leaves an approval-only tombstone."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    manager.transport.sender_device_id = AsyncMock(return_value="test-device")
     delivered: list[MatrixDelivery] = []
     try:
         first = await _card(journal, manager, "first")
@@ -748,12 +757,6 @@ async def test_automatic_receipt_recovery_retires_only_acknowledged_payload(
         return "$receipt-deferred"
 
     manager.transport.send_approval_delivery = recover_send
-    manager.transport.sender_device_id = AsyncMock(side_effect=lambda _delivery_id: recovery_device)
-
-    async def no_receipt_in_history(_delivery: MatrixDelivery) -> str | None:
-        return None
-
-    manager.transport.resolve_approval_delivery = no_receipt_in_history
     try:
         await manager.recover_cards_on_startup()
         assert len(delivered) == 1
@@ -2809,7 +2812,6 @@ async def test_revocation_edit_goes_out_after_restart_through_the_account_that_s
         return await fake_send(delivery)
 
     manager.transport.send_approval_delivery = send
-    manager.transport.sender_device_id = AsyncMock(return_value="agent-device")
     try:
         card = await _card(journal, manager, "first")
         await _approve(manager, card)

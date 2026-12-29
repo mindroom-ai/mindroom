@@ -6,6 +6,11 @@ import {
 } from "./ConnectionsWorkspace.js";
 
 export type {
+  MatrixAccountStatus,
+  MatrixAccountText,
+} from "./MatrixAccount.js";
+export type { AgentDeviceHost } from "./connectionsHost.js";
+export type {
   ConnectionsWorkspaceProps,
   ConnectionsIdentity,
   ConnectionsView,

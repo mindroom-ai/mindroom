@@ -4,7 +4,7 @@ import { useRef } from 'react'
 import { Play, X } from 'lucide-react'
 
 // Like the product films, this is a GitHub attachment. It runs 55 seconds; update the button's 0:55 with it.
-const FILM_SRC = 'https://github.com/user-attachments/assets/0e1e5a02-80c4-41bb-8cd8-63553eed1a20'
+const FILM_SRC = 'https://github.com/user-attachments/assets/6a00a502-6fd2-4fab-a4ec-ebc7352edd79'
 
 export function HouseFilm({ className }: { className: string }) {
   const dialogRef = useRef<HTMLDialogElement>(null)
