@@ -138,7 +138,13 @@ def _published_chroma_refreshes(
             target = refresh_target_for_published_index_key(key)
             if target in found:
                 continue
-            publication = load_publication(published_index_storage_path(key), strict_io=True)
+            try:
+                publication = load_publication(published_index_storage_path(key), strict_io=True)
+            except OSError as exc:
+                complete = False
+                logger.warning("Could not read a legacy knowledge publication", base_id=base_id, error=str(exc))
+                # An unreadable publication doesn't rule out rebuilding from a released private index marker.
+                publication = None
             if publication is not None:
                 if not chroma_era_publication(publication.settings):
                     continue

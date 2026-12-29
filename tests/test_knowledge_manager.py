@@ -1923,6 +1923,76 @@ async def test_startup_retries_chroma_discovery_after_private_owner_lookup_fails
 
 
 @pytest.mark.asyncio
+async def test_startup_uses_private_chroma_marker_when_publication_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both startup passes can schedule a private rebuild even if the current publication cannot be read."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "agent_a": AgentConfig(
+                    display_name="Agent A",
+                    private=AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge")),
+                ),
+            },
+        ),
+        paths,
+    )
+    base = config.resolve_agent("agent_a").policy.private_knowledge_base_id
+    assert base is not None
+    identity = build_requester_execution_identity(
+        agent_name="agent_a",
+        runtime_paths=paths,
+        requester_id="@owner:localhost",
+    )
+    key = resolve_published_index_key(
+        base,
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+        create=True,
+    )
+    state_root = resolve_agent_storage("agent_a", config, paths, identity).state_root
+    released = (
+        state_root / "knowledge_db" / knowledge_indexing_config.storage_key_for_base(base, Path(key.knowledge_path))
+    )
+    released.mkdir(parents=True)
+    (released / "chroma.sqlite3").touch()
+    publication = publication_path(published_index_storage_path(key))
+    publication.parent.mkdir(parents=True, exist_ok=True)
+    publication.touch()
+    read_text = Path.read_text
+
+    def deny_publication(path: Path, *, encoding: str | None = None) -> str:
+        if path == publication:
+            raise PermissionError
+        return read_text(path, encoding=encoding)
+
+    monkeypatch.setattr(Path, "read_text", deny_publication)
+    discover = Mock(wraps=chroma_era_refreshes)
+    monkeypatch.setattr("mindroom.knowledge.watch.chroma_era_refreshes", discover)
+    scheduler = _RecordingScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        await watcher.schedule_chroma_migrations(config, before_watchers=True)
+        scheduler.schedule_refresh.assert_called_once_with(
+            base,
+            config=config,
+            runtime_paths=paths,
+            execution_identity=identity,
+            policy_agent="agent_a",
+        )
+
+        await watcher.sync(config)
+        assert discover.call_count == 2
+        assert scheduler.schedule_refresh.call_count == 2
+    finally:
+        await watcher.stop()
+
+
+@pytest.mark.asyncio
 async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) -> None:
     """Ignore linked old indexes, rebuild from source only, and never enqueue again after publication."""
     paths = test_runtime_paths(tmp_path)
