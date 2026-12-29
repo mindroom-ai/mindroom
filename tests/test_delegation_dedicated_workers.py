@@ -1001,10 +1001,11 @@ async def test_named_local_directory_continues_after_restart(tmp_path: Path, mon
         context.decline("The caller's hook must not run inside the child.")
 
     registry = HookRegistry.from_plugins([_plugin("parent-policy", [before])])
-    owner = _identity()
     with tool_runtime_context(
-        _delegate_runtime_context(config, paths, execution_identity=owner, hook_registry=registry),
+        _delegate_runtime_context(config, paths, execution_identity=_identity(), hook_registry=registry),
     ):
+        owner = current_execution_identity()
+        assert owner is not None
         tools = _tools(config, paths)
         result = await tools.run_subagent("Write a file", agent_name="helper", mount_dir="project", network=False)
         subagent_id = subagent_id_from_result(result)
