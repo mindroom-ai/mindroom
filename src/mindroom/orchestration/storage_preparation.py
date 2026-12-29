@@ -104,7 +104,7 @@ async def prepare_runtime_storage(  # noqa: C901, PLR0912 - one ordered startup 
     if credentials.unreadable_env_copy_count:
         blockers.append("legacy_env_credentials: unreadable stored credential documents")
 
-    # O(1) restart checks: probe fixed legacy file paths.
+    # O(1) restart check: probe the fixed legacy replay file path.
     if runtime_paths.control_state_root is not None:
         replay = external_trigger_replay_store(runtime_paths.control_state_root)
         try:
@@ -112,11 +112,15 @@ async def prepare_runtime_storage(  # noqa: C901, PLR0912 - one ordered startup 
         except DeliveryReplayStoreError as exc:
             blockers.append(f"external_trigger_replay: {exc}")
             logger.warning("External trigger replay migration skipped", error=str(exc))
+
+    # Gateway OAuth checks its schema version, then scans gateway_selections for legacy arrays.
     try:
         await run_blocking_until_complete(migrate_existing_gateway_oauth_store, runtime_paths.storage_root)
     except (OSError, sqlite3.Error) as exc:
         blockers.append(f"mcp_gateway_oauth: {type(exc).__name__}")
         logger.warning("MCP gateway OAuth migration skipped", error_type=type(exc).__name__)
+
+    # O(1) restart check: probe the fixed legacy reminders database path.
     try:
         await run_blocking_until_complete(migrate_legacy_reminders_database, runtime_paths.storage_root)
     except (OSError, sqlite3.Error) as exc:
@@ -160,7 +164,7 @@ async def prepare_configured_storage(
     statuses = initial_statuses or await run_blocking_until_complete(check_storage_format, runtime_paths)
     blockers: list[str] = []
 
-    # Team memory checks a receipt; Spotify probes credential paths for configured scopes.
+    # Team memory checks a receipt; Spotify probes credential paths for configured agents and discovered stored agent scopes.
     await migrate_team_memory(runtime_paths, config, blockers=blockers)
     await migrate_legacy_spotify_credentials(runtime_paths, config, blockers=blockers)
 

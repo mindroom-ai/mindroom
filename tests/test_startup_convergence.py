@@ -1712,7 +1712,7 @@ def _assert_indexed_activity_cleanups(db: sqlite3.Connection, statements: list[s
         assert all("SCAN agent_actions" not in step for step in plan), (sql, plan)
 
 
-async def test_converged_v2_restart_stays_constant_work_and_preserves_invariants(  # noqa: PLR0915 - keep both boots visible
+async def test_converged_v2_restart_skips_completed_sweeps_and_preserves_invariants(  # noqa: PLR0915 - show both boots
     tmp_path: Path,
     postgres_journal_url: str,
     monkeypatch: pytest.MonkeyPatch,
