@@ -2415,6 +2415,7 @@ depends_on = [
 visibility = [
     "mindroom.api.credentials",
     "mindroom.cli.doctor",
+    "mindroom.custom_tools.matrix_voice_message",
     "mindroom.embeddings.factory",
     "mindroom.judgment.evaluator",
     "mindroom.knowledge.rerank",
@@ -5573,6 +5574,7 @@ depends_on = [
 path = "mindroom.custom_tools.matrix_voice_message"
 depends_on = [
     "mindroom.credentials.environment",
+    "mindroom.credentials.sync",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.matrix_conversation_operations",
     "mindroom.custom_tools.matrix_helpers",

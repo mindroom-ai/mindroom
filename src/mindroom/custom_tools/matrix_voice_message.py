@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from openai import APIStatusError, OpenAI
 
 from mindroom.credentials.environment import get_secret_from_env
+from mindroom.credentials.sync import get_api_key_for_provider, get_openai_base_url
 from mindroom.custom_tools.attachment_helpers import (
     explicit_thread_root,
     resolve_context_thread_id,
@@ -25,7 +26,12 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_audio_message
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.voice_message import can_prepare_voice_audio, prepare_voice_audio_bytes
-from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_TTS, OPENROUTER_BASE_URL_DEFAULT
+from mindroom.model_defaults import (
+    LOCAL_OPENAI_API_KEY_DEFAULT,
+    OPENAI_BASE_URL_DEFAULT,
+    OPENAI_TTS,
+    OPENROUTER_BASE_URL_DEFAULT,
+)
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.voice.openai_realtime_speech import (
     RealtimeSpeechError,
@@ -57,7 +63,7 @@ class _VoiceMessagePreflight:
     text: str
     room_id: str
     api_key: str
-    base_url: str | None
+    base_url: str
     response_format: str
 
 
@@ -128,7 +134,7 @@ class MatrixVoiceMessageTools(Toolkit):
             room_id=room_id,
         )
 
-    def _base_url_for_context(self, context: ToolRuntimeContext) -> str | None:
+    def _base_url_for_context(self, context: ToolRuntimeContext) -> str:
         explicit = self._base_url or _normalize_openai_base_url(get_secret_from_env("TTS_URL", context.runtime_paths))
         if explicit is not None:
             return explicit
@@ -139,16 +145,16 @@ class MatrixVoiceMessageTools(Toolkit):
                 reason="provider_prefixed_model_without_explicit_base_url",
             )
             return OPENROUTER_BASE_URL_DEFAULT
-        return None
+        return get_openai_base_url(context.runtime_paths).rstrip("/")
 
-    def _api_key_for_context(self, context: ToolRuntimeContext, *, base_url: str | None) -> str | None:
+    def _api_key_for_context(self, context: ToolRuntimeContext, *, base_url: str) -> str | None:
         if self._api_key:
             return self._api_key
-        if _is_openrouter_base_url(base_url):
-            return get_secret_from_env("OPENROUTER_API_KEY", context.runtime_paths)
-        if base_url is not None:
-            return LOCAL_OPENAI_API_KEY_DEFAULT
-        return get_secret_from_env("OPENAI_API_KEY", context.runtime_paths)
+        if base_url == OPENROUTER_BASE_URL_DEFAULT:
+            return get_api_key_for_provider("openrouter", context.runtime_paths)
+        if base_url == OPENAI_BASE_URL_DEFAULT:
+            return get_api_key_for_provider("openai", context.runtime_paths)
+        return LOCAL_OPENAI_API_KEY_DEFAULT
 
     def _response_format_for_target(self, base_url: str | None) -> str:
         if is_realtime_speech_model(self._model):
@@ -163,8 +169,8 @@ class MatrixVoiceMessageTools(Toolkit):
             return _OPENROUTER_RESPONSE_FORMAT
         return self._response_format
 
-    def _generate_speech_bytes(self, *, api_key: str, base_url: str | None, text: str, response_format: str) -> bytes:
-        client = OpenAI(api_key=api_key) if base_url is None else OpenAI(api_key=api_key, base_url=base_url)
+    def _generate_speech_bytes(self, *, api_key: str, base_url: str, text: str, response_format: str) -> bytes:
+        client = OpenAI(api_key=api_key, base_url=base_url)
         response_format = cast("_SpeechResponseFormat", response_format)
         response = client.audio.speech.create(
             model=self._model,
@@ -289,9 +295,9 @@ class MatrixVoiceMessageTools(Toolkit):
         api_key = self._api_key_for_context(context, base_url=base_url)
         if not api_key:
             missing_key_message = (
-                "OPENROUTER_API_KEY is required to use an OpenRouter voice model with matrix_voice_message."
+                "Set an OpenRouter API key in the dashboard or via OPENROUTER_API_KEY to use OpenRouter speech."
                 if _is_openrouter_base_url(base_url)
-                else "OPENAI_API_KEY or a local TTS base_url/TTS_URL is required for matrix_voice_message."
+                else "Set an OpenAI API key in the dashboard or via OPENAI_API_KEY, or configure a local TTS endpoint."
             )
             return self._payload(
                 "error",

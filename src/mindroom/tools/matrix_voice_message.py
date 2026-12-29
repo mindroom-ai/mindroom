@@ -32,7 +32,7 @@ __all__ = ["matrix_voice_message_tools"]
             type="password",
             required=False,
             default=None,
-            description="When empty, OpenAI models use OPENAI_API_KEY and OpenRouter voice models use OPENROUTER_API_KEY.",
+            description="When empty, only the official OpenAI and OpenRouter endpoints use shared provider credentials.",
         ),
         ConfigField(
             name="model",
