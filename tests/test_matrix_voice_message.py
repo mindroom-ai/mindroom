@@ -20,7 +20,12 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.voice_message import PreparedVoiceAudio
 from mindroom.message_target import MessageTarget
-from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
+from mindroom.model_defaults import (
+    LLAMA_CPP_BASE_URL_DEFAULT,
+    LOCAL_OPENAI_API_KEY_DEFAULT,
+    OPENAI_BASE_URL_DEFAULT,
+    OPENROUTER_BASE_URL_DEFAULT,
+)
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.voice.openai_realtime_speech import RealtimeSpeechError, pcm_to_wav
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
@@ -119,8 +124,12 @@ def _context(
     *,
     room_id: str = "!room:localhost",
     thread_id: str | None = "$thread-root",
+    process_env: dict[str, str] | None = None,
 ) -> ToolRuntimeContext:
-    config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
+    paths = test_runtime_paths(tmp_path)
+    if process_env:
+        paths = replace(paths, process_env={**paths.process_env, **process_env})
+    config = bind_runtime_paths(Config(), paths)
     conversation_reader = make_conversation_reader_mock()
     conversation_reader.latest_thread_event_id = make_latest_thread_event_id_mock("$latest")
     return make_test_tool_runtime_context(
@@ -579,15 +588,16 @@ async def test_matrix_voice_message_uses_shared_keys_only_at_official_endpoints(
     base_url: str,
     source: str,
 ) -> None:
-    """Voice uses the real shared store and pins its endpoint instead of deferring to the SDK environment."""
+    """Voice uses the shared store without following the chat-only URL or an uncaptured SDK override."""
     env_key = f"{provider.upper()}_API_KEY"
-    env_path = tmp_path / ".env"
+    env = f"OPENAI_BASE_URL={LLAMA_CPP_BASE_URL_DEFAULT}\n"
     if source == "env":
-        env_path.write_text(f"{env_key}=synthetic-env\n", encoding="utf-8")
+        env += f"{env_key}=synthetic-env\n"
     elif source in {"file", "dashboard_over_file"}:
         key_file = tmp_path / "mounted-key"
         key_file.write_text("synthetic-file\n", encoding="utf-8")
-        env_path.write_text(f"{env_key}_FILE={key_file}\n", encoding="utf-8")
+        env += f"{env_key}_FILE={key_file}\n"
+    (tmp_path / ".env").write_text(env, encoding="utf-8")
     context = _context(tmp_path, thread_id=None)
     if "dashboard" in source:
         store = get_runtime_shared_credentials_manager(context.runtime_paths)
@@ -613,7 +623,7 @@ async def test_matrix_voice_message_uses_shared_keys_only_at_official_endpoints(
     [
         ("base_url", "http://localhost:8880/v1"),
         ("TTS_URL", "https://custom.invalid/v1"),
-        ("OPENAI_BASE_URL", "https://compatible.invalid/v1"),
+        ("OPENAI_BASE_URL", "https://compatible.invalid/v1/"),
         ("base_url", "http://openrouter.ai/api/v1"),
         ("base_url", "https://openrouter.ai:8443/api/v1"),
         ("base_url", "https://openrouter.ai/custom/v1"),
@@ -629,10 +639,11 @@ async def test_matrix_voice_message_keeps_shared_keys_off_custom_endpoints(
 ) -> None:
     """Custom speech destinations get only the explicit tool key or the keyless placeholder."""
     env = "OPENAI_API_KEY=synthetic-openai-env\nOPENROUTER_API_KEY=synthetic-openrouter-env\n"
-    if setting != "base_url":
+    if setting == "TTS_URL":
         env += f"{setting}={base_url}\n"
     (tmp_path / ".env").write_text(env, encoding="utf-8")
-    context = _context(tmp_path, thread_id=None)
+    process_env = {setting: base_url} if setting == "OPENAI_BASE_URL" else None
+    context = _context(tmp_path, thread_id=None, process_env=process_env)
     store = get_runtime_shared_credentials_manager(context.runtime_paths)
     store.save_credentials("openai", {"api_key": "synthetic-openai-dashboard"})
     store.save_credentials("openrouter", {"api_key": "synthetic-openrouter-dashboard"})

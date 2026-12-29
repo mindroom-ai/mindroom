@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from openai import APIStatusError, OpenAI
 
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.credentials.sync import get_api_key_for_provider, get_openai_base_url
+from mindroom.credentials.sync import get_api_key_for_provider
 from mindroom.custom_tools.attachment_helpers import (
     explicit_thread_root,
     resolve_context_thread_id,
@@ -145,14 +145,16 @@ class MatrixVoiceMessageTools(Toolkit):
                 reason="provider_prefixed_model_without_explicit_base_url",
             )
             return OPENROUTER_BASE_URL_DEFAULT
-        return get_openai_base_url(context.runtime_paths).rstrip("/")
+        # Match the SDK's process-only override without letting it choose the destination after key lookup.
+        return context.runtime_paths.process_env.get("OPENAI_BASE_URL", OPENAI_BASE_URL_DEFAULT)
 
     def _api_key_for_context(self, context: ToolRuntimeContext, *, base_url: str) -> str | None:
         if self._api_key:
             return self._api_key
-        if base_url == OPENROUTER_BASE_URL_DEFAULT:
+        endpoint = base_url.removesuffix("/")
+        if endpoint == OPENROUTER_BASE_URL_DEFAULT:
             return get_api_key_for_provider("openrouter", context.runtime_paths)
-        if base_url == OPENAI_BASE_URL_DEFAULT:
+        if endpoint == OPENAI_BASE_URL_DEFAULT:
             return get_api_key_for_provider("openai", context.runtime_paths)
         return LOCAL_OPENAI_API_KEY_DEFAULT
 
