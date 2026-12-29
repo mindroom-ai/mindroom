@@ -189,7 +189,7 @@ Search results include title, author, published date, URL, and page text truncat
 | `model` | `text` | `null` | Model for `exa_lookup(action="answer")` only: `exa` or `exa-pro`. |
 | `research_model` | `text` | `exa-research` | Model for `exa_research()` only: `exa-research` or `exa-research-pro`. |
 | `timeout` | `number` | `30` | API timeout in seconds. |
-| `show_results` | `boolean` | `false` | Log lookup metadata and result sizes, not raw results. |
+| `show_results` | `boolean` | `false` | Log raw parsed results. |
 
 Publication-date filters cannot be combined with the `company` and `people` categories.
 

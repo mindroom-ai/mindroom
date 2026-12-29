@@ -202,7 +202,7 @@ class _ExaTools(Toolkit):
             raw = call()
             serialized = self._parse_results(raw) if serializer is None else serializer(raw)
             if self.show_results:
-                logger.info(f"{event}_results", result_chars=len(serialized))
+                logger.info(f"{event}_results", results=serialized)
         except (TimeoutError, self._timeout_error_cls) as exc:
             logger.error(f"{event}_timeout", timeout=self.timeout, error_type=type(exc).__name__)  # noqa: TRY400
             return f"Error: {exc}"
