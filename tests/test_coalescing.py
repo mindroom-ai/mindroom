@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,6 +13,7 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom import runtime_shutdown
 from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.coalescing import gate as gate_module
 from mindroom.coalescing.batch import (
@@ -53,7 +55,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode, MidTurnOutcome
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator
-from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
+from mindroom.runtime_shutdown import GENERIC_SHUTDOWN, SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_record import SourceDisposition
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -68,6 +70,8 @@ from tests.turn_dispatch_helpers import nothing_else_queued
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from pytest_mock import MockerFixture
 
 
 async def _wait_for(condition: Callable[[], bool], *, deadline_seconds: float = SETTLE_TIMEOUT_SECONDS) -> None:
@@ -88,7 +92,7 @@ async def _wait_for(condition: Callable[[], bool], *, deadline_seconds: float = 
         async with asyncio.timeout(deadline_seconds):
             await ready.wait()
     except TimeoutError as exc:
-        # The condition may have completed in the same loop tick as the timeout.
+        # Honor a condition already observed by the poll, even if its state changed again.
         if ready.is_set() or condition():
             return
         msg = "Timed out waiting for async test condition"
@@ -120,6 +124,18 @@ async def test_wait_for_handles_timeout_without_leaking_polls() -> None:
     # Wait past the next 1 ms poll to detect a callback left behind by the timeout.
     await asyncio.sleep(0.01)
     assert polls == polls_at_timeout
+
+
+@pytest.mark.asyncio
+async def test_wait_for_keeps_readiness_observed_on_the_timeout_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A poll that observed readiness on the timeout tick wins without rechecking the condition."""
+    loop = asyncio.get_running_loop()
+    # Run the first poll on the same tick as the zero-delay timeout.
+    monkeypatch.setattr(loop, "call_later", lambda _delay, callback: loop.call_at(loop.time(), callback))
+    ready: list[bool] = []
+    loop.call_soon(ready.append, True)
+
+    await _wait_for(lambda: bool(ready) and ready.pop(), deadline_seconds=0)
 
 
 def _text_event(
@@ -1692,9 +1708,11 @@ async def test_a_split_reply_waits_for_all_its_segments_and_answers_as_its_first
 @pytest.mark.asyncio
 async def test_a_split_reply_missing_a_segment_dispatches_what_arrived_at_its_bound(
     monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
 ) -> None:
     """A continuation that never arrives holds the reply only until the bound, then the segments that came answer."""
-    monkeypatch.setattr(gate_module, "_SPLIT_REPLY_WAIT_SECONDS", 0.05)
+    bound = 0.05
+    monkeypatch.setattr(gate_module, "_SPLIT_REPLY_WAIT_SECONDS", bound)
     batches: list[PreparedTurn] = []
     gate = _split_reply_gate(batches)
     key = CoalescingKey(
@@ -1703,8 +1721,17 @@ async def test_a_split_reply_missing_a_segment_dispatches_what_arrived_at_its_bo
         RequesterCoalescingOwner("@mindroom_research:localhost"),
     )
 
-    await _admit_ready(gate, key, _split_reply_segment("$one:localhost", count=3))
-    await _admit_ready(gate, key, _split_reply_segment("$two:localhost"))
+    wait = mocker.spy(gate, "_wait_for_deadline")
+    receipt_time = time.monotonic()
+    # Hold the gate clock until it schedules the deadline; the event loop's timer still runs normally.
+    with monkeypatch.context() as patch:
+        patch.setattr(gate_module, "time", SimpleNamespace(monotonic=lambda: receipt_time, time=time.time))
+        await _admit_ready(gate, key, _split_reply_segment("$one:localhost", count=3), receipt_time=receipt_time)
+        await _admit_ready(gate, key, _split_reply_segment("$two:localhost"), receipt_time=receipt_time)
+        entry = gate._gates[key]
+        await _wait_for(lambda: bool(wait.await_count or batches))
+        assert wait.await_args_list
+        assert wait.await_args_list[0].args == (entry, receipt_time + bound)
 
     await _wait_for(lambda: len(batches) == 1)
     assert list(batches[0].handled_turn.source_event_ids) == ["$one:localhost", "$two:localhost"]
@@ -1863,8 +1890,11 @@ async def test_suspended_room_drain_restarts_at_replacement_front(
 
 
 @pytest.mark.asyncio
-async def test_open_submission_waits_past_the_debounce_for_its_threaded_caption() -> None:
+async def test_open_submission_waits_past_the_debounce_for_its_threaded_caption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A room-root upload that says more is coming waits past the debounce for the caption threaded under it."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     gate, batches = _recording_gate(0.05)
     owner = RequesterCoalescingOwner("@user:localhost")
     room_key = CoalescingKey("!room:localhost", None, owner)
@@ -1911,20 +1941,43 @@ async def test_final_marked_media_dispatches_without_debounce(
 
 
 @pytest.mark.asyncio
-async def test_open_submission_dispatches_what_arrived_at_its_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_open_submission_dispatches_what_arrived_at_its_bound(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
     """A submission whose last event never arrives holds only until the bound, then what came answers, logged."""
-    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.4)
+    bound = 0.4
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", bound)
     gate, batches = _recording_gate(60.0)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
+    wait = mocker.spy(gate, "_wait_for_deadline")
+    receipt_time = time.monotonic()
 
     with capture_logs() as logs:
-        await _admit_ready(gate, key, _image_pending("$one:localhost", 1_000_000, submission=_open()))
-        await asyncio.sleep(0.25)
-        await _admit_ready(gate, key, _image_pending("$two:localhost", 1_000_250, submission=_open()))
-        # Past the first event's bound (0.4 s), before the second's (0.65 s): the bound slides with each event.
-        await asyncio.sleep(0.25)
-        assert batches == []
-        assert not [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]
+        # Keep the first timer armed until the next admission, even if the test task stalls.
+        with monkeypatch.context() as patch:
+            clock = FakeMonotonicClock(receipt_time - SETTLE_TIMEOUT_SECONDS * 2)
+            patch.setattr(gate_module, "time", SimpleNamespace(monotonic=clock, time=time.time))
+            await _admit_ready(
+                gate,
+                key,
+                _image_pending("$one:localhost", 1_000_000, submission=_open()),
+                receipt_time=receipt_time,
+            )
+            entry = gate._gates[key]
+            await _wait_for(lambda: bool(wait.await_count or batches))
+            wait.assert_awaited_once_with(entry, receipt_time + bound)
+            assert not batches
+
+        later_receipt = receipt_time + 0.25
+        await _admit_ready(
+            gate,
+            key,
+            _image_pending("$two:localhost", 1_000_250, submission=_open()),
+            receipt_time=later_receipt,
+        )
+        await _wait_for(lambda: wait.await_count >= 2 or bool(batches))
+        assert [call.args[1] for call in wait.await_args_list] == [receipt_time + bound, later_receipt + bound]
         await _wait_for(lambda: len(batches) == 1)
 
     assert list(batches[0].handled_turn.source_event_ids) == ["$one:localhost", "$two:localhost"]
@@ -2012,8 +2065,9 @@ def test_events_of_one_submission_are_sent_together_despite_their_origin_gap() -
 
 
 @pytest.mark.asyncio
-async def test_submission_events_share_a_room_level_turn_despite_origin_gap() -> None:
+async def test_submission_events_share_a_room_level_turn_despite_origin_gap(monkeypatch: pytest.MonkeyPatch) -> None:
     """At room level, one submission's uploads share a turn even when sync lag spreads their send times."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     gate, batches = _recording_gate(0.05)
     key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
 
@@ -2147,8 +2201,9 @@ async def test_open_submission_stays_together_behind_an_in_flight_reply(
 
 
 @pytest.mark.asyncio
-async def test_submission_continuation_joins_a_follow_up_still_queued_at_idle() -> None:
+async def test_submission_continuation_joins_a_follow_up_still_queued_at_idle(monkeypatch: pytest.MonkeyPatch) -> None:
     """An idle notification can wake the follow-up drain after the next admission has already arrived."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     idle = asyncio.Event()
     waiting_for_idle = asyncio.Event()
     batches: list[PreparedTurn] = []
@@ -2188,8 +2243,9 @@ async def test_submission_continuation_joins_a_follow_up_still_queued_at_idle() 
 
 
 @pytest.mark.asyncio
-async def test_an_edited_queued_caption_stays_in_its_submission() -> None:
+async def test_an_edited_queued_caption_stays_in_its_submission(monkeypatch: pytest.MonkeyPatch) -> None:
     """Editing a submission's queued caption keeps it with its upload, at room level across a wide origin gap."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     gate, batches = _recording_gate(0.05)
     key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
 
@@ -3400,8 +3456,20 @@ async def test_bounded_shutdown_marks_internal_drain_failure_incomplete() -> Non
 
 
 @pytest.mark.asyncio
-async def test_bounded_shutdown_times_out_stuck_in_flight_dispatch() -> None:
-    """Bounded shutdown must return unsafe instead of hanging on a stuck dispatch."""
+@pytest.mark.parametrize(
+    ("shutdown_intent", "expected_cancel_args"),
+    [
+        pytest.param(GENERIC_SHUTDOWN, (), id="shutdown"),
+        pytest.param(SYNC_RESTART_SHUTDOWN, (_SYNC_RESTART_CANCEL_MSG,), id="sync-restart"),
+    ],
+)
+async def test_bounded_shutdown_times_out_stuck_in_flight_dispatch(
+    shutdown_intent: RuntimeShutdownIntent,
+    expected_cancel_args: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """A stuck dispatch spends at most the readiness budget, then cancels with the right provenance."""
     dispatch_started = asyncio.Event()
     release_dispatch = asyncio.Event()
     cancelled_args: list[tuple[object, ...]] = []
@@ -3423,51 +3491,13 @@ async def test_bounded_shutdown_times_out_stuck_in_flight_dispatch() -> None:
     await _admit_ready(gate, key, _pending(_text_event("$text:localhost", "typed", 1_000_000)))
     await asyncio.wait_for(dispatch_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
 
-    drain_task = asyncio.create_task(gate.drain_all(ready_timeout_seconds=0.01))
-    try:
-        result = await asyncio.wait_for(asyncio.shield(drain_task), timeout=SETTLE_TIMEOUT_SECONDS)
-    except TimeoutError:  # pragma: no cover - documents the failure mode on regression
-        pytest.fail("bounded drain hung behind in-flight dispatch")
-    finally:
-        release_dispatch.set()
-        if not drain_task.done():
-            drain_task.cancel()
-            await asyncio.gather(drain_task, return_exceptions=True)
-
-    assert result.completed is False
-    assert result.dispatch_cancelled_count == 1
-    assert cancelled_args == [()]
-
-
-@pytest.mark.asyncio
-async def test_bounded_shutdown_preserves_shutdown_intent_for_drain_tasks() -> None:
-    """Bounded sync-restart drains should preserve restart provenance for in-flight dispatch."""
-    dispatch_started = asyncio.Event()
-    release_dispatch = asyncio.Event()
-    cancelled_args: list[tuple[object, ...]] = []
-
-    async def dispatch_batch(_batch: PreparedTurn) -> None:
-        dispatch_started.set()
-        try:
-            await release_dispatch.wait()
-        except asyncio.CancelledError as exc:
-            cancelled_args.append(exc.args)
-            raise
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 0.0,
-        is_shutting_down=lambda: True,
-    )
-    key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
-    await _admit_ready(gate, key, _pending(_text_event("$text:localhost", "typed", 1_000_000)))
-    await asyncio.wait_for(dispatch_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-
+    ready_timeout = 0.01
+    # Freeze just the budget clock so elapsed setup time cannot change the requested wait.
+    monkeypatch.setattr(runtime_shutdown, "time", SimpleNamespace(monotonic=FakeMonotonicClock(100.0)))
+    wait = mocker.spy(asyncio, "wait")
+    dispatch_task = gate._gates[key].drain_task
     drain_task = asyncio.create_task(
-        gate.drain_all(
-            ready_timeout_seconds=0.01,
-            shutdown_intent=SYNC_RESTART_SHUTDOWN,
-        ),
+        gate.drain_all(ready_timeout_seconds=ready_timeout, shutdown_intent=shutdown_intent),
     )
     try:
         result = await asyncio.wait_for(asyncio.shield(drain_task), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -3479,9 +3509,12 @@ async def test_bounded_shutdown_preserves_shutdown_intent_for_drain_tasks() -> N
             drain_task.cancel()
             await asyncio.gather(drain_task, return_exceptions=True)
 
+    timeouts = [call.kwargs["timeout"] for call in wait.await_args_list if dispatch_task in call.args[0]]
+    assert timeouts
+    assert timeouts[0] == pytest.approx(ready_timeout)
     assert result.completed is False
     assert result.dispatch_cancelled_count == 1
-    assert cancelled_args == [(_SYNC_RESTART_CANCEL_MSG,)]
+    assert cancelled_args == [expected_cancel_args]
 
 
 @pytest.mark.asyncio
