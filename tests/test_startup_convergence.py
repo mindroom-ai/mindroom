@@ -20,7 +20,12 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import requester_identity, runtime_resolution
-from mindroom.attachments.storage import _recover_attachment_record, load_attachment, register_local_attachment
+from mindroom.attachments.storage import (
+    _recover_attachment_record,
+    load_attachment,
+    migrate_legacy_attachments,
+    register_local_attachment,
+)
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
@@ -1596,8 +1601,215 @@ async def test_startup_adopts_attachments_without_loading_current_records(tmp_pa
     assert broken.read_bytes() == b"{"
     assert json.loads(outside.read_bytes()) == legacy
     mtimes = [path.stat().st_mtime_ns for path in (good, current, outside)]
+    _attachment_receipt(root).unlink()
     await prepare_runtime_storage(paths)
     assert [path.stat().st_mtime_ns for path in (good, current, outside)] == mtimes
+
+
+def _attachment_receipt(root: Path) -> Path:
+    return root / "tracking" / "attachment_records_checked.json"
+
+
+def _legacy_attachment(tmp_path: Path, root: Path, name: str) -> Path:
+    source = tmp_path / f"{name}.md"
+    source.write_bytes(name.encode())
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    return _write(
+        root / "attachments" / f"{name}.json",
+        {"kind": "file", "local_path": str(source), "content_sha256": digest},
+    )
+
+
+def _retained_in(metadata: Path) -> Path:
+    return Path(json.loads(metadata.read_bytes())["local_path"]).parent
+
+
+async def test_startup_scans_attachments_once_per_storage_location(tmp_path: Path) -> None:
+    """A finished scan is not repeated until the storage root moves; a skipped record is still repaired on load."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    first = _legacy_attachment(tmp_path, root, "first")
+    await prepare_runtime_storage(paths)
+    assert _retained_in(first) == root / "incoming_media"
+
+    late = _legacy_attachment(tmp_path, root, "late")
+    await prepare_runtime_storage(paths)
+    assert _retained_in(late) == tmp_path
+    assert load_attachment(root, "late") is not None
+    assert _retained_in(late) == root / "incoming_media"
+
+    moved = replace(paths, storage_root=tmp_path / "moved")
+    root.rename(moved.storage_root)
+    await prepare_runtime_storage(moved)
+    for name in ("first", "late"):
+        assert _retained_in(moved.storage_root / "attachments" / f"{name}.json") == (
+            moved.storage_root / "incoming_media"
+        )
+    assert json.loads(_attachment_receipt(moved.storage_root).read_bytes())["incoming_media"] == str(
+        moved.storage_root / "incoming_media",
+    )
+
+
+@pytest.mark.parametrize("damage", ["malformed", "other_directory", "linked", "directory"])
+async def test_startup_scans_attachments_again_without_a_valid_receipt(tmp_path: Path, damage: str) -> None:
+    """Only a regular receipt naming this storage root's retained directory skips the scan."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    _legacy_attachment(tmp_path, root, "first")
+    await prepare_runtime_storage(paths)
+    receipt = _attachment_receipt(root)
+    if damage == "malformed":
+        receipt.write_text("{", encoding="utf-8")
+    elif damage == "other_directory":
+        payload = json.loads(receipt.read_bytes())
+        payload["incoming_media"] = "/elsewhere/incoming_media"
+        receipt.write_text(json.dumps(payload), encoding="utf-8")
+    elif damage == "linked":
+        receipt.symlink_to(receipt.rename(tmp_path / "receipt.json"))
+    else:
+        receipt.unlink()
+        receipt.mkdir()
+
+    late = _legacy_attachment(tmp_path, root, "late")
+    await prepare_runtime_storage(paths)
+    assert _retained_in(late) == root / "incoming_media"
+
+
+async def test_failed_attachment_repair_is_retried_at_the_next_start(tmp_path: Path) -> None:
+    """Only this scan's own failures keep it from being recorded as finished."""
+    storage = tmp_path / "data"
+    metadata = _legacy_attachment(tmp_path, storage, "first")
+    blockers: list[str] = []
+    with patch("mindroom.attachments.storage._persist_attachment_record", return_value=False):
+        migrate_legacy_attachments(storage)  # Without a caller list, the failure still counts.
+        assert not _attachment_receipt(storage).exists()
+        migrate_legacy_attachments(storage, blockers=blockers)
+    assert blockers == ["attachments: could not save first"]
+    assert not _attachment_receipt(storage).exists()
+
+    unrelated = ["reminders: OSError"]
+    migrate_legacy_attachments(storage, blockers=unrelated)
+    assert unrelated == ["reminders: OSError"]
+    assert _retained_in(metadata) == storage / "incoming_media"
+    assert _attachment_receipt(storage).exists()
+
+
+async def test_attachment_scan_retries_failed_record_removal(tmp_path: Path) -> None:
+    """A transient unlink failure leaves the rejected record pending until the next scan removes it."""
+    storage = tmp_path / "data"
+    metadata = _write(
+        storage / "attachments" / "rejected.json",
+        {"kind": "file", "local_path": str(tmp_path / "missing.txt")},
+    )
+    blockers: list[str] = []
+    with patch("pathlib.Path.unlink", side_effect=OSError(errno.EIO, "unlink failed")):
+        migrate_legacy_attachments(storage, blockers=blockers)
+    assert blockers == [f"attachments: could not remove {metadata}"]
+    assert metadata.exists()
+    assert not _attachment_receipt(storage).exists()
+
+    migrate_legacy_attachments(storage)
+    assert not metadata.exists()
+    assert _attachment_receipt(storage).is_file()
+
+
+@pytest.mark.parametrize(
+    ("target", "blocker"),
+    [("pathlib.Path.read_text", "skipped"), ("mindroom.attachments.legacy_attachments.os.scandir", "cannot scan")],
+)
+async def test_unreadable_attachment_metadata_is_scanned_again(tmp_path: Path, target: str, blocker: str) -> None:
+    """A record or directory that could not be read keeps the scan from being recorded as finished."""
+    storage = tmp_path / "data"
+    metadata = _legacy_attachment(tmp_path, storage, "first")
+    unreadable = metadata if blocker == "skipped" else metadata.parent
+    blockers: list[str] = []
+    with patch(target, side_effect=OSError(errno.EIO, "read failed")):
+        migrate_legacy_attachments(storage, blockers=blockers)
+    assert blockers == [f"attachments: {blocker} {unreadable}"]
+    assert not _attachment_receipt(storage).exists()
+
+    migrate_legacy_attachments(storage)
+    assert _retained_in(metadata) == storage / "incoming_media"
+    assert _attachment_receipt(storage).exists()
+
+
+async def test_attachment_scan_without_a_directory_or_a_writable_receipt(tmp_path: Path) -> None:
+    """Fresh or linked attachment storage gets no receipt, and failing to write one does not stop startup."""
+    storage = tmp_path / "data"
+    migrate_legacy_attachments(storage)
+    assert not storage.exists()
+
+    _legacy_attachment(tmp_path, tmp_path / "other", "linked")
+    storage.mkdir()
+    (storage / "attachments").symlink_to(tmp_path / "other" / "attachments")
+    migrate_legacy_attachments(storage)
+    assert not (storage / "tracking").exists()
+    (storage / "attachments").unlink()
+
+    metadata = _legacy_attachment(tmp_path, storage, "first")
+    blockers: list[str] = []
+    with (
+        patch("mindroom.attachments.legacy_attachments.write_file_within_root", side_effect=OSError(errno.ENOSPC, "")),
+        capture_logs() as logs,
+    ):
+        migrate_legacy_attachments(storage, blockers=blockers)
+    assert blockers == []
+    assert _retained_in(metadata) == storage / "incoming_media"
+    assert [entry["event"] for entry in logs if entry["log_level"] == "warning"] == [
+        "Could not record the attachment metadata scan",
+    ]
+
+
+async def test_startup_repairs_attachments_after_a_failed_move_and_return(tmp_path: Path) -> None:
+    """A failed scan at the new root cannot leave a receipt that skips repair on return to the old root."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    first = _legacy_attachment(tmp_path, root, "first")
+    second = _legacy_attachment(tmp_path, root, "second")
+    await prepare_runtime_storage(paths)
+    assert json.loads(_attachment_receipt(root).read_bytes())["incoming_media"] == str(root / "incoming_media")
+
+    moved = replace(paths, storage_root=tmp_path / "moved")
+    root.rename(moved.storage_root)
+    moved_second = moved.storage_root / second.relative_to(root)
+    replace_path = Path.replace
+
+    def fail_second_record(path: Path, target: Path) -> Path:
+        if target == moved_second:
+            raise OSError(errno.EIO, "replace failed")
+        return replace_path(path, target)
+
+    with patch.object(Path, "replace", fail_second_record):
+        assert await prepare_runtime_storage(moved) == ("attachments: could not save second",)
+    assert _retained_in(moved.storage_root / first.relative_to(root)) == moved.storage_root / "incoming_media"
+    assert _retained_in(moved_second) == root / "incoming_media"
+    assert not _attachment_receipt(moved.storage_root).exists()
+
+    moved.storage_root.rename(root)
+    assert not await prepare_runtime_storage(paths)
+    assert _retained_in(first) == root / "incoming_media"
+    assert load_attachment(root, "first") is not None
+
+
+async def test_attachment_scan_waits_until_the_stale_receipt_is_removed(tmp_path: Path) -> None:
+    """If invalidation fails, leave the old receipt and all records untouched until startup retries."""
+    root = tmp_path / "data"
+    metadata = _legacy_attachment(tmp_path, root, "first")
+    migrate_legacy_attachments(root)
+    moved = root.rename(tmp_path / "moved")
+    moved_metadata = moved / metadata.relative_to(root)
+    receipt = _attachment_receipt(moved)
+    blockers: list[str] = []
+
+    with patch("mindroom.attachments.legacy_attachments.os.unlink", side_effect=PermissionError(errno.EACCES, "")):
+        migrate_legacy_attachments(moved, blockers=blockers)
+    assert blockers == [f"attachments: could not clear stale receipt {receipt}"]
+    assert _retained_in(moved_metadata) == root / "incoming_media"
+    assert json.loads(receipt.read_bytes())["incoming_media"] == str(root / "incoming_media")
+
+    migrate_legacy_attachments(moved)
+    assert _retained_in(moved_metadata) == moved / "incoming_media"
+    assert json.loads(receipt.read_bytes())["incoming_media"] == str(moved / "incoming_media")
 
 
 async def test_startup_rewrites_retained_attachments_after_storage_is_moved(tmp_path: Path) -> None:
