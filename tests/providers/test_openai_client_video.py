@@ -1,0 +1,143 @@
+"""Decode only the requested metadata, frames and audio of an authorized synthetic clip."""
+
+import asyncio
+import base64
+import io
+import sys
+import wave
+
+import pytest
+from PIL import Image
+from pydantic import ValidationError
+
+from mindroom.providers.openai.client_video import VideoRead, read_video
+from tests.support.video import clip_bytes
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="The decoder requires the Linux process sandbox")
+
+
+def _read(**options: object) -> VideoRead:
+    return VideoRead.model_validate(options)
+
+
+def _frame(url: str) -> Image.Image:
+    with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
+        return image.copy()
+
+
+@pytest.mark.asyncio
+async def test_video_metadata_reports_display_rotation_and_audio() -> None:
+    """Metadata uses displayed dimensions, not coded dimensions."""
+    result = await read_video(clip_bytes(audio=True, rotation=90, start=3), None)
+    assert result == {"duration_seconds": 2, "width": 32, "height": 64, "source_fps": 4, "has_audio": True}
+
+
+@pytest.mark.asyncio
+async def test_video_frames_are_cropped_then_scaled_at_requested_source_times() -> None:
+    """The source's nonzero container clock is not exposed as the timestamp, and the end is exclusive."""
+    result = await read_video(
+        clip_bytes(start=3),
+        _read(
+            start_seconds=0.5,
+            end_seconds=1.5,
+            modalities=["frames"],
+            frames={
+                "fps": 2,
+                "crop": {"x": 32, "y": 0, "width": 32, "height": 32},
+                "size": {"width": 15, "height": 9},
+            },
+        ),
+    )
+    assert isinstance(result, dict)
+    frames = dict(result)["frames"]
+    assert [frame["timestamp_seconds"] for frame in frames] == [0.5, 1.0]
+    blue, green = [_frame(frame["image_url"]) for frame in frames]
+    assert blue.size == green.size == (15, 9)
+    assert blue.getpixel((0, 0))[2] > 240
+    assert green.getpixel((0, 0))[1] > 240
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("modalities", "audio"),
+    [(["audio"], True), (["frames", "audio"], True), (["frames", "audio"], False)],
+)
+async def test_video_audio_only_combined_and_silent(modalities: list[str], audio: bool) -> None:
+    """Audio clips contain only the requested half-second of source audio, if any."""
+    result = await read_video(
+        clip_bytes(audio=audio),
+        _read(
+            start_seconds=1,
+            end_seconds=1.5,
+            modalities=modalities,
+            frames={"fps": 2} if "frames" in modalities else None,
+        ),
+    )
+    assert isinstance(result, dict)
+    assert ("frames" in result) == ("frames" in modalities)
+    assert ("audio" in result) == audio
+    if audio:
+        sound = dict(result)["audio"]
+        assert sound["start_seconds"] == 1
+        with wave.open(io.BytesIO(base64.b64decode(sound["audio_url"].split(",", 1)[1]))) as wav:
+            assert wav.getnframes() / wav.getframerate() == 0.5
+            assert wav.readframes(10) != bytes(20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_source", [b"broken", b"#EXTM3U\n#EXTINF:1\nfile:///private/not-a-video.mp4\n"])
+async def test_video_decoder_rejects_unknown_container_without_host_details(bad_source: bytes) -> None:
+    """Corrupt videos and external-reference manifests fail as sanitized diagnostics."""
+    result = await read_video(bad_source, None)
+    assert result == "The video could not be decoded safely."
+
+
+@pytest.mark.asyncio
+async def test_video_decoder_never_returns_partial_over_budget_output() -> None:
+    """The decoder stops before carrying even one image over the caller's remaining budget."""
+    result = await read_video(
+        clip_bytes(),
+        _read(start_seconds=0, end_seconds=2, modalities=["frames"], frames={"fps": 4}),
+        limit=100,
+    )
+    assert isinstance(result, str)
+    assert "shorter" in result
+
+
+@pytest.mark.asyncio
+async def test_cancelled_read_stops_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancellation kills and reaps the child instead of leaving a native decode running."""
+    spawned = asyncio.Event()
+    original = asyncio.create_subprocess_exec
+    children: list[asyncio.subprocess.Process] = []
+
+    async def launch(*_args: str, **kwargs: object) -> asyncio.subprocess.Process:
+        child = await original(sys.executable, "-I", "-c", "import time; time.sleep(30)", **kwargs)
+        children.append(child)
+        spawned.set()
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    read = asyncio.create_task(read_video(clip_bytes(), None))
+    await spawned.wait()
+    read.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await read
+    assert children[0].returncode is not None
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"start_seconds": -0.1},
+        {"end_seconds": float("inf")},
+        {"frames": {"fps": "2"}},
+        {"frames": {"fps": 0}},
+        {"frames": {"fps": 2, "crop": {"x": -1, "y": 0, "width": 1, "height": 1}}},
+    ],
+)
+def test_invalid_video_parameters_are_rejected_before_decoding(options: dict[str, object]) -> None:
+    """No coercion, unbounded numbers or nonsensical geometry reach the decoder."""
+    request = {"start_seconds": 0, "end_seconds": 1, "modalities": ["frames"], "frames": {"fps": 2}} | options
+    with pytest.raises(ValidationError):
+        VideoRead.model_validate(request)

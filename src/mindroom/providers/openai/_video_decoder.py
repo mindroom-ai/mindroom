@@ -1,0 +1,318 @@
+"""Standalone Linux child; imports trusted code, then loses OS access before reading any media."""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import errno
+import io
+import json
+import math
+import os
+import resource
+import sys
+import wave
+from fractions import Fraction
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import av
+
+# The child has three inherited descriptors (stdin, stdout, stderr), no process creation, filesystem or network.
+_ALLOWED_SYSCALLS = [
+    "read",
+    "readv",
+    "write",
+    "writev",
+    "close",
+    "fstat",
+    "lseek",
+    "brk",
+    "mmap",
+    "mprotect",
+    "munmap",
+    "mremap",
+    "madvise",
+    "clock_gettime",
+    "getrandom",
+    "getpid",
+    "gettid",
+    "sched_getaffinity",
+    "futex",
+    "rt_sigaction",
+    "rt_sigprocmask",
+    "rt_sigreturn",
+    "sigaltstack",
+    "exit",
+    "exit_group",
+]
+_CONTAINERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,ogg"
+_MAX_INPUT = 20 * 1024 * 1024
+_MAX_DECODED_PIXELS = 16_000_000
+_MAX_FRAMES = 96
+_MAX_EDGE = 1536
+_AUDIO_RATE = 24000
+
+
+class _ReadError(ValueError):
+    pass
+
+
+def _isolate() -> None:
+    """Apply limits and install a default-deny seccomp policy without privileges or a shell."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_AS, (768 * 1024**2, 768 * 1024**2))
+    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+    # Don't expose decoder bytes to another same-UID process inspecting /proc or collecting a core dump.
+    if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0):  # PR_SET_DUMPABLE
+        raise OSError
+    seccomp = ctypes.CDLL("libseccomp.so.2")
+    seccomp.seccomp_init.argtypes = [ctypes.c_uint32]
+    seccomp.seccomp_init.restype = ctypes.c_void_p
+    seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    seccomp.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+    seccomp.seccomp_load.argtypes = [ctypes.c_void_p]
+    seccomp.seccomp_release.argtypes = [ctypes.c_void_p]
+    policy = seccomp.seccomp_init(0x00050000 | errno.EPERM)  # SCMP_ACT_ERRNO
+    if not policy:
+        raise OSError
+    try:
+        for name in _ALLOWED_SYSCALLS:
+            number = seccomp.seccomp_syscall_resolve_name(name.encode())
+            if number >= 0 and seccomp.seccomp_rule_add(policy, 0x7FFF0000, number, 0):  # SCMP_ACT_ALLOW
+                raise OSError
+        if seccomp.seccomp_load(policy):
+            raise OSError
+    finally:
+        seccomp.seccomp_release(policy)
+
+
+def _stamp(frame: av.VideoFrame | av.AudioFrame, origin: Fraction) -> Fraction:
+    if frame.pts is None or frame.time_base is None:
+        raise ValueError
+    return frame.pts * frame.time_base - origin
+
+
+def _url(mime: str, data: bytes) -> str:
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _bounded_pixels(width: int, height: int) -> None:
+    if not 0 < width * height <= _MAX_DECODED_PIXELS:
+        msg = "limits"
+        raise _ReadError(msg)
+
+
+def _no_external_io(*_args: object) -> None:
+    raise OSError
+
+
+def _open(source: bytes) -> av.container.InputContainer:
+    import av  # noqa: PLC0415
+
+    return av.open(
+        io.BytesIO(source),
+        mode="r",
+        io_open=_no_external_io,
+        options={"format_whitelist": _CONTAINERS, "protocol_whitelist": "data", "enable_drefs": "0", "threads": "1"},
+    )
+
+
+def _geometry(
+    size: tuple[int, int],
+    options: dict[str, Any],
+) -> tuple[tuple[int, int, int, int], tuple[int, int]]:
+    width, height = size
+    crop = options.get("crop") or {"x": 0, "y": 0, "width": width, "height": height}
+    x, y, w, h = (crop[key] for key in ("x", "y", "width", "height"))
+    if x + w > width or y + h > height:
+        msg = "crop"
+        raise _ReadError(msg)
+    requested = options.get("size") or {"width": w, "height": h}
+    target = (requested["width"], requested["height"])
+    if max(target) > _MAX_EDGE:
+        msg = "limits"
+        raise _ReadError(msg)
+    return (x, y, x + w, y + h), target
+
+
+def _frames(
+    source: bytes,
+    *,
+    size: tuple[int, int],
+    rotation: int,
+    interval: tuple[float, float],
+    origin: Fraction,
+    options: dict[str, Any],
+    limit: int,
+) -> list[dict[str, Any]]:
+    from PIL import Image  # noqa: PLC0415
+
+    start, end = (Fraction(str(value)) for value in interval)
+    step = 1 / Fraction(str(options["fps"]))
+    if math.ceil((end - start) / step) > _MAX_FRAMES:
+        msg = "limits"
+        raise _ReadError(msg)
+    box, target = _geometry(size, options)
+    frames = []
+    sample_index = 0
+    next_sample = start
+    last = -1.0
+    with _open(source) as container:
+        stream = container.streams.video[0]
+        stream.codec_context.thread_count = 1
+        if start > 1:
+            container.seek(math.floor((origin + start) / stream.time_base), stream=stream)
+        for frame in container.decode(stream):
+            stamp = _stamp(frame, origin)
+            if stamp >= end:
+                break
+            if stamp <= last or stamp + frame.time_base / 2 < next_sample or stamp < start:
+                continue
+            _bounded_pixels(frame.width, frame.height)
+            image = frame.to_image(threads=1)
+            if rotation:
+                image = image.rotate(rotation, expand=True)
+            image = image.crop(box).resize(target, Image.Resampling.LANCZOS)
+            jpeg = io.BytesIO()
+            image.save(jpeg, format="JPEG", quality=82)
+            data = _url("image/jpeg", jpeg.getvalue())
+            limit -= len(data) + 96
+            if limit < 0:
+                msg = "limits"
+                raise _ReadError(msg)
+            frames.append({"timestamp_seconds": float(stamp), "image_url": data})
+            last = float(stamp)
+            sample_index = max(sample_index + 1, math.floor((stamp - start) / step) + 1)
+            next_sample = start + sample_index * step
+    if not frames:
+        msg = "no_frames"
+        raise _ReadError(msg)
+    return frames
+
+
+def _audio(source: bytes, origin: Fraction, start: float, end: float, limit: int) -> str:
+    import av  # noqa: PLC0415
+
+    count = round((end - start) * _AUDIO_RATE)
+    if count < 300:
+        msg = "short_audio"
+        raise _ReadError(msg)
+    if 4 * math.ceil((44 + 2 * count) / 3) + 128 > limit:
+        msg = "limits"
+        raise _ReadError(msg)
+    # A fixed source interval: initial and internal gaps are silent, and decoded samples beyond either edge are dropped.
+    samples = bytearray(2 * count)
+    with _open(source) as container:
+        stream = container.streams.audio[0]
+        stream.codec_context.thread_count = 1
+        if start > 1:
+            container.seek(
+                math.floor((origin + Fraction(str(start)) - Fraction(1, 2)) / stream.time_base),
+                stream=stream,
+            )
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=_AUDIO_RATE)
+
+        def write(frame: av.AudioFrame) -> None:
+            offset = round((float(_stamp(frame, origin)) - start) * _AUDIO_RATE)
+            lo, hi = max(0, offset), min(count, offset + frame.samples)
+            if lo < hi:
+                pcm = memoryview(frame.planes[0])
+                samples[2 * lo : 2 * hi] = pcm[2 * (lo - offset) : 2 * (hi - offset)]
+
+        for frame in container.decode(stream):
+            if _stamp(frame, origin) >= end + 0.1:
+                break
+            for converted in resampler.resample(frame):
+                write(converted)
+        for converted in resampler.resample(None):
+            write(converted)
+    recording = io.BytesIO()
+    with wave.open(recording, "wb") as wav:
+        wav.setparams((1, 2, _AUDIO_RATE, count, "NONE", ""))
+        wav.writeframes(samples)
+    return _url("audio/wav", recording.getvalue())
+
+
+def _decode(source: bytes, request: dict[str, Any]) -> dict[str, Any]:
+    with _open(source) as container:
+        stream = container.streams.video[0]
+        stream.codec_context.thread_count = 1
+        _bounded_pixels(stream.width, stream.height)
+        first = next(container.decode(stream))
+        _bounded_pixels(first.width, first.height)
+        rotation = first.rotation % 360
+        if rotation not in {0, 90, 180, 270}:
+            raise ValueError
+        size = (first.width, first.height) if rotation % 180 == 0 else (first.height, first.width)
+        origin = Fraction(container.start_time or 0, 1_000_000)
+        duration = float(stream.duration * stream.time_base) if stream.duration else (container.duration or 0) / 1e6
+        fps = float(stream.average_rate or stream.guessed_rate or 0)
+        has_audio = bool(container.streams.audio)
+    if duration <= 0 or fps <= 0:
+        raise ValueError
+    read = request["read"]
+    if read is None:
+        return {
+            "duration_seconds": duration,
+            "width": size[0],
+            "height": size[1],
+            "source_fps": fps,
+            "has_audio": has_audio,
+        }
+    start, end = read["start_seconds"], min(read["end_seconds"], duration)
+    if start >= end:
+        msg = "interval"
+        raise _ReadError(msg)
+    limit = request["limit"]
+    result = {}
+    if "frames" in read["modalities"]:
+        frames = _frames(
+            source,
+            size=size,
+            rotation=rotation,
+            interval=(start, end),
+            origin=origin,
+            options=read["frames"],
+            limit=limit,
+        )
+        result["frames"] = frames
+        limit -= sum(len(frame["image_url"]) + 96 for frame in frames)
+    if "audio" in read["modalities"] and has_audio:
+        result["audio"] = {"start_seconds": start, "audio_url": _audio(source, origin, start, end, limit)}
+    if not result:
+        msg = "no_audio"
+        raise _ReadError(msg)
+    return result
+
+
+def _main() -> int:
+    try:
+        import av  # noqa: PLC0415
+        import av.subtitles.stream  # noqa: PLC0415 - PyAV discovers this module during demuxing
+        from PIL import JpegImagePlugin  # noqa: F401, PLC0415 - load the encoder before denying filesystem access
+
+        os.closerange(3, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+        _isolate()
+    except (ImportError, OSError):
+        return 69
+    try:
+        request = json.loads(sys.stdin.buffer.readline(4096))
+        source = sys.stdin.buffer.read(_MAX_INPUT + 1)
+        if not 0 < len(source) <= _MAX_INPUT:
+            return 1
+        try:
+            result = json.dumps(_decode(source, request), allow_nan=False, separators=(",", ":")).encode()
+        except _ReadError as exc:
+            result = json.dumps(str(exc)).encode()
+        if len(result) > request["limit"]:
+            result = b'"limits"'
+        sys.stdout.buffer.write(result)
+        sys.stdout.buffer.flush()
+    except (av.FFmpegError, OSError, ValueError, IndexError, StopIteration, MemoryError):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
