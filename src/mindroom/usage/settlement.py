@@ -12,6 +12,7 @@ from mindroom.usage.evidence import attempt_evidence, billable_components, live_
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
+    from datetime import date
 
     from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
@@ -158,6 +159,7 @@ class BudgetQuote:
     completed: bool
     session_id: str | None
     run_ids: frozenset[str]
+    usage_month: date | None = None
 
     def __call__(self, config: Config) -> float | None:
         """Quote complete own-turn usage at the live rates."""
@@ -177,6 +179,7 @@ def budget_evidence_quote(
     completed: bool,
     session_id: str | None,
     run_ids: frozenset[str],
+    usage_month: date | None = None,
 ) -> BudgetQuote:
     """Keep only interpreted usage and the old tariffs of attempts that already have a quote."""
     prices = model_prices(generation)
@@ -185,4 +188,5 @@ def budget_evidence_quote(
         for attempt in evidence.attempts
         if (call := attempt.call).cost_usd is not None
     }
-    return BudgetQuote(evidence, {key: prices[key] for key in settled if key in prices}, completed, session_id, run_ids)
+    old_prices = {key: prices[key] for key in settled if key in prices}
+    return BudgetQuote(evidence, old_prices, completed, session_id, run_ids, usage_month)

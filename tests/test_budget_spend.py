@@ -228,6 +228,49 @@ async def test_finish_debits_only_work_missing_from_the_last_successful_scan(  #
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("covered", ["current", "mixed-month", "old-month", "unidentified"])
+async def test_dated_turn_replaces_only_covered_current_month_roots(tmp_path: Path, covered: str) -> None:
+    config, paths = _config(), usage_paths(tmp_path)
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config, clock=lambda: NOW)
+    await monitor._scan(requested=True)
+    model = model_identity(config.models["astra"])
+    tokens = TokenCounts(input_tokens=1_000).with_totals()
+    metrics = RunMetrics(tokens=tokens)
+    old = datetime(2026, 9, 28, 12, tzinfo=UTC).timestamp()
+    first = ProviderCall(
+        provider_attempt_id="first",
+        run_id="first",
+        provider=model.provider,
+        model_id=model.id,
+        started_at=old if covered in {"mixed-month", "old-month"} else NOW.timestamp(),
+        duration_ms=100,
+        outcome="completed",
+        tokens=tokens,
+        cost_usd=7.0,
+    )
+    last = replace(
+        first,
+        provider_attempt_id="last",
+        run_id=None if covered == "unidentified" else "last",
+        started_at=old if covered == "old-month" else NOW.timestamp(),
+    )
+    record = RunRecord(
+        run_id="last",
+        session_id="session",
+        model=model.id,
+        model_provider=model.provider,
+        metrics=metrics,
+        provider_calls=[last],
+        prior_provider_calls=Decoded((first,)),
+        metadata=with_prior_usage(None, {"first": metrics}),
+    )
+    quote = turn_budget_quote(record, config, completed=True, require_dated=True)
+    monitor.response_finished(ALICE, quote, NOW)
+    assert monitor._spend_usd(ALICE) == pytest.approx(0.01 if covered == "current" else 0)
+    assert monitor._wake.is_set() is (covered != "current")
+
+
+@pytest.mark.asyncio
 async def test_failed_retry_replaces_booked_predecessor_but_not_other_spend(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

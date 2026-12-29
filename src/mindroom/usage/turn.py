@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from itertools import chain
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.budgets.pricing import model_prices
@@ -16,15 +18,17 @@ from mindroom.run_metadata_keys import (
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
-from mindroom.usage.evidence import live_evidence
+from mindroom.usage.evidence import live_evidence, usage_model_key
 from mindroom.usage.settlement import budget_evidence_quote, price_run_usage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
+    from datetime import date
 
     from mindroom.config.main import Config
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
     from mindroom.llm.usage import ProviderCall
+    from mindroom.usage.evidence import BillableEvidence
     from mindroom.usage.settlement import BudgetQuote
 
 __all__ = [
@@ -183,6 +187,7 @@ def turn_budget_quote(
     generation: Config,
     *,
     completed: bool,
+    require_dated: bool = False,
 ) -> BudgetQuote | None:
     """Project only own usage, pinning its identity before the monitor quotes it with live rates."""
     if record is None:
@@ -192,22 +197,59 @@ def turn_budget_quote(
         # A legacy aggregate has no ledger identity, and a member alone does not own its team's spend.
         return None
     calls = carry_provider_calls(record)
+    # Recovered amounts have no pinned original tariff. Use the verified counters, as the scan does.
+    snapshots = tuple(replace(call, cost_usd=None) for call in calls.value) if require_dated else calls.value
     provider, model_id = _turn_model_identity(record, generation)
     evidence = live_evidence(
         turn_metrics(record),
-        calls.value,
+        snapshots,
         model_provider=provider,
         model_id=model_id,
         attempts_complete=calls.complete,
     )
+    # History links can name runs whose spend is not carried into this quote.
+    run_ids = frozenset({record.run_id, *prior})
+    month = _dated_dispatch_month(evidence, run_ids) if require_dated else None
+    if require_dated and month is None:
+        return None
     return budget_evidence_quote(
         evidence,
         generation,
         completed=completed,
         session_id=record.session_id,
-        # History links can name runs whose spend is not carried into this quote.
-        run_ids=frozenset({record.run_id, *prior}),
+        run_ids=run_ids,
+        usage_month=month,
     )
+
+
+def _dated_dispatch_month(evidence: BillableEvidence, roots: frozenset[str]) -> date | None:
+    """Require identified, complete dispatches for every root, with no undated residual spend."""
+    if not evidence.attempts_complete or evidence.counters_incomplete or evidence.residual:
+        return None
+    calls = tuple(item.call for item in evidence.attempts)
+    if not calls or {call.run_id for call in calls} != roots:
+        return None
+    for item in evidence.attempts:
+        call = item.call
+        if (
+            item.partial
+            or call.cost_unknown
+            or call.tokens is None
+            or "unknown" in usage_model_key(call.provider, call.model_id)
+            or call.parent_run_id is not None
+            or call.workflow_run_id is not None
+            or not (
+                call.started_at > 0 and call.duration_ms >= 0 and isfinite(call.started_at + call.duration_ms / 1000)
+            )
+        ):
+            return None
+    # The scan dates dispatch usage by matching requests within the dispatch, or by its start when unmatched.
+    try:
+        start = datetime.fromtimestamp(min(call.started_at for call in calls), UTC).date().replace(day=1)
+        end = datetime.fromtimestamp(max(call.started_at + call.duration_ms / 1000 for call in calls), UTC).date()
+    except (OSError, OverflowError, ValueError):
+        return None
+    return start if start == end.replace(day=1) else None
 
 
 def dispatch_order(call: ProviderCall) -> tuple[float, str]:

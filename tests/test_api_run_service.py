@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.api_runs import ApiRun, EndState
     from mindroom.hooks.context import AfterAnswerContext
+    from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.tool_system.tool_function import ToolFunction
 
 
@@ -133,7 +134,7 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
         ],
         identity=IDENTITY,
     )
-    install_model_providers(monkeypatch, {"default": model})
+    install_model_providers(monkeypatch, {"default": pipeline_provider(model)})
     config = run_config()
     if not priced:
         config.models["default"].pricing = None
@@ -343,6 +344,91 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
 def _unreadable_predecessors(*_args: object, **_kwargs: object) -> None:
     msg = "Predecessor usage ledger unavailable"
     raise OSError(msg)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [False, True], ids=["continue", "saved-answer"])
+async def test_running_takeover_settles_exact_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    saved: bool,
+) -> None:
+    """A finished dispatch is priced immediately by the new owner, with or without a terminal answer."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = run_config()
+    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
+    config.budgets = BudgetsConfig(monthly_limit_usd=0.4, fallback_model="fallback")
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    await monitor._scan(requested=True)
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    first = ScriptedModel(
+        [answer("Done.", usage(500_000, 0))]
+        if saved
+        else [calls(tool_call("read_file", "a", path="note"), metrics=usage(250_000, 0))],
+        identity=IDENTITY,
+    )
+    next_model = ScriptedModel(
+        [answer("Done.", usage(250_000, 0)), answer("Unexpected primary.", usage(0, 0))],
+        identity=IDENTITY,
+    )
+    fallback = ScriptedModel(
+        [answer("Fallback.", usage(0, 0))],
+        identity=ModelIdentity(id="fallback", provider="Ollama"),
+    )
+    held = _hold_running_takeover(monkeypatch, first, saved=saved)
+    install_model_providers(monkeypatch, {"default": pipeline_provider(first)})
+    async with (
+        api_run_runtime(tmp_path, paths, app=app, config=config) as (_, journal, original),
+        AsyncExitStack() as stack,
+    ):
+        with registered_probe_tools():
+            await original.start()
+            row, _ = await original.submit(PERSON, PERSON, None, "general", "Read the note")
+            await asyncio.wait_for(held.wait(), 8)
+            await original.close()
+            if not saved:
+                await monitor._scan(requested=True)
+                assert monitor._spend_usd(PERSON) == pytest.approx(0.25)
+            install_model_providers(monkeypatch, {"default": pipeline_provider(next_model), "fallback": fallback})
+            resumed = RunService(app, paths, journal.api_runs)
+            stack.push_async_callback(resumed.close)
+            await resumed.start()
+            live = resumed.live(row.id)
+            assert live is not None
+            await asyncio.wait_for(live.task, 8)
+            ended = await wait_ended(resumed.store, row)
+            assert (ended.output, ended.restarts) == ("Done.", 1)
+            assert ended.cost_usd == pytest.approx(0.5)
+            assert len(next_model.requests) == (0 if saved else 1)
+            await _assert_fallback_dispatch(resumed)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.5)
+            await monitor._scan(requested=True)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.5)
+
+
+def _hold_running_takeover(monkeypatch: pytest.MonkeyPatch, first: ScriptedModel, *, saved: bool) -> asyncio.Event:
+    held = asyncio.Event()
+    stream = first.stream
+    flush = run_service.LiveRun.flush
+
+    async def hold_before_dispatch(request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        if first.requests:
+            held.set()
+            await asyncio.Event().wait()
+        async for event in stream(request):
+            yield event
+
+    async def hold_before_end(live: LiveRun, fallback: str | None = None) -> None:
+        if not held.is_set() and fallback == "Done.":
+            held.set()
+            await asyncio.Event().wait()
+        await flush(live, fallback)
+
+    if saved:
+        monkeypatch.setattr(run_service.LiveRun, "flush", hold_before_end)
+    else:
+        monkeypatch.setattr(first, "stream", hold_before_dispatch)
+    return held
 
 
 @pytest.mark.asyncio
@@ -1059,7 +1145,14 @@ async def test_completion_only_text_appears_at_each_pause(tmp_path: Path, monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "scan_while_paused"),
-    [("metered", False), ("metered", True), ("missing-usage", True), ("unreadable", True), ("takeover", True)],
+    [
+        ("metered", False),
+        ("metered", True),
+        ("missing-usage", True),
+        ("unreadable", True),
+        ("takeover", True),
+        ("refused", True),
+    ],
 )
 async def test_approval_retains_empty_retry_cost(
     tmp_path: Path,
@@ -1067,11 +1160,11 @@ async def test_approval_retains_empty_retry_cost(
     mode: str,
     scan_while_paused: bool,
 ) -> None:
-    """A live approval enforces the cap without recount; incomplete or recovered runs still need a scan."""
+    """Exact approval usage enforces the cap; refusals and incomplete evidence cannot erase booked spend."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     config = gated_run_config()
     config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
-    config.budgets = BudgetsConfig(monthly_limit_usd=0.40, fallback_model="fallback")
+    config.budgets = BudgetsConfig(monthly_limit_usd=0.32 if mode == "refused" else 0.40, fallback_model="fallback")
     monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
     await monitor._scan(requested=True)
     assert monitor.spend_ready_for(config)
@@ -1108,14 +1201,8 @@ async def test_approval_retains_empty_retry_cost(
             row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
             (approval,) = await wait_approvals(service.store, row)
             assert len(model.requests) == 2
-            identity = api_execution_identity("general", PERSON, row.session_id, paths)
-            storage = create_session_storage("general", config, paths, identity)
-            (paused,) = storage.list_runs(row.session_id)
-            assert paused.status is RunStatus.paused
-            (empty_id,) = predecessor_run_ids(paused.metadata)
             if mode != "unreadable":
-                (empty_call,) = storage.run_provider_calls(row.session_id, (empty_id,), include_members=False).value
-                assert (empty_call.tokens is not None) is metered
+                _assert_billed_empty_retry(config, paths, row, metered=metered)
             paused_spend = 0.0
             if scan_while_paused:
                 await monitor._scan(requested=True)
@@ -1131,10 +1218,43 @@ async def test_approval_retains_empty_retry_cost(
             assert live is not None
             if mode == "takeover":
                 assert (live.row.state, live.row.restarts) == ("waiting", 0)
+            if mode == "refused":
+                config.agents["general"].tools = [{PROBE_TOOL: {"exclude_tools": ["read_file"]}}]
+                publish_api_config(app, config)
             assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
             await asyncio.wait_for(live.task, 8)
+            if mode == "refused":
+                await _assert_refusal_budget(service, row, monitor, model)
+                return
             assert len(model.requests) == 3
             await _assert_approval_budget(service, row, monitor, config, mode, paused_spend)
+
+
+def _assert_billed_empty_retry(config: Config, paths: RuntimePaths, row: ApiRun, *, metered: bool) -> None:
+    identity = api_execution_identity("general", PERSON, row.session_id, paths)
+    storage = create_session_storage("general", config, paths, identity)
+    (paused,) = storage.list_runs(row.session_id)
+    assert paused.status is RunStatus.paused
+    (empty_id,) = predecessor_run_ids(paused.metadata)
+    (empty_call,) = storage.run_provider_calls(row.session_id, (empty_id,), include_members=False).value
+    assert (empty_call.tokens is not None) is metered
+
+
+async def _assert_refusal_budget(
+    service: RunService,
+    row: ApiRun,
+    monitor: BudgetMonitor,
+    model: ScriptedModel,
+) -> None:
+    ended = await wait_ended(service.store, row)
+    assert ended.state == "failed"
+    assert "read_file" in (ended.error or "")
+    assert len(model.requests) == 2
+    await _assert_fallback_dispatch(service)
+    assert monitor._spend_usd(PERSON) == pytest.approx(0.375)
+    assert ended.cost_usd == pytest.approx(0.375)
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd(PERSON) == pytest.approx(0.375)
 
 
 async def _assert_approval_budget(
@@ -1150,9 +1270,8 @@ async def _assert_approval_budget(
     events = await service.store.events(row.id, 0)
     assert sum(event.kind == "tool_finished" for event in events) == 1
     assert ended.cost_usd == (pytest.approx(0.5) if mode in {"metered", "takeover"} else None)
-    if mode == "metered":
-        next_row, _ = await service.submit(PERSON, PERSON, None, "general", "Follow up")
-        assert (await wait_ended(service.store, next_row)).output == "Fallback."
+    if mode in {"metered", "takeover"}:
+        await _assert_fallback_dispatch(service)
         assert monitor._spend_usd(PERSON) == pytest.approx(0.5)
     else:
         assert monitor._spend_usd(PERSON) == pytest.approx(paused_spend)
@@ -1160,9 +1279,13 @@ async def _assert_approval_budget(
         assert budget_model(config, service.paths, monitor, PERSON, "default") == "default"
     await monitor._scan(requested=True)
     assert monitor._spend_usd(PERSON) == pytest.approx(0.375 if mode == "missing-usage" else 0.5)
-    if mode == "metered":
-        next_row, _ = await service.submit(PERSON, PERSON, None, "general", "Follow up after recount")
-        assert (await wait_ended(service.store, next_row)).output == "Fallback."
+    if mode in {"metered", "takeover"}:
+        await _assert_fallback_dispatch(service)
+
+
+async def _assert_fallback_dispatch(service: RunService) -> None:
+    row, _ = await service.submit(PERSON, PERSON, None, "general", "Follow up")
+    assert (await wait_ended(service.store, row)).output == "Fallback."
 
 
 @pytest.mark.asyncio

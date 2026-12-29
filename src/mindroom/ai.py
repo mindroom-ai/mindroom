@@ -307,6 +307,7 @@ class _StreamingAttemptState:
     finished: bool = False
     # Until a continued run passes on an event, its paused row stays its record.
     snapshot_ready: bool = True
+    retained_refusal: RunRecord | None = None
     streamed_text: bool = False
     error: Exception | None = None
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
@@ -1433,12 +1434,17 @@ async def _prepare_paused_agent_run(
     ) -> AsyncIterator[RunEvent]:
         if paused.before_resume is not None:
             await paused.before_resume(build)
-        validate_approval_tool_owners(
-            tool_owners_by_agent(build),
-            tuple(call for call in paused.calls if call.approved),
-            record.requirements,
-            runtime_paths,
-        )
+        try:
+            validate_approval_tool_owners(
+                tool_owners_by_agent(build),
+                tuple(call for call in paused.calls if call.approved),
+                record.requirements,
+                runtime_paths,
+            )
+        except RuntimeError:
+            # Validation refused before starting a provider stream; the paused snapshot still stands.
+            state.retained_refusal = record
+            raise
         decisions = approval_decisions(paused.calls, record.requirements, runtime_paths)
         return resume_from_session(
             inputs.spec,
@@ -2093,7 +2099,9 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 )
                 # Below the text this attempt already streamed, the error starts a paragraph of its own.
                 shown = state.assistant_text
-                spent = record if record is not None else attempt.preflight_record(session_id)
+                spent = record or state.retained_refusal
+                if spent is None and paused is None:
+                    spent = attempt.preflight_record(session_id)
                 yield AttemptResolved(
                     HandledAttempt(
                         FailedReply(append_stream_text(shown, failure_text, separate=True)[len(shown) :], state.error),
@@ -2102,7 +2110,9 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                             spent,
                             RunStatus.error,
                             error_info=error_info,
-                        ),
+                        )
+                        if spent is not None
+                        else None,
                         error_info=error_info,
                         record=spent,
                     ),

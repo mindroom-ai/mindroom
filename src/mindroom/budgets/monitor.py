@@ -363,10 +363,14 @@ class BudgetMonitor:
         if user_id is None:
             return
         month = month_bounds(self.clock())[0]
-        if started_at is None or month_bounds(started_at)[0] != month:
+        quote = cost_usd if isinstance(cost_usd, BudgetQuote) else None
+        if (
+            started_at is None
+            or month_bounds(started_at)[0] != month
+            or (quote is not None and quote.usage_month not in (None, month))
+        ):
             self._request_scan()
             return
-        quote = cost_usd if isinstance(cost_usd, BudgetQuote) else None
         amount = cost_usd(config) if callable(cost_usd) else cost_usd
         if amount is None or (quote is not None and quote.session_id is None):
             self._request_scan()
