@@ -528,7 +528,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             wrapper_tokens, wrapper_measured = await asyncio.to_thread(estimate_summary_wrapper_tokens, model)
 
     def available_body_tokens() -> int | None:
-        if max_summary_tokens is None or wrapper_tokens is None:
+        if not wrapper_measured or max_summary_tokens is None or wrapper_tokens is None:
             return None
         return max(0, max_summary_tokens - wrapper_tokens) or None
 
@@ -706,7 +706,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     minimum_progress_input_tokens=min_tokens,
                     error=exc,
                     body_tokens=body_tokens if body_tokens is not None else carry_target,
-                    wrapper_tokens=wrapper_tokens,
+                    wrapper_tokens=wrapper_tokens if wrapper_measured else None,
                 )
                 if decision is not None:
                     if decision.kind == "tighter-guidance":

@@ -1179,7 +1179,7 @@ async def test_summary_chunk_tightens_replay_guidance_only_before_committed_work
 ) -> None:
     turn = summary_turn("too big " * 800)
     primary = summary_model([StreamProgress(commits=True), turn] if committed else turn, "Short handoff", default=None)
-    destination = summary_model(model_id="destination", token_counter=TokenCounter(estimate=lambda _text: None))
+    destination = summary_model(model_id="destination", token_counter=TokenCounter(estimate=utf8_byte_bound))
     fallback = summary_model("Unexpected fallback", model_id="backup")
     prompt = base_prompt + format_compaction_focus("Keep <milestones>")
     summarizer = _summarizer(primary, fallback=SummaryModel(fallback, "backup", 16_000), prompt=prompt)
@@ -1204,6 +1204,20 @@ async def test_summary_chunk_tightens_replay_guidance_only_before_committed_work
     assert primary.requests[0].messages[0].get_content_string().startswith(prompt + "\n\nWrite")
     assert "at most 256 tokens" in primary.requests[0].messages[0].get_content_string()
     assert not fallback.requests
+
+
+@pytest.mark.asyncio
+async def test_cold_wrapper_byte_bound_does_not_drive_a_tighter_retry() -> None:
+    destination = summary_model(token_counter=TokenCounter(estimate=lambda _text: None))
+    primary = summary_model("Long draft " * 100, default=None)
+    summarizer = _summarizer(primary)
+    cap = estimate_summary_text_tokens("", destination, upper_bound=True) + 256
+
+    with pytest.raises(SummaryBudgetExceededError, match="exceeds the history budget"):
+        await summarize_chunk(summarizer, None, [_completed_run("one")], max_summary_tokens=cap, model=destination)
+
+    [request] = primary.requests
+    assert request.messages[0].content == summarizer.prompt
 
 
 @pytest.mark.asyncio
@@ -1266,26 +1280,26 @@ async def test_cold_wrapper_estimate_does_not_reject_a_positive_replay_cap(
         _summarizer(primary, fallback=SummaryModel(fallback, "backup", 4_000)),
         on_model_attempt=begin_attempt,
     )
-    cap = 244
-    assert estimate_summary_text_tokens("", destination, upper_bound=True) > cap
+    cold_wrapper = estimate_summary_text_tokens("", destination, upper_bound=True)
+    cap = cold_wrapper + (1 if warm_on == "summary-model" else -1)
 
     chunk = await summarize_chunk(summarizer, None, [_completed_run("one")], max_summary_tokens=cap, model=destination)
 
     assert chunk is not None
     assert chunk.model_name == serving_name
     assert estimate_summary_text_tokens(chunk.summary, destination, upper_bound=True) <= cap
+    body_tokens = cap - estimate_summary_text_tokens("", destination, upper_bound=True)
     request, *retries = primary.requests
     assert request.messages[0].content == summarizer.prompt
     if len(primary_replies) > 1:
         [retry] = retries
         assert retry.messages[-1].content == request.messages[-1].content
-        assert retry.messages[0].content != request.messages[0].content
+        assert retry.messages[0].content == summarizer.prompt + format_summary_body_budget(body_tokens // 2)
     else:
         assert not retries
     assert len(fallback.requests) == (serving_name == "backup")
     if warm_on == "summary-model" and serving_name == "backup":
         [backup_request] = fallback.requests
-        body_tokens = cap - estimate_summary_text_tokens("", destination, upper_bound=True)
         assert backup_request.messages[0].content == summarizer.prompt + format_summary_body_budget(body_tokens)
 
 

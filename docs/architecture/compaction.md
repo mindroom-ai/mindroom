@@ -80,7 +80,8 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - The destination history budget guides the generated summary body after reserving space for the replay wrapper.
   This is prompt guidance, not a wire output limit: lowering `max_tokens` can truncate the handoff or leave no room for reasoning.
   Guidance is omitted if it would prevent the same XML input or warm fork from fitting.
-  A cold tokenizer's byte bound can suppress guidance but cannot rule out a draft fitting a positive replay budget.
+  A cold tokenizer's byte bound still protects replay validation, but it can overstate the wrapper enough to make a positive replay budget look unusable.
+  A prompt target, including for a tighter retry, requires a measured wrapper.
   When replay guidance applies, XML summaries carried into another chunk or produced by a smaller route are asked to leave extra room for new history.
   Replay and rewrite checks still decide whether the whole summary may be used, and nothing saves a truncated response.
   Run-local XML omits replay-budget guidance because the rewritten request has its own fit check.
