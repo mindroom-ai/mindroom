@@ -308,6 +308,17 @@ def test_discovery_topics_can_be_reused_verbatim() -> None:
     assert search_ui_destinations("snooze thread")["topics"]
 
 
+def test_discovery_exposes_the_published_guide_groups_in_order() -> None:
+    """The packaged Chat export surfaces its editorial labels and summaries without an ungrouped bucket."""
+    catalog = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
+    groups = catalog["guide_groups"]
+    assert groups
+    found = search_ui_destinations("please")["topics"]["guides"]
+    assert [(group["group"], group.get("summary", "")) for group in found] == [
+        (group["title"], group["summary"]) for group in groups
+    ]
+
+
 def test_discovery_groups_guides_in_catalog_order(guide_catalog: dict[str, str]) -> None:
     """A failed search offers group summaries and questions, including guides without a group."""
     found = search_ui_destinations("organize wallpaper", kind="room_panel", limit=1)
