@@ -51,6 +51,7 @@ from .policy import (
     pending_events_sent_together,
     queue_kind,
     source_or_event_allows_room_scope_batching,
+    submission_is_open,
     submission_marker,
 )
 
@@ -950,6 +951,26 @@ class CoalescingGate:
             for queued in self._queued_pending_events(key)
         )
 
+    @staticmethod
+    def _release_captioned_notices(gate: _GateEntry, caption: _QueuedEvent) -> None:
+        """Stop the unaddressed events a message for someone else captions from interrupting this agent's reply.
+
+        They share that message's turn, which this agent skips.
+        """
+        captioned: list[PendingEvent] = []
+        run_identity = caption.pending_event.facts.run_identity
+        for queued in gate.queue:
+            if queued is caption:
+                break
+            pending = queued.pending_event
+            if pending_event_addressing(pending) is None and pending.facts.run_identity == run_identity:
+                captioned.append(pending)
+            else:
+                captioned.clear()
+        for pending in captioned:
+            if pending.notice is not None:
+                pending.notice.release()
+
     def _busy_conversation_key(self, key: CoalescingKey, ready_result: ReadyPendingEvent) -> CoalescingKey:
         """Keep queued submissions together; otherwise route busy ingress to the follow-up queue."""
         if is_active_follow_up_coalescing_key(key):
@@ -1017,6 +1038,8 @@ class CoalescingGate:
             and (claim is None or not claim.prepares_replay(key.room_id, key.thread_id)),
         )
         self._insert_queued_event(gate, admission)
+        if pending_event_addressing(pending_event):
+            self._release_captioned_notices(gate, admission)
         self._schedule_drain(key, gate)
         kind = self._queued_kind(admission)
         path = self._enqueue_path(kind, pending_event)
@@ -1541,7 +1564,8 @@ class CoalescingGate:
             gate.queue,
             count=self._normal_run_length(gate.queue, run_limit=None),
         )
-        if candidate_count == 0:
+        # A send still missing its last event keeps the hold it has in any queue, so it is not answered in pieces.
+        if candidate_count == 0 or submission_is_open(gate.queue[candidate_count - 1].pending_event.event.source):
             return False
 
         claimed_admissions = self._claim_front_events(gate, candidate_count)

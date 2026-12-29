@@ -12186,6 +12186,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.coalescing.batch"
 depends_on = [
+    "mindroom.coalescing.policy",
     "mindroom.matrix_content_keys",
     "mindroom.matrix.event_info",
     "mindroom.mid_turn",
@@ -12402,6 +12403,7 @@ visibility = [
 [[modules]]
 path = "mindroom.voice.ingress"
 depends_on = [
+    "mindroom.coalescing.policy",
     "mindroom.ai_policy",
     "mindroom.delivery_gateway",
     "mindroom.matrix.guarded_rooms",
@@ -23193,7 +23195,7 @@ depends_on = ["mindroom.constants"]
 
 [[modules]]
 path = "mindroom.turns.facts"
-depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.matrix.media", "mindroom.mid_turn", "mindroom.turn_origin", "mindroom.turn_record", "mindroom.turn_restrictions"]
+depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.mid_turn", "mindroom.turn_origin", "mindroom.turn_record", "mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.usage.stats_storage"

@@ -12,6 +12,7 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
+from mindroom.coalescing.policy import submission_is_open
 from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -173,9 +174,10 @@ class VoiceIngress:
                     trust_skip_mentions=facts.sender_is_managed,
                 )
                 # A running response hears of a voice message only once it is transcribed, so its judge reads the
-                # transcript. Without one, what the message says and whom it mentions stay unknown.
+                # transcript. Without one, what the message says and whom it mentions stay unknown, and a send that goes
+                # on interrupts with its last event.
                 transcribed = normalized_event.source["content"].get(VOICE_RAW_AUDIO_FALLBACK_KEY) is not True
-                if may_be_for_me:
+                if may_be_for_me and not submission_is_open(normalized_event.source):
                     queued_notice_reservation = conversations.reserve_waiting_human_message(
                         target=voice_target,
                         response_envelope=envelope,

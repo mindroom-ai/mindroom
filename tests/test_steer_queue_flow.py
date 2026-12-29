@@ -26,7 +26,13 @@ from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.constants import (
+    MID_TURN_MODE_KEY,
+    ORIGINAL_SENDER_KEY,
+    ROUTER_AGENT_NAME,
+    SOURCE_KIND_KEY,
+    SUBMISSION_CONTENT_KEY,
+)
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
@@ -616,6 +622,128 @@ async def test_steer_requires_the_running_responder(
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
 
 
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("mode", [None, MidTurnMode.STEER, MidTurnMode.QUEUE, MidTurnMode.AUTO])
+async def test_bare_zip_uses_its_sent_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: MidTurnMode | None,
+) -> None:
+    """A file with no caption can interrupt directly, wait, or take Auto's unjudgeable path."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": []}, judge=True)
+    turn.bot.client.rooms[_ROOM] = _room()
+    archive = nio.DownloadResponse(body=b"PK synthetic archive", content_type="application/zip", filename="a.zip")
+    turn.bot.client.download = AsyncMock(return_value=archive)
+
+    snapshots = []
+
+    async def arrive() -> None:
+        content: dict[str, object] = {
+            "msgtype": "m.file",
+            "body": "a.zip",
+            "url": "mxc://localhost/archive",
+            SUBMISSION_CONTENT_KEY: {"id": "zip", "more": False},
+        }
+        if mode is not None:
+            content[MID_TURN_MODE_KEY] = mode.value
+        await _dispatch_room_message(turn, _STEER, 2, content, kind=EventKind.MEDIA)
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        snapshots.append([(pending.mode, pending.text) for pending in queue.pending_message_snapshot()])
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+    assert snapshots == [[(mode or MidTurnMode.STEER, None)]]
+    final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if mode in {None, MidTurnMode.STEER} else None)
+    assert not turn.models["judge"].requests
+    assert len(model.requests) == (2 if mode in {None, MidTurnMode.STEER} else 3)
+    await _assert_settled(turn, _STEER)
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("first_kind", ["m.image", "m.audio"])
+@pytest.mark.parametrize("recipient", ["other", "self"])
+@pytest.mark.parametrize("last_arrives", ["during reply", "after reply"])
+async def test_marked_media_waits_for_its_final_attachment_address(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_kind: str,
+    recipient: str,
+    last_arrives: str,
+) -> None:
+    """One send is one message: its first part neither steers nor is answered before the last part gives the address."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": []}, judge=True)
+    turn.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
+    persist_entity_accounts(turn.bot.config, turn.bot.runtime_paths)
+    other = "@mindroom_research:localhost"
+    room = _room(other)
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.config.voice.enabled = False
+    turn.bot.client.download = AsyncMock(
+        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
+    )
+    first_id = "$first-part"
+    queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+    gate = turn.bot._coalescing_gate
+    early_interrupts: list[str] = []
+
+    async def send_last() -> None:
+        last = {
+            "msgtype": "m.image",
+            "body": "photo.png",
+            "url": "mxc://localhost/photo",
+            "m.mentions": {"user_ids": [_AGENT_ID if recipient == "self" else other]},
+            MID_TURN_MODE_KEY: "steer",
+            SUBMISSION_CONTENT_KEY: {"id": "multipart", "more": False},
+        }
+        await _dispatch_room_message(turn, _STEER, 3, last, kind=EventKind.MEDIA)
+
+    async def arrive() -> None:
+        first = {
+            "msgtype": first_kind,
+            "body": "part.ogg" if first_kind == "m.audio" else "part.png",
+            "url": "mxc://localhost/part",
+            MID_TURN_MODE_KEY: "steer",
+            SUBMISSION_CONTENT_KEY: {"id": "multipart", "more": True},
+        }
+        await _dispatch_room_message(turn, first_id, 2, first, kind=EventKind.MEDIA)
+        # Wait for actual gate ownership, not just the voice callback's deferred journal handoff.
+        while gate.lanes.has_pending_source_event(first_id):  # noqa: ASYNC110 - wait for voice readiness and lane handoff
+            await asyncio.sleep(0.001)
+        assert gate.has_pending_source_event(first_id)
+        early_interrupts.extend(message.event_id for message in queue.interrupting_snapshot())
+        if last_arrives == "during reply":
+            await send_last()
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        if last_arrives == "after reply":
+            # The reply ended on its own; the idle conversation must not answer the first part alone.
+            await asyncio.sleep(0.05)
+            assert len(model.requests) == 2
+            assert gate.has_pending_source_event(first_id)
+            await send_last()
+        await drain_coalescing(turn.bot)
+    steers = recipient == "self" and last_arrives == "during reply"
+    final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
+    assert not early_interrupts
+    assert len(model.requests) == (2 if steers or recipient == "other" else 3)
+    assert not turn.models["judge"].requests
+    for event_id in (first_id, _STEER):
+        assert not await turn.bot.journal_principal().is_pending(event_id)
+    if recipient == "self":
+        record = await turn.bot._turn_store.get_turn_record(_STEER)
+        assert record is not None
+        assert record.source_event_ids == (first_id, _STEER)
+
+
 def _thread_observers(helper: _Turn) -> tuple[_Turn, _Turn]:
     """Add a steward and a second eligible agent to the same runtime without replacing their ingress."""
     config, runtime = helper.bot.config, helper.bot.orchestrator
@@ -898,11 +1026,11 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
 
 
 @pytest.mark.usefixtures("tools")
-async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
+async def test_untranscribed_audio_keeps_steer_when_the_steward_relays_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A route's address to its chosen responder cannot turn unknown audio into direct Steer."""
+    """A raw voice message and the steward's route retain the same mode without involving the judge."""
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_WAIT)]}, judge=True)
     router, _writer = _thread_observers(turn)
     turn.bot.orchestrator.steward = ROUTER_AGENT_NAME
@@ -919,6 +1047,7 @@ async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
         AsyncMock(return_value=ResponderSelection("general")),
     )
     sent_modes: list[object] = []
+    local_modes: list[MidTurnMode] = []
 
     async def arrive() -> None:
         audio = {"msgtype": "m.audio", "body": "note.ogg", "url": "mxc://localhost/audio", MID_TURN_MODE_KEY: "steer"}
@@ -928,7 +1057,8 @@ async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
             while not queue.pending_message_snapshot():  # noqa: ASYNC110 - voice readiness has its own task
                 await asyncio.sleep(0.001)
         [original] = queue.pending_message_snapshot()
-        assert original.mode is MidTurnMode.AUTO
+        local_modes.append(original.mode)
+        assert original.text is None
         await _dispatch_room_message(router, "$audio", 2, audio, kind=EventKind.MEDIA)
         await drain_coalescing(router.bot)
         [content] = [
@@ -955,7 +1085,10 @@ async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
         await turn.runner.generate_response(_first_request())
         await drain_coalescing(turn.bot)
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
-    assert (sent_modes, _completed_run_metadata(final).get("ended_for")) == (["auto"], None)
+    assert local_modes == [MidTurnMode.STEER]
+    assert sent_modes == ["steer"]
+    assert _completed_run_metadata(final).get("ended_for") == "steer"
+    assert not turn.models["judge"].requests
 
 
 @pytest.mark.usefixtures("tools")

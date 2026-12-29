@@ -2643,6 +2643,34 @@ async def test_active_follow_up_backlog_ignores_debounce_gaps_after_idle() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("last_arrives", [True, False], ids=["last event", "bound"])
+async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    last_arrives: bool,
+) -> None:
+    """A send queued behind a reply without its last event is not answered in pieces once that reply has ended."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.15)
+    gate, batches = _recording_gate(0.0)
+    key = active_follow_up_coalescing_key("!room:localhost", "$thread:localhost")
+    expected = ["$upload:localhost"]
+
+    with capture_logs() as logs:
+        await _admit_ready(gate, key, _image_pending(expected[0], 1_000_000, submission=_open()))
+        await asyncio.sleep(0.05)
+        assert batches == []
+        if last_arrives:
+            expected.append("$caption:localhost")
+            await _admit_ready(gate, key, _pending(_text_event(expected[1], "look", 1_000_010, submission=_final())))
+        await _wait_for(lambda: bool(batches))
+
+    assert [list(batch.handled_turn.source_event_ids) for batch in batches] == [expected]
+    timeouts = [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]
+    assert len(timeouts) == (0 if last_arrives else 1)
+    await gate.drain_all()
+
+
+@pytest.mark.asyncio
 async def test_active_follow_up_backlog_keeps_media_with_its_own_requester() -> None:
     """Another requester's queued media never joins a follow-up turn's payload."""
     calls: list[tuple[list[str], str, list[str]]] = []
@@ -4079,7 +4107,7 @@ async def test_an_edit_of_a_queued_message_changes_what_its_turn_answers() -> No
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("original_mode", "raw_audio", "expected_mode"),
-    [(None, False, MidTurnMode.STEER), ("queue", False, MidTurnMode.QUEUE), ("steer", True, MidTurnMode.AUTO)],
+    [(None, False, MidTurnMode.STEER), ("queue", False, MidTurnMode.QUEUE), ("steer", True, MidTurnMode.STEER)],
 )
 @pytest.mark.parametrize("edited_mode", [None, "steer"])
 async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
@@ -4127,8 +4155,8 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
     assert dispatch.await_args.args[0].mid_turn_mode is expected_mode
 
 
-def test_textless_upload_keeps_auto_for_handoff() -> None:
-    """The steward's relay must not make a captionless upload directly steer its recipient."""
+def test_textless_upload_keeps_its_mode_for_handoff() -> None:
+    """A captionless upload reaches the steward's relay with the mode it was sent with."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
     image = _image_event("$image:localhost", 1_774_019_700_000)
     image.source["content"][MID_TURN_MODE_KEY] = "steer"
@@ -4138,7 +4166,7 @@ def test_textless_upload_keeps_auto_for_handoff() -> None:
         [make_pending_event(image, room, source_kind=IMAGE_SOURCE_KIND, facts=facts)],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.mid_turn_mode is MidTurnMode.AUTO
+    assert batch.mid_turn_mode is MidTurnMode.STEER
 
 
 def test_batch_facts_take_latest_evidence_priority_modality_and_deepest_hook_chain() -> None:

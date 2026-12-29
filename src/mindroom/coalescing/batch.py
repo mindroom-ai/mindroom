@@ -34,6 +34,8 @@ from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRec
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.facts import command_for, source_disposition_for
 
+from .policy import submission_is_open
+
 if TYPE_CHECKING:
     import nio
 
@@ -373,14 +375,15 @@ _SOURCE_KIND_PRIORITY: dict[str, int] = {
 
 
 def pending_event_addressing(pending_event: PendingEvent) -> bool | None:
-    """Return whether one queued event is for another participant; ``None`` for an upload that leaves that to its caption.
+    """Return whether one queued event is for another participant; ``None`` when a later event of its send says that.
 
+    An upload leaves it to its caption, and an event of a composer submission that sends more to its last event.
     A batch takes its mentions from its latest event, so a message for another
     participant never shares a batch with one for this agent: the agent would skip both.
     """
     event = pending_event.event
     if event.for_another_participant is None:
-        return None if event.raw_event is not None else False
+        return None if event.raw_event is not None or submission_is_open(event.source) else False
     return event.for_another_participant
 
 

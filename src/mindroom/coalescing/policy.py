@@ -27,6 +27,7 @@ __all__ = [
     "pending_events_sent_together",
     "queue_kind",
     "source_or_event_allows_room_scope_batching",
+    "submission_is_open",
     "submission_marker",
     "submission_marker_from_source",
 ]
@@ -77,6 +78,12 @@ def submission_marker_from_source(source: Mapping[str, Any]) -> SubmissionMarker
     if not isinstance(submission_id, str) or not submission_id or type(more) is not bool:
         return None
     return SubmissionMarker(submission_id, more)
+
+
+def submission_is_open(source: Mapping[str, Any]) -> bool:
+    """Return whether this event says its composer submission sends more, so a later event says whom the send is for."""
+    marker = submission_marker_from_source(source)
+    return marker is not None and marker.more
 
 
 def submission_marker(pending_event: PendingEvent) -> SubmissionMarker | None:

@@ -17,7 +17,7 @@ from mindroom.coalescing.batch import (
 )
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.coalescing.ingress_ticket import IngressTicket
-from mindroom.coalescing.policy import submission_marker_from_source
+from mindroom.coalescing.policy import submission_is_open, submission_marker_from_source
 from mindroom.commands.parsing import CommandType, command_input
 from mindroom.config.judgment_resolution import participation as agent_participation
 from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY
@@ -275,7 +275,8 @@ class TurnIngress:
             if root.resolved_thread_id == event.event_id:
                 conversations.hold_interrupted_replay(ticket.claim, room.room_id, event.event_id)
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
-        # response short or show that it waits for this agent.
+        # response short or show that it waits for this agent. Nor may an event whose send goes on: its last event says
+        # whom the send is for, and interrupts for all of it.
         mode = facts.mid_turn_mode(event)
         may_be_for_me = not self.deps.turn_policy.not_for_this_agent(
             room,
@@ -284,7 +285,7 @@ class TurnIngress:
             envelope,
             steering=conversations.is_requester_steer(envelope, mode),
         )
-        if may_be_for_me:
+        if may_be_for_me and not submission_is_open(event.source):
             ticket.notice = conversations.reserve_waiting_human_message(
                 target=target,
                 response_envelope=envelope,
