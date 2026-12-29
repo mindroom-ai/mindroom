@@ -16,9 +16,9 @@ from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
 from mindroom.ai_policy import (
     check_tags_allowed,
     current_ai_policy_scope,
-    model_tags,
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
+    retained_model_tags,
 )
 from mindroom.config.models import (
     fallback_references,
@@ -221,23 +221,11 @@ def _model_denial(
     consequence: str = "refused",
     live: Config | None = None,
 ) -> AIPolicyError | None:
-    tags = model_tags(config.models, model_name)
-    if live is not None and live is not config:
-        base_name, _ = split_model_reference(model_name)
-        pinned, current = config.models.get(base_name), live.models.get(base_name)
-        # New tags or tags on a replacement route cannot authorize the retained provider.
-        tags = (
-            tuple(tag for tag in tags if tag in current.tags)
-            if pinned is not None
-            and current is not None
-            and pinned.configured_destination() == current.configured_destination()
-            else ()
-        )
     return check_tags_allowed(
         (live or config).ai_policy,
         purpose=purpose,
         destination=f"models.{model_name}",
-        tags=tags,
+        tags=retained_model_tags(config, live or config, model_name),
         site=site,
         consequence=consequence,
     )

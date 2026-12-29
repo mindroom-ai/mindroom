@@ -252,3 +252,22 @@ async def test_local_icon_resolved_target_stays_inside_config_directory(
     entries, _ = await ModelCatalog(client=client, runtime_paths=paths).snapshot(config)
     assert (entries[0].get("icon_url") == "mxc://example.org/contained") is published
     assert client.upload.await_count == int(published)
+
+
+@pytest.mark.asyncio
+async def test_catalog_publishes_only_selected_models_and_icons(tmp_path: Path) -> None:
+    """A filtered alias affects neither the published icons nor the catalog revision."""
+    client = AsyncMock(spec=nio.AsyncClient)
+    catalog = ModelCatalog(client=client, runtime_paths=test_runtime_paths(tmp_path))
+    config = Config(
+        models={
+            "local": ModelConfig(provider="ollama", id="local-model"),
+            "cloud": ModelConfig(provider="openai", id="cloud-model", icon="denied.png"),
+        },
+    )
+    entries, revision = await catalog.snapshot(config, only=frozenset({"local"}))
+    config.models["cloud"].display_name = "Changed"
+    assert [entry["key"] for entry in entries] == ["local"]
+    assert (await catalog.snapshot(config, only=frozenset({"local"})))[1] == revision
+    client.upload.assert_not_awaited()
+    assert (await catalog.snapshot(config))[1] != revision

@@ -5742,6 +5742,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.thread_model"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.model_selection_scope",
     "mindroom.config.models",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.delegation.lifecycle",
@@ -10510,6 +10512,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.commands.model_commands"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.models",
     "mindroom.model_selection_scope",
     "mindroom.model_selection",
@@ -10520,6 +10523,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.commands.room_model_commands"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.entity_resolution",
+    "mindroom.matrix.room_membership",
     "mindroom.commands.model_commands",
     "mindroom.config.models",
     "mindroom.matrix.client_room_admin",
@@ -12464,6 +12470,8 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.dispatch"
 depends_on = [
+    "mindroom.config.models",
+    "mindroom.model_selection_scope",
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.constants",
@@ -16241,6 +16249,8 @@ depends_on = []
 [[modules]]
 path = "mindroom.model_selection_scope"
 depends_on = [
+    "mindroom.constants",
+    "mindroom.matrix.room_membership",
     "mindroom.matrix.event_info",
     "mindroom.entity_resolution",
     "mindroom.matrix.conversation_hydration",
@@ -16267,6 +16277,7 @@ visibility = ["mindroom.orchestration.bot_receivers"]
 [[modules]]
 path = "mindroom.model_catalog_receiver"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.models",
     "mindroom.matrix.olm_to_device",
     "mindroom.model_catalog",

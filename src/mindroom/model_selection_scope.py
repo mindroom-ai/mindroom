@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING
 
 import nio
 
-from mindroom.authorization import responder_candidate_entities_from_cached_room
+from mindroom.authorization import is_sender_allowed_for_responder, responder_candidate_entities_from_cached_room
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.joined_members import read_joined_room
+from mindroom.matrix.room_membership import cached_joined_member_ids
 
 if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -19,7 +21,13 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 
-__all__ = ["ModelPickerScope", "model_picker_thread_root_denial", "validate_model_picker_scope"]
+__all__ = [
+    "ModelPickerScope",
+    "joined_model_picker_entities",
+    "model_picker_thread_root_denial",
+    "model_selection_targets",
+    "validate_model_picker_scope",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +73,6 @@ async def validate_model_picker_scope(
     If this check reads a root, refresh membership again to catch changes during that lookup.
     A denied scope returns a short stable reason for diagnostic logs.
     """
-    registry = entity_identity_registry(config, runtime_paths)
     required = {requester_user_id, client.user_id}
     try:
         room = await read_joined_room(client, room_id, plain=plain)
@@ -79,19 +86,51 @@ async def validate_model_picker_scope(
         return "room_unavailable"
     if not required.issubset(room.users):
         return "not_joined"
-    candidates = responder_candidate_entities_from_cached_room(
-        room,
-        requester_user_id,
+    entities = joined_model_picker_entities(room, requester_user_id, config, runtime_paths, membership_index)
+    agents = tuple(user_id for name, user_id in entities if name in config.agents)
+    return ModelPickerScope(agents, entities) if agents else "no_addressable_agent"
+
+
+def joined_model_picker_entities(
+    room: nio.MatrixRoom,
+    requester_user_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> tuple[tuple[str, str], ...]:
+    """Return the joined responder accounts the requester may select models for."""
+    registry = entity_identity_registry(config, runtime_paths)
+    joined = cached_joined_member_ids(room)
+    return tuple(
+        (name, candidate.full_id)
+        for candidate in responder_candidate_entities_from_cached_room(
+            room,
+            requester_user_id,
+            config,
+            runtime_paths,
+            membership_index,
+        )
+        if candidate.full_id in joined
+        if (name := registry.current_entity_name_for_user_id(candidate.full_id, include_router=False)) is not None
+    )
+
+
+def model_selection_targets(
+    entities: tuple[str, ...],
+    requester_id: str,
+    room_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> tuple[str, ...]:
+    """Include the router in storage only when the requester already has its reply grant."""
+    if entities and is_sender_allowed_for_responder(
+        requester_id,
+        ROUTER_AGENT_NAME,
+        room_id,
         config,
         runtime_paths,
         membership_index,
-    )
-    entities = tuple(
-        (candidate.full_id, name)
-        for candidate in candidates
-        if candidate.full_id in room.users
-        if (name := registry.current_entity_name_for_user_id(candidate.full_id, include_router=False)) is not None
-    )
-    agents = tuple(user_id for user_id, name in entities if name in config.agents)
-    entity_user_ids = tuple((name, user_id) for user_id, name in entities)
-    return ModelPickerScope(agents, entity_user_ids) if agents else "no_addressable_agent"
+    ):
+        return (*entities, ROUTER_AGENT_NAME)
+    return entities

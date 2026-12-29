@@ -17,6 +17,7 @@ from structlog.testing import capture_logs
 
 import mindroom.tools  # noqa: F401
 from mindroom import thread_models
+from mindroom.ai_policy import AIPolicyScope, rebind_ai_policy_scope
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.coalescing.batch import requester_coalescing_key
 from mindroom.commands.model_commands import handle_model_command
@@ -90,6 +91,12 @@ THREAD_ID = "$thread-root:localhost"
 ROOM_ID = "!room:localhost"
 # The router's own client, whose account and device a typed command's result names.
 _ROUTER_CLIENT = MagicMock(spec=nio.AsyncClient, user_id="@mindroom_router:localhost", device_id="DEVICE")
+
+
+def _model_test_room(config: Config, *users: str) -> nio.MatrixRoom:
+    registry = entity_identity_registry(config, runtime_paths_for(config))
+    responders = tuple(registry.current_id(name).full_id for name in (*config.agents, *config.teams))
+    return _matrix_room(ROOM_ID, _ROUTER_CLIENT.user_id, user_ids=(*responders, *users))
 
 
 def _stored_model(runtime_paths: RuntimePaths, thread_id: str | None) -> str | None:
@@ -432,7 +439,7 @@ async def _dispatch_fork_turn(
     source_room_id: str | None = None,
 ) -> PreparedDispatch | None:
     """Prepare one turn of the fork ``_FORK_ID`` of ``THREAD_ID`` whose sources are ``source_event_ids``."""
-    room = nio.MatrixRoom(room_id=ROOM_ID, own_user_id="@mindroom_code:localhost")
+    room = _matrix_room(ROOM_ID, bot.matrix_id.full_id, user_ids=(bot.matrix_id.full_id, "@user:localhost"))
     event = nio.RoomMessageText.from_dict(
         {
             "event_id": source_event_ids[-1],
@@ -618,7 +625,7 @@ async def test_typed_model_command_consumes_a_delayed_opening_pick(
             config=config,
             runtime_paths=deps.runtime_paths,
             membership_index=deps.runtime.agent_reply_memberships,
-            room_id=ROOM_ID,
+            room=room,
             thread_id=event.event_id,
             requester_user_id=setter,
             command_event_id=f"$command-{index}",
@@ -878,6 +885,7 @@ async def test_opening_pick_names_one_of_two_devices_on_the_same_runtime_account
         "other-runtime",
         "unknown-model",
         "unknown-level",
+        "policy",
         "managed-sender",
         "no-access",
         "command",
@@ -893,6 +901,9 @@ async def test_ineligible_opening_model_pick_does_not_write(tmp_path: Path, igno
     room = _matrix_room(ROOM_ID, bot.matrix_id.full_id, user_ids=(bot.matrix_id.full_id, "@user:localhost"))
     if ignored == "room-mode":
         bot.config.agents["code"].thread_mode = "room"
+    if ignored == "policy":
+        bot.config.agents["code"].allow_ai_tags = ["local"]
+        bot.config.models["default"].tags = ["local"]
     model = {"unknown-model": "unconfigured", "unknown-level": "large@high"}.get(ignored, "large")
     runtime = "@other_runtime:localhost" if ignored == "other-runtime" else bot.matrix_id.full_id
     _join_model_test_bot(bot, room)
@@ -1207,7 +1218,7 @@ def test_model_command_set_and_reset(tmp_path: Path) -> None:
         config=config,
         runtime_paths=runtime_paths,
         membership_index=isolated_membership_index(),
-        room_id=ROOM_ID,
+        room=_model_test_room(config, "@user:localhost"),
         thread_id=THREAD_ID,
         requester_user_id="@user:localhost",
         client=_ROUTER_CLIENT,
@@ -1229,7 +1240,7 @@ def test_model_command_set_and_reset(tmp_path: Path) -> None:
         config=config,
         runtime_paths=runtime_paths,
         membership_index=isolated_membership_index(),
-        room_id=ROOM_ID,
+        room=_model_test_room(config, "@user:localhost"),
         thread_id=THREAD_ID,
         requester_user_id="@user:localhost",
         client=_ROUTER_CLIENT,
@@ -1253,7 +1264,7 @@ def test_model_command_set_and_reset(tmp_path: Path) -> None:
         config=config,
         runtime_paths=runtime_paths,
         membership_index=isolated_membership_index(),
-        room_id=ROOM_ID,
+        room=_model_test_room(config, "@user:localhost"),
         thread_id=THREAD_ID,
         requester_user_id="@user:localhost",
         client=_ROUTER_CLIENT,
@@ -1272,7 +1283,7 @@ def test_model_command_show(tmp_path: Path) -> None:
         config=config,
         runtime_paths=runtime_paths,
         membership_index=isolated_membership_index(),
-        room_id=ROOM_ID,
+        room=_model_test_room(config, "@user:localhost"),
         thread_id=THREAD_ID,
         requester_user_id="@user:localhost",
         client=_ROUTER_CLIENT,
@@ -1295,7 +1306,7 @@ def test_model_command_show(tmp_path: Path) -> None:
         config=config,
         runtime_paths=runtime_paths,
         membership_index=isolated_membership_index(),
-        room_id=ROOM_ID,
+        room=_model_test_room(config, "@user:localhost"),
         thread_id=THREAD_ID,
         requester_user_id="@user:localhost",
         client=_ROUTER_CLIENT,
@@ -1336,7 +1347,7 @@ def test_model_command_ignores_overrides_of_removed_entities(tmp_path: Path, wri
             config=command_config,
             runtime_paths=runtime_paths,
             membership_index=isolated_membership_index(),
-            room_id=ROOM_ID,
+            room=_model_test_room(config, "@user:localhost"),
             thread_id=THREAD_ID,
             requester_user_id="@user:localhost",
             client=_ROUTER_CLIENT,
@@ -1374,7 +1385,7 @@ def test_model_command_list_alias_shows_models(tmp_path: Path) -> None:
             config=config,
             runtime_paths=runtime_paths,
             membership_index=isolated_membership_index(),
-            room_id=ROOM_ID,
+            room=_model_test_room(config, "@user:localhost"),
             thread_id=thread_id,
             requester_user_id="@user:localhost",
             client=_ROUTER_CLIENT,
@@ -1395,7 +1406,7 @@ def test_model_command_rejects_unknown_model(tmp_path: Path) -> None:
         config=config,
         runtime_paths=runtime_paths,
         membership_index=isolated_membership_index(),
-        room_id=ROOM_ID,
+        room=_model_test_room(config, "@user:localhost"),
         thread_id=THREAD_ID,
         requester_user_id="@user:localhost",
         client=_ROUTER_CLIENT,
@@ -1415,7 +1426,7 @@ def test_model_command_requires_thread_for_set(tmp_path: Path) -> None:
         config=config,
         runtime_paths=runtime_paths,
         membership_index=isolated_membership_index(),
-        room_id=ROOM_ID,
+        room=_model_test_room(config, "@user:localhost"),
         thread_id=None,
         requester_user_id="@user:localhost",
         client=_ROUTER_CLIENT,
@@ -1435,7 +1446,7 @@ def test_model_command_default_sets_model_instead_of_resetting(tmp_path: Path) -
         config=config,
         runtime_paths=runtime_paths,
         membership_index=isolated_membership_index(),
-        room_id=ROOM_ID,
+        room=_model_test_room(config, "@user:localhost"),
         thread_id=THREAD_ID,
         requester_user_id="@user:localhost",
         client=_ROUTER_CLIENT,
@@ -1484,7 +1495,7 @@ def _make_tool_context(tmp_path: Path, *, thread_id: str | None = THREAD_ID) -> 
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
         conversation_reader=make_conversation_reader_mock(),
-        room=None,
+        room=_model_test_room(config, "@user:localhost"),
         storage_path=None,
     )
 
@@ -1628,7 +1639,7 @@ async def test_thread_model_tool_switch_get_and_reset(tmp_path: Path) -> None:
     assert switch_payload["status"] == "ok"
     assert switch_payload["model"] == "large"
     assert switch_payload["model_id"] == "large-model"
-    assert get_payload["overrides"] == {"router": "large", "test_agent": "large"}
+    assert get_payload["overrides"] == {"test_agent": "large"}
     assert reset_payload["status"] == "ok"
     assert reset_payload["cleared"] is True
     assert _stored_model(context.runtime_paths, THREAD_ID) is None
@@ -1869,7 +1880,7 @@ def _restricted_tool_context(tmp_path: Path, requester_id: str) -> ToolRuntimeCo
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
         conversation_reader=make_conversation_reader_mock(),
-        room=None,
+        room=_model_test_room(config, USER, OTHER),
         storage_path=None,
     )
 
@@ -1905,7 +1916,7 @@ async def test_thread_model_tool_reports_and_resets_only_the_entities_each_overr
         get_payload = json.loads(await tool.thread_model("get"))
         reset_payload = json.loads(await tool.thread_model("reset"))
 
-    assert get_payload["overrides"] == {"helper": "cheap", "restricted": "expensive"}
+    assert get_payload["overrides"] == {"helper": "cheap"}
     assert reset_payload["cleared"] is True
     assert resolved_thread_models(context.config, context.runtime_paths) == {
         "helper": "default",
@@ -2063,3 +2074,48 @@ async def test_thread_model_validation_errors_and_get_without_thread(tmp_path: P
     assert "'model_name'" in reset_with_model["message"]
     assert reset_with_when["status"] == "error"
     assert "'when'" in reset_with_when["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["live", "pinned", "actual", "active", "replaced-route"])
+async def test_immediate_thread_model_switch_checks_policy_before_saving(tmp_path: Path, denial: str) -> None:
+    """Only an immediate switch checks the pinned turn, active policy and its actual budget route."""
+    context = _make_tool_context(tmp_path)
+    context.config.agents["test_agent"].allow_ai_tags = ["local"]
+    context.config.models["default"].tags = ["local"]
+    context.config.models["large"].tags = [] if denial == "pinned" else ["local"]
+    live = context.config.model_copy(deep=True)
+    live.models["large"].tags = [] if denial == "live" else ["local"]
+    if denial == "replaced-route":
+        live.models["large"].id = "replacement-model"
+    if denial == "actual":
+        for config in (context.config, live):
+            config.models["large"].pricing = ModelPricing(input=5, output=30)
+            config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
+            config.budgets = BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0)
+    context = replace(context, config_provider=lambda: live)
+    tool = ThreadModelTools()
+    set_thread_model_override(
+        context.runtime_paths,
+        thread_id=THREAD_ID,
+        model_name="default",
+        entity_names=("test_agent",),
+        config=live,
+    )
+    with (
+        tool_runtime_context(context),
+        rebind_ai_policy_scope(
+            AIPolicyScope(frozenset(), "active") if denial == "active" else None,
+        ),
+    ):
+        denied = await tool.thread_model("switch", "large", when="after-toolcall")
+        assert isinstance(denied, str)
+        assert json.loads(denied)["status"] == "error"
+        assert _stored_model(context.runtime_paths, THREAD_ID) == "default"
+        expected = ["default"] if denial == "live" else ["default", "large"]
+        assert [entry["name"] for entry in json.loads(await tool.thread_model("list"))["models"]] == expected
+        assert json.loads(await tool.thread_model("get"))["available_models"] == expected
+        future = await tool.thread_model("switch", "large")
+        assert isinstance(future, str)
+        assert json.loads(future)["status"] == ("error" if denial == "live" else "ok")
+        assert json.loads(await tool.thread_model("reset"))["cleared"] is True
