@@ -296,27 +296,6 @@ expose = [
 ]
 
 [[modules]]
-path = "mindroom.agent_cli.events"
-depends_on = [
-    "mindroom.tool_system.context_bound_streams",
-    "mindroom.llm",
-]
-visibility = [
-    "mindroom.agent_cli.turn",
-    "mindroom.ai",
-    "mindroom.agent_cli.cli_approval_recovery",
-    "mindroom.agent_cli.cli_approval_waits",
-]
-
-[[interfaces]]
-from = ["mindroom.agent_cli.events"]
-expose = [
-    "emit_cli_suspension",
-    "emit_cli_tool_event",
-    "stream_cli_events",
-]
-
-[[modules]]
 path = "mindroom.agent_cli.json_io"
 depends_on = ["mindroom.json_utils"]
 visibility = [
@@ -475,7 +454,7 @@ depends_on = [
     "mindroom.config.tool_aliases",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.approval",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.json_io",
     "mindroom.agent_cli.projection",
     "mindroom.agent_cli.protocol",
@@ -496,6 +475,7 @@ depends_on = [
     "mindroom.tool_system.progress",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.background_tasks",
+    "mindroom.tool_system.tool_environment",
 ]
 visibility = [
     "mindroom.agent_cli.response_owner",
@@ -746,6 +726,7 @@ visibility = [
     "mindroom.response_lifecycle",
     "mindroom.event_journal",
     "mindroom.interactive",
+    "mindroom.reaction_dispatch",
 ]
 
 [[modules]]
@@ -768,6 +749,7 @@ visibility = [
 [[modules]]
 path = "mindroom.matrix.projected_events"
 depends_on = [
+    "mindroom.matrix_content_keys",
     "mindroom.event_journal",
     "mindroom.matrix.event_types",
     "mindroom.matrix.polls",
@@ -945,6 +927,7 @@ visibility = [
 [[modules]]
 path = "mindroom.reaction_dispatch"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.approval.inbound",
     "mindroom.commands.config_confirmation",
     "mindroom.dispatch_callback_outcome",
@@ -966,6 +949,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.hooks.context",
     "mindroom.history.context_gauge",
     "mindroom.turn_continuation",
     "mindroom.goal_mode",
@@ -1014,7 +998,7 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.cli_shell_agent",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.minimal_agent",
     "mindroom.turn_model",
@@ -1198,6 +1182,8 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.delegation.workers",
+    "mindroom.custom_tools.local_subagent_shell",
     "mindroom.config.worker_backend",
     "mindroom.mcp.registry",
     "mindroom.goal_mode",
@@ -1698,7 +1684,12 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.providers.openai.settings"
-depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
+depends_on = [
+    "mindroom.model_defaults",
+    "mindroom.providers.extra_kwargs",
+    "mindroom.providers.names",
+    "mindroom.providers.wire_options",
+]
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
@@ -1735,6 +1726,7 @@ depends_on = ["mindroom.tool_system.worker_routing"]
 [[modules]]
 path = "mindroom.approval.manager"
 depends_on = [
+    "mindroom.matrix_content_keys",
     "mindroom.approval.placement",
     "mindroom.approval.events",
     "mindroom.background_tasks",
@@ -1776,6 +1768,7 @@ visibility = ["mindroom.approval.hook_events", "mindroom.approval.manager"]
 [[modules]]
 path = "mindroom.approval.transport"
 depends_on = [
+    "mindroom.matrix_content_keys",
     "mindroom.approval.manager",
     "mindroom.constants",
     "mindroom.event_journal",
@@ -2266,6 +2259,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
 ]
 visibility = [
+    "mindroom.matrix.account_login",
     "mindroom.matrix.owner_devices",
     "mindroom.usage.codex_quota",
     "mindroom.usage.provider_limits",
@@ -2350,7 +2344,7 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
 expose = ["decode_credentials_encryption_key", "decrypt_credentials_payload", "encrypt_credentials_payload"]
-visibility = ["mindroom.matrix.owner_devices"]
+visibility = ["mindroom.matrix.account_login", "mindroom.matrix.owner_devices"]
 
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
@@ -2381,7 +2375,7 @@ visibility = ["mindroom.desktop.credentials"]
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
 expose = ["runtime_credentials_manager_key"]
-visibility = ["mindroom.workers.backends.docker_config"]
+visibility = ["mindroom.credentials.legacy_tool_credentials", "mindroom.workers.backends.docker_config"]
 
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
@@ -2996,6 +2990,19 @@ depends_on = ["mindroom.turn_model", "mindroom.budgets.pricing", "mindroom.provi
 visibility = ["mindroom.custom_tools.delegate", "mindroom.custom_tools.workflow"]
 
 [[modules]]
+path = "mindroom.custom_tools.local_subagent_shell"
+depends_on = [
+    "mindroom.delegation.workers",
+    "mindroom.egress_broker",
+    "mindroom.shell.local_sandbox",
+    "mindroom.shell.policy",
+    "mindroom.shell.runner",
+    "mindroom.tool_system.authoring",
+    "mindroom.tool_system.tool_function",
+]
+visibility = ["mindroom.agents"]
+
+[[modules]]
 path = "mindroom.custom_tools.delegate"
 depends_on = [
     "mindroom.delegation.steering",
@@ -3135,6 +3142,11 @@ depends_on = []
 path = "mindroom.api.request_body_limit"
 depends_on = []
 visibility = ["mindroom.api.client_api", "mindroom.api.main", "mindroom.api.plugin_origins"]
+
+[[modules]]
+path = "mindroom.asgi_scope"
+depends_on = []
+visibility = ["mindroom.api.plugin_routes", "mindroom.matrix.http_asgi", "mindroom.tool_system.plugins"]
 
 [[modules]]
 path = "mindroom.http_validation"
@@ -3371,6 +3383,7 @@ depends_on = [
     "mindroom.api.open_access",
     "mindroom.api.openai_request_parsing",
     "mindroom.api.openai_streaming_protocol",
+    "mindroom.constants",
     "mindroom.api.response_activity",
     "mindroom.run_metadata_keys",
     "mindroom.failure_text",
@@ -3479,6 +3492,7 @@ depends_on = ["mindroom.llm", "mindroom.tool_system.events", "mindroom.constants
 path = "mindroom.api.openai_request_parsing"
 depends_on = [
     "mindroom.api.openai_streaming_protocol",
+    "mindroom.constants",
     "mindroom.matrix.client_visible_messages",
     "mindroom.config.resolution",
 ]
@@ -3581,6 +3595,7 @@ depends_on = [
     "mindroom.origins",
 ]
 visibility = [
+    "mindroom.api.connections_matrix_account",
     "mindroom.api.connections_matrix_device",
     "mindroom.api.connections",
     "mindroom.api.connections_contacts",
@@ -3814,6 +3829,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
+    "mindroom.api.connections_matrix_account",
     "mindroom.api.client_agents",
     "mindroom.api.connections_matrix_device",
     "mindroom.usage.codex_connections",
@@ -3960,6 +3976,7 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.external_triggers.store",
     "mindroom.requester_identity",
+    "mindroom.room_agent_access",
 ]
 
 # Keep the nested script check response component name stable in OpenAPI.
@@ -4906,6 +4923,7 @@ depends_on = [
     "mindroom.script_runs.models",
     "mindroom.script_runs.store",
     "mindroom.script_runs.broker",
+    "mindroom.config.worker_backend",
 ]
 
 [[interfaces]]
@@ -5082,6 +5100,10 @@ depends_on = [
     "mindroom.tool_jobs.instances",
 ]
 visibility = ["mindroom.orchestrator"]
+
+[[modules]]
+path = "mindroom.custom_tools.tinyfish"
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.workflow"
@@ -5411,6 +5433,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.chat_ui"
 depends_on = [
+    "mindroom.custom_tools.ui_destinations",
     "mindroom.matrix_content_keys",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.entity_resolution",
@@ -5427,13 +5450,21 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.turn_restrictions",
     "mindroom.tool_system.context_scope",
+    "mindroom.worker_computer.provider",
 ]
+
+[[modules]]
+path = "mindroom.custom_tools.ui_destinations"
+depends_on = ["mindroom.matrix.ui_destination_links"]
+visibility = ["mindroom.custom_tools.chat_ui"]
 
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_authority"
 depends_on = [
     "mindroom.contacts.turns",
+    "mindroom.contacts.store",
     "mindroom.entity_resolution",
+    "mindroom.matrix_identifiers",
     "mindroom.tool_system.runtime_context",
     "mindroom.requester_identity",
     "mindroom.tool_system.context_scope",
@@ -5443,6 +5474,7 @@ visibility = ["mindroom.custom_tools.matrix_user"]
 [[modules]]
 path = "mindroom.custom_tools.matrix_user"
 depends_on = [
+    "mindroom.matrix.account_login",
     "mindroom.matrix.owner_devices",
     "mindroom.config.main",
     "mindroom.custom_tools.matrix_user_authority",
@@ -6497,7 +6529,7 @@ depends_on = [
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_session",
 ]
-visibility = ["mindroom.matrix.owner_device_client", "mindroom.matrix.user_masquerade"]
+visibility = ["mindroom.matrix.account_login", "mindroom.matrix.owner_device_client", "mindroom.matrix.user_masquerade"]
 
 [[modules]]
 path = "mindroom.matrix.owner_device_client"
@@ -7327,6 +7359,7 @@ depends_on = [
     "mindroom.history.replay",
     "mindroom.history.runtime",
     "mindroom.history.session_context",
+    "mindroom.history.types",
     "mindroom.knowledge.utils",
     "mindroom.llm",
     "mindroom.loop_hooks",
@@ -8209,6 +8242,7 @@ depends_on = [
     "mindroom.custom_tools.matrix_helpers",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.client_room_admin",
+    "mindroom.matrix_content_keys",
     "mindroom.matrix.inline_media",
     "mindroom.matrix.provenance",
     "mindroom.matrix.reserved_content",
@@ -8513,6 +8547,7 @@ depends_on = [
     "mindroom.matrix_filtered_state",
 ]
 visibility = [
+    "mindroom.matrix.account_login",
     "mindroom.matrix.owner_devices",
     "mindroom.matrix.owner_device_client",
     "mindroom.matrix.marked_client",
@@ -8802,8 +8837,10 @@ expose = [
     "ERROR_CODES",
     "EXPIRY_GRACE_MS",
     "HELLO_TIMEOUT_MS",
+    "HTTP_CANCEL_TYPE",
     "HTTP_HELLO_REQUEST_TYPE",
     "HTTP_HELLO_RESPONSE_TYPE",
+    "HTTP_INGRESS_TYPES",
     "HTTP_PROTOCOL_VERSION",
     "HTTP_REQUEST_TYPE",
     "HTTP_RESPONSE_TYPE",
@@ -8875,6 +8912,7 @@ visibility = [
 [[modules]]
 path = "mindroom.matrix.http_asgi"
 depends_on = [
+    "mindroom.asgi_scope",
     "mindroom.matrix.authenticated_user",
     "mindroom.matrix.http_protocol",
 ]
@@ -10633,7 +10671,6 @@ path = "mindroom.scheduling.scheduled_tool_calls"
 depends_on = [
     "mindroom.approval.manager",
     "mindroom.approval.tool_approval",
-    "mindroom.config.worker_backend",
     "mindroom.delegation.state",
     "mindroom.json_utils",
     "mindroom.scheduling.errors",
@@ -10761,8 +10798,6 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.runtime_context"
 depends_on = [
-    "mindroom.requester_identity",
-    "mindroom.turn_origin",
     "mindroom.message_target",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.context_bound_streams",
@@ -10868,6 +10903,32 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.tool_system.cli_events"
+depends_on = [
+    "mindroom.tool_system.context_bound_streams",
+    "mindroom.llm",
+]
+visibility = [
+    "mindroom.tool_jobs.execution",
+    "mindroom.secret_request_cards",
+    "mindroom.agent_cli.turn",
+    "mindroom.ai",
+    "mindroom.agent_cli.cli_approval_recovery",
+    "mindroom.agent_cli.cli_approval_waits",
+]
+
+[[interfaces]]
+from = ["mindroom.tool_system.cli_events"]
+expose = [
+    "cli_call_excluded_from_reply",
+    "discard_pending_cli_handoff",
+    "emit_cli_suspension",
+    "emit_cli_tool_event",
+    "managed_shell_events",
+    "stream_cli_events",
+]
+
+[[modules]]
 path = "mindroom.tool_system.context_bound_streams"
 depends_on = ["mindroom.background_tasks"]
 visibility = [
@@ -10879,7 +10940,7 @@ visibility = [
     "mindroom.teams",
     "mindroom.teams.runtime",
     "mindroom.agent_cli.cli_approval_recovery",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.turn",
     "mindroom.ai",
     "mindroom.response_turn",
@@ -10979,6 +11040,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_api"
 depends_on = [
+    "mindroom.providers.pipeline",
     "mindroom.interactive_models",
     "mindroom.command_registry",
     "mindroom.agent_loop.helper",
@@ -11207,6 +11269,7 @@ depends_on = [
 ]
 # The broker's wiring points: every module outside the feature that may import it.
 visibility = [
+    "mindroom.custom_tools.local_subagent_shell",
     "mindroom.api.egress_broker",
     "mindroom.api.egress_credentials",
     "mindroom.api.egress_status",
@@ -11356,6 +11419,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.secret_request_cards"
 depends_on = [
+    "mindroom.tool_system.cli_events",
     "mindroom.background_tasks",
     "mindroom.matrix.authenticated_user",
     "mindroom.active_runs",
@@ -11647,7 +11711,6 @@ depends_on = [
     "mindroom.workers.command_files",
     "mindroom.ai_policy",
     "mindroom.egress_broker.env",
-    "mindroom.requester_identity",
     "mindroom.tool_system.media_transport",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.progress",
@@ -11738,6 +11801,7 @@ depends_on = [
     "mindroom.workers.models",
 ]
 visibility = [
+    "mindroom.delegation.targets",
     "mindroom.delegation.workers",
     "mindroom.workers.backends._dedicated_worker_common",
     "mindroom.workers.backends.kubernetes_resources",
@@ -11854,6 +11918,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.plugins"
 depends_on = [
+    "mindroom.tool_system.plugin_identity",
+    "mindroom.file_watcher",
+    "mindroom.asgi_scope",
     "mindroom.config.resolution",
     "mindroom.command_registry",
     "mindroom.egress_broker.env",
@@ -12886,6 +12953,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.knowledge.refresh_worker"
 depends_on = [
+    "mindroom.tool_system.plugins",
     "mindroom.config.knowledge",
     "mindroom.config.runtime",
     "mindroom.constants",
@@ -13514,6 +13582,7 @@ expose = [
     "FunctionDisableRule",
     "SetupType",
     "SupportsPrimaryCallPlacement",
+    "SupportsPrimaryShellEnvironment",
     "ToolAuthoredOverrideValidator",
     "ToolCategory",
     "ToolExecutionTarget",
@@ -14380,6 +14449,7 @@ visibility = [
 path = "mindroom.workers.backends._metadata_store"
 depends_on = [
     "mindroom.workers.backends._lifecycle",
+    "mindroom.workers.backends.legacy_docker_worker_metadata",
     "mindroom.durable_write",
     "mindroom.atomic_file",
     "mindroom.path_confinement",
@@ -14396,6 +14466,7 @@ path = "mindroom.workers.backends.docker"
 depends_on = [
     "mindroom.constants",
     "mindroom.path_confinement",
+    "mindroom.storage_format",
     "mindroom.tool_system.dependencies",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
@@ -14536,7 +14607,7 @@ depends_on = [
     "mindroom.workers.worker_retirement",
     "mindroom.durable_write",
 ]
-visibility = ["mindroom.workers.backends.docker"]
+visibility = ["mindroom.workers.backends.docker", "mindroom.workers.backends._metadata_store"]
 
 [[modules]]
 path = "mindroom.workers.backends.local"
@@ -14786,6 +14857,7 @@ depends_on = [
     "mindroom.reactive_triggers.store",
     "mindroom.providers.key_checks",
     "mindroom.config.agent",
+    "mindroom.config.personal_agents",
     "mindroom.ai_policy",
     "mindroom.config.ai_policy",
     "mindroom.config.judgment",
@@ -14959,6 +15031,7 @@ depends_on = [
     "mindroom.delegation.forking",
     "mindroom.logging_config",
     "mindroom.redaction",
+    "mindroom.workers.named",
     "mindroom.workers.placements",
     "mindroom.tool_system.context_scope",
     "mindroom.session_storage.checkpoint",
@@ -15021,6 +15094,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.targets"
 depends_on = [
+    "mindroom.workers.models",
+    "mindroom.workers.sandbox_mounts",
     "mindroom.agent_cli.session",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.fork_policy",
@@ -15304,6 +15379,7 @@ visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.c
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
+    "mindroom.tool_system.plugins",
     "mindroom.requester_identity",
     "mindroom.providers.identity",
     "mindroom.token_counting.families",
@@ -15898,6 +15974,7 @@ path = "mindroom.api.plugin_routes"
 depends_on = [
     "mindroom.api.client_sessions",
     "mindroom.api.config_lifecycle",
+    "mindroom.asgi_scope",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
 ]
@@ -16153,6 +16230,7 @@ visibility = ["mindroom.config.runtime", "mindroom.worker_computer.provider"]
 path = "mindroom.worker_computer.provider"
 depends_on = ["mindroom.tool_system.computer_provider", "mindroom.worker_computer.sessions"]
 visibility = [
+    "mindroom.custom_tools.chat_ui",
     "mindroom.custom_tools.computer_announcement",
     "mindroom.orchestration.computer_runtime",
     "mindroom.orchestration.server_state",
@@ -16766,7 +16844,7 @@ visibility = ["mindroom.detached_run", "mindroom.headless", "mindroom.orchestrat
 [[modules]]
 path = "mindroom.storage_format"
 depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.startup_errors"]
-visibility = ["mindroom.debug_report", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestrator"]
+visibility = ["mindroom.debug_report", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator", "mindroom.workers.backends.docker"]
 
 # Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
 [[interfaces]]
@@ -16827,6 +16905,7 @@ depends_on = [
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.slack.legacy_watch_migration",
+    "mindroom.storage_format",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.legacy_state_root_mounts",
 ]
@@ -16853,6 +16932,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.execution"
 depends_on = [
+    "mindroom.tool_system.cli_events",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
     "mindroom.custom_tools.subagent_parent",
@@ -17072,7 +17152,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.turn_restrictions",
     "mindroom.agent_cli.session",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.projection",
     "mindroom.approval.tool_owners",
@@ -17081,6 +17161,7 @@ depends_on = [
     "mindroom.response_turn",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.context_bound_streams",
+    "mindroom.tool_system.tool_environment",
     "mindroom.tool_system.events",
     "mindroom.tool_system.tool_access",
     "mindroom.agent_cli.minimal_agent",
@@ -17982,7 +18063,7 @@ path = "mindroom.agent_cli.cli_approval_waits"
 depends_on = [
     "mindroom.reply_scope",
     "mindroom.active_runs",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.lifetime",
     "mindroom.approval.continuation_rules",
     "mindroom.approval.failure",
@@ -19408,13 +19489,14 @@ visibility = ["mindroom.shell.local_sandbox"]
 [[modules]]
 path = "mindroom.shell.local_sandbox"
 depends_on = [
+    "mindroom.path_confinement",
     "mindroom.constants",
     "mindroom.runtime_env_policy",
     "mindroom.shell._bwrap",
     "mindroom.shell._seatbelt",
     "mindroom.shell.environment",
 ]
-visibility = ["mindroom.shell.runner", "mindroom.tools.shell"]
+visibility = ["mindroom.delegation.workers", "mindroom.custom_tools.local_subagent_shell", "mindroom.shell.runner", "mindroom.tools.shell"]
 
 [[modules]]
 path = "mindroom.shell.runner"
@@ -19426,6 +19508,7 @@ depends_on = [
     "mindroom.shell.process",
 ]
 visibility = [
+    "mindroom.custom_tools.local_subagent_shell",
     "mindroom.desktop.login_environment",
     "mindroom.shell.registry",
     "mindroom.shell.supervisor",
@@ -20211,6 +20294,7 @@ visibility = [
     "mindroom.custom_tools.thread_model",
     "mindroom.custom_tools.thread_resolution",
     "mindroom.custom_tools.thread_snooze",
+    "mindroom.custom_tools.tinyfish",
     "mindroom.custom_tools.triggers",
     "mindroom.custom_tools.usage_stats",
     "mindroom.custom_tools.workflow",
@@ -20600,6 +20684,10 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
 ]
+
+[[modules]]
+path = "mindroom.tools.tinyfish"
+depends_on = ["mindroom.custom_tools.tinyfish", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 
 [[modules]]
 path = "mindroom.tools.todo"
@@ -21819,12 +21907,18 @@ depends_on = [
     "mindroom.matrix.event_info",
     "mindroom.matrix_identifiers",
     "mindroom.matrix.inline_dollar_math",
+    "mindroom.matrix.ui_destination_links",
 ]
 
 [[modules]]
 path = "mindroom.matrix.inline_dollar_math"
 depends_on = []
 visibility = ["mindroom.matrix.message_builder"]
+
+[[modules]]
+path = "mindroom.matrix.ui_destination_links"
+depends_on = []
+visibility = ["mindroom.custom_tools.ui_destinations", "mindroom.matrix.message_builder"]
 
 [[modules]]
 path = "mindroom.matrix.personal_room_store"
@@ -22076,8 +22170,10 @@ depends_on = ["mindroom.config.schema_hints", "mindroom.config.validation", "min
 [[modules]]
 path = "mindroom.config.personal_agents"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.access",
     "mindroom.config.agent",
+    "mindroom.config.ai_policy",
     "mindroom.config.schema_hints",
     "mindroom.config.validation",
     "mindroom.constants",
@@ -22395,6 +22491,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.workers"
 depends_on = [
+    "mindroom.delegation.personas",
+    "mindroom.shell.local_sandbox",
     "mindroom.config.worker_backend",
     "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
@@ -22481,7 +22579,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.frontend_assets"
-depends_on = ["mindroom.constants"]
+depends_on = ["mindroom.constants", "mindroom.file_locks"]
 
 [[modules]]
 path = "mindroom.headless"
@@ -22857,6 +22955,7 @@ depends_on = [
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.tool_system.worker_routing",
     "mindroom.tool_system.context_scope",
+    "mindroom.config.worker_backend",
 ]
 
 [[modules]]
@@ -23544,3 +23643,39 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.workers.protocol",
 ]
+
+[[modules]]
+path = "mindroom.api.connections_matrix_account"
+depends_on = [
+    "mindroom.api.connection_agents",
+    "mindroom.api.connections_api_session",
+    "mindroom.api.connections_session",
+    "mindroom.matrix.account_login",
+    "mindroom.matrix_identifiers",
+    "mindroom.requester_identity",
+]
+visibility = ["mindroom.api.main"]
+
+[[modules]]
+path = "mindroom.matrix.account_login"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.constants",
+    "mindroom.credentials.manager",
+    "mindroom.matrix.account_oauth",
+    "mindroom.matrix.client_session",
+    "mindroom.matrix.marked_client",
+    "mindroom.runtime_env_policy",
+    "mindroom.runtime_shutdown",
+    "mindroom.tls_trust",
+]
+visibility = ["mindroom.api.connections_matrix_account", "mindroom.custom_tools.matrix_user"]
+
+[[modules]]
+path = "mindroom.matrix.account_oauth"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.origins",
+    "mindroom.tls_trust",
+]
+visibility = ["mindroom.matrix.account_login"]

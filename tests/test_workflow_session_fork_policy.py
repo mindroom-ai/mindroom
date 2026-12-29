@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+import hashlib
+import json
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.config.agent import AgentConfig
 from mindroom.config.budgets import BudgetsConfig
+from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ToolConfigEntry
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.fork_policy import SessionForkError, _model_routes, fork_policy, validate_fork_policy
+from mindroom.delegation.lifecycle import prepare_child_turn, running_child_run
 from mindroom.delegation.sessions import SubagentSessionError, reserve_subagent_turn
 from mindroom.delegation.state import child_execution_identity
-from mindroom.delegation.storage import open_child_storage
+from mindroom.delegation.storage import freeze_delegation_storage, open_child_storage
 from mindroom.delegation.targets import lookup_follow_up_target
 from mindroom.mcp.config import MCPServerConfig
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.workers.placements import placement_for_session
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.delegation_helpers import _runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.support.turn_mocks import install_model_providers
@@ -28,7 +35,77 @@ from tests.workflow_helpers import NodeFailed, workflow_stack
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.delegation.state import DelegationChild
     from tests.workflow_helpers import WorkflowStack
+
+
+def _legacy_zone_pin(child: DelegationChild, config: Config) -> str:
+    """Compute a pre-upgrade pin, which always included the caller's zone."""
+    scoped = config.resolve_agent(child.child_agent_name)
+    caller = config.get_agent(child.caller_agent_name)
+    policy = [
+        asdict(replace(child_execution_identity(child), session_id=None)),
+        child.storage_bindings,
+        freeze_delegation_storage(config, (child.caller_agent_name, child.child_agent_name)),
+        child.agent_mode,
+        None,  # No persona.
+        False,  # No dedicated worker.
+        None,  # No worker resource profile.
+        None,  # No worker sandbox.
+        config.get_agent(child.child_agent_name).model_dump(mode="json"),
+        scoped.memory_backend,
+        scoped.tools.tool_names,
+        scoped.tools.injected,
+        caller.allow_ai_tags,
+        None,  # No instance AI policy.
+        {},  # No MCP servers.
+        config.defaults.model_dump(mode="json"),
+        config.tool_approval.model_dump(mode="json"),
+        _model_routes(child, config, scoped.history_settings.compaction_config.model),
+        [],  # No plugins.
+    ]
+    return hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("target", "zone"),
+    [("helper", ["local"]), ("helper", None), ("leader", ["local"])],
+    ids=["cross-agent-zoned", "cross-agent-unzoned", "self-copy"],
+)
+def test_retained_fork_pins_only_the_caller_zone_that_still_applies(
+    tmp_path: Path,
+    target: str,
+    zone: list[str] | None,
+) -> None:
+    """Refuse old cross-agent pins made under a caller zone without invalidating unchanged policy."""
+    config = Config(agents={"leader": AgentConfig(display_name="Leader"), "helper": AgentConfig(display_name="Helper")})
+    owner = ToolExecutionIdentity("matrix", "leader", "@alice:example.org", "!room:example.org", None, None, "parent")
+    child = prepare_child_turn(
+        "leader",
+        target,
+        "task",
+        owner=owner,
+        config=config,
+        runtime_paths=_runtime_paths(tmp_path),
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+    caller = config.agents["leader"]
+    unzoned_pin = _legacy_zone_pin(child, config)
+    caller.allow_ai_tags = zone
+    child.workflow_fork_policy = _legacy_zone_pin(child, config)
+    if target != "leader" and zone is not None:
+        with pytest.raises(SessionForkError, match="policy changed"):
+            validate_fork_policy(child, config)
+        assert fork_policy(child, config) == unzoned_pin
+    else:
+        validate_fork_policy(child, config)
+        if target == "leader":
+            assert fork_policy(child, config) != unzoned_pin
 
 
 @pytest.mark.asyncio

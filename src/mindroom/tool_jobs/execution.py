@@ -65,6 +65,7 @@ from mindroom.tool_jobs.runtime import JOB_ID_LENGTH, BackgroundOutcome, JobSpec
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.call_record import record_call
+from mindroom.tool_system.cli_events import managed_shell_events
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
@@ -513,13 +514,13 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
 
 def _inline_worker_authority(call: ToolCall, exact: JobCall | None) -> AbstractContextManager[None]:
     """Keep the native worker call's exact grant even when jobs are disabled."""
-    context = get_tool_runtime_context()
+    owner = current_execution_identity()
     if (
         exact is not None
-        and context is not None
+        and owner is not None
         and (call.function.registered_toolkit, call.function.name) == ("shell", "run_worker_command")
     ):
-        return authorized_tool_call(context.execution_identity, exact)
+        return authorized_tool_call(owner, exact)
     return nullcontext()
 
 
@@ -551,7 +552,7 @@ async def _admit_detached(
         and owner is not None
         and job_call is not None
         and isinstance(job_call.tool.toolkit, JobTools)
-        else nullcontext()
+        else _inline_worker_authority(call, job_call)
     ):
         check_current_execution_authority()
         if denial := check_turn_restrictions(
@@ -823,30 +824,41 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                     job.adapter[PARENT_DELEGATION_ID_KEY] = lead.child.delegation_id
                     if (parent_id := current_job_id()) is not None and (parent := runtime.retained_job(parent_id)):
                         reply_id, stop_order = parent.reply_id, parent.reply_stop_order
+                shell_events = (
+                    managed_shell_events(job_id, call_id)
+                    if function.registered_toolkit == "shell"
+                    and shell_job_wait_seconds("shell", function.name) is not None
+                    else nullcontext()
+                )
                 try:
-                    _, claim = await runtime.start(
-                        job_id,
-                        tool_name=job.tool_name,
-                        depth=depth,
-                        kind=job.kind,
-                        toolkit_name=job.toolkit_name,
-                        source_event_id=source_event_id,
-                        source_kind=source_kind,
-                        silent=silent,
-                        adapter=job.adapter,
-                        owner=owner,
-                        operation=partial(_releasing, reference, job.operation, function.name),
-                        cancel=partial(_release_on_cancel, reference, job.cancel),
-                        reattach=True,
-                        # A Stop of the reply making the call refuses the job every later approval, and a stopped span
-                        # starts none.
-                        reply_id=reply_id,
-                        reply_stop_order=stop_order,
-                        span_stopped=stopped if turn is not None else None if span is None or depth else span.stopped,
-                        # Only the service default has no work allowance in which to evaluate the approval policy.
-                        pre_execution_approval=service and background_after is None and job.pre_execution_approval,
-                        progress_revision=job.progress_revision,
-                    )
+                    with shell_events as shell:
+                        _, claim = await runtime.start(
+                            job_id,
+                            tool_name=job.tool_name,
+                            depth=depth,
+                            kind=job.kind,
+                            toolkit_name=job.toolkit_name,
+                            source_event_id=source_event_id,
+                            source_kind=source_kind,
+                            silent=silent,
+                            adapter=job.adapter,
+                            owner=owner,
+                            operation=partial(_releasing, reference, job.operation, function.name),
+                            cancel=partial(_release_on_cancel, reference, job.cancel),
+                            reattach=True,
+                            # A Stop of the reply making the call refuses the job every later approval, and a stopped span
+                            # starts none.
+                            reply_id=reply_id,
+                            reply_stop_order=stop_order,
+                            span_stopped=stopped
+                            if turn is not None
+                            else None
+                            if span is None or depth
+                            else span.stopped,
+                            # Only the service default has no work allowance in which to evaluate the approval policy.
+                            pre_execution_approval=service and background_after is None and job.pre_execution_approval,
+                            progress_revision=job.progress_revision,
+                        )
                 except BaseException:
                     if job.refused is not None:
                         # No job has this ID, so nothing owns what preparing it wrote: a refused or cancelled start
@@ -881,6 +893,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 else None,
                 pause_on_human_wait=pause_current_active_run,
                 release=turn.released if turn is not None else None if steering is None else steering.released,
+                on_release=None if shell is None else shell.seal,
             )
             if waited.claim is None:
                 if binding is not None and "workflow" not in binding.adapter:
@@ -895,6 +908,8 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 result, retained = await _deliver_inline_outcome(runtime, waited.job, waited.claim, job_call, output)
         # A released wait's call returned its job handle, which names the job a restart's account points to. A
         # failed call is recorded as failed, with the text the model reads.
+        if reply is not None and shell is not None and shell.handoffs:
+            await reply.record_shell_handoffs(shell.handoffs)
         await record_return(result)
     except Exception as failure:
         # The call fails with what ended it, as the model reads it, such as the runtime refusing the job or this

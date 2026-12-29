@@ -381,7 +381,7 @@ def url_file_name(url: str) -> str:
     return PurePosixPath(unquote(urlsplit(url).path)).name
 
 
-def _audio_format(mime_type: str | None) -> str | None:
+def audio_format_for_mime(mime_type: str | None) -> str | None:
     """Return the audio format, such as ``mp3``, that ``mime_type`` means, or None for a type with no such format."""
     return _AUDIO_FORMATS.get(canonical_mime_type(mime_type) or "")
 
@@ -475,12 +475,23 @@ _SUFFIX_MIME_TYPES = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".sh": "text/x-sh",
 }
+# Some audio suffixes are missing from MIME tables or also used for video.
+_AUDIO_SUFFIX_MIME_TYPES = {".flac": "audio/flac", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".webm": "audio/webm"}
 
 
 def named_mime_type(name: str) -> str | None:
     """Return the type a file name names; a compressed name, such as ``report.csv.gz``, names none."""
     named, encoding = mimetypes.guess_type(name)
     return _SUFFIX_MIME_TYPES.get(PurePosixPath(name).suffix.lower(), named) if encoding is None else None
+
+
+def named_audio_mime_type(name: str) -> str | None:
+    """Return the MIME type a filename names when its media kind is already known to be audio."""
+    suffix = PurePosixPath(name).suffix.lower()
+    if mime_type := _AUDIO_SUFFIX_MIME_TYPES.get(suffix):
+        return mime_type
+    named = named_mime_type(name)
+    return named if named and named.startswith("audio/") else None
 
 
 def named_by_resource[T: Image | Audio | Video | File](
@@ -514,7 +525,7 @@ def named_by_resource[T: Image | Audio | Video | File](
             and media_format not in _AUDIO_SUFFIX_FORMATS
             and not (named_type or "").startswith("audio/")
         ):
-            media_format = _audio_format(mime_type) or media_format
+            media_format = audio_format_for_mime(mime_type) or media_format
     return replace(media, mime_type=mime_type, format=media_format)
 
 
@@ -526,6 +537,7 @@ __all__ = [
     "File",
     "Image",
     "Video",
+    "audio_format_for_mime",
     "canonical_mime_type",
     "file_text",
     "image_format",
@@ -533,6 +545,7 @@ __all__ = [
     "image_mime_type",
     "is_document_mime_type",
     "is_text_mime_type",
+    "named_audio_mime_type",
     "named_by_resource",
     "named_mime_type",
     "rendered_label",

@@ -165,9 +165,14 @@ http {
   include /etc/nginx/mime.types;
   default_type application/octet-stream;
 
-  log_format main '$remote_addr - $remote_user [$time_local] "$request" '
-                  '$status $body_bytes_sent "$http_referer" '
-                  '"$http_user_agent" "$http_x_forwarded_for"';
+  # Keep the original path after the SPA fallback without logging query parameters.
+  map $request_uri $mindroom_client_log_path {
+    ~^(?<mindroom_client_path>[^?]+) $mindroom_client_path;
+    ~^[?] /;
+    default "-";
+  }
+  log_format main '$remote_addr - $remote_user [$time_local] "$request_method $mindroom_client_log_path $server_protocol" '
+                  '$status $body_bytes_sent "$http_user_agent" "$http_x_forwarded_for"';
 
   access_log /var/log/nginx/access.log main;
 

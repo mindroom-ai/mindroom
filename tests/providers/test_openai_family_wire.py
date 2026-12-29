@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import httpx2
@@ -137,6 +137,7 @@ _USAGE = {"prompt_tokens": 42, "completion_tokens": 12, "total_tokens": 54}
 _RESPONSE_USAGE = {"input_tokens": 42, "output_tokens": 12, "total_tokens": 54}
 _OPENAI_CHAT = {"provider": "openai", "api": "chat_completions", "id": "gpt-6-astra", "api_key": "test-key"}
 _OPENAI_RESPONSES = {"provider": "openai", "api": "responses", "id": "gpt-6-astra", "api_key": "test-key"}
+_ASTRA_RESPONSES = {**_OPENAI_RESPONSES, "id": "gpt-6.3-astra"}
 _CALL_ID = "call_1"
 _CALL = {"id": _CALL_ID, "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
 # A new id a Chat turn stores a call under: when its server sent none, or one outside the id rule Chat requests keep.
@@ -1907,7 +1908,7 @@ async def test_openrouter_chat_sends_video_parts_with_mime_resolution_and_canoni
 
 @pytest.mark.asyncio
 async def test_openrouter_responses_sends_input_video_parts_and_omits_empty_videos(tmp_path: Path) -> None:
-    """OpenRouter Responses sends input_video parts in canonical order and leaves empty-video content untouched."""
+    """OpenRouter Responses sends audio and video in canonical order, leaving out empty videos."""
     clip = tmp_path / "clip.mov"
     clip.write_bytes(b"mov-bytes")
     empty = tmp_path / "empty.mp4"
@@ -1917,6 +1918,7 @@ async def test_openrouter_responses_sends_input_video_parts_and_omits_empty_vide
         role="user",
         content="Inspect",
         images=[Image(content=b"\x89PNG\r\n\x1a\n" + bytes(8), mime_type="image/png")],
+        audio=[Audio(content=b"clip", mime_type="audio/mpeg")],
         videos=[
             Video(content=b"mp4-bytes", mime_type="video/mp4"),
             Video(filepath=str(clip)),
@@ -1931,7 +1933,9 @@ async def test_openrouter_responses_sends_input_video_parts_and_omits_empty_vide
 
     content = built.body()["input"][0]["content"]
     part_types = [part["type"] for part in content]
-    assert part_types == ["input_text", "input_image", "input_video", "input_video", "input_file"]
+    assert part_types == ["input_text", "input_image", "input_audio", "input_video", "input_video", "input_file"]
+    assert content[2] == {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,Y2xpcA=="}
+    assert content[0]["text"] == "Inspect"
     assert [part["video_url"] for part in content if part["type"] == "input_video"] == [
         f"data:video/mp4;base64,{base64.b64encode(b'mp4-bytes').decode()}",
         f"data:video/quicktime;base64,{base64.b64encode(b'mov-bytes').decode()}",
@@ -1949,34 +1953,221 @@ async def test_openrouter_responses_sends_input_video_parts_and_omits_empty_vide
     assert built.body(2)["input"][0]["content"] == "Plain"
 
 
-def test_video_omitted_media_is_enabled_only_on_openrouter_routes(tmp_path: Path) -> None:
-    """OpenRouter Chat and Responses admit video, while OpenAI and other Chat routes keep video omitted."""
-    runtime = _runtime(tmp_path)
-    or_chat = build_provider(ModelConfig(provider="openrouter", id="google/gemini-4-neon"), runtime).capabilities
-    or_resp = build_provider(
-        ModelConfig(
-            provider="openai",
-            id="google/gemini-4-neon",
-            api="responses",
-            extra_kwargs={"base_url": "https://openrouter.ai/api/v1"},
-        ),
-        runtime,
-    ).capabilities
-    openai_chat = build_provider(
-        ModelConfig(provider="openai", id="gpt-6-astra", api="chat_completions"),
-        runtime,
-    ).capabilities
-    openai_resp = build_provider(
-        ModelConfig(provider="openai", id="gpt-6-astra", api="responses"),
-        runtime,
-    ).capabilities
+@pytest.mark.asyncio
+async def test_llama_cpp_sends_native_video(tmp_path: Path) -> None:
+    """llama.cpp takes the original bytes in a Chat video_url part."""
+    config = {"provider": "llama_cpp", "id": "glimmer"}
+    built = _Built(tmp_path, config, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")))
+    video = Video(id="att_clip", content=b"clip", mime_type="video/mp4")
 
-    assert (or_chat.omitted_media, or_chat.url_media) == (frozenset(), frozenset({"image"}))
-    assert (or_resp.omitted_media, or_resp.url_media) == (frozenset({"audio"}), frozenset({"file", "image"}))
-    assert "video" in openai_chat.omitted_media
-    assert openai_resp.omitted_media == frozenset({"audio", "video"})
-    for route in ("azure", "deepseek", "zai", "llama_cpp", "kimi", "groq", "cerebras"):
-        assert "video" in build_provider(ModelConfig(provider=route, id="m"), runtime).capabilities.omitted_media
+    await _turn(built, ModelRequest(messages=[Message(role="user", content="Watch", videos=[video])]))
+
+    assert built.body()["messages"][0]["content"] == [
+        {"type": "text", "text": "Watch"},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,Y2xpcA=="}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "mime_type", "base_url"),
+    [
+        ("openai", "audio/x-mpeg", None),
+        pytest.param("openai", "audio/x-mpeg", "HTTPS://API.OPENAI.COM:443/v1/", id="official-url-variant"),
+        ("codex", "audio/mpeg", None),
+    ],
+)
+async def test_official_responses_omits_video_without_disrupting_audio_or_tools(
+    tmp_path: Path,
+    provider: str,
+    mime_type: str,
+    base_url: str | None,
+) -> None:
+    """A mixed-media turn keeps the attachment function callable without a separate upload or model request."""
+    model_id = "audio-capable-test-model"
+    config = (
+        {**_OPENAI_RESPONSES, "id": model_id}
+        if provider == "openai"
+        else {
+            "provider": "codex",
+            "id": model_id,
+            "extra_kwargs": {"codex_home": "<codex_home>"},
+        }
+    )
+    if base_url is not None:
+        config["extra_kwargs"] = {"client_params": {"base_url": base_url}}
+    tool = ToolSpec(
+        name="attachment",
+        description="Get a retained attachment by ID.",
+        parameters={
+            "type": "object",
+            "properties": {"action": {"type": "string"}, "attachment_id": {"type": "string"}},
+        },
+        strict=False,
+    )
+    arguments = {"action": "get", "attachment_id": "att_video"}
+    opened = {**_FUNCTION_CALL, "name": tool.name, "arguments": json.dumps(arguments)}
+    call = {**opened, "status": "completed"}
+    reply = _responses_reply(_item_event("added", opened), _item_event("done", call), _completed([call]))
+    built = _Built(tmp_path, config, reply)
+    clip = tmp_path / "opaque.bin"
+    clip.write_bytes(b"clip")
+    message = Message(
+        role="user",
+        content="Listen and watch.\n\nAttachments sent with the current message:\n- att_video (video, clip.mp4)",
+        images=[Image(content=b"image", mime_type="image/png")],
+        audio=[Audio(id="att_clip", filepath=str(clip), mime_type=mime_type)],
+        videos=[Video(id="att_video", content=b"video bytes")],
+    )
+
+    request = ModelRequest(messages=[message], tools=[tool], portable_replay=True)
+    answer = await _turn(built, request)
+
+    assert len(built.requests) == 1
+    assert built.requests[0].method == "POST"
+    assert built.requests[0].url.path.endswith("/responses")
+    body = built.body()
+    assert body["tools"] == [
+        {
+            "type": "function",
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+            "strict": False,
+        },
+    ]
+    assert body["input"][0]["content"] == [
+        {"type": "input_text", "text": f"{message.content}\n\n{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"},
+        {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="},
+        {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,Y2xpcA=="},
+    ]
+    (returned,) = answer.message.tool_calls
+    assert returned["function"]["name"] == tool.name
+    assert json.loads(returned["function"]["arguments"]) == arguments
+
+    result = Message(role="tool", tool_call_id=returned["id"], content="Video saved.")
+    await _turn(built, replace(request, messages=[message, answer.message, result]))
+    assert _ANSWERED_AUDIO_MARKER in built.body(1)["input"][0]["content"][0]["text"]
+    assert "input_audio" not in json.dumps(built.body(1))
+
+
+@pytest.mark.asyncio
+async def test_stored_proxy_response_replays_tools_when_answered_audio_changes_the_prefix(tmp_path: Path) -> None:
+    """Dropping answered audio forces explicit replay, with both the older tool call and its result."""
+    config = {**_OPENAI_RESPONSES, "extra_kwargs": {"base_url": "https://proxy.example/v1", "store": True}}
+    opened = {**_FUNCTION_CALL, "status": "in_progress"}
+    call = {**opened, "status": "completed"}
+    built = _Built(
+        tmp_path,
+        config,
+        _responses_reply(_item_event("added", opened), _item_event("done", call), _completed([call])),
+    )
+    voice = Message(role="user", content="Listen.", audio=[Audio(id="att_voice", content=b"clip", format="mp3")])
+    on_send = AsyncMock()
+    request = ModelRequest(messages=[voice], tools=[_DECISION_TOOL], on_send=on_send)
+    answer = await _turn(built, request)
+    result = Message(role="tool", tool_call_id=call["call_id"], content="Tool result")
+    following = replace(request, messages=[voice, answer.message, result])
+
+    assert built.body()["input"][0]["content"][1]["type"] == "input_audio"
+    assert answer.message.provider_data is not None
+    assert answer.message.provider_data["mindroom_conversation_sha256"]
+    stamp_request_identity(answer.message, built.provider, request)
+    assert not RequestSizer(built.provider, "openai").size(following).reported
+    await _turn(built, following)
+
+    second = built.body(1)
+    assert "previous_response_id" not in second
+    assert _ANSWERED_AUDIO_MARKER in second["input"][0]["content"]
+    assert [item["type"] for item in second["input"][1:]] == ["function_call", "function_call_output"]
+    assert second["input"][-1]["output"] == "Tool result"
+    assert second["tools"] == built.body()["tools"]
+    assert on_send.await_count == len(built.requests) == 2
+    assert [item[0][0]["input"] for item in on_send.await_args_list] == [built.body()["input"], second["input"]]
+
+
+@pytest.mark.asyncio
+async def test_astra_responses_keeps_images_when_answered_audio_is_omitted(tmp_path: Path) -> None:
+    """Replaying a block-based turn without its audio still carries its separately declared images."""
+    built = _Built(tmp_path, _ASTRA_RESPONSES, _responses_reply(*_text_events("ok"), _completed()))
+    text = {"type": "text", "text": "Listen and look."}
+    message = Message(
+        role="user",
+        content=[text.copy()],
+        images=[Image(content=b"image", mime_type="image/png")],
+        audio=[Audio(id="att_clip", content=b"clip", mime_type="audio/mpeg")],
+    )
+    request = ModelRequest(messages=[message], portable_replay=True)
+
+    answer = await _turn(built, request)
+    await _turn(built, replace(request, messages=[message, answer.message, _user("Next")]))
+
+    image = {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="}
+    assert built.body()["input"][0]["content"] == [
+        {**text, "type": "input_text"},
+        image,
+        {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,Y2xpcA=="},
+    ]
+    original, omission, kept = built.body(1)["input"][0]["content"]
+    assert original == {**text, "type": "input_text"}
+    assert _ANSWERED_AUDIO_MARKER in omission["text"]
+    assert kept == image
+    assert message.content == [text]
+
+
+@pytest.mark.asyncio
+async def test_astra_responses_preserves_plain_text_and_image_input(tmp_path: Path) -> None:
+    """Adding audio support leaves the existing text and image request shapes unchanged."""
+    built = _Built(tmp_path, _ASTRA_RESPONSES, _responses_reply(*_text_events("ok"), _completed()))
+    image = Image(content=b"image", mime_type="image/png", detail="high")
+
+    await _turn(built, ModelRequest(messages=[_user("Plain"), Message(role="user", content="Photo", images=[image])]))
+
+    assert built.body()["input"] == [
+        {"role": "user", "content": "Plain"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Photo"},
+                {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U=", "detail": "high"},
+            ],
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("provider", "extra", "omitted"),
+    [
+        ("openai", {}, {"video"}),
+        ("azure", {"azure_endpoint": "https://azure.example"}, {"video"}),
+        ("azure", {"base_url": "https://proxy.example/v1"}, set()),
+        ("deepseek", {}, {"video"}),
+        ("zai", {}, set()),
+        ("kimi", {}, set()),
+        ("groq", {}, {"audio", "file", "video"}),
+        ("groq", {"client_params": {"base_url": "https://proxy.example/"}}, set()),
+        ("cerebras", {}, {"audio", "file", "video"}),
+        ("cerebras", {"client_params": {"base_url": "https://proxy.example/"}}, set()),
+        ("openai", {"base_url": "https://api.groq.com/openai/v1/"}, {"audio", "file", "video"}),
+        (
+            "openai",
+            {"base_url": "https://proxy.example/v1", "client_params": {"base_url": "https://api.deepseek.com/v1/"}},
+            {"video"},
+        ),
+    ],
+)
+def test_chat_media_limits_follow_the_endpoint(
+    tmp_path: Path,
+    provider: str,
+    extra: dict[str, Any],
+    omitted: set[str],
+) -> None:
+    """Default endpoints and overrides take their own protocol's media, regardless of the configured provider."""
+    config = ModelConfig(provider=provider, id="test-model", extra_kwargs=extra)
+    assert build_provider(config, _runtime(tmp_path)).capabilities.omitted_media == omitted
+    if provider == "cerebras" and not extra:
+        via_env = build_provider(config, _runtime(tmp_path, CEREBRAS_BASE_URL="https://proxy.example/"))
+        assert not via_env.capabilities.omitted_media
 
 
 @pytest.mark.asyncio
@@ -1996,7 +2187,7 @@ async def test_attachments_deleted_since_their_turn_are_sent_as_the_media_note(
     """A turn whose attachment files were cleaned up still runs: its text is sent with the media fallback's note.
 
     The first attempt finds the photo gone and the retry without it the report, so neither attempt reaches the
-    provider, and the request goes once without any of the media.
+    provider, and the request goes once without any of the media, with a note naming both.
     """
     gone = tmp_path / "cleaned-up"
     photo, report = gone / "att_photo.png", gone / "att_report.pdf"
@@ -2013,7 +2204,10 @@ async def test_attachments_deleted_since_their_turn_are_sent_as_the_media_note(
 
     body = built.body()
     sent = body["messages"][0] if "messages" in body else body["input"][0]
-    assert sent["content"] == f"Compare these.\n\n{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+    assert sent["content"] == (
+        f"Compare these.\n\n{_FALLBACK_MARKER}\nNot sent: image (att_photo), file (att_report).\n"
+        f"{INLINE_MEDIA_FALLBACK_PROMPT}"
+    )
     assert [log["path"] for log in logs if log["event"] == "media_file_unreadable"] == [str(photo), str(report)]
     assert len(built.requests) == 1
 
@@ -3179,7 +3373,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
         assert adapter.capabilities.native_compaction is True
         assert adapter.capabilities.sticky_replay_recovery is not None
         assert adapter.capabilities.replay_reset_scope == "OpenRouter:openai/gpt-6.2-sol:https://openrouter.ai/api/v1"
-        assert adapter.capabilities.omitted_media == frozenset({"audio"})
+        assert not adapter.capabilities.omitted_media
         assert adapter.capabilities.native_tool_search is False
         await complete(adapter, ModelRequest(messages=[_user()]))
 
@@ -3331,6 +3525,7 @@ def test_codex_native_compaction_follows_the_endpoint_and_never_recovers_sticky_
     assert adapter.capabilities.native_compaction is expected
     assert adapter.capabilities.sticky_replay_recovery is None
     assert adapter.capabilities.replay_reset_scope is None
+    assert adapter.capabilities.omitted_media == ({"video"} if base_url == "https://api.openai.com/v1" else set())
 
 
 @pytest.mark.asyncio
@@ -5907,7 +6102,8 @@ def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path, model_
     assert (gpt5.native_tool_search, gpt5.native_compaction) == (False, False)
     assert stored.native_compaction is False
     assert (proxied.capabilities.native_tool_search, proxied.capabilities.native_compaction) == (False, False)
-    assert recent.capabilities.omitted_media == frozenset({"audio", "video"})
+    assert recent.capabilities.omitted_media == frozenset({"video"})
+    assert not proxied.capabilities.omitted_media
 
 
 @pytest.mark.asyncio

@@ -29,7 +29,6 @@ import pytest
 from mindroom import interactive, response_runner
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli import cli_approval_waits
-from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
 from mindroom.agent_cli.session import CliAuthenticationError, CliTurnOwner, TurnToolRegistry
 from mindroom.ai_runtime import queued_message_signal_context
@@ -185,6 +184,7 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.approval_exemptions import register_tool_approval_exemption
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
     StreamingPresentation,

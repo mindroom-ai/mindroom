@@ -855,7 +855,7 @@ async def test_peer_delivery_rechecks_requester_access_without_reload(
     def requester_access(*_args: object) -> JobGrant:
         return access
 
-    monkeypatch.setattr(coordinator, "_requester_access", requester_access)
+    monkeypatch.setattr("mindroom.delegation.lifecycle.requester_access", requester_access)
     note = "Review the appendix"
 
     async def revoke_and_send() -> None:

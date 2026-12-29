@@ -20,7 +20,7 @@ Choose a task or match the URL fragment:
   `#mcp-servers` `#http-routes` `#reading-a-room` `#posting-to-a-room` `#an-agents-terminals` `#the-callers-own-connections` `#websocket-routes`
 
 - Plugin context & lifecycle: `page__plugins__plugin-context-lifecycle.md`
-  `#plugin-context` `#plugin-lifecycle`
+  `#plugin-context` `#plugin-lifecycle` `#model-stages`
 
 - Build a memory backend: `page__plugins__build-a-memory-backend.md`
   `#memory-backends` `#minimal-provider` `#activation-and-reloads` `#calls-and-results` `#prompt-reuse-and-reply-references`

@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 import httpx
 import typer
 
-from mindroom import constants
+from mindroom import constants, storage_format
 from mindroom.ai_policy import check_tags_allowed
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import RuntimePaths, env_key_for_provider
@@ -54,7 +54,6 @@ from mindroom.providers.ollama.settings import ollama_client_options
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.runtime_env_policy import VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.startup_errors import PermanentStartupError
-from mindroom.storage_format import CURRENT_STORAGE_FORMAT_VERSION, StorageFormatError, check_storage_format
 
 from .config import (
     activate_cli_runtime,
@@ -148,12 +147,12 @@ def doctor(config_path: Path | None = None, storage_path: Path | None = None) ->
 def _check_storage_format(runtime_paths: RuntimePaths) -> tuple[bool, int, int, int]:
     """Report the read-only storage-format inspection before any other diagnostics."""
     try:
-        statuses = check_storage_format(runtime_paths)
-    except StorageFormatError as exc:
+        statuses = storage_format.check_storage_format(runtime_paths)
+    except storage_format.StorageFormatError as exc:
         print_literal("[red]✗[/red] ", exc)
         return False, 0, len(exc.volumes), 0
 
-    target = CURRENT_STORAGE_FORMAT_VERSION
+    target = storage_format.CURRENT_STORAGE_FORMAT_VERSION
     summaries = []
     for volume in statuses:
         label = "Storage format" if len(statuses) == 1 else f"Storage format ({volume.label})"
@@ -631,7 +630,7 @@ def _print_validation(
     return 0, 0, 1
 
 
-def _check_single_provider(
+def _check_single_provider(  # noqa: PLR0911 - one result per provider route
     provider: str,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -640,6 +639,9 @@ def _check_single_provider(
 ) -> tuple[int, int, int]:
     """Validate permitted models on one canonical route. Returns (passed, failed, warnings)."""
     if provider == "vertexai_claude":
+        if config.model_stage is not None:
+            print_literal("[yellow]![/yellow] ", "vertexai_claude: skipping bare connection probe with a model stage")
+            return 0, 0, 1
         passed = failed = warnings = 0
         for model_config in models.values():
             valid, detail = _validate_vertexai_claude_connection(model_config, runtime_paths)

@@ -96,7 +96,7 @@ from tests.runtime_fixture_helpers import (
 )
 from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_mocks import install_model_providers
-from tests.test_event_journal_store import admit, edit, text
+from tests.test_event_journal_store import admit, edit, projection, text
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
@@ -129,6 +129,18 @@ MEMORY_FUNCTIONS = {"memory"}
 
 def _ms(seconds_after_t0: float) -> int:
     return int((T0 + seconds_after_t0) * 1000)
+
+
+async def _settle_room_history(store: PrincipalStore, *, exhausted_server: bool = True) -> None:
+    recovery = await store.room_history_recovery(ROOM)
+    assert recovery is not None
+    await store.settle_room_history_recovery(
+        recovery,
+        exhausted_server=exhausted_server,
+        unreadable=False,
+        attempted_policy_rank=1,
+        expected_membership_epoch=await store.membership_epoch(ROOM),
+    )
 
 
 @dataclass
@@ -1101,6 +1113,7 @@ async def test_a_reload_governs_every_turn_that_starts_after_it(
     async def reload_while_the_lobby_is_read(*, room_id: str, thread_id: str | None) -> None:
         del room_id, thread_id
         current["config"] = reloaded
+        await _settle_room_history(listening.journal)
 
     hydrator = cast("_Hydrator", listening.bot.conversation_reader.hydrator)
     hydrator._ensure_hydrated.side_effect = reload_while_the_lobby_is_read
@@ -1618,6 +1631,7 @@ async def test_a_sync_gap_repaired_after_newer_messages_arrived_is_heard(listeni
     async def repair(*, room_id: str, thread_id: str | None) -> None:
         assert (room_id, thread_id) == (ROOM, None)
         await listening.say("$in-gap", 20)
+        await _settle_room_history(listening.journal)
 
     hydrator = cast("_Hydrator", listening.bot.conversation_reader.hydrator)
     hydrator._ensure_hydrated.side_effect = repair
@@ -1626,6 +1640,67 @@ async def test_a_sync_gap_repaired_after_newer_messages_arrived_is_heard(listeni
 
     assert listening.turns.heard() == ["$in-gap", "$after-gap"]
     assert listening.marker_event() == "$after-gap"
+
+
+@pytest.mark.parametrize("exhausted_server", [True, False], ids=["repaired", "truncated"])
+async def test_a_sync_gap_recorded_after_repair_holds_the_marker(
+    listening: _Listening,
+    monkeypatch: pytest.MonkeyPatch,
+    exhausted_server: bool,
+) -> None:
+    """A new gap and even its partially installed history cannot move the durable marker before settlement."""
+    await listening.service._poll_once(T0)
+    before = listening.marker()
+    hydrator = cast("_Hydrator", listening.bot.conversation_reader.hydrator)
+    repair = hydrator.repair_room_history
+
+    async def loss_after_repair(room_id: str) -> None:
+        await repair(room_id)
+        await record_room_history_recovery(listening.journal, room_id)
+        await listening.say("$after-gap", 30)
+
+    with monkeypatch.context() as timing:
+        timing.setattr(hydrator, "repair_room_history", loss_after_repair)
+        await listening.service._poll_once(T0 + 100)
+
+    assert listening.marker() == before
+    assert listening.turns.heard_in(ROOM) == []
+    recovery = await listening.journal.room_history_recovery(ROOM)
+    assert recovery is not None
+    assert await listening.journal.install_room_history_recovery_chunk(
+        recovery,
+        events=(projection("$in-gap", room_id=ROOM, sender=ALICE, ts=_ms(20)),),
+        expected_membership_epoch=await listening.journal.membership_epoch(ROOM),
+    )
+    await listening.restarted()._poll_once(T0 + 110)
+    assert listening.marker() == before
+    assert listening.turns.heard_in(ROOM) == []
+
+    await _settle_room_history(listening.journal, exhausted_server=exhausted_server)
+    restarted = listening.restarted()
+    await restarted._poll_once(T0 + 120)
+    await restarted._poll_once(T0 + 130)
+
+    assert listening.turns.heard_in(ROOM) == [["$in-gap", "$after-gap"]]
+    assert listening.marker_event() == "$after-gap"
+
+
+async def test_a_sync_gap_recorded_during_the_final_refetch_holds_the_marker(listening: _Listening) -> None:
+    """A timed-out refetch rechecks the gap before skipping a row that may follow missing history."""
+    await listening.service._poll_once(T0)
+    await _owe_refetch(listening, "$pending", 20)
+    await listening.service._poll_once(T0 + 100)
+    before = listening.marker()
+
+    async def lose_history(_requests: Sequence[RefreshRequest]) -> None:
+        await record_room_history_recovery(listening.journal, ROOM)
+
+    hydrator = cast("_Hydrator", listening.bot.conversation_reader.hydrator)
+    hydrator.resolve_refreshes.side_effect = lose_history
+    await listening.service._poll_once(T0 + 701)
+
+    assert listening.marker() == before
+    assert listening.turns.heard_in(ROOM) == []
 
 
 async def test_listening_turned_off_and_on_starts_again_at_the_newest_message(listening: _Listening) -> None:

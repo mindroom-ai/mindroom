@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
-from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.json_utils import has_only_finite_numbers, object_with_unique_keys
 from mindroom.scheduling.errors import SchedulingError
@@ -38,7 +37,6 @@ from mindroom.tool_system.tool_schema import tool_parameters
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallRefusal
     from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -183,7 +181,6 @@ def unschedulable_reason(
 def _resolve_live_function(
     live: _LiveTools | None,
     tool_name: str,
-    runtime_paths: RuntimePaths,
     toolkit_name: str | None = None,
 ) -> LiveFunction | str:
     """Find the function a scheduled call can run, the one the run offers by that name, or return why it cannot."""
@@ -191,10 +188,6 @@ def _resolve_live_function(
     if (reason := unschedulable_reason(tool_name, function, stored_toolkit=toolkit_name)) is not None:
         return reason
     assert function is not None
-    if requires_exact_worker_approval(function.name, function.registered_toolkit) and auxiliary_scratch_selected(
-        runtime_paths,
-    ):
-        return "Auxiliary scratch worker commands require a direct human reply and cannot run as a scheduled call."
     return LiveFunction(
         function=function,
         authored_confirmation=function.gate is ToolGate.CONFIRM,
@@ -205,16 +198,16 @@ def prepare_scheduled_call(
     tool_name: str,
     arguments_json: str,
     *,
-    runtime_paths: RuntimePaths,
+    context: ToolRuntimeContext,
 ) -> tuple[LiveFunction, dict[str, object]]:
     """Resolve the function and arguments a new scheduled call stores, or raise why it cannot."""
-    resolved = _resolve_live_function(_LIVE_TOOLS.get(), tool_name, runtime_paths)
+    resolved = _resolve_live_function(_LIVE_TOOLS.get(), tool_name)
     if isinstance(resolved, str):
         _raise_unschedulable(resolved)
     arguments = _parse_arguments(arguments_json)
     if isinstance(arguments, str):
         _raise_unschedulable(arguments)
-    invalid = _invalid_arguments(resolved.function, arguments)
+    invalid = _invalid_arguments(resolved.function, arguments, context)
     if invalid is not None:
         _raise_unschedulable(invalid)
     return resolved, arguments
@@ -311,7 +304,7 @@ def _prepare_run(  # noqa: PLR0911 - one refusal per broken condition
         and arguments.get("worker") is not None
     ):
         return "cancel this legacy schedule, reschedule it with `run_worker_command` and obtain fresh approval"
-    resolved = _resolve_live_function(live, call.tool_name, context.runtime_paths, call.toolkit_name)
+    resolved = _resolve_live_function(live, call.tool_name, call.toolkit_name)
     if isinstance(resolved, str):
         return resolved
     if arguments_json is not None:
@@ -324,7 +317,7 @@ def _prepare_run(  # noqa: PLR0911 - one refusal per broken condition
             call.approved_scope != ANY_ARGUMENTS or resolved.authored_confirmation
         ):
             return _REFUSALS["arguments"]
-    invalid = _invalid_arguments(resolved.function, arguments)
+    invalid = _invalid_arguments(resolved.function, arguments, context)
     if invalid is not None:
         return invalid
     approver_id = resolve_tool_approval_approver(context.config, context.runtime_paths, call.requester_id)
@@ -359,8 +352,12 @@ def _hidden_entrypoint_arguments_valid(
     return True
 
 
-def _invalid_arguments(function: ToolFunction, arguments: dict[str, object]) -> str | None:
-    """Return why arguments do not fit the function's current schema, or None."""
+def _invalid_arguments(
+    function: ToolFunction,
+    arguments: dict[str, object],
+    context: ToolRuntimeContext,
+) -> str | None:
+    """Return why the live function cannot accept these scheduled arguments, or None."""
     schema = dict(function.parameters)
     unknown = set(arguments) - set(schema.get("properties", {}))
     try:
@@ -378,7 +375,8 @@ def _invalid_arguments(function: ToolFunction, arguments: dict[str, object]) -> 
         )
     ):
         return "the arguments do not match the tool's current parameters"
-    return None
+    rejection = function.scheduled_call_rejection
+    return rejection(context, arguments) if rejection is not None else None
 
 
 def _refused(task_id: str, reason: str, *, advice: str = "") -> ToolOutcome:

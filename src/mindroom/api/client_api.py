@@ -4,15 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute, iter_route_contexts
 from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
-from starlette.routing import Route
 
 from mindroom.api.agent_activity import router as agent_activity_router
 from mindroom.api.agent_profiles import router as agent_profiles_router
+from mindroom.api.agent_terminals import direct_router as agent_terminals_direct_router
 from mindroom.api.agent_terminals import router as agent_terminals_router
 from mindroom.api.app_state import share_app_state
 from mindroom.api.auth import verify_user
@@ -30,7 +29,7 @@ from mindroom.api.room_triggers import client_router as client_triggers_router
 from mindroom.api.room_triggers import router as room_triggers_router
 from mindroom.api.secret_requests import require_olm_secret_answer
 from mindroom.api.secret_requests import router as secret_requests_router
-from mindroom.api.workspace_files import DIRECT_HTTP_ONLY_ENDPOINTS
+from mindroom.api.workspace_files import direct_router as workspace_files_direct_router
 from mindroom.api.workspace_files import router as workspace_files_router
 from mindroom.call_transcripts.routes import router as call_transcripts_router
 from mindroom.http_validation import validation_error_response
@@ -42,11 +41,12 @@ from mindroom.plugin_http import (
     require_room_messenger,
     require_room_reader,
 )
+from mindroom.voice_calls import direct_router as voice_calls_direct_router
 from mindroom.voice_calls import router as voice_calls_router
 
 if TYPE_CHECKING:
     from fastapi.dependencies.models import Dependant
-    from fastapi.routing import RouteContext
+    from fastapi.routing import APIRoute, RouteContext
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 __all__ = ["CLIENT_API_ROUTERS", "create_client_api_app", "install_client_api_routes"]
@@ -66,6 +66,12 @@ CLIENT_API_ROUTERS = (
     client_triggers_router,
     agent_terminals_router,
     agent_activity_router,
+)
+_DIRECT_CLIENT_API_ROUTERS = (
+    recall_router,
+    voice_calls_direct_router,
+    workspace_files_direct_router,
+    agent_terminals_direct_router,
 )
 
 _MATRIX_PLUGIN_AUTH = (require_client_user, require_room_member, require_room_reader, require_room_messenger)
@@ -106,69 +112,11 @@ class _ClientNoStoreHeaderMiddleware:
         await self.app(scope, receive, no_store)
 
 
-def _include_http_only_routes(target_app: FastAPI, router: APIRouter) -> None:
-    # Resolve inclusion metadata before filtering, so nested prefixes and dependencies are retained.
-    included = APIRouter()
-    included.include_router(router)
-    for route in iter_route_contexts(included.routes):
-        original = route.original_route
-        if not isinstance(original, Route) or any(
-            route.endpoint is endpoint for endpoint in DIRECT_HTTP_ONLY_ENDPOINTS
-        ):
-            continue
-        assert route.path is not None
-        assert route.endpoint is not None
-        if not isinstance(original, APIRoute):
-            target_app.add_route(
-                route.path,
-                route.endpoint,
-                methods=sorted(route.methods) if route.methods else None,
-                name=route.name,
-                include_in_schema=route.include_in_schema,
-            )
-            continue
-        target_app.router.add_api_route(
-            route.path,
-            route.endpoint,
-            methods=route.methods,
-            name=route.name,
-            route_class_override=type(original),
-            response_model=route.response_model,
-            status_code=route.status_code,
-            tags=route.tags,
-            dependencies=route.dependencies,
-            summary=route.summary,
-            description=route.description,
-            response_description=route.response_description,
-            responses=route.responses,
-            deprecated=route.deprecated,
-            operation_id=route.operation_id,
-            response_model_include=route.response_model_include,
-            response_model_exclude=route.response_model_exclude,
-            response_model_by_alias=route.response_model_by_alias,
-            response_model_exclude_unset=route.response_model_exclude_unset,
-            response_model_exclude_defaults=route.response_model_exclude_defaults,
-            response_model_exclude_none=route.response_model_exclude_none,
-            include_in_schema=route.include_in_schema,
-            response_class=route.response_class,
-            callbacks=route.callbacks,
-            openapi_extra=route.openapi_extra,
-            generate_unique_id_function=route.generate_unique_id_function,
-            strict_content_type=route.strict_content_type,
-            max_body_size=route.max_body_size,
-            form_limits=original.form_limits or None,
-        )
-
-
 def install_client_api_routes(target_app: FastAPI, *, include_websockets: bool) -> None:
     """Install the built-in routers, omitting WebSockets and direct-only routes from the Matrix view."""
-    if include_websockets:
-        target_app.include_router(recall_router)  # Recall is not a Matrix HTTP route.
-    for router in CLIENT_API_ROUTERS:
-        if include_websockets:
-            target_app.include_router(router)
-        else:
-            _include_http_only_routes(target_app, router)
+    routers = _DIRECT_CLIENT_API_ROUTERS + CLIENT_API_ROUTERS if include_websockets else CLIENT_API_ROUTERS
+    for router in routers:
+        target_app.include_router(router)
 
 
 async def _client_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:

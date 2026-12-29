@@ -75,7 +75,7 @@ from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
-    content_fits_normal_event,
+    calculate_event_size,
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
 from mindroom.reply_lifecycle import ApprovalFailureKind
@@ -97,6 +97,7 @@ from tests.support.approvals import (
     approval_transport_for_test,
     handle_card_response_for_test,
     initialize_approval_store_for_test,
+    undecryptable_target,
 )
 
 if TYPE_CHECKING:
@@ -215,7 +216,7 @@ async def test_long_reply_denial_reason_keeps_the_terminal_card_edit_sendable(
     edit = build_matrix_edit_content("$approval", terminal_content(card, status="denied", reason=reason))
     assert len(reason) >= 100
     assert reply.startswith(reason)
-    assert content_fits_normal_event(edit)
+    assert calculate_event_size(edit) <= _MATRIX_EVENT_HARD_LIMIT
     encrypted_size = _calculate_delivery_event_size(
         edit,
         room_id="!room:localhost",
@@ -620,6 +621,40 @@ async def test_legacy_action_for_unreadable_room_is_ignored(tmp_path: Path, erro
     assert warning.call_args.kwargs["room_id"] == "!room:localhost"
     assert warning.call_args.kwargs["card_event_id"] == "$approval"
     assert error_code in warning.call_args.kwargs["transport_reason"]
+
+
+@pytest.mark.asyncio
+async def test_reply_to_undecryptable_target_is_not_consumed(tmp_path: Path) -> None:
+    """The approval manager leaves the reply available to normal text ingress, without claiming it."""
+    room_id = "!room:localhost"
+    cards = MagicMock()
+    cards.approvals.approval_card = AsyncMock(return_value=None)
+    reader = MagicMock(
+        running=True,
+        client=MagicMock(room_get_event=AsyncMock(return_value=undecryptable_target(room_id, "$old"))),
+        approval_room_ids=frozenset({room_id}),
+    )
+    transport = approval_transport_for_test(lambda name: reader if name == "code" else None, cards=cards)
+    manager = approval_manager_for_test(
+        test_runtime_paths(tmp_path),
+        cards=cards,
+        resolve_approval_action_delivery=transport.resolve_approval_action_delivery,
+    )
+    before_consume = AsyncMock()
+
+    result = await handle_card_response_for_test(
+        manager,
+        room_id=room_id,
+        sender_id="@approver:localhost",
+        card_event_id="$old",
+        status="denied",
+        reason="Ordinary reply",
+        authorize_responder=lambda _entity_name: True,
+        before_consume=before_consume,
+    )
+
+    assert result.consumed is False
+    before_consume.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1682,6 +1717,49 @@ def _approval_card_content(*, arguments_truncated: bool = False) -> dict[str, An
     return content
 
 
+@pytest.mark.parametrize("count", [1, 90], ids=["fits", "over_display_budget"])
+def test_approval_notice_escapes_directional_and_invisible_controls(count: int) -> None:
+    tool_name = "read_<file>\u202e"
+    arguments = {"path\u200b": "café<&\u202etxt\u2069\x7f" * count}
+    event_arguments = _build_event_arguments(arguments)
+    assert not event_arguments.truncated
+    now = datetime.now(UTC)
+    card = ApprovalManager._pending_event_content(
+        approval_id="approval-1",
+        tool_name=tool_name,
+        arguments=event_arguments.preview,
+        arguments_truncated=event_arguments.truncated,
+        agent_name="code",
+        thread_id=None,
+        requester_id="@user:localhost",
+        approver_user_id="@user:localhost",
+        requested_at=now,
+        expires_at=now + timedelta(minutes=5),
+    )
+
+    assert card["tool_name"] == tool_name
+    assert card["arguments"] == arguments
+    assert "arguments_truncated" not in card
+    assert r"read_<file>\u202e" in card["body"]
+    assert r"read_&lt;file&gt;\u202e" in card["formatted_body"]
+    for body in (card["body"], card["formatted_body"]):
+        assert not any(char in body for char in "\u200b\u202e\u2069\x7f")
+        if count == 1:
+            assert r"path\u200b" in body
+            assert r"\u202etxt\u2069\u007f" in body
+            assert "React ✅ to approve" in body
+        else:
+            assert "review them in MindRoom Chat" in body
+            assert "React ✅" not in body
+            assert "React ❌ to deny · Reply to this message to deny with a reason" in body
+    if count == 1:
+        assert "café<&" in card["body"]
+        assert "café&lt;&amp;" in card["formatted_body"]
+    denied = terminal_content(card, status="denied", reason=None)
+    assert r"read_<file>\u202e" in denied["body"]
+    assert r"read_&lt;file&gt;\u202e" in denied["formatted_body"]
+
+
 def test_approval_arguments_preview_marks_sanitizer_truncation() -> None:
     arguments = {f"k{index}": index for index in range(30)}
     event_arguments = _build_event_arguments(arguments)
@@ -1704,6 +1782,10 @@ def test_approval_arguments_preview_marks_sanitizer_truncation() -> None:
     )
 
     assert card["arguments_truncated"] is True
+    for body in (card["body"], card["formatted_body"]):
+        assert "React ✅" not in body
+        assert "review them in MindRoom Chat" in body
+        assert "React ❌ to deny · Reply to this message to deny with a reason" in body
 
 
 def test_approval_arguments_preview_marks_nested_sanitizer_truncation() -> None:

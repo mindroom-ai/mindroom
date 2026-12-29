@@ -758,6 +758,9 @@ See [Kubernetes Tailnet SSH](../../../docs/tailnet-ssh.md#kubernetes) for setup,
 
 ## Matrix Managed Account Authentication
 
+If `matrix.homeserverUrl` points to an internal service, optionally set `matrix.publicHomeserverUrl` to the browser-facing URL for [personal Matrix login](../../../docs/connections-portal.md#matrix-account) and Desktop pairing.
+The chart passes it as `MATRIX_PUBLIC_HOMESERVER` and omits it when empty (the default).
+
 `matrix.managedAccountAuth` selects how MindRoom creates and logs in its router, agent, team, and internal-user Matrix accounts.
 The default `password` mode uses `matrix.registrationToken` when the homeserver requires token-gated registration.
 The `appservice` mode creates passwordless accounts and requires `matrix.appserviceToken`:
@@ -765,6 +768,7 @@ The `appservice` mode creates passwordless accounts and requires `matrix.appserv
 ```yaml
 matrix:
   homeserverUrl: http://matrix.example.svc.cluster.local:8008
+  publicHomeserverUrl: https://matrix.example.com
   serverName: example.com
   managedAccountAuth: appservice
   appserviceToken:

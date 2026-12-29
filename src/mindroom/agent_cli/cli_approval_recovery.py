@@ -7,7 +7,6 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import response_cli_lifetime
 from mindroom.agent_cli.minimal_agent import bind_minimal_owner, minimal_context_documents, prepare_minimal_catalog
 from mindroom.agent_cli.projection import register_cli_media
@@ -40,9 +39,11 @@ from mindroom.response_turn import (
 )
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolCallStep, execute_agent_tool_call
+from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey
+from mindroom.tool_system.tool_environment import worker_env_scope
 from mindroom.turn_continuation import continuation_decision_from_tools
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, restamp_derived_turn_restrictions
@@ -227,6 +228,9 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                     requirement=requirement,
                     authorize=lambda: authorize(binding),
                 )
+            # Never substitute another shell's environment for exports from the ended Bash.
+            if payload.uses_bash_exports:
+                resources.enter_context(worker_env_scope({}))
             stream = stream_cli_events(events)
             async with closing_async_stream(stream):
                 async for event in stream:

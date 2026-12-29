@@ -91,11 +91,13 @@ from tests.approval_continuation_helpers import (
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
+from tests.history_helpers import _completed_team_run, _team_session
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
 from tests.support.approvals import handle_card_response_for_test, initialize_approval_store_for_test
 from tests.support.common import TEST_PASSWORD
 from tests.support.plugins import GENERATION_PROBE_TOOL, publish_test_plugins, write_generation_probe_plugin
+from tests.support.sessions import seed_session
 from tests.support.turn_deps import install_runtime_journal_support
 from tests.support.turn_inputs import make_pending_event, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message, patch_response_runner_module
@@ -1083,7 +1085,7 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
     monkeypatch.setattr(
         named,
         "lease_configured_primary_worker_manager",
-        lambda _paths: _static_worker_manager_lease(backend),
+        lambda _paths, **_kwargs: _static_worker_manager_lease(backend),
     )
     with idle_worker_cleanup_owner():
         with pytest.raises(ResponsePausedForApproval) as raised:
@@ -3294,6 +3296,73 @@ def _shown(bot: AgentBot) -> str:
     content = bot.client.room_send.await_args_list[-1].kwargs["content"]
     shown = content.get("m.new_content", content)
     return str(tool_markers_in_text(shown)["body"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit", "replayed_runs", "fold_after_request"),
+    [(3, 1, None), (1, 0, None), (1, 0, 1), (1, 0, 2), (0, 0, None), (None, 2, None)],
+    ids=["available", "spent", "folded-spent", "folded-after-approval", "zero", "unrestricted"],
+)
+async def test_team_approval_keeps_the_scheduled_history_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int | None,
+    replayed_runs: int,
+    fold_after_request: int | None,
+) -> None:
+    """Folding inline context before or after approval neither refunds its slot nor replaces the task."""
+    leader = [delegate("call-team", "checker", "Check it"), answer("Consensus.")]
+    if fold_after_request is not None:
+        write = tool_call("delegate_task_to_member", "call-writer", member_id="writer", task="Draft it")
+        leader.insert(fold_after_request - 1, calls(write, metrics=usage(1_000_000, 1)))
+    folding = fold_after_request is not None
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=leader,
+        writer=[answer("Draft.")] if folding else (),
+        checker=[calls(tool_call("touch", "call-touch", label="sample")), answer("Checked.")],
+        approval_rules=_TOUCH_NEEDS_APPROVAL,
+        context_window=4000 if folding else None,
+    )
+    summary = "Folded earlier context."
+    if folding:
+        install_model_providers(monkeypatch, {"summary": summary_model(summary)})
+    team.config.teams["squad"].num_history_runs = 2
+    past = [_completed_team_run(f"past-{i}", team_id="squad") for i in range(3)]
+    seed_session(team.storage, _team_session(SESSION_ID, team_id="squad", runs=past))
+    budget = ScheduledHistoryBudget(limit=limit, source_event_id=EVENT_ID) if limit is not None else None
+    request = replace(_request("Check the forecast."), scheduled_history_budget=budget)
+
+    async with _approving_team_bot(team, streaming=False) as (bot, cards):
+        with _older_thread_history(bot):
+            await bot._response_runner.generate_team_response_helper(
+                request,
+                member_names=team.member_names,
+                team_mode="coordinate",
+            )
+        assert _card_calls(cards) == [("touch", "call-touch")]
+        continuation = await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID)
+        assert continuation is not None
+        assert (continuation.state, continuation.scheduled_history_budget) == ("waiting", budget)
+        assert len(team.models["default"].requests) == (2 if fold_after_request == 1 else 1)
+        await _approve(bot, "$card-1")
+
+    requests = team.models["default"].requests
+    assert len(requests) == (3 if folding else 2)
+    expected = [message.get_content_string() for run in past[len(past) - replayed_runs :] for message in run.messages]
+    for number, sent in enumerate(requests, start=1):
+        phase = f"leader request {number}"
+        folded = fold_after_request is not None and number > fold_after_request
+        text = "\n".join(message.get_content_string() for message in sent.messages if message.role != "system")
+        summaries = [message.meta.compaction_summary for message in sent.messages if message.meta.compaction_summary]
+        assert summaries == (["run"] if folded else []), phase
+        assert text.count(summary) == int(folded), phase
+        assert request.prompt in text, phase
+        assert text.count("older text") == (0 if limit == 0 or folded else 1), phase
+        history = [message.get_content_string() for message in sent.messages if message.from_history]
+        assert history == expected, phase
 
 
 @pytest.mark.asyncio

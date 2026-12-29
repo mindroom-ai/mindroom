@@ -14,7 +14,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import patch
 
 import pytest
@@ -24,11 +24,13 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory._semantic_file_search as semantic_file_search
 import mindroom.memory.file_backend as file_backend_module
 import mindroom.memory.functions as memory_functions
+from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeRerankerConfig, RerankerConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import AgentMemorySearchConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.memory import MemoryTools
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.file_memory_knowledge import resolve_file_memory_knowledge
 from mindroom.knowledge.read_protocol import DISTANCE_KEY, SearchHit
@@ -2181,6 +2183,90 @@ async def test_file_backend_memory_crud_and_scope(config: Config) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("daily", [False, True], ids=["entrypoint", "daily"])
+@pytest.mark.parametrize("action", ["update", "delete"])
+async def test_file_backend_keeps_acknowledged_append_during_edit(
+    action: Literal["update", "delete"],
+    daily: bool,
+    storage_path: Path,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An edit of one snapshot must not replace away another caller's appended fact."""
+    config.memory.search.mode = "keyword"
+    runtime_paths = runtime_paths_for(config)
+    editor = MemoryTools("general", config, runtime_paths)
+    writer = MemoryTools("general", config, runtime_paths)
+    workspace = agent_workspace_root_path(storage_path, "general")
+    target = workspace / ("memory/2026-06-13.md" if daily else "MEMORY.md")
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        "Old note.\nKeep this note.\n" if daily else "# Memory\n\n- [id=m_old] Old note.\n",
+        encoding="utf-8",
+    )
+    memory_id = "file:memory/2026-06-13.md:1" if daily else "m_old"
+
+    rewrite_ready = threading.Event()
+    resume_rewrite = threading.Event()
+    append_started = threading.Event()
+    append_line = file_backend_module._append_scope_markdown_line
+
+    def pause_publish(directory_fd: int, filename: str, payload: bytes, *, file_mode: int | None) -> None:
+        rewrite_ready.set()
+        assert resume_rewrite.wait(10), "test did not release the edit"
+        atomic_write_bytes_at(directory_fd, filename, payload, file_mode=file_mode)
+
+    def observe_append(scope_path: Path, relative_path: Path, line: str, *, initial_text: bytes) -> None:
+        if scope_path == workspace:
+            append_started.set()
+        append_line(scope_path, relative_path, line, initial_text=initial_text)
+
+    async def append_fact() -> str:
+        if daily:
+            result = await asyncio.to_thread(append_agent_daily_memory, "New fact.", "general", config)
+            assert result["metadata"]["source_file"] == target.relative_to(workspace).as_posix()
+            return result["memory"]
+        return await writer.memory("add", content="New fact.")
+
+    monkeypatch.setattr(file_backend_module, "atomic_write_bytes_at", pause_publish)
+    monkeypatch.setattr(file_backend_module, "_append_scope_markdown_line", observe_append)
+    with patch.object(file_backend_module, "datetime") as clock:
+        clock.now.return_value = datetime(2026, 6, 13, 12, tzinfo=UTC)
+        async with asyncio.TaskGroup() as tasks:
+            edit = tasks.create_task(
+                editor.memory(action, memory_id=memory_id, content="Corrected note." if action == "update" else None),
+            )
+            try:
+                assert await asyncio.to_thread(rewrite_ready.wait, 5), "edit did not reach publication"
+                append = tasks.create_task(append_fact())
+                assert await asyncio.to_thread(append_started.wait, 5), "append did not reach the writer"
+                assert (
+                    await asyncio.wait_for(
+                        MemoryTools("calculator", config, runtime_paths).memory("add", content="Independent fact."),
+                        5,
+                    )
+                    == "Memorized: Independent fact."
+                )
+                # An unlocked append can acknowledge while the stale replacement is paused.
+                await asyncio.wait({append}, timeout=0.5)
+            finally:
+                resume_rewrite.set()
+
+    assert edit.result() == (
+        f"Updated memory [id={memory_id}]: Corrected note."
+        if action == "update"
+        else f"Deleted memory [id={memory_id}]"
+    )
+    assert append.result() == ("New fact." if daily else "Memorized: New fact.")
+    reopened = MemoryTools("general", config, runtime_paths)
+    assert "New fact." in await reopened.memory("list"), "an acknowledged append disappeared"
+    if action == "update":
+        assert await reopened.memory("get", memory_id=memory_id) == f"[id={memory_id}] Corrected note."
+    else:
+        assert await reopened.memory("get", memory_id=memory_id) == f"No memory found with id={memory_id}"
+
+
+@pytest.mark.asyncio
 async def test_file_backend_can_update_and_delete_unstructured_file_memory_line(
     storage_path: Path,
     config: Config,
@@ -2583,6 +2669,42 @@ async def test_file_backend_append_writes_header_and_separator(storage_path: Pat
     assert entrypoint.read_text(encoding="utf-8") == (
         f"# Memory\n\nCurated line without newline\n- [id={second_id}] Second fact\n"
     )
+
+
+@pytest.mark.asyncio
+async def test_file_backend_concurrent_first_appends_share_one_header(
+    storage_path: Path,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config.memory.search.mode = "keyword"
+    payload_ready = threading.Event()
+    resume_append = threading.Event()
+    build_payload = file_backend_module._appended_payload
+
+    def pause_first_payload(descriptor: int, file_stat: os.stat_result, line: str, *, initial_text: bytes) -> bytes:
+        payload = build_payload(descriptor, file_stat, line, initial_text=initial_text)
+        if line.endswith("First fact."):
+            payload_ready.set()
+            assert resume_append.wait(10), "test did not release the first append"
+        return payload
+
+    monkeypatch.setattr(file_backend_module, "_appended_payload", pause_first_payload)
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(add_agent_memory("First fact.", "general", config))
+        try:
+            assert await asyncio.to_thread(payload_ready.wait, 5)
+            second = tasks.create_task(add_agent_memory("Second fact.", "general", config))
+            await asyncio.wait({second}, timeout=0.5)
+        finally:
+            resume_append.set()
+
+    entrypoint = agent_workspace_root_path(storage_path, "general") / "MEMORY.md"
+    assert entrypoint.read_text(encoding="utf-8").count("# Memory\n") == 1
+    assert {item["memory"] for item in await list_all_agent_memories("general", config)} == {
+        "First fact.",
+        "Second fact.",
+    }
 
 
 @pytest.mark.asyncio

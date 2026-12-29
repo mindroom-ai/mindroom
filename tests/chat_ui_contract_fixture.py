@@ -1,4 +1,8 @@
-"""Generate the real backend wire fixture consumed by MindRoom Chat."""
+"""Generate the real backend wire fixture consumed by MindRoom Chat.
+
+Run `uv run --frozen --no-dev python -m tests.chat_ui_contract_fixture --include-destinations --output <path>`
+for a destination-aware Chat checkout. Omitting the flag preserves the legacy fixture byte for byte.
+"""
 
 from __future__ import annotations
 
@@ -8,13 +12,15 @@ import json
 import sys
 from contextlib import redirect_stdout
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, get_args, get_type_hints
-from unittest.mock import AsyncMock, MagicMock
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 
+import mindroom.custom_tools.chat_ui as chat_ui_module
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.chat_ui import ChatUITools
@@ -121,48 +127,63 @@ def sent_chat_ui_content(context: ToolRuntimeContext) -> dict[str, object]:
 
 @dataclass(frozen=True)
 class _ContractCase:
-    case_id: str
-    scope: str
     action: str
-    argument: str | None = None
+    argument: str = ""
+    params: dict[str, str] | None = None
 
 
-def _contract_cases() -> tuple[_ContractCase, ...]:
-    actions = (
-        *(
-            _ContractCase(f"open_settings/{section}", "", "open_settings", section)
-            for section in get_args(get_type_hints(ChatUITools.open_settings)["section"])
-        ),
-        *(
-            _ContractCase(f"open_panel/{panel}", "", "open_panel", panel)
-            for panel in get_args(get_type_hints(ChatUITools.open_panel)["panel"])
-        ),
-        _ContractCase("show_canvas", "", "show_canvas"),
-        _ContractCase("show_canvas/update", "", "show_canvas", "update"),
-        _ContractCase("show_canvas/document", "", "show_canvas", "document"),
-        _ContractCase("show_canvas/shared", "", "show_canvas", "shared"),
-        _ContractCase("show_canvas/inline", "", "show_canvas", "inline"),
-        _ContractCase("show_canvas/page", "", "show_canvas", "page"),
+def _contract_cases(*, include_destinations: bool) -> tuple[_ContractCase, ...]:
+    sections = ("general", "account", "notifications", "devices", "emojis-stickers", "developer", "about")
+    if include_destinations:
+        sections = (*sections, "privacy")
+    destinations = (
+        ("settings/notifications", {"setting": "notificationSound"}),
+        ("settings/appearance", {"setting": "messageSpacing"}),
+        ("connections/models", None),
+        ("connections/agents", {"agent": "researcher"}),
+        ("page/usage", None),
+        ("room/settings/mindroom", {"setting": "model"}),
+        ("room/dialog/triggers", None),
+        ("room/panel/plugin/example-plugin/inspector", None),
+        ("page/plugin/example-plugin/reports", None),
     )
-    # read_canvas_state only reads, so it sends no UI action for Chat to handle.
-    registered_actions = set(ChatUITools(enable_show_canvas=True).functions) - {"read_canvas_state"}
-    exported_actions = {case.action for case in actions}
+    actions = (
+        *(_ContractCase("open_settings", section) for section in sections),
+        *(_ContractCase("open_panel", panel) for panel in ("members", "computer")),
+        *(
+            _ContractCase("open_ui", destination, params)
+            for destination, params in destinations
+            if include_destinations
+        ),
+        _ContractCase("show_canvas"),
+        _ContractCase("show_canvas", "update"),
+        _ContractCase("show_canvas", "document"),
+        _ContractCase("show_canvas", "shared"),
+        _ContractCase("show_canvas", "inline"),
+        _ContractCase("show_canvas", "page"),
+    )
+    # Discovery and state reads send no UI actions for Chat to handle.
+    registered_actions = set(ChatUITools(enable_show_canvas=True).functions) - {"find_ui", "read_canvas_state"}
+    # Legacy case IDs name wire actions, but both are invoked via open_ui.
+    exported_actions = {
+        "open_ui" if case.action in {"open_settings", "open_panel"} else case.action for case in actions
+    }
     if registered_actions != exported_actions:
         msg = (
             "Chat UI contract action coverage differs from registered tools: "
             f"registered={sorted(registered_actions)}, exported={sorted(exported_actions)}"
         )
         raise RuntimeError(msg)
-    return tuple(
-        _ContractCase(case.case_id, scope, case.action, case.argument)
-        for scope in ("thread", "room")
-        for case in actions
-    )
+    return actions
 
 
 async def _invoke_contract_case(tool: ChatUITools, case: _ContractCase) -> str:
     if case.action == "open_settings":
-        return await tool.open_settings(section=case.argument)  # type: ignore[arg-type]
+        return await tool.open_ui(f"settings/{case.argument}")
+    if case.action == "open_panel":
+        return await tool.open_ui(f"room/panel/{case.argument}")
+    if case.action == "open_ui":
+        return await tool.open_ui(case.argument, case.params)
     if case.action == "show_canvas":
         html = CONTRACT_CANVAS_DOCUMENT_HTML if case.argument == "document" else CONTRACT_CANVAS_HTML
         return await tool.show_canvas(
@@ -174,7 +195,8 @@ async def _invoke_contract_case(tool: ChatUITools, case: _ContractCase) -> str:
             width=1440 if case.argument == "page" else None,
             libraries=["chartjs", "katex"] if case.argument == "page" else None,
         )
-    return await tool.open_panel(panel=case.argument)  # type: ignore[arg-type]
+    msg = f"Unknown Chat UI contract case: {case.action!r}"
+    raise ValueError(msg)
 
 
 def _contract_event(context: ToolRuntimeContext, event_id: str) -> dict[str, object]:
@@ -206,15 +228,18 @@ async def _update_contract_canvas(context: ToolRuntimeContext, original: dict[st
         )
 
 
-async def build_chat_ui_contract(tmp_path: Path) -> dict[str, object]:
+async def build_chat_ui_contract(tmp_path: Path, *, include_destinations: bool = False) -> dict[str, object]:
     """Execute every real Chat UI tool variant and capture its Matrix event."""
     exported_cases: list[dict[str, object]] = []
-    for case in _contract_cases():
-        case_id = f"{case.scope}/{case.case_id}"
-        event_id = f"$chat-ui-contract-{case_id.replace('/', '-')}"
-        threaded = case.scope == "thread"
+    for scope, case in product(("thread", "room"), _contract_cases(include_destinations=include_destinations)):
+        case_id = f"{scope}/{case.action}"
+        if case.argument:
+            case_id += f"/{case.argument}"
+        slug = case_id.replace("/", "-")
+        event_id = f"$chat-ui-contract-{slug}"
+        threaded = scope == "thread"
         context = make_chat_ui_context(
-            tmp_path / case_id.replace("/", "-"),
+            tmp_path / slug,
             room_id=CONTRACT_ROOM_ID,
             thread_id=CONTRACT_THREAD_ID if threaded else None,
             reply_to_event_id="$request" if threaded else None,
@@ -224,16 +249,20 @@ async def build_chat_ui_contract(tmp_path: Path) -> dict[str, object]:
         context.client.upload = AsyncMock(
             return_value=(nio.UploadResponse.from_dict({"content_uri": CONTRACT_CANVAS_DOCUMENT_URL}), None),
         )
-        with tool_runtime_context(context):
+        with (
+            tool_runtime_context(context),
+            patch.object(chat_ui_module, "worker_computer_provider", return_value="browser"),
+        ):
             result = json.loads(await _invoke_contract_case(ChatUITools(), case))
         if result.get("status") != "ok" or result.get("event_id") != event_id:
             msg = f"Chat UI contract case {case_id!r} failed to emit: {result!r}"
             raise RuntimeError(msg)
-        exported: dict[str, object] = {"id": case_id, "event": _contract_event(context, event_id)}
+        event = _contract_event(context, event_id)
+        exported: dict[str, object] = {"id": case_id, "event": event}
         # A page preview is checked as first shown, so the client reads its raw presentation and width.
         if case.argument in {"update", "shared", "inline"}:
             edit_id = f"{event_id}-edit"
-            update = json.loads(await _update_contract_canvas(context, exported["event"], edit_id))  # type: ignore[arg-type]
+            update = json.loads(await _update_contract_canvas(context, event, edit_id))
             if update.get("status") != "ok" or update.get("revision_event_id") != edit_id:
                 msg = f"Chat UI contract case {case_id!r} failed to update: {update!r}"
                 raise RuntimeError(msg)
@@ -255,6 +284,7 @@ def serialize_chat_ui_contract(contract: dict[str, object]) -> str:
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, help="Output JSON path, or - for stdout")
+    parser.add_argument("--include-destinations", action="store_true", help="Include the shared UI destination cases")
     return parser.parse_args(argv)
 
 
@@ -263,7 +293,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = _parse_args(argv)
     # Keep incidental runtime logs out of the JSON stdout stream.
     with TemporaryDirectory(prefix="mindroom-chat-ui-contract-") as tmp_root, redirect_stdout(sys.stderr):
-        serialized = serialize_chat_ui_contract(asyncio.run(build_chat_ui_contract(Path(tmp_root))))
+        serialized = serialize_chat_ui_contract(
+            asyncio.run(build_chat_ui_contract(Path(tmp_root), include_destinations=args.include_destinations)),
+        )
     if args.output == "-":
         print(serialized, end="")
         return

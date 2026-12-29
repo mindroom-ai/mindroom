@@ -225,7 +225,7 @@ class SchedulerTools(Toolkit):
 
         """
         context = _scheduling_context()
-        live, arguments = prepare_scheduled_call(tool_name, arguments_json, runtime_paths=context.runtime_paths)
+        live, arguments = prepare_scheduled_call(tool_name, arguments_json, context=context)
         return await schedule_approved_tool_call(
             context=context,
             call=live,

@@ -14,11 +14,13 @@ import pytest
 
 import mindroom.delegation.execution as delegation_execution
 from mindroom.approval import manager as approval_manager
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.attachments import AttachmentTools
+from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.hooks import after_delegation
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.errors import ProviderError
@@ -497,4 +499,85 @@ async def test_handoff_is_saved_without_corrupting_the_output_receipt(  # noqa: 
     finally:
         if runtime is not None:
             await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
+
+
+@pytest.mark.asyncio
+async def test_wider_child_reopens_its_handoff_after_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Listing a child's handoff does not turn its file into a withheld caller file on resume."""
+    paths, identity = _runtime_paths(tmp_path), _identity()
+    config = delegating_config(
+        child_tools=["attachments", "calculator"],
+        rules=[ApprovalRuleConfig(match="calculate", action="require_approval")],
+    )
+    config.agents["leader"].allow_ai_tags = ["local"]
+    for model in config.models.values():
+        model.tags = ["local"]
+    workspace = agent_workspace_root_path(tmp_path, "code")
+    workspace.mkdir(parents=True)
+    (workspace / "report.txt").write_text("Child report")
+    source = tmp_path / "caller.txt"
+    source.write_text("Caller file")
+    withheld = register_local_attachment(
+        tmp_path,
+        source,
+        kind="file",
+        room_id=identity.room_id,
+        thread_id=identity.resolved_thread_id,
+    )
+    assert withheld is not None
+    parent = replace(
+        turn_tool_context(config, paths, identity),
+        storage_path=tmp_path,
+        runtime_attachment_ids=[withheld.attachment_id],
+    )
+    handed_off, proceed = asyncio.Event(), asyncio.Event()
+    notify, reopen = tool_call("notify_parent", "handoff"), tool_call("attachment", "reopen")
+
+    async def name_attachment() -> None:
+        receipt = next(message for message in child.requests[-1].messages if message.tool_call_id == "register")
+        aid = json.loads(str(receipt.content))["attachment_id"]
+        notify["function"]["arguments"] = json.dumps({"message": "See report", "attachment_ids": [aid]})
+        reopen["function"]["arguments"] = json.dumps({"action": "get", "attachment_id": aid})
+
+    async def wait_for_parent() -> None:
+        handed_off.set()
+        await proceed.wait()
+
+    child = ScriptedModel(
+        [
+            calls(tool_call("attachment", "register", action="register", path="report.txt")),
+            [Await(name_attachment), *calls(notify)],
+            [Await(wait_for_parent), *calls(tool_call("calculate", "gated", action="add", a=1, b=2))],
+            calls(reopen, tool_call("attachment", "withheld", action="get", attachment_id=withheld.attachment_id)),
+            answer("Done"),
+        ],
+    )
+    agents = ScriptedAgents({"code": child})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(config, paths, identity, agents)
+    runtime = await tool_job_runtime(tmp_path)
+    instance = pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+    cards = JobApprovalCards(asyncio.get_running_loop().create_future(), runtime.journal)
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+    try:
+        with tool_runtime_context(parent):
+            async with asyncio.timeout(JOB_TEST_TIMEOUT):
+                await leader.reply(
+                    calls(tool_call("run_subagent", "report", agent_name="code", task="Write", background_after=0)),
+                    answer("Started"),
+                )
+                await handed_off.wait()
+                [job] = json.loads(await JobTools(paths).job(action="list"))
+                assert parent.runtime_attachment_ids == [withheld.attachment_id, *job["attachment_ids"]]
+                proceed.set()
+                await wait_for_status(runtime, job["job_id"], "awaiting_approval")
+                cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+                await wait_for_status(runtime, job["job_id"], "completed")
+        receipts = {message.tool_call_id: message for message in child.requests[-1].messages if message.role == "tool"}
+        assert json.loads(str(receipts["reopen"].content))["status"] == "ok", receipts["reopen"].content
+        assert "not available in this context" in str(receipts["withheld"].content)
+    finally:
+        await runtime.shutdown()
         release_background_tool_jobs(paths, instance)

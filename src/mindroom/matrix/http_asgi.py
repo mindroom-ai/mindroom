@@ -7,8 +7,10 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from starlette.routing import compile_path
+from fastapi.routing import _get_scope_effective_route_context
+from starlette.routing import Route, compile_path
 
+from mindroom.asgi_scope import ROUTE_TEMPLATE_SCOPE_KEY
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from mindroom.matrix.http_protocol import (
     NULL_BODY_STATUSES,
@@ -37,6 +39,16 @@ def is_secret_answer_path(decoded_path: str) -> bool:
     return _SECRET_ANSWER_ROUTE.fullmatch(decoded_path.rstrip("/")) is not None
 
 
+def _route_template(scope: Scope) -> str | None:
+    if isinstance(template := scope.get(ROUTE_TEMPLATE_SCOPE_KEY), str):
+        return template
+    # FastAPI's scope route is the original route, without any router inclusion prefixes.
+    if (matched := _get_scope_effective_route_context(scope)) is not None:
+        return matched.path_format
+    route = scope.get("route")
+    return route.path_format if isinstance(route, Route) else None
+
+
 async def invoke_client_api_asgi(  # noqa: C901 - ASGI framing and body limits are checked at the boundary
     asgi_app: ASGIApp,
     *,
@@ -46,7 +58,7 @@ async def invoke_client_api_asgi(  # noqa: C901 - ASGI framing and body limits a
     timeout_seconds: float,
     max_response_bytes: int,
     reserve_response_bytes: Callable[[int], bool],
-) -> tuple[int, dict[str, str], bytes]:
+) -> tuple[int, dict[str, str], bytes, str]:
     """Build a fresh in-process scope and bound the body as ASGI emits it, not after collection."""
     path, raw_path = validate_http_path(request.path)
     headers = [(key.encode("ascii"), value.encode()) for key, value in filter_request_headers(request.headers).items()]
@@ -113,4 +125,5 @@ async def invoke_client_api_asgi(  # noqa: C901 - ASGI framing and body limits a
         await asgi_app(scope, receive, send)
     if status is None or not finished.is_set():
         raise HttpProtocolError("internal_error")
-    return status, response_headers, bytes(response_body)
+    template = _route_template(scope)
+    return status, response_headers, bytes(response_body), f"{request.method} {template}" if template else "unmatched"

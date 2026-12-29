@@ -1032,16 +1032,22 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         updatedConfig,
         committedGeneration,
       );
-      if (get().saveConfigRequestId != saveConfigRequestId) {
+      const currentState = get();
+      // A superseded save can still supply the latest base for the next save.
+      const acceptedBase =
+        currentState.committedGeneration == null ||
+        generation > currentState.committedGeneration
+          ? { committedGeneration: generation, loadedConfig: updatedConfig }
+          : null;
+      if (currentState.saveConfigRequestId != saveConfigRequestId) {
+        if (acceptedBase) set(acceptedBase);
         return { status: "stale" };
       }
-      const currentState = get();
       const draftChangedSinceSaveStarted =
         currentState.draftVersion !== draftVersion;
       if (draftChangedSinceSaveStarted) {
         set({
-          committedGeneration: generation,
-          loadedConfig: updatedConfig,
+          ...acceptedBase,
           isLoading: false,
           syncStatus: draftSyncStatus(currentState),
         });
@@ -1052,8 +1058,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       }
       const syncedCollections = deriveConfigCollections(updatedConfig);
       set({
-        committedGeneration: generation,
-        loadedConfig: updatedConfig,
+        ...acceptedBase,
         config: updatedConfig,
         agents: syncedCollections.agents,
         teams: syncedCollections.teams,

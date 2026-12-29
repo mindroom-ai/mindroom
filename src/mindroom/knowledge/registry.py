@@ -185,14 +185,17 @@ def configured_knowledge_instances(
     runtime_paths: RuntimePaths,
     *,
     include: Callable[[KnowledgeBaseConfig], bool],
+    on_incomplete: Callable[[], None] | None = None,
 ) -> Iterator[tuple[str, ToolExecutionIdentity | None]]:
-    """List shared bases and generated private bases for primary-verified owners only."""
+    """List shared and verified private bases, optionally reporting incomplete discovery."""
+    report_incomplete = on_incomplete or (lambda: None)
     for base_id, base in config.knowledge_bases.items():
         try:
             if config.get_private_knowledge_base_agent(base_id) is None and include(base):
                 yield base_id, None
         except Exception as exc:
             logger.warning("Could not enumerate a configured knowledge base", base_id=base_id, error=str(exc))
+            report_incomplete()
     private_bases: dict[str, str] = {}
     for agent in config.agents:
         try:
@@ -202,7 +205,8 @@ def configured_knowledge_instances(
                 private_bases[agent] = base_id
         except Exception as exc:
             logger.warning("Could not enumerate a private knowledge base", agent=agent, error=str(exc))
-    for agent, identity in agent_execution_instances(config, runtime_paths, private_bases):
+            report_incomplete()
+    for agent, identity in agent_execution_instances(config, runtime_paths, private_bases, on_incomplete=on_incomplete):
         if identity is not None:
             yield private_bases[agent], identity
 

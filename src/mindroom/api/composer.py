@@ -220,16 +220,18 @@ class _Editor:
 
     async def record_usage(self, usage: HelperUsage, started_at: datetime) -> None:
         await record_system_usage(usage, runtime_paths=self.paths, kind="composer_edit", requester_id=self.requester_id)
-        if self.monitor is not None and self.config.budgets is not None:
+        # A reload scan may have finished while the rewrite was in flight.
+        monitor = self.monitor
+        if monitor is not None and (config := monitor.config_provider()) is not None and config.budgets is not None:
             cost, unknown, calls = price_run_usage(
                 usage.metrics,
                 usage.provider_calls,
                 model_provider=usage.provider,
                 model_id=usage.model,
-                prices=model_prices(self.config),
+                prices=model_prices(config),
                 requests=usage.requests,
             )
-            self.monitor.response_finished(
+            monitor.response_finished(
                 self.requester_id,
                 0.0 if cost is None and calls and not unknown else cost,
                 started_at,

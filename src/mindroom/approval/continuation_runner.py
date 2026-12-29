@@ -1626,7 +1626,7 @@ class ApprovalContinuationRunner:
                             member_model_names=dict(continuation.team_member_model_names) or None,
                             approval_calls=continuation.calls,
                             history_scope=continuation.history_scope,
-                            replay_stored_history=not continuation.history_replay_disabled,
+                            scheduled_history_budget=continuation.scheduled_history_budget,
                             prior_tool_trace=paused_answer.tool_trace,
                             prior_presentation_state=paused_answer.team_state,
                             show_tool_calls=continuation.show_tool_calls,

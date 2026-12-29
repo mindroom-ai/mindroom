@@ -22,7 +22,8 @@
   "files": [
     "dist/connections.js",
     "dist/connections.css",
-    "dist/types/connections/{library,ConnectionsWorkspace,types,connectionsHost,request,oauthPopup}.d.ts",
+    "dist/types/connections/{library,ConnectionsWorkspace,types,connectionsHost,request,oauthPopup,MatrixAccount,DeviceCode}.d.ts",
+    "dist/types/lib/oauthCompletion.d.ts",
     "LICENSE",
     "LICENSE-Tailwind",
     "NOTICE"

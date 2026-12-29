@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -292,26 +291,14 @@ def _login_bash_command_index(args: list[str]) -> int | None:
     return command_index
 
 
-def _restore_env_exports_for_login_shell(env: dict[str, str]) -> str:
-    """Return shell exports that restore env values commonly reset by login startup."""
-    path_value = env.get("PATH")
-    if path_value is None:
-        return ""
-    return f"export PATH={shlex.quote(path_value)}; "
-
-
 def shell_subprocess_args(args: list[str], env: dict[str, str]) -> list[str]:
-    """Return argv adjusted for shell startup files that rewrite env overlays."""
+    """Keep the launch PATH across login startup without putting its value in argv."""
     command_index = _login_bash_command_index(args)
-    if command_index is None:
+    if command_index is None or "PATH" not in env:
         return args
-
-    env_restore = _restore_env_exports_for_login_shell(env)
-    if not env_restore:
-        return args
-
+    env["_MINDROOM_LOGIN_PATH"] = env["PATH"]
     adjusted_args = list(args)
-    # Login bash can reset PATH in /etc/profile after subprocess env is applied.
-    # Restore MindRoom's captured execution PATH without re-sourcing workspace hooks.
-    adjusted_args[command_index] = env_restore + adjusted_args[command_index]
+    adjusted_args[command_index] = (
+        'export PATH="$_MINDROOM_LOGIN_PATH"; unset _MINDROOM_LOGIN_PATH; ' + args[command_index]
+    )
     return adjusted_args

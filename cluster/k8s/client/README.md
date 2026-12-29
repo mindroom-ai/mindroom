@@ -241,12 +241,13 @@ nginx:
 
 Set `nginx.httpSnippet` for directives that nginx accepts only outside a server block, such as `log_format`.
 The chart renders it above the server block, at nginx's http level, and evaluates it as a Helm template too.
+Use `$mindroom_client_log_path` to log the original request path without its query string.
 This example writes one JSON access log line per request:
 
 ```yaml
 nginx:
   httpSnippet: |
-    log_format json_access escape=json '{"time":"$time_iso8601","method":"$request_method","uri":"$request_uri","status":$status,"user_agent":"$http_user_agent"}';
+    log_format json_access escape=json '{"time":"$time_iso8601","method":"$request_method","uri":"$mindroom_client_log_path","status":$status,"user_agent":"$http_user_agent"}';
   serverSnippet: |
     access_log /dev/stdout json_access;
 ```

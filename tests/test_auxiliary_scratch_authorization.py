@@ -1,4 +1,4 @@
-"""Only a live, authorized human reply may send a command to auxiliary scratch."""
+"""Auxiliary scratch follows the live, authorized shell grant."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ import httpx
 import nio
 import pytest
 
-from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_loop.spec import RunContext
 from mindroom.ai import ai_response
+from mindroom.approval.placement import _approval_tool_digest
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.authorization import is_sender_allowed_for_responder
@@ -45,12 +45,12 @@ from mindroom.shell.runner import ShellRunResult, run_foreground
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import AgentToolCallStep, execute_agent_tool_call
+from mindroom.tool_system.cli_events import emit_cli_suspension
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport, tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tools import shell as shell_module
-from mindroom.workers import named
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import (
@@ -81,11 +81,11 @@ from tests.reply_span_helpers import paused_for_approval
 from tests.runtime_fakes import ready_runtime
 from tests.support.turn_inputs import make_ingress_facts
 from tests.support.turn_mocks import install_model_providers, make_turn_context
+from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_event_journal_store import admit
 from tests.test_ingress_validation import _route, _text
-from tests.test_named_workers import _FakeBackend, _retired
+from tests.test_named_workers import _FakeBackend, _retired, file_transfer_runner  # noqa: F401 - pytest fixture
 from tests.test_sandbox_proxy import (
-    _offered_entrypoint,
     _recording_client_class,
     _runner_routes_responder,
 )
@@ -94,43 +94,29 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.workers.models import WorkerHandle, WorkerSpec
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize(
-    ("source", "reload"),
-    [
-        ("bot", None),
-        ("person", None),
-        ("steward", None),
-        ("scheduled-relay", None),
-        ("visible-router-relay", None),
-        ("alias", None),
-        ("alias", "remove-before"),
-        ("alias", "remap-during"),
-        ("alias", "bot-during"),
-        ("alias", "requester-bot-before"),
-    ],
-)
-async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
+@pytest.mark.parametrize("source", ["bot", "person", "steward", "scheduled-relay", "visible-router-relay", "alias"])
+async def test_auxiliary_scratch_follows_admitted_matrix_turns(
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     source: str,
-    reload: str | None,
 ) -> None:
-    """Ordinary access allows bots and relays, but scratch binds to the direct human author."""
+    """Once a turn is admitted, its live shell grant does not depend on its transport author."""
     bot, person = "@bot:example.org", "@user:localhost"
     sender = person
     if source == "alias":
         sender = "@bridge-user:localhost"
         config.authorization.aliases = {person: [sender]}
-        config.background_tool_jobs.enabled = False
     config.bot_accounts = [bot]
     config.agents["sender"] = AgentConfig(display_name="Sender")
     with_responder_access(config, "code", users=[bot, person])
@@ -185,25 +171,29 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
         idle_worker_cleanup_owner(auxiliary_scratch=True),
         tool_runtime_context(replace(context, _matrix_reply_available=True)),
     ):
-        offered = toolkit_function(_shell(paths, config), "run_worker_command")
-        allowed = source in {"person", "alias"}
-        assert (offered is not None) is allowed
-        if not allowed:
-            with tool_runtime_context(reply):
-                retained = _offered_entrypoint(_shell(paths, config), "run_worker_command")
-            with pytest.raises(named.NamedWorkerError, match="live top-level interactive reply"):
-                await retained(args="true", worker="backend")
-            if source == "steward":
-                assert facts.human_route
-                assert (
-                    await _offered_entrypoint(_shell(paths, config), "run_shell_command")(args="printf local")
-                    == "local"
-                )
+        assert toolkit_function(_shell(paths, config), "run_worker_command") is not None
         if source == "alias":
             assert facts.run_requester_id == person
-            retained_reply = named.auxiliary_scratch_reply("code")
-            assert retained_reply is not None
-            await _assert_retained_alias_dispatch(retained_reply, monkeypatch, author=sender, reload=reload)
+        backend = _FakeBackend()
+        posts = []
+        route_scratch(monkeypatch, backend)
+        monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
+        coordinator = runtime.orchestrator._tool_job_runtime
+        coordinator.publish_authorizer()
+        try:
+            build = build_agent(paths, config, context)
+            async with execution_resources(response=True):
+                result = await run_tool_call(
+                    build.spec.functions["run_worker_command"],
+                    {"args": "printf remote", "worker": "backend"},
+                    _run_context(context).call_context("scratch"),
+                    middleware=agent_tool_middleware(build),
+                )
+            assert result.succeeded, result.failure_text
+            assert len(posts) == 1
+            assert await _retired(backend) == [spec.worker_key for spec in backend.specs]
+        finally:
+            coordinator.release_instance()
 
 
 def _reply_support(runtime: BotRuntimeState, reply: ToolRuntimeContext) -> ToolRuntimeSupport:
@@ -231,70 +221,6 @@ def _reply_support(runtime: BotRuntimeState, reply: ToolRuntimeContext) -> ToolR
         Mock(bindings=lambda: reply.hooks),
         Mock(),
     )
-
-
-async def _assert_retained_alias_dispatch(
-    reply: ToolRuntimeContext,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    author: str,
-    reload: str | None,
-) -> None:
-    """Change the binding without revoking the canonical requester's ordinary reply grant."""
-    config, paths = reply.config, reply.runtime_paths
-    coordinator = reply.orchestrator._tool_job_runtime
-    reloaded = config.model_copy(deep=True)
-    if reload == "remove-before":
-        reloaded.authorization.aliases = {}
-    elif reload == "remap-during":
-        reloaded.authorization.aliases = {"@other:localhost": [author]}
-    elif reload == "bot-during":
-        reloaded.bot_accounts.append(author)
-    elif reload == "requester-bot-before":
-        reloaded.bot_accounts.append(reply.requester_id)
-    backend = _FakeBackend()
-    posts = []
-
-    def reclassify() -> None:
-        reply.orchestrator.config = reloaded
-        assert reply.current_config is reloaded
-        assert reply.interactive_reply  # The proof of authorship belongs to the retained turn.
-        assert is_sender_allowed_for_responder(
-            reply.requester_id,
-            "code",
-            reply.room_id,
-            reloaded,
-            paths,
-            reply.require_agent_reply_memberships(),
-        )
-
-    route_scratch(monkeypatch, backend)
-    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
-    coordinator.publish_authorizer()
-    before_warmup = reload is not None and reload.endswith("before")
-    try:
-        build = build_agent(paths, config, reply)
-        if before_warmup:
-            reclassify()
-        elif reload is not None:
-            backend.after_listing = reclassify
-        async with execution_resources(response=True):
-            result = await run_tool_call(
-                build.spec.functions["run_worker_command"],
-                {"args": "printf never", "worker": "backend"},
-                _run_context(reply).call_context("reclassified"),
-                middleware=agent_tool_middleware(build),
-            )
-        assert result.succeeded == (reload is None), posts
-        if reload is not None:
-            assert "live top-level interactive reply" in result.failure_text
-            assert not posts
-        else:
-            assert len(posts) == 1
-        assert len(backend.specs) == (0 if before_warmup else 1)
-        assert await _retired(backend) == [spec.worker_key for spec in backend.specs]
-    finally:
-        coordinator.release_instance()
 
 
 def _run_context(reply: ToolRuntimeContext) -> RunContext:
@@ -430,22 +356,104 @@ async def test_native_auxiliary_shell_keeps_its_exact_grant_without_background_j
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("approval_rule", [False, True], ids=["auto-approve", "worker-approval-rule"])
+@pytest.mark.parametrize("exports", [False, True], ids=["plain", "env"])
+async def test_standard_reply_runs_named_worker_through_cli(
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    file_transfer_runner: tuple[str, str],  # noqa: F811 - pytest fixture
+    *,
+    approval_rule: bool,
+    exports: bool,
+) -> None:
+    """The standard shell CLI offers named workers only when the tool can run without an approval gate."""
+    if approval_rule:
+        config.tool_approval = ToolApprovalConfig(
+            rules=[
+                ApprovalRuleConfig(
+                    match="run_worker_command",
+                    arguments={"worker": "exports-py*"},
+                    action="require_approval",
+                ),
+            ],
+        )
+    reply = await _room_granted_reply(paths, config, reply)
+    reply.orchestrator.agent_cli_registry = running_api
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    ensure = backend.ensure_worker
+    endpoint, token = file_transfer_runner
+
+    def reach_runner(spec: WorkerSpec, **kwargs: Any) -> WorkerHandle:  # noqa: ANN401 - backend seam
+        return replace(ensure(spec, **kwargs), endpoint=endpoint, auth_token=token)
+
+    monkeypatch.setattr(backend, "ensure_worker", reach_runner)
+    flags = "--env SCRATCH_CLI_EXPORT" if exports else ""
+    body = 'printf "%s" "$SCRATCH_CLI_EXPORT"' if exports else "printf cli-plain-ok"
+    command = f"export SCRATCH_CLI_EXPORT=cli-env-ok; mindroom-agent workers run exports-cli-a {flags} -- '{body}'"
+    model = ScriptedModel([calls(tool_call("run_shell_command", "outer", args=command)), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    turn = replace(
+        make_turn_context(
+            "code",
+            session_id=reply.session_id,
+            room_id=reply.room_id,
+            thread_id=reply.resolved_thread_id,
+            requester_id=reply.requester_id,
+        ),
+        execution_identity=reply.execution_identity,
+        supports_native_tool_approval=True,
+    )
+    coordinator = reply.orchestrator._tool_job_runtime
+    coordinator.publish_authorizer()
+    try:
+        with idle_worker_cleanup_owner(auxiliary_scratch=True), tool_runtime_context(reply):
+            await ai_response(turn, paths, config)
+        [output] = [message.get_content_string() for message in model.requests[1].messages if message.role == "tool"]
+        if approval_rule:
+            assert output.startswith("Exit code 255"), output
+            assert "Toolkit 'shell' has no function 'run_worker_command'" in output, output
+            assert not backend.specs
+        else:
+            assert not output.startswith("Exit code"), output
+            assert ("cli-env-ok" if exports else "cli-plain-ok") in output, output
+            [worker] = backend.specs
+            assert await _retired(backend) == [worker.worker_key]
+    finally:
+        coordinator.release_instance()
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
-@pytest.mark.parametrize(("minimal", "author_becomes_bot"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("mode", ["standard", "plain-cli", "export-cli"])
+@pytest.mark.parametrize("author_becomes_bot", [False, True])
 async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # noqa: PLR0915 - native and CLI share the same paused/rebuilt fleet assertions
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    minimal: bool,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
     author_becomes_bot: bool,
 ) -> None:
     """Recover the exact approved shell and a second shell call in one fresh scratch fleet."""
+    minimal = mode != "standard"
+    bash_exports = mode == "export-cli"
     author = "@bridge-user:localhost"
     config.authorization.aliases = {reply.requester_id: [author]}
     config.background_tool_jobs.enabled = False
-    config.agents["code"].tools = [{"shell": {"shell_path_prepend": "/local-only/bin"}}]
+    value = "invented-primary-value"
+    bash_value = "invented-bash-export"
+    paths = replace(paths, process_env={**paths.process_env, "SCRATCH_APPROVAL_EXPORT": value})
+    reply = replace(reply, runtime_paths=paths)
+    config.agents["code"].tools = [
+        {"shell": {"shell_path_prepend": "/local-only/bin", "extra_env_passthrough": "SCRATCH_APPROVAL_EXPORT"}},
+    ]
     config.tool_approval = ToolApprovalConfig(
         rules=[
             ApprovalRuleConfig(
@@ -472,8 +480,20 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
             responder=_runner_routes_responder(runner),
         ),
     )
-    initial = {"args": "printf approved > flag", "worker": "backend", "resource_profile": "large"}
-    followup = {"args": "cat flag", "worker": "backend"}
+    initial: dict[str, object] = {"args": "printf approved > flag", "worker": "backend", "resource_profile": "large"}
+    initial["pass_env"] = ["SCRATCH_APPROVAL_EXPORT"]
+    assert _approval_tool_digest(
+        "run_worker_command",
+        initial,
+        paths,
+        toolkit_name="shell",
+    ) != _approval_tool_digest(
+        "run_worker_command",
+        initial | {"pass_env": ["OTHER_EXPORT"]},
+        paths,
+        toolkit_name="shell",
+    )
+    followup = {"args": "printf approved" if bash_exports else "cat flag", "worker": "backend"}
 
     async def suspend(paused: PausedAttempt) -> tuple[RunRequirement, ...]:
         [wait] = paused.requirements
@@ -502,6 +522,10 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                     toolkit="shell",
                     function="run_worker_command",
                     arguments=initial if command == "cli-initial" else followup,
+                    stream=bash_exports and command == "cli-initial",
+                    worker_env={"SCRATCH_APPROVAL_EXPORT": bash_value}
+                    if bash_exports and command == "cli-initial"
+                    else None,
                 ),
             )
             receipt = await settled_receipt(owner, queued["call_id"])
@@ -560,6 +584,8 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 room_id=reply.room_id,
                 thread_id=reply.resolved_thread_id,
             )
+            assert value not in repr((paused, plan))
+            assert bash_value not in repr((paused, plan))
             continuation = approval_continuation(
                 run_id=paused.run_id,
                 session_id=reply.session_id,
@@ -618,12 +644,6 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 system_enrichment_items=(),
                 cli_approval_scope=resume_cli() if minimal else None,
             )
-            if author_becomes_bot:
-                with pytest.raises(RuntimeError, match="no longer has its original toolkit"):
-                    await continuation_run
-                assert not backend.specs
-                assert not posts
-                return
             result = await continuation_run
     finally:
         coordinator.release_instance()
@@ -632,6 +652,26 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
         len(model.requests),
         len(posts),
     )
+    assert value not in caplog.text
+    assert bash_value not in caplog.text
+    if bash_exports:
+        # The saved call must not substitute the primary's value for the ended Bash export.
+        [(_, body)] = posts
+        assert body["kwargs"]["args"] == "printf approved"
+        assert not body["execution_env"]
+        assert "scratch_exports" not in body
+        recovery_notes = [
+            str(message.content)
+            for request in model.requests
+            for message in request.messages
+            if "Exact saved tool" in str(message.content)
+        ]
+        assert any("is not set." in note for note in recovery_notes), recovery_notes
+        assert paused.cli_call is not None
+        assert paused.cli_call["uses_bash_exports"] is True
+        [worker] = backend.specs
+        assert await _retired(backend) == [worker.worker_key]
+        return
     assert len(posts) == 2, result.response_text
     first, second = backend.specs
     assert first == second
@@ -640,7 +680,11 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
     assert not first.private_agent_names
     assert first.state_scope_worker_key == "v1:default:user_agent:~@alice:example.org:code"
     assert config.resolve_agent("code").policy.effective_execution_scope == "shared"
-    assert all(body["sandbox"] and not body["execution_env"] and body["base_dir"] is None for _, body in posts)
+    assert all(body["sandbox"] and body["base_dir"] is None for _, body in posts)
+    assert posts[0][1]["scratch_exports"] == {"SCRATCH_APPROVAL_EXPORT": value}
+    assert "scratch_exports" not in posts[1][1]
+    assert all(not body["execution_env"] for _, body in posts)
+    assert "uses_bash_exports" not in (paused.cli_call or {})
     assert "/local-only/bin" not in repr(posts)
     assert "approved" in str(model.requests[-1].messages[-1].content)
     if minimal:

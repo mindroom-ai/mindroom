@@ -70,6 +70,13 @@ _FILE_WORDING = ("you uploaded an invalid file", "the file type you uploaded is 
 # Responses' reported rejection of a file by its extension: "Expected file type to be a supported format: .pdf but got
 # .md."
 _REJECTED_EXTENSION = re.compile(r"but got (\.[a-z0-9]{1,16})(?![a-z0-9])")
+_CHAT_TEXT_OR_IMAGE_ONLY = re.compile(
+    r"Invalid 'messages\[[0-9]{1,9}\]'\. Content blocks are expected to be either text or image_url type\.",
+)
+# Ollama Responses reports the index and type of the one content part its parser does not recognize.
+_RESPONSES_UNKNOWN_PART = re.compile(
+    r"(?P<path>input\[[0-9]{1,9}\]: content\[[0-9]{1,9}\]): unknown content type: (?P<type>[a-z_]+)",
+)
 # OpenRouter wraps upstream 400s in this generic message and puts the upstream payload in ``metadata.raw``.
 _OPENROUTER_PROVIDER_ERROR = "Provider returned error"
 _MAX_UPSTREAM_DETAIL_CHARS = 500
@@ -168,7 +175,13 @@ def body_retry_after(body: object) -> float | None:
     return None
 
 
-def provider_error(error: Exception, *, provider: str, endpoint: str | None = None) -> ProviderError:
+def provider_error(
+    error: Exception,
+    *,
+    provider: str,
+    endpoint: str | None = None,
+    llama_chat: bool = False,
+) -> ProviderError:
     """Return the normalized error for one SDK or transport failure; ``provider`` is the route's provider name."""
     import openai  # noqa: PLC0415 - keep the SDK out of module import time
 
@@ -183,6 +196,7 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
             classify_text,
             provider=provider,
             status_code=error.status_code,
+            media_http="llama_cpp" if llama_chat else None,
             code=code,
             error_type=error_type,
             retry_after_seconds=retry_after if retry_after is not None else body_retry_after(error.body),
@@ -282,7 +296,7 @@ def codex_inline_file_rejection(
     return InlineFileRejection(ids, learning_route if ids else None)
 
 
-def rejected_media(  # noqa: PLR0911 - one return per rule
+def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
     error: Exception,
     body: Mapping[str, Any],
     messages: Sequence[Message],
@@ -290,6 +304,7 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
     chat: bool,
     provider: str = "",
     endpoint: str | None = None,
+    typed_content: bool = True,
 ) -> frozenset[str]:
     """Return the ids of the attachments an SDK rejection names, among ``messages``, the ones the request ``body`` sent.
 
@@ -301,6 +316,7 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
     2. A download failure that quotes a URL names the media at that URL.
     3. Responses' "but got .md" names the files the body sent under a name with that extension.
     4. An image code, type, or wording names every image, and a file code, type, or wording every file.
+    5. An exact HTTP 400 parser diagnostic can narrow a retry of typed content using its sent part types.
 
     Anything else, an error without a body included, names none.
     """
@@ -333,7 +349,29 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
         return media_ids(messages, "image")
     if names & _FILE_CODES or any(wording in lowered for wording in _FILE_WORDING):
         return media_ids(messages, "file")
-    return frozenset()
+    if not typed_content or not isinstance(error, openai.BadRequestError):
+        return frozenset()
+    if not chat and (unknown := _RESPONSES_UNKNOWN_PART.fullmatch(text)):
+        part = part_at(body, path_tokens(unknown["path"]))
+        kind = _PART_KINDS.get(unknown["type"])
+        return (
+            media_ids(messages, kind) if kind is not None and part and part["type"] == unknown["type"] else frozenset()
+        )
+    diagnostics = (
+        ("invalid message format", "unsupported content[].type")
+        if chat
+        else ("'type' must be one of 'input_text', 'input_image', or 'input_file'",)
+    )
+    chat_allowlist = chat and _CHAT_TEXT_OR_IMAGE_ONLY.fullmatch(text) is not None
+    if not chat_allowlist and text not in diagnostics:
+        return frozenset()
+    types = {part["type"] for part in _sent_parts(body, "messages" if chat else "input")}
+    # Ambiguous Chat diagnostics only justify trying without video, when it was sent.
+    excluded = ("video_url",) if chat else ("input_audio", "input_video")
+    excluded += ("input_audio", "file") if chat_allowlist else ()
+    return frozenset(
+        mid for part_type in types.intersection(excluded) for mid in media_ids(messages, _PART_KINDS[part_type])
+    )
 
 
 def _file_fields(part: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -350,13 +388,20 @@ def _data_url_type(value: object) -> str | None:
     return value[len("data:") : end if end != -1 else None].casefold() or None
 
 
+def _sent_parts(body: Mapping[str, Any], *fields: str) -> Iterator[Mapping[str, Any]]:
+    for field in fields:
+        for item in _as_list(body.get(field)):
+            content = item.get("content") if isinstance(item, Mapping) else None
+            yield from (
+                part for part in _as_list(content) if isinstance(part, Mapping) and isinstance(part.get("type"), str)
+            )
+
+
 def _sent_file_parts(body: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
     """Yield the file fields from each actual part of the sent body."""
-    for item in (*_as_list(body.get("messages")), *_as_list(body.get("input"))):
-        content = item.get("content") if isinstance(item, Mapping) else None
-        for part in _as_list(content):
-            if isinstance(part, Mapping) and part.get("type") in ("file", "input_file"):
-                yield _file_fields(part)
+    return (
+        _file_fields(part) for part in _sent_parts(body, "messages", "input") if part["type"] in ("file", "input_file")
+    )
 
 
 def _rendered_inline_file_ids(

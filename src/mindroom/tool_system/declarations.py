@@ -15,6 +15,7 @@ __all__ = [
     "FunctionDisableRule",
     "SetupType",
     "SupportsPrimaryCallPlacement",
+    "SupportsPrimaryShellEnvironment",
     "ToolAuthoredOverrideValidator",
     "ToolCategory",
     "ToolExecutionTarget",
@@ -50,6 +51,7 @@ _BUILTIN_AI_SERVICE_TOOLS: frozenset[str] = frozenset(
         "exa",
         "jina",
         "firecrawl",
+        "tinyfish",
     },
 )
 
@@ -60,6 +62,15 @@ class SupportsPrimaryCallPlacement(Protocol):
 
     def runs_on_primary(self, function_name: str, arguments: Mapping[str, object]) -> bool:
         """Return whether one bound call must keep its original primary entrypoint."""
+        ...
+
+
+@runtime_checkable
+class SupportsPrimaryShellEnvironment(SupportsPrimaryCallPlacement, Protocol):
+    """A toolkit that can supply the environment of its own local shell commands."""
+
+    def primary_shell_environment(self) -> Mapping[str, str]:
+        """Return the environment the toolkit gives an ordinary local command."""
         ...
 
 

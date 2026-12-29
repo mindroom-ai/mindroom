@@ -1179,6 +1179,7 @@ def _patch_room_trigger(ctx: ToolRuntimeContext, trigger_id: str, *, enabled: bo
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_plain_member_reads")
 async def test_room_trigger_health_shows_wake_budget_only_to_owner(tmp_path: Path) -> None:
     """Room members, even trigger admins, do not see an owner's check health."""
     ctx, _ = _make_ctx(tmp_path)
