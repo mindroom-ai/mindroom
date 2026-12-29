@@ -44,7 +44,6 @@ from mindroom.delegation.workers import (
     dedicated_worker_refusal,
     local_sandbox_caller_root,
     local_sandbox_eligible,
-    local_sandbox_targets,
     resource_profiles_available,
     sandbox_workers_available,
     validate_sandbox_target,
@@ -123,12 +122,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         self._resource_profiles = self._dedicated_workers and resource_profiles_available(runtime_paths)
         self._scratch_workers = scratch_workers_enabled(runtime_paths)
-        self._local_sandbox_targets = local_sandbox_targets(
-            agent_name,
-            config,
-            runtime_paths,
-            execution_identity,
-            persona,
+        self._local_sandbox_targets = tuple(
+            name
+            for name in self._delegate_to
+            if local_sandbox_eligible(agent_name, name, config, runtime_paths, execution_identity, persona)
         )
         self._local_sandbox = bool(self._local_sandbox_targets)
         self._sandbox_workers = sandbox_workers_available(agent_name, config, runtime_paths)

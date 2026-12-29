@@ -630,15 +630,13 @@ def test_local_directory_sandbox_options(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mount_dir", ["none", "null", None], ids=["none-string", "null-string", "json-null"])
+@pytest.mark.usefixtures("local_sandbox_available")
 async def test_local_directory_mount_names_are_literal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mount_dir: str | None,
 ) -> None:
     """Only JSON null, not a directory named none or null, selects an ordinary child."""
-    monkeypatch.setattr("mindroom.delegation.workers.sys.platform", "linux")
-    real_which = shutil.which
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/bwrap" if name == "bwrap" else real_which(name))
     paths = _paths(tmp_path, _DOCKER)
     config = _local_config(paths)
     workspace = agent_workspace_root_path(paths.storage_root, "leader")

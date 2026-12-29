@@ -62,7 +62,6 @@ __all__ = [
     "local_sandbox_caller_root",
     "local_sandbox_eligible",
     "local_sandbox_request",
-    "local_sandbox_targets",
     "parse_delegation_sandbox",
     "resource_profiles_available",
     "sandbox_persona_refusal",
@@ -167,23 +166,6 @@ def local_sandbox_eligible(
         and child in config.agents[caller].delegate_to
         and _agent_local_shell_eligible(caller, config, paths, identity, persona)
         and (caller == child or _agent_local_shell_eligible(child, config, paths, identity))
-    )
-
-
-def local_sandbox_targets(
-    caller: str,
-    config: Config,
-    paths: RuntimePaths,
-    identity: ToolExecutionIdentity | None,
-    persona: SubagentPersona | None = None,
-) -> tuple[str, ...]:
-    """List the caller's configured targets for which the local mount options are available."""
-    if caller not in config.agents:
-        return ()
-    return tuple(
-        child
-        for child in config.agents[caller].delegate_to
-        if local_sandbox_eligible(caller, child, config, paths, identity, persona)
     )
 
 

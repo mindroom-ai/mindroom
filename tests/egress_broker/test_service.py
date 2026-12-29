@@ -16,8 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -102,7 +101,6 @@ if TYPE_CHECKING:
     from mindroom.egress_broker.secrets import SecretResult
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext, OAuthCredentialsSnapshot
     from mindroom.oauth.providers import OAuthProvider
-    from mindroom.runtime_resolution import ResolvedAgentRuntime
     from mindroom.tool_system.worker_routing import WorkerScope
 
     from .conftest import RawResponse, Upstream, UpstreamCA
@@ -2446,15 +2444,10 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
     )
     paths = tmp_runtime_paths(**_broker_env(free_port(), REQUESTS_CA_BUNDLE=str(combined_pem)))
     target = _routable_target()
-    runtime = SimpleNamespace(
-        execution=SimpleNamespace(worker_target=target),
-        workspace=SimpleNamespace(root=workspace),
-    )
     sandbox = WorkerSandboxConfig(str(root), network=True)
-    agent_runtime = cast("ResolvedAgentRuntime", runtime)
 
     def authorize_launch() -> tuple[Path, ResolvedWorkerTarget]:
-        return agent_runtime.workspace.root.resolve(), agent_runtime.execution.worker_target
+        return workspace.resolve(), target
 
     shell = LocalSubagentShell(paths, sandbox, authorize_launch)
     public = "93.184.216.34"
