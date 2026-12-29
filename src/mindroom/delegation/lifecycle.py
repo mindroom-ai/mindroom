@@ -31,7 +31,7 @@ from mindroom.budgets.run_budget import (
     run_cost_budget_scope,
 )
 from mindroom.config.models import split_model_reference, unsupported_level_message
-from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver, subagent_sessions_dir
+from mindroom.constants import MAX_DELEGATION_DEPTH, TEAM_MODEL_PREFIX, runtime_matrix_homeserver, subagent_sessions_dir
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.audit import (
     ChildAudit,
@@ -403,6 +403,11 @@ def execution_caller_access(
     """Return an execution refusal reason and any requester decision for the current caller chain."""
     root = edges[0][0] if edges else owner.agent_name
     recipient = owner.transport_agent_name or root
+    # The /v1 transport keeps its model ID, but only the configured team grants access.
+    if owner.channel == "openai_compat" and recipient.startswith(TEAM_MODEL_PREFIX):
+        recipient = recipient.removeprefix(TEAM_MODEL_PREFIX)
+        if recipient not in config.teams:
+            return "invalid_transport", None
     if not transport_allows_actor(config, recipient, root):
         return "invalid_transport", None
     if not all(caller_grants_child(caller, child, config, grant) for caller, child, grant in edges):
