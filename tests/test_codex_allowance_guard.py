@@ -15,6 +15,7 @@ import httpx2
 import pytest
 import pytest_asyncio
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -1483,7 +1484,6 @@ async def test_manual_refresh_can_join_a_running_display_probe(
     limit_store._clear()  # Make the automatic entry check due.
 
     started, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    run_blocking = codex_quota.run_blocking_until_complete
 
     async def hold_for_join() -> None:
         started.set()
@@ -1491,7 +1491,7 @@ async def test_manual_refresh_can_join_a_running_display_probe(
 
     async def delayed_publish[T](operation: Callable[..., T], *args: object) -> T:
         await hold_for_join()  # WHAM has returned; the final login owner recheck is pending.
-        return await run_blocking(operation, *args)
+        return await run_blocking_until_complete(operation, *args)
 
     async def delayed() -> httpx.Response:
         if after_wham:
