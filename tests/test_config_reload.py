@@ -2636,6 +2636,7 @@ def _update_helper(**fields: object) -> Callable[[dict[str, Any]], object]:
         pytest.param(_update_helper(default_subagent_model="fast"), "helper", id="default-subagent-model"),
         pytest.param(_update_helper(allowed_subagent_models=["default"]), "helper", id="allowed-subagent-models"),
         pytest.param(_update_helper(allow_ai_tags=["local"]), "helper", id="agent-trust-zone"),
+        pytest.param(_update_helper(log_llm_requests=False), "helper", id="agent-debug-opt-out"),
         pytest.param(_update_helper(cheap_model="fast", cold_cache={}), "helper", id="cold-cache"),
         pytest.param(_update_helper(access={"users": ["@alice:localhost"]}), "helper", id="access"),
         pytest.param(_update_helper(listen={"rooms": ["!lobby:localhost"], "tools": ["shell"]}), "helper", id="listen"),

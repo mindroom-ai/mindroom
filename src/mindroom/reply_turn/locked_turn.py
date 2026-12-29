@@ -617,6 +617,7 @@ class LockedTurns:
         info = log_reply_error(
             shown,
             self.deps.agent_name,
+            config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,
             model_label=model_label,
             provider=provider,

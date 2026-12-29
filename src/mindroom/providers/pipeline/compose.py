@@ -44,14 +44,18 @@ def wrap_provider(
     provider = WrappedProvider(adapter, partial(logged_stream, log=request_log))
     provider = WrappedProvider(provider, partial(stream_guard_stream, idle_timeout_seconds=idle_timeout_seconds))
     provider = WrappedProvider(provider, refusal_stream)
-    provider = WrappedProvider(provider, retrying_stream)
+    provider = WrappedProvider(provider, partial(retrying_stream, payload_vetoed=request_log.payload_vetoed))
     provider = WrappedProvider(provider, guidance_retry_stream)
     if model_stage is not None:
         provider = WrappedProvider(provider, *model_stage, portable_history=True)
-    provider = WrappedProvider(provider, remote_media_stream)
+    provider = WrappedProvider(provider, partial(remote_media_stream, payload_vetoed=request_log.payload_vetoed))
     provider = WrappedProvider(
         provider,
-        partial(media_fallback_stream, fallback_prompt=media_fallback_prompt),
+        partial(
+            media_fallback_stream,
+            fallback_prompt=media_fallback_prompt,
+            payload_vetoed=request_log.payload_vetoed,
+        ),
         media_fallback_projection(media_fallback_prompt),
     )
     provider = WrappedProvider(

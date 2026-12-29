@@ -439,6 +439,13 @@ A retention edit made while idle takes effect on the next logged request.
 Request logs hold each request as MindRoom hands it to the provider's client library, with its prompts, messages, tools, and attachments (on Gemini, in google-genai's field names and without the settings under `http_options`), beside the model parameters and requester and source Matrix event metadata.
 Credentials such as tokens, cookies, passwords, API keys, authorization headers, and PEM private keys are redacted, but these files can still contain sensitive prompt, argument, and result data, so leave the flag disabled unless you are actively debugging.
 
+Set `agents.<name>.log_llm_requests: false` to omit that agent's provider request and response JSONL records and full-prompt diagnostics and to omit arguments, results, and error text from its tool-call diagnostics.
+The field is a nullable boolean: absent, `null`, and `true` follow the global setting and do not enable JSONL logging when it is off.
+When the global setting is on, opted-out tool calls still record timing and outcome without payloads; failure summaries are recorded even when it is off.
+The opt-out takes effect on config reload without restarting the agent or deleting any existing logs.
+It covers calls made for the agent, including helper and fallback model calls and teams in which it participates, but data handed off to another named agent follows that agent's setting.
+It does not change model inputs, tool results, conversation history, user-visible tool traces, or usage and cost accounting, and does not redact all logs or control external providers or plugins.
+
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
 A reply whose tool call waited more than 1.5 seconds for a worker to start, or whose worker failed to start, also carries `worker_wait_ms`, the longest such wait, which matches `wait_ms` of that start's [`worker_cold_start`](#worker_cold_start) record; a streamed reply also shows a warmup notice during that wait.
 

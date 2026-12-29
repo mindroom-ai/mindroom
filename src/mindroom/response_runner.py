@@ -159,7 +159,7 @@ from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import live_config_context, payload_logging_vetoed, tool_runtime_context
 from mindroom.turn_model import (
     ModelScope,
     TeamTurnModelSelection,
@@ -828,7 +828,12 @@ class ResponseRunner:
             cause = error.__cause__ if isinstance(error.__cause__, Exception) else error
             if contact_turn:
                 # A contact turn shows nothing in its contact room, not even its failure.
-                self.deps.logger.warning("contact_turn_preparation_failed", error=str(cause), **target.log_context)
+                vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
+                self.deps.logger.warning(
+                    "contact_turn_preparation_failed",
+                    error=None if vetoed else str(cause),
+                    **target.log_context,
+                )
                 await gateway.end_reply_span(handle, suppress_decision(handle))
                 return
             confirms = handle.unconfirmed_progress
@@ -837,6 +842,7 @@ class ResponseRunner:
             info = log_reply_error(
                 cause,
                 self.deps.agent_name,
+                config=self.deps.runtime.config,
                 runtime_paths=self.deps.runtime_paths,
                 model_label=model_label,
                 provider=provider,

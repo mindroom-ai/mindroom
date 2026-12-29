@@ -11,11 +11,13 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope
 from mindroom.attachments.ids import unique_attachment_ids
 from mindroom.hooks.context import CustomEventContext, HookBindings, HookContextSupport, MessageEnvelope
 from mindroom.hooks.execution import emit, judgment_observation
 from mindroom.hooks.types import validate_event_name
 from mindroom.judgment.observation import bind_judgment_observer
+from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
@@ -101,6 +103,7 @@ __all__ = [
     "member_tool_scope",
     "note_call_cancelled_never_ran",
     "note_call_refusal",
+    "payload_logging_vetoed",
     "register_tool_runtime_media_attachment",
     "require_tool_runtime_context",
     "retained_runtime_attachment_ids",
@@ -781,6 +784,34 @@ def live_runtime_config() -> Config | None:
         return detached.config_provider()
     provider = _LIVE_CONFIG_PROVIDER.get()
     return provider() if provider is not None else None
+
+
+def payload_logging_vetoed(
+    config: Config | None = None,
+    agent_name: str | None = None,
+    *,
+    bound_scope: AIPolicyScope | None = None,
+) -> bool:
+    """Check live opt-outs for an operation's principals, falling back to identity and then attribution.
+
+    Attribution can still name the parent of a distinct target, or one member of a team.
+    Provider-bound principals also apply when a helper's stream is pulled outside its construction scope.
+    """
+    config = live_runtime_config() or config
+    if config is None:
+        return False
+    scope = current_ai_policy_scope()
+    principals = (*(scope.principals if scope else ()), *(bound_scope.principals if bound_scope else ()))
+    if not principals:
+        identity = current_execution_identity()
+        name = agent_name or (identity.agent_name if identity else None)
+        if not name:
+            attributed = current_llm_request_log_context().get("agent_id")
+            name = attributed if isinstance(attributed, str) else None
+        principals = (name,) if name else ()
+    return any(
+        (agent := config.agents.get(name)) is not None and agent.log_llm_requests is False for name in principals
+    )
 
 
 def require_tool_runtime_context() -> ToolRuntimeContext:

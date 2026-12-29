@@ -73,7 +73,7 @@ from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 from mindroom.tool_system.plugins import model_stage_binding
-from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.tool_system.runtime_context import live_runtime_config, payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -417,6 +417,12 @@ def _build_model_provider(
             fallback_stream,
             model_name=model_name,
             chain=chain,
+            payload_vetoed=partial(
+                payload_logging_vetoed,
+                config,
+                execution_identity.agent_name if execution_identity else None,
+                bound_scope=bound_scope,
+            ),
             cooldown_key=_cooldown_key(
                 config,
                 model_name,
@@ -657,7 +663,13 @@ def _build_single_provider(
     request_log = RequestLog(
         model_name=model_name,
         configured_provider=model_config.provider,
-        debug=config.debug,
+        debug=lambda: (live_runtime_config() or config).debug,
+        payload_vetoed=partial(
+            payload_logging_vetoed,
+            config,
+            execution_identity.agent_name if execution_identity is not None else None,
+            bound_scope=bound_scope,
+        ),
         storage_root=runtime_paths.storage_root,
         codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,
         claude_explicit_profile=(

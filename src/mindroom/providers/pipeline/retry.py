@@ -29,9 +29,10 @@ from mindroom.logging_config import get_logger
 from mindroom.providers.pipeline.wrapped import Retry, WrappedProvider, attempts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
@@ -63,7 +64,14 @@ class _RetryBudget:
     stalls: int = 0
 
 
-def _reissue(error: ProviderError, *, request: ModelRequest, budget: _RetryBudget, model_id: str) -> Retry | None:
+def _reissue(
+    error: ProviderError,
+    *,
+    request: ModelRequest,
+    budget: _RetryBudget,
+    model_id: str,
+    payload_vetoed: Callable[[], bool],
+) -> Retry | None:
     """Return how to reissue ``request`` after ``error``, or None when the error must propagate."""
     if not error.retryable:
         return None
@@ -75,6 +83,7 @@ def _reissue(error: ProviderError, *, request: ModelRequest, budget: _RetryBudge
             error,
             model_id=model_id,
             reason=error.code,
+            payload_vetoed=payload_vetoed,
             attempt=budget.stalls,
             max_retries=_MAX_STALL_RETRIES,
             delay_seconds=0.0,
@@ -91,6 +100,7 @@ def _reissue(error: ProviderError, *, request: ModelRequest, budget: _RetryBudge
         error,
         model_id=model_id,
         reason="transient_error",
+        payload_vetoed=payload_vetoed,
         attempt=budget.transient,
         max_retries=_MAX_TRANSIENT_RETRIES,
         delay_seconds=delay,
@@ -106,6 +116,7 @@ def _log_retry(
     attempt: int,
     max_retries: int,
     delay_seconds: float,
+    payload_vetoed: Callable[[], bool],
 ) -> None:
     """Log one reissued request as the documented operator event, the same fields for either reason."""
     logger.warning(
@@ -114,7 +125,7 @@ def _log_retry(
         reason=reason,
         error_type=type(error).__name__,
         status_code=error.status_code,
-        error=redact_sensitive_text(str(error), max_length=500),
+        error=None if payload_vetoed() else redact_sensitive_text(str(error), max_length=500),
         attempt=attempt,
         max_retries=max_retries,
         delay_seconds=delay_seconds,
@@ -142,6 +153,8 @@ async def _fail_empty_incomplete(inner: ModelProvider, request: ModelRequest) ->
 def retrying_stream(
     inner: ModelProvider,
     request: ModelRequest,
+    *,
+    payload_vetoed: Callable[[], bool] = payload_logging_vetoed,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request``, reissuing it after a retryable failure that came before the attempt committed.
 
@@ -156,7 +169,7 @@ def retrying_stream(
         return inner.stream(request)
     identity, recover = inner.identity, inner.capabilities.sticky_replay_recovery
     budget = request.retry_budget if isinstance(request.retry_budget, _RetryBudget) else _RetryBudget()
-    transient = partial(_reissue, request=request, budget=budget, model_id=identity.id)
+    transient = partial(_reissue, request=request, budget=budget, model_id=identity.id, payload_vetoed=payload_vetoed)
 
     async def reissue(error: ProviderError) -> Retry | None:
         if error.code in {SAFEGUARD_REFUSAL, DLP_BLOCKED}:
@@ -173,7 +186,7 @@ def retrying_stream(
             model_id=identity.id,
             error_type=type(error).__name__,
             status_code=error.status_code,
-            error=redact_sensitive_text(str(error), max_length=500),
+            error=None if payload_vetoed() else redact_sensitive_text(str(error), max_length=500),
         )
         return Retry(recovered)
 

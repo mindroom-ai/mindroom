@@ -1051,7 +1051,8 @@ def _worker_failure(error: Exception) -> WorkerFailure:
         return WorkerFailure(error=str(error.detail), failure_kind="tool")
     if isinstance(error, sandbox_worker_prep.WorkerRequestPreparationError):
         return WorkerFailure(error=str(error), failure_kind=error.failure_kind)
-    logger.exception("sandbox_execute_failed")
+    # Worker processes do not own the caller's live debug policy.
+    logger.warning("sandbox_execute_failed", error_type=type(error).__name__)
     return WorkerFailure(error=f"Sandbox execution failed: {type(error).__name__}: {error}", failure_kind="worker")
 
 
@@ -1502,7 +1503,7 @@ async def _invoke_resolved_entrypoint(
                 "sandbox_tool_execution_failed",
                 tool_name=prepared.tool_name,
                 function_name=prepared.function_name,
-                exc_info=True,
+                error_type=type(exc).__name__,
             )
             return ExecuteResponse(
                 ok=False,

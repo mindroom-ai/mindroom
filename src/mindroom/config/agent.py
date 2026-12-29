@@ -388,6 +388,11 @@ class AgentConfig(BaseModel):
         description="Further restrict AI destinations by tag (null or 'any' inherits; [] denies all)",
         json_schema_extra=dashboard_hint(explicit_empty=True),
     )
+    log_llm_requests: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="False omits this agent's LLM and tool debug payloads; true or null follows global logging",
+    )
     cheap_model: str | None = Field(
         default=None,
         description="Cheaper model alias this agent may switch to, used by cold_cache",

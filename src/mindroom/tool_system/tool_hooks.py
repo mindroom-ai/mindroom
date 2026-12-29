@@ -73,6 +73,7 @@ from mindroom.tool_system.runtime_context import (
     current_plugins,
     custom_event_scope,
     live_runtime_config,
+    payload_logging_vetoed,
 )
 from mindroom.tool_system.sync_entrypoint import (
     SyncToolCompletionTracker,
@@ -695,6 +696,15 @@ def _record_activity_answer(
     )
 
 
+def _debug_summary(config: Config, agent_name: str | None, *, failed: bool) -> str | None:
+    """Keep nested-call summaries and summarize opted-out payloads only in operator diagnostics."""
+    if tool_call_summary_only():
+        return tool_call_summary(failed=failed)
+    return (
+        tool_call_summary(failed=failed, label="Summary-only") if payload_logging_vetoed(config, agent_name) else None
+    )
+
+
 def _record_answer(
     tool_name: str,
     args: dict[str, Any],
@@ -703,23 +713,25 @@ def _record_answer(
     resolved_context: _ResolvedToolContext,
 ) -> None:
     """Record a call that answered: a failed outcome always, as a failure; a success when LLM requests are logged."""
-    summary_only = tool_call_summary_only()
-    arguments = {} if summary_only else args
-    if _answered_failure(result):
+    config = resolved_context.current_config
+    failed = _answered_failure(result)
+    summary = _debug_summary(config, resolved_context.agent_name, failed=failed)
+    arguments = {} if summary is not None else args
+    if failed:
         record_tool_failure(
             tool_name=tool_name,
             arguments=arguments,
-            error=tool_call_summary(failed=True) if summary_only else result.content,
+            error=summary if summary is not None else result.content,
             timing=timing,
             **resolved_context.record_kwargs(),
         )
         return
-    if not resolved_context.current_config.debug.log_llm_requests:
+    if not config.debug.log_llm_requests:
         return
     record_tool_success(
         tool_name=tool_name,
         arguments=arguments,
-        result=tool_call_summary(failed=False) if summary_only else result,
+        result=summary if summary is not None else result,
         timing=timing,
         **resolved_context.record_kwargs(),
     )
@@ -735,18 +747,18 @@ def _record_failure(
     text_mask: Callable[[str], str],
 ) -> None:
     """Record and log a failed call; a record that cannot be written never masks the tool's own error."""
-    summary_only = tool_call_summary_only()
+    summary = _debug_summary(resolved_context.current_config, resolved_context.agent_name, failed=True)
     try:
         failure_record = record_tool_failure(
             tool_name=tool_name,
-            arguments={} if summary_only else args,
-            error=tool_call_summary(failed=True) if summary_only else error,
+            arguments={} if summary is not None else args,
+            error=summary if summary is not None else error,
             timing=timing,
             text_mask=text_mask,
             **resolved_context.record_kwargs(),
         )
     except Exception:
-        logger.exception(
+        (logger.exception if summary is None else logger.error)(
             "Failed to record tool failure",
             tool_name=tool_name,
             correlation_id=resolved_context.correlation_id,
@@ -756,7 +768,7 @@ def _record_failure(
         "tool_call_failed",
         tool_name=tool_name,
         agent_name=resolved_context.agent_name,
-        error_type=type(error).__name__ if summary_only else failure_record.error_type,
+        error_type=type(error).__name__ if summary is not None else failure_record.error_type,
         error_message=failure_record.error_message,
         duration_ms=failure_record.duration_ms,
         correlation_id=resolved_context.correlation_id,

@@ -47,6 +47,7 @@ from mindroom.native_compaction import checkpoint_tail, iter_readable_checkpoint
 from mindroom.providers import registry as provider_registry
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count
+from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -624,7 +625,11 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 if committed_work.is_set():
                     raise
                 fields["duration_ms"] = _elapsed_ms(started)
-                logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
+                logger.warning(
+                    "Compaction summary chunk failed",
+                    **fields,
+                    error=None if payload_logging_vetoed() else failure_text(exc),
+                )
                 if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
                     break
                 if _terminal_summary_error(exc):

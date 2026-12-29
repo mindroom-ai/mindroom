@@ -35,9 +35,10 @@ from mindroom.providers.extra_kwargs import strip_sensitive_tool_maps
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.config.models import DebugConfig
@@ -62,10 +63,16 @@ class RequestLog:
 
     model_name: str
     configured_provider: str
-    debug: DebugConfig
+    debug: DebugConfig | Callable[[], DebugConfig]
     storage_root: Path
     codex_usage_scope: str | None = None
     claude_explicit_profile: bool = False
+    payload_vetoed: Callable[[], bool] = payload_logging_vetoed
+
+    def _enabled_debug(self) -> DebugConfig | None:
+        """Return the current logging settings unless either the global switch or an agent veto forbids writes."""
+        debug = self.debug() if callable(self.debug) else self.debug
+        return debug if debug.log_llm_requests and not self.payload_vetoed() else None
 
 
 def _attribution(context: Mapping[str, Any]) -> dict[str, Any]:
@@ -444,7 +451,7 @@ class _RequestAttempt:
                 context,
                 self.provider_attempt_id,
             )
-            if active_log_path is not None and usage is not None:
+            if active_log_path is not None and usage is not None and log._enabled_debug() is not None:
                 response: dict[str, Any] = {
                     "timestamp": datetime.now().astimezone().isoformat(),
                     "record": "response",
@@ -489,7 +496,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         attempt.provider_attempt_id = request_log_id = uuid4().hex
         attempt.started_at = time()
         attempt.started_monotonic = monotonic()
-        if not log.debug.log_llm_requests:
+        if (debug := log._enabled_debug()) is None:
             return
         current_attempt = attempt
 
@@ -501,7 +508,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             )
 
             now = datetime.now().astimezone()
-            log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, now)
+            log_path = _daily_log_path(debug.llm_request_log_dir, log.storage_root, now)
             # A symlinked directory is fine, but a leaf symlink must not redirect writes or retention elsewhere.
             if log_path.is_symlink():
                 logger.warning("Skipping symlinked LLM request log", path=str(log_path))
@@ -512,8 +519,8 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
                 schedule_request_log_maintenance(
                     canonical_path.parent,
                     today=now.date(),
-                    retention_days=log.debug.llm_request_log_retention_days,
-                    policy_generation=log.debug.llm_request_log_policy_generation,
+                    retention_days=debug.llm_request_log_retention_days,
+                    policy_generation=debug.llm_request_log_policy_generation,
                 )
                 _write_request_record(
                     canonical_path,

@@ -160,6 +160,7 @@ _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
     ),
     "agent.default_subagent_model": lambda c: setattr(c.agents["helper"], "default_subagent_model", "default"),
     "agent.max_tool_calls_from_history": lambda c: setattr(c.agents["helper"], "max_tool_calls_from_history", 4),
+    "agent.log_llm_requests": lambda c: setattr(c.agents["helper"], "log_llm_requests", False),
     "agent.mid_turn": lambda c: setattr(c.agents["helper"], "mid_turn", MidTurnConfig(enabled=True)),
     "agent.num_history_messages": lambda c: setattr(c.agents["helper"], "num_history_messages", 10),
     "agent.num_history_runs": lambda c: setattr(c.agents["helper"], "num_history_runs", 4),

@@ -35,7 +35,7 @@ from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tag_content, parse_thread_tag_record
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import payload_logging_vetoed, tool_runtime_context
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
@@ -172,16 +172,25 @@ class IdleCompactionService:
                 await self._attempt(key, candidate, correlation_id, owner_logs)
             except ConversationChangedError:
                 logger.debug("Idle compaction no longer eligible", entity=key.entity_name)
-            except SummaryBudgetExceededError as exc:
-                logger.warning(
-                    "Idle compaction skipped",
-                    kind="idle",
-                    reason="summary_budget_exceeded",
-                    entity=key.entity_name,
-                    error=str(exc),
-                )
-            except Exception:
-                logger.warning("Idle compaction failed", entity=key.entity_name, exc_info=True)
+            except Exception as error:
+                live = self.config_provider()
+                with entity_ai_policy_scope(live, key.entity_name):
+                    vetoed = payload_logging_vetoed(live)
+                if isinstance(error, SummaryBudgetExceededError):
+                    logger.warning(
+                        "Idle compaction skipped",
+                        kind="idle",
+                        reason="summary_budget_exceeded",
+                        entity=key.entity_name,
+                        error=None if vetoed else str(error),
+                    )
+                else:
+                    logger.warning(
+                        "Idle compaction failed",
+                        entity=key.entity_name,
+                        error_type=type(error).__name__,
+                        exc_info=not vetoed,
+                    )
             finally:
                 if self._pending.get(key) is candidate:
                     del self._pending[key]

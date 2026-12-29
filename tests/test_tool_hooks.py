@@ -1238,6 +1238,68 @@ async def test_a_tool_that_answers_with_a_failed_outcome_reaches_its_observers_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("global_logging", [True, False])
+async def test_live_agent_opt_out_keeps_tool_diagnostics_and_unmodified_results(
+    tmp_path: Path,
+    *,
+    global_logging: bool,
+) -> None:
+    """Only the operator diagnostics lose payloads; the caller and the normal recorder still see them."""
+    runtime = _tool_runtime_context(tmp_path, log_llm_requests=global_logging)
+    live = runtime.config.model_copy(deep=True)
+    live.agents["code"] = AgentConfig.model_validate(
+        live.agents["code"].model_dump() | {"log_llm_requests": False},
+    )
+    bridge = tool_policy(HookRegistry.empty())
+    finished: list[object] = []
+
+    class _Recorder:
+        async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
+            assert args == {"path": "payload argument"}
+            return tool_name
+
+        async def finished(self, _call_id: str, _tool_name: str, _args: Mapping[str, object], result: object) -> None:
+            finished.append(result)
+
+    refusal = ToolOutcome(content="payload outcome", is_error=True)
+    error = ValueError("payload exception")
+
+    async def succeed(**_kwargs: object) -> str:
+        return "payload result"
+
+    async def refuse(**_kwargs: object) -> ToolOutcome:
+        return refusal
+
+    async def fail(**_kwargs: object) -> None:
+        cause = RuntimeError("payload cause")
+        raise error from cause
+
+    args = {"path": "payload argument"}
+    with (
+        tool_runtime_context(replace(runtime, config_provider=lambda: live)),
+        recording_tool_calls(_Recorder()),
+        capture_logs() as logs,
+    ):
+        assert await bridge("read_file", succeed, args) == "payload result"
+        assert await bridge("read_file", refuse, args) is refusal
+        with pytest.raises(ValueError, match="payload exception"):
+            await bridge("read_file", fail, args)
+    assert finished == ["payload result", refusal, error]
+    [warning] = [record for record in logs if record["event"] == "tool_call_failed"]
+    assert warning["error_type"] == "ValueError"
+    assert "payload" not in str(warning)
+    assert not warning.get("exc_info")
+
+    flush_tool_call_logs()
+    log_path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
+    raw = log_path.read_text()
+    records = [json.loads(line) for line in raw.splitlines()]
+    assert "payload" not in raw
+    assert [record["success"] for record in records] == ([True] if global_logging else []) + [False, False]
+    assert all(record["arguments"] == {} and record["duration_ms"] >= 0 for record in records)
+
+
+@pytest.mark.asyncio
 async def test_oauth_required_tool_result_is_recorded_when_debug_enabled(tmp_path: Path) -> None:
     """OAuth-required structured returns should be logged like other successful tool results."""
     runtime_context = _tool_runtime_context(tmp_path, log_llm_requests=True)

@@ -1172,20 +1172,25 @@ async def test_execute_request_inprocess_marks_tool_failures(
         lambda **_kwargs: (_FakeToolkit(), _raising_entrypoint),
     )
 
-    response = await sandbox_runner_module._execute_request_inprocess(
-        execute_call(
-            runtime_paths,
-            sandbox_runner_module._runtime_config_or_empty(runtime_paths),
-            tool_name="file",
-            function_name="read_file",
-            args=["missing.txt"],
-            kwargs={},
-        ),
-    )
+    with capture_logs() as logs:
+        response = await sandbox_runner_module._execute_request_inprocess(
+            execute_call(
+                runtime_paths,
+                sandbox_runner_module._runtime_config_or_empty(runtime_paths),
+                tool_name="file",
+                function_name="read_file",
+                args=["missing.txt"],
+                kwargs={},
+            ),
+        )
 
     assert response.ok is False
     assert response.error == "Sandbox tool execution failed: FileNotFoundError: missing.txt"
     assert response.failure_kind == "tool"
+    [warning] = [record for record in logs if record["event"] == "sandbox_tool_execution_failed"]
+    assert warning["error_type"] == "FileNotFoundError"
+    assert "missing.txt" not in str(warning)
+    assert not warning.get("exc_info")
 
 
 @pytest.mark.asyncio

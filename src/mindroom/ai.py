@@ -155,7 +155,12 @@ from mindroom.tool_system.events import (
     strip_matching_visible_tool_markers,
     with_stored_calls,
 )
-from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    current_plugins,
+    detached_tool_scope,
+    payload_logging_vetoed,
+    tool_runtime_context,
+)
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
@@ -1219,11 +1224,8 @@ async def _prepare_agent_and_prompt(
         history_message_count=len(execution.history),
         unseen_event_count=len(execution.unseen_event_ids),
     )
-    logger.debug(
-        "Prepared agent full prompt",
-        agent=agent_name,
-        full_prompt=execution.prompt_text,
-    )
+    if not payload_logging_vetoed(config, agent_name):
+        logger.debug("Prepared agent full prompt", agent=agent_name, full_prompt=execution.prompt_text)
     return _PreparedAgentPrompt(
         build=build,
         spec=replace(build.spec, system_messages=system_messages),
@@ -1779,6 +1781,7 @@ async def _process_stream_events(  # noqa: C901, PLR0912
     show_reasoning: bool,
     agent_name: str,
     pipeline_timing: DispatchPipelineTiming | None = None,
+    config: Config | None = None,
 ) -> AsyncGenerator[AIStreamChunk]:
     """Consume one streaming attempt, yielding chunks and mutating *state*."""
     try:
@@ -1850,7 +1853,11 @@ async def _process_stream_events(  # noqa: C901, PLR0912
     except ResponsePausedForApproval:
         raise
     except Exception as e:
-        logger.warning("Error during streaming AI response", exc_info=True)
+        logger.warning(
+            "Error during streaming AI response",
+            error_type=type(e).__name__,
+            exc_info=not payload_logging_vetoed(config, agent_name),
+        )
         state.error = e
 
 
@@ -1894,6 +1901,7 @@ async def _stream_agent_attempt_chunks(
             show_reasoning=run_context.turn.show_reasoning,
             agent_name=run_context.agent_name,
             pipeline_timing=pipeline_timing,
+            config=run_context.config,
         )
         async with closing_async_stream(run_events), closing_async_stream(events), aclosing(chunks):
             async for stream_chunk in chunks:
@@ -1901,7 +1909,11 @@ async def _stream_agent_attempt_chunks(
     except ResponsePausedForApproval:
         raise
     except Exception as e:
-        logger.warning("Error starting streaming AI response", exc_info=True)
+        logger.warning(
+            "Error starting streaming AI response",
+            error_type=type(e).__name__,
+            exc_info=not payload_logging_vetoed(run_context.config, run_context.agent_name),
+        )
         state.error = e
 
 
@@ -1956,6 +1968,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         info = log_reply_error(
             error,
             agent_name=agent_name,
+            config=config,
             runtime_paths=runtime_paths,
             model_label=model_label,
             provider=provider,
@@ -2025,11 +2038,16 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                     runtime_paths=runtime_paths,
                 )
         except Exception as e:
-            if skipped := skip_unapproved_attempt(ctx.participation, reason="preparation_failed"):
-                logger.exception("Error preparing agent", agent=agent_name)
+            skipped = skip_unapproved_attempt(ctx.participation, reason="preparation_failed")
+            (logger.error if skipped else logger.warning)(
+                "Error preparing agent",
+                agent=agent_name,
+                error_type=type(e).__name__,
+                exc_info=not payload_logging_vetoed(config, agent_name),
+            )
+            if skipped:
                 yield AttemptResolved(skipped)
                 return
-            logger.warning("Error preparing agent", agent=agent_name, exc_info=True)
             text, error_info = reply_error(e, model_name=continuation_state.active_model_name)
             yield AttemptResolved(HandledAttempt(FailedReply(text, e), error_info=error_info))
             return
@@ -2072,7 +2090,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 logger.error(
                     "Streaming AI response failed before participation decision",
                     agent=agent_name,
-                    exc_info=state.error,
+                    error_type=type(state.error).__name__,
+                    exc_info=False if payload_logging_vetoed(config, agent_name) else state.error,
                 )
                 yield AttemptResolved(skipped)
             else:

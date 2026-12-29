@@ -73,7 +73,7 @@ from mindroom.run_metadata_keys import (
 from mindroom.run_telemetry import meter_turn_usage
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
-from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.tool_system.runtime_context import live_runtime_config, payload_logging_vetoed
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
 
 if TYPE_CHECKING:
@@ -861,7 +861,12 @@ async def _summarize(
     except (ConversationChangedError, HistorySummaryBudgetError):
         raise
     except Exception as error:
-        logger.exception("Mid-turn compaction failed; continuing without it", run_id=record.run_id)
+        logger.error(  # noqa: TRY400 - opted-out agents must not emit exception chains
+            "Mid-turn compaction failed; continuing without it",
+            run_id=record.run_id,
+            error_type=type(error).__name__,
+            exc_info=not payload_logging_vetoed(policy.config),
+        )
         return compaction_failure_reason(error)
 
 

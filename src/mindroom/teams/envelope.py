@@ -90,7 +90,7 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
-from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
+from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context, payload_logging_vetoed
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
 from mindroom.usage.turn import project_turn_usage, turn_members, with_prior_usage
@@ -768,7 +768,11 @@ class _TeamTurn:
                         shown = chunk.content
                         yield chunk
         except Exception as error:
-            logger.exception("team_response_failed", agents=attempt.members.display_names)
+            (logger.error if payload_logging_vetoed(self.config) else logger.exception)(
+                "team_response_failed",
+                agents=attempt.members.display_names,
+                error_type=type(error).__name__,
+            )
             text, error_info = self.failure_reply(error, attempt=attempt)
             yield AttemptResolved(
                 HandledAttempt(
@@ -951,6 +955,7 @@ class _TeamTurn:
         info = log_reply_error(
             error,
             agent_name=self.ctx.entity_label,
+            config=self.config,
             runtime_paths=self.runtime_paths,
             model_label=model_label,
             provider=provider,

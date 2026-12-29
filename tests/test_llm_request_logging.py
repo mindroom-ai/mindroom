@@ -8,6 +8,7 @@ from enum import StrEnum
 import pytest
 from pydantic import ValidationError
 
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config, dashboard_config_schema
 from mindroom.config.models import DebugConfig
 from mindroom.llm.request_context import RequestAttribution, current_llm_request_log_context, json_safe
@@ -39,6 +40,16 @@ def test_debug_config_parses() -> None:
         Config.model_validate({"models": {"default": {"provider": "openai", "id": "test-model"}}}).debug
         == DebugConfig()
     )
+
+
+def test_agent_debug_opt_out_serializes_only_when_explicit() -> None:
+    """Omission and null keep existing config dumps and the hashes computed from them."""
+    agent = AgentConfig(display_name="Demo")
+    assert "log_llm_requests" not in agent.model_dump()
+    for flag in (None, True, False):
+        updated = AgentConfig.model_validate({"display_name": "Demo", "log_llm_requests": flag})
+        expected = {} if flag is None else {"log_llm_requests": flag}
+        assert updated.model_dump() == agent.model_dump() | expected
 
 
 def test_debug_policy_generation_is_internal_to_the_snapshot() -> None:

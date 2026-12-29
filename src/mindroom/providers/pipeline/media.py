@@ -49,6 +49,7 @@ from mindroom.providers.pipeline import webp
 from mindroom.providers.pipeline.wrapped import RequestProjection, Retry, attempts
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
@@ -432,6 +433,7 @@ async def media_fallback_stream(
     request: ModelRequest,
     *,
     fallback_prompt: str,
+    payload_vetoed: Callable[[], bool] = payload_logging_vetoed,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` with unsupported media replaced, transcoding WebP on format rejection, then stripping."""
     identity = inner.identity
@@ -466,7 +468,7 @@ async def media_fallback_stream(
             provider=identity.provider,
             model_id=identity.id,
             status_code=error.status_code,
-            error=redact_sensitive_text(str(error), max_length=500),
+            error=None if payload_vetoed() else redact_sensitive_text(str(error), max_length=500),
         )
         if (
             not state.checked_webp

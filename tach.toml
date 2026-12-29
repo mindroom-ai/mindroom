@@ -5950,6 +5950,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summarizer"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.history.policy",
     "mindroom.ai_policy",
     "mindroom.failure_text",
@@ -10789,6 +10790,8 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.runtime_context"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.llm",
     "mindroom.message_target",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.context_bound_streams",
@@ -12615,6 +12618,7 @@ depends_on = ["mindroom.origins", "mindroom.providers.key_checks", "mindroom.pro
 [[modules]]
 path = "mindroom.providers.pipeline"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.constants",
@@ -13711,6 +13715,7 @@ expose = [
     "list_tool_runtime_attachment_ids",
     "live_plugins",
     "live_runtime_config",
+    "payload_logging_vetoed",
     "member_tool_scope",
     "require_tool_runtime_context",
     "retained_runtime_attachment_ids",
