@@ -183,7 +183,7 @@ describe("ProviderSetupBanner", () => {
     expect(
       screen.getAllByRole("link").map((link) => link.getAttribute("href")),
     ).toContain(
-      "https://trustedrouter.com/console/api-keys?utm_source=mindroom",
+      "https://trustedrouter.com/console/api-keys",
     );
     fireEvent.change(screen.getByLabelText("TrustedRouter API key"), {
       target: { value: "sk-tr-v1-test" },

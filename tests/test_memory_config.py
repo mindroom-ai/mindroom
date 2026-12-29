@@ -1115,7 +1115,10 @@ class TestMemoryConfig:
         """Mem0 prefers an exported OpenRouter or OpenAI key, which must not redirect memories or reach TrustedRouter."""
         monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
         monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
-        runtime_paths = _runtime_paths(tmp_path)
+        runtime_paths = _runtime_paths(
+            tmp_path,
+            process_env={"OPENROUTER_API_KEY": "openrouter-key", "OPENAI_API_KEY": "openai-key"},
+        )
         if saved_key:
             get_runtime_shared_credentials_manager(runtime_paths).save_credentials(
                 "trustedrouter",

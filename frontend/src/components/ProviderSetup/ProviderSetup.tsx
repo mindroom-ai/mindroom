@@ -57,7 +57,7 @@ const PROVIDER_OPTIONS: {
     label: "TrustedRouter",
     description:
       "Models from every major lab with one key. Your models must use the TrustedRouter provider.",
-    keyUrl: "https://trustedrouter.com/console/api-keys?utm_source=mindroom",
+    keyUrl: "https://trustedrouter.com/console/api-keys",
     placeholder: "sk-tr-v1-...",
   },
   {

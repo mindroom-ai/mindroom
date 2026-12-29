@@ -4,7 +4,7 @@
 
 The `models` section names the AI providers and model IDs that agents, teams, and the router use.
 This page covers model fields, provider credentials, provider-specific setup, request tuning, and switching models from chat.
-The same model can have different IDs on different providers; check the [OpenAI](https://developers.openai.com/api/docs/models), [Claude](https://platform.claude.com/docs/en/models/overview), [Gemini](https://ai.google.dev/gemini-api/docs/models), [OpenRouter](https://openrouter.ai/api/v1/models), and [TrustedRouter](https://trustedrouter.com/models?utm_source=mindroom) catalogs.
+The same model can have different IDs on different providers; check the [OpenAI](https://developers.openai.com/api/docs/models), [Claude](https://platform.claude.com/docs/en/models/overview), [Gemini](https://ai.google.dev/gemini-api/docs/models), [OpenRouter](https://openrouter.ai/api/v1/models), and [TrustedRouter](https://trustedrouter.com/models) catalogs.
 
 ## Supported Providers
 
