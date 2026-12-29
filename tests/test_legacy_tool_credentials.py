@@ -18,6 +18,7 @@ from mindroom.credentials.manager import (
 )
 from mindroom.orchestration import storage_preparation
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
+from mindroom.storage_format import finalize_storage_format
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -112,6 +113,33 @@ async def test_existing_tool_cleanup_receipts_survive_credentials_directory_repa
         assert {path: path.stat().st_ino for path in receipts} == receipts
     finally:
         directory.chmod(0o700)
+
+
+@pytest.mark.asyncio
+async def test_current_startup_fails_if_credentials_cannot_be_secured_after_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Readable receipts do not permit an insecure credential directory on an already-current volume."""
+    paths = _runtime(tmp_path)
+    await migrate_tool_credential_defaults(paths)
+    statuses = finalize_storage_format(paths)
+    assert statuses[0].v2_converged
+    _reset_credentials_manager_cache()
+    probes_started = False
+
+    def start_probes() -> None:
+        nonlocal probes_started
+        probes_started = True
+
+    def fail_to_harden(*_args: object, **_kwargs: object) -> None:
+        assert probes_started
+        msg = "Cannot secure credential path"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(CredentialsManager, "__init__", fail_to_harden)
+    with pytest.raises(PermissionError, match="Cannot secure credential path"):
+        await storage_preparation.prepare_runtime_storage(paths, start_probes=start_probes, initial_statuses=statuses)
 
 
 @pytest.mark.asyncio

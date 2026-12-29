@@ -616,8 +616,8 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         )
         self._runtime_namespace = _runtime_namespace_for_workers_root(self._workers_root)
         self._workers_root.mkdir(parents=True, exist_ok=True)
-        # Startup stamps this volume only after its legacy metadata migration succeeds. A standalone
-        # backend (or one rebased to another root) still has to check its own volume.
+        # Unstamped standalone or rebased backends still need the bulk migration. Record reads handle
+        # retired fields that earlier releases could miss before stamping the volume.
         if not inspect_primary_storage_format(self._storage_root).v2_converged:
             _migrate_worker_metadata(self._workers_root, prefix=self.config.name_prefix)
 

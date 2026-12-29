@@ -154,6 +154,7 @@ from mindroom.knowledge.watch import KnowledgeSourceWatcher, _shared_poll_target
 from mindroom.logging_config import subprocess_logging_env
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.private_storage import private_instance_identity_store
 from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.runtime_context import DetachedRequesterContext
@@ -1853,6 +1854,72 @@ async def test_startup_retries_a_chroma_publication_read_that_failed_early(
     finally:
         await watcher.stop()
         await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["configured", "file-memory"])
+async def test_startup_retries_chroma_discovery_after_private_owner_lookup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binding: str,
+) -> None:
+    """Both private binding sources retry owner lookup at watcher startup after a failed early scan."""
+    paths = test_runtime_paths(tmp_path)
+    private = AgentPrivateConfig(per="user")
+    if binding == "configured":
+        private = AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge"))
+    config = bind_runtime_paths(
+        Config(
+            agents={"agent_a": AgentConfig(display_name="Agent A", private=private)},
+            memory=MemoryConfig(backend="file", search=MemorySearchConfig(mode="semantic")),
+        ),
+        paths,
+    )
+    identity = build_requester_execution_identity(
+        agent_name="agent_a",
+        runtime_paths=paths,
+        requester_id="@owner:localhost",
+    )
+    resolve_agent_runtime("agent_a", config, paths, identity, create=True)
+    if binding == "configured":
+        base_id = config.resolve_agent("agent_a").policy.private_knowledge_base_id
+        effective = config
+    else:
+        memory = resolve_agent_file_memory_knowledge("agent_a", config, paths, identity)
+        assert memory is not None
+        base_id, effective = memory.base_id, memory.config
+    assert base_id is not None
+    key = resolve_published_index_key(base_id, config=effective, runtime_paths=paths, execution_identity=identity)
+    save_publication(
+        published_index_storage_path(key),
+        new_publication(
+            settings=replace(key.indexing_settings, vector_store=""),
+            collection="legacy",
+            indexed_count=1,
+            source_signature="published",
+            published_revision=None,
+        ),
+    )
+    scheduler = _RecordingScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        with monkeypatch.context() as denied:
+            lookup = Mock(side_effect=PermissionError("owner record is temporarily unreadable"))
+            denied.setattr(private_instance_identity_store, "load_private_instance_identity", lookup)
+            await watcher.schedule_chroma_migrations(config, before_watchers=True)
+            assert lookup.called
+            scheduler.schedule_refresh.assert_not_called()
+
+        await watcher.sync(config)
+        scheduler.schedule_refresh.assert_called_once_with(
+            base_id,
+            config=effective,
+            runtime_paths=paths,
+            execution_identity=identity,
+            policy_agent="agent_a",
+        )
+    finally:
+        await watcher.stop()
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sqlite3
-import stat
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -46,19 +45,6 @@ __all__ = ["prepare_configured_storage", "prepare_runtime_storage"]
 logger = get_logger(__name__)
 
 
-def _unreadable_env_copies(runtime_paths: RuntimePaths) -> bool:
-    credentials = runtime_paths.storage_root / "credentials"
-    try:
-        if not stat.S_ISDIR(credentials.stat().st_mode):
-            return False
-        return get_runtime_credentials_manager(runtime_paths).unreadable_env_copy_count > 0
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError as exc:
-        logger.warning("Could not check for old environment credential copies", error_type=type(exc).__name__)
-        return True
-
-
 async def prepare_runtime_storage(  # noqa: C901, PLR0912 - one ordered startup migration sequence
     runtime_paths: RuntimePaths,
     *,
@@ -95,7 +81,9 @@ async def prepare_runtime_storage(  # noqa: C901, PLR0912 - one ordered startup 
         start_probes()
     if relocate_agents:
         await run_blocking_until_complete(migrate_agent_state, runtime_paths.storage_root)
-    if await run_blocking_until_complete(_unreadable_env_copies, runtime_paths):
+    # Receipts skip the old cleanups, not credential-store hardening. A failure to open the store is fatal.
+    credentials = await run_blocking_until_complete(get_runtime_credentials_manager, runtime_paths)
+    if credentials.unreadable_env_copy_count:
         blockers.append("legacy_env_credentials: unreadable stored credential documents")
     if runtime_paths.control_state_root is not None:
         replay = external_trigger_replay_store(runtime_paths.control_state_root)

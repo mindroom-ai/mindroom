@@ -182,20 +182,34 @@ type _ChromaCandidate = tuple[str, Config, ToolExecutionIdentity | None, str | N
 
 
 def _chroma_candidates(config: Config, runtime_paths: RuntimePaths) -> Iterator[_ChromaCandidate | None]:
+    incomplete = False
+
+    def mark_incomplete() -> None:
+        nonlocal incomplete
+        incomplete = True
+
     for base_id, identity in configured_knowledge_instances(
         config,
         runtime_paths,
         include=lambda base: base.mode == "semantic",
+        on_incomplete=mark_incomplete,
     ):
         yield base_id, config, identity, identity.agent_name if identity is not None else None
-    for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
+    for agent, identity in agent_execution_instances(
+        config,
+        runtime_paths,
+        config.agents,
+        on_incomplete=mark_incomplete,
+    ):
         try:
             file_memory = resolve_agent_file_memory_knowledge(agent, config, runtime_paths, identity)
             if file_memory is not None:
                 yield file_memory.base_id, file_memory.config, identity, agent
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Could not inspect a file-memory knowledge publication", agent=agent, error=str(exc))
-            yield None  # Discovery could not resolve this binding.
+            mark_incomplete()
+    if incomplete:
+        yield None  # Discovery could not enumerate every binding.
 
 
 def chroma_era_refreshes(config: Config, runtime_paths: RuntimePaths) -> ChromaEraDiscovery:

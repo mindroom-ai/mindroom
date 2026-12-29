@@ -3935,6 +3935,31 @@ def test_docker_backend_checks_the_stamp_of_its_rebased_storage_root(
     assert _control_metadata_path(other_root, _TEST_UNSCOPED_WORKER_KEY).exists()
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("mounted", [False, True], ids=["control", "mounted"])
+async def test_startup_withholds_stamp_for_inaccessible_docker_records(tmp_path: Path, *, mounted: bool) -> None:
+    """A record hidden by permissions must be retried before certifying an older volume."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    key = _TEST_UNSCOPED_WORKER_KEY
+    control_record = _control_metadata_path(root, key)
+    record = worker_root_path(root, key) / "metadata" / "worker.json" if mounted else control_record
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"worker_key": key, "container_name": "legacy", "endpoint": "retired"}))
+    record.parent.chmod(0)
+    try:
+        blockers = await prepare_runtime_storage(paths)
+        assert any(blocker.startswith("docker_worker_metadata:") for blocker in blockers)
+        assert not finalize_storage_format(paths, blockers=blockers)[0].v2_converged
+    finally:
+        record.parent.chmod(0o700)
+
+    assert not await prepare_runtime_storage(paths)
+    assert "endpoint" not in json.loads(control_record.read_bytes())
+    assert finalize_storage_format(paths)[0].v2_converged
+
+
 def test_docker_backend_adopts_legacy_mounted_worker_records(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3974,12 +3999,16 @@ def test_docker_backend_adopts_legacy_mounted_worker_records(
     assert _control_metadata_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY).exists() is False
 
 
+@pytest.mark.parametrize("already_stamped", [False, True], ids=["upgrade", "previously-stamped"])
 def test_docker_backend_drops_retired_keys_from_old_control_records(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    already_stamped: bool,
 ) -> None:
     """A control record from the last release keeps its worker and history, and its old container is replaced once."""
-    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
+    paths = runtime_paths_with_storage_root(test_runtime_paths(tmp_path), tmp_path)
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, runtime_paths=paths)
     handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
     container = fake_client.containers.by_name[handle.worker_id]
     record_path = _control_metadata_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY)
@@ -4002,16 +4031,20 @@ def test_docker_backend_drops_retired_keys_from_old_control_records(
     unreadable_path = _control_metadata_path(tmp_path, "v1:default:unscoped:broken")
     unreadable_path.parent.mkdir(parents=True)
     unreadable_path.write_text("{malformed", encoding="utf-8")
+    if already_stamped:
+        # An older startup could overlook this record while its directory was inaccessible.
+        finalize_storage_format(paths)
 
     upgraded = _restart_backend(backend, tmp_path)
 
-    assert json.loads(record_path.read_text(encoding="utf-8")) == current_record
+    assert json.loads(record_path.read_text(encoding="utf-8")) == (old_record if already_stamped else current_record)
     assert unreadable_path.read_text(encoding="utf-8") == "{malformed"
     [listed] = upgraded.list_workers(now=20.0)
     assert (listed.worker_key, listed.created_at, listed.startup_count) == (_TEST_UNSCOPED_WORKER_KEY, 10.0, 3)
     monkeypatch.setattr(upgraded, "_wait_for_ready", lambda _container, **_kwargs: None)
     upgraded.ensure_worker(_spec(upgraded, _TEST_UNSCOPED_WORKER_KEY), now=30.0)
     upgraded.ensure_worker(_spec(upgraded, _TEST_UNSCOPED_WORKER_KEY), now=40.0)
+    assert "endpoint" not in json.loads(record_path.read_bytes())
     assert container.removed == 1
     assert len(fake_client.containers.run_calls) == 2
 

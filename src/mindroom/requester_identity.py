@@ -389,11 +389,15 @@ def agent_execution_instances(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_names: Iterable[str],
+    *,
+    on_incomplete: Callable[[], None] | None = None,
 ) -> Iterator[tuple[str, ToolExecutionIdentity | None]]:
-    """Resolve verified instances for background work, isolating discovery errors to one agent."""
+    """Resolve verified instances for background work, optionally reporting incomplete discovery."""
     for agent_name in agent_names:
         try:
-            for agent, requester in agent_instances(config, runtime_paths, (agent_name,)):
+            listing = discover_agent_instances(config, runtime_paths, (agent_name,))
+            # Preserve agent_instances() behavior for an aborted scan or routing check.
+            for agent, requester in () if listing.errors else listing.instances:
                 yield (
                     agent,
                     (
@@ -408,3 +412,8 @@ def agent_execution_instances(
                 )
         except Exception as exc:
             logger.warning("Could not resolve agent instances for background work", agent=agent_name, error=str(exc))
+            if on_incomplete is not None:
+                on_incomplete()
+        else:
+            if listing.incomplete_agents and on_incomplete is not None:
+                on_incomplete()

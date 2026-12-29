@@ -14440,6 +14440,7 @@ visibility = [
 path = "mindroom.workers.backends._metadata_store"
 depends_on = [
     "mindroom.workers.backends._lifecycle",
+    "mindroom.workers.backends.legacy_docker_worker_metadata",
     "mindroom.durable_write",
     "mindroom.atomic_file",
     "mindroom.path_confinement",
@@ -14597,7 +14598,7 @@ depends_on = [
     "mindroom.workers.worker_retirement",
     "mindroom.durable_write",
 ]
-visibility = ["mindroom.workers.backends.docker"]
+visibility = ["mindroom.workers.backends.docker", "mindroom.workers.backends._metadata_store"]
 
 [[modules]]
 path = "mindroom.workers.backends.local"
