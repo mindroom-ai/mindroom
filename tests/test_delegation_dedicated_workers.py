@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sys
+from contextlib import AsyncExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
@@ -31,6 +32,7 @@ from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import (
     child_run_context,
+    child_tool_runtime_context,
     execution_caller_access,
     prepare_child_turn,
     start_child_turn,
@@ -42,7 +44,9 @@ from mindroom.delegation.workers import child_placement, dedicated_worker_refusa
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TURN_BEFORE_REQUEST
+from mindroom.runtime_protocols import OrchestratorRuntime
 from mindroom.shell.local_sandbox import LocalSandboxError, _probe_local_sandbox
+from mindroom.shell.runner import ShellRunResult
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
@@ -956,6 +960,107 @@ async def test_named_local_refusal_precedes_mount_probe(
         "persona": "apply only to yourself",
     }.get(grant, "requires unrestricted local shell access for both caller and target")
     assert expected in direct_failure_text(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization", "local_sandbox_available")
+async def test_queued_local_child_reauthorizes_before_probing_its_mount(tmp_path: Path) -> None:
+    """A revoked requester cannot learn that an accepted mount disappeared while startup was queued."""
+    paths = _paths(tmp_path, _DOCKER)
+    config = _named_local_config(paths)
+    live = config.model_copy(deep=True)
+    project = agent_workspace_root_path(paths.storage_root, "leader") / "project"
+    project.mkdir(parents=True)
+    owner = _identity()
+    context = _delegate_runtime_context(config, paths, execution_identity=owner)
+    runtime = await tool_job_runtime(paths.storage_root)
+    try:
+        with tool_runtime_context(replace(context, config_provider=lambda: live)):
+            async with AsyncExitStack() as slots:
+                for _ in range(4):
+                    await slots.enter_async_context(runtime.child_start_slot())
+                spec = await _tools(config, paths).managed_job(
+                    "run_subagent",
+                    {"task": "Check", "agent_name": "helper", "mount_dir": "project", "network": False},
+                    job_id="mount",
+                    runtime=runtime,
+                )
+                assert not isinstance(spec, str), spec
+                _, claim = await runtime.start_spec("mount", spec, owner=owner, depth=0)
+                with_responder_access(live, "helper", users=["@bob:example.org"])
+                project.rmdir()
+            ended = await runtime.wait("mount", owner=owner, depth=0, claim=claim)
+        assert ended.job.status == "failed"
+        assert "not allowed to reply to you" in (ended.job.result or "")
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization", "local_sandbox_available")
+async def test_local_shell_stops_when_workflow_ancestor_leaves_room(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit requester grant survives departure but a room-only workflow grant does not."""
+    paths = _paths(tmp_path, _DOCKER)
+    config = _named_local_config(paths)
+    config.agents["flow"] = AgentConfig(display_name="Workflow", tools=["workflow"])
+    for name in ("flow", "leader"):
+        with_responder_access(config, name, users=[_REQUESTER])
+    entity_ids(config, paths)
+    project = agent_workspace_root_path(paths.storage_root, "leader") / "project"
+    project.mkdir(parents=True)
+    owner = _identity("flow")
+    bot = MagicMock(first_sync_complete=True, client=MagicMock(rooms={owner.room_id: object()}))
+    orchestrator = MagicMock(spec=OrchestratorRuntime, agent_bots={"leader": bot}, budgets=None, config=config)
+    context = _delegate_runtime_context(config, paths, execution_identity=owner, agent_name="flow")
+    context = replace(context, orchestrator=orchestrator)
+
+    async def refresh_roster() -> None:
+        bot.first_sync_complete = False
+
+    async def leave_room() -> None:
+        bot.client.rooms.clear()
+        bot.first_sync_complete = True
+
+    async def run_foreground(**_kwargs: object) -> ShellRunResult:
+        return ShellRunResult("command started")
+
+    monkeypatch.setattr("mindroom.custom_tools.local_subagent_shell.run_foreground", run_foreground)
+    model = ScriptedModel(
+        [
+            [Await(refresh_roster), *calls(tool_call("run_shell_command", "pending", args=["true"]))],
+            [Await(leave_room), *calls(tool_call("run_shell_command", "left", args=["true"]))],
+            answer("Finished"),
+        ],
+    )
+    ScriptedAgents({"helper": model}).install(monkeypatch)
+    parent = _child(config, paths, caller="flow", agent="leader")
+    parent.workflow_run_id = "flow-run"
+    with tool_runtime_context(context):
+        await start_child_turn(
+            parent,
+            parent_run_id=None,
+            config=config,
+            runtime_paths=paths,
+            caller_execution_identity=owner,
+        )
+        async with child_run_context(parent, config=config, runtime_paths=paths):
+            with tool_runtime_context(child_tool_runtime_context(context, parent, config=config)):
+                result = await DelegateTools(
+                    "leader",
+                    paths,
+                    config,
+                    project.parent,
+                    current_execution_identity(),
+                    delegation_depth=parent.depth,
+                    delegation_executor=default_delegation_executor(),
+                ).run_subagent("Check", agent_name="helper", mount_dir="project", network=False)
+    subagent_id_from_result(result)
+    results = {message.tool_call_id: message.content for message in model.requests[-1].messages}
+    assert results["pending"] == "command started"
+    assert results["left"] == "Local directory sandbox shell access was revoked."
 
 
 @pytest.mark.asyncio

@@ -474,11 +474,14 @@ def child_placement(
     runtime_paths: RuntimePaths,
 ) -> DedicatedWorkerPlacement | None:
     """Recheck placement for this attempt; only ordinary non-sandboxed children may fall back."""
-    if (refusal := validate_sandbox_child(child, config, runtime_paths)) is not None:
+    sandbox = child.worker_sandbox
+    # Local mounts have no dedicated placement; their disk check belongs after response authorization.
+    check_mount = sandbox is None or sandbox.network is None
+    if refusal := validate_sandbox_child(child, config, runtime_paths, check_mount=check_mount):
         raise _SandboxedSubagentUnavailableError(refusal)
     if not child.dedicated_worker:
         return None
-    if child.worker_sandbox is None:
+    if sandbox is None:
         caller, profile = child.caller_agent_name, child.worker_resource_profile
         if refusal := dedicated_worker_refusal(caller, config, runtime_paths, resource_profile=profile):
             if child.workflow_fork_policy is not None:

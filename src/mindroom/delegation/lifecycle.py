@@ -1518,8 +1518,13 @@ def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:
     return room_id in client.rooms
 
 
-def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: ToolRuntimeContext | None) -> bool:
-    """Return whether a workflow run of the caller may run the agent now; raise while its bot cannot say yet.
+def _workflow_runs_agent_in_context(
+    caller_name: str,
+    agent_name: str,
+    config: Config,
+    context: ToolRuntimeContext | None,
+) -> bool | None:
+    """Check the workflow grant using the bot's room roster in this context.
 
     Where no orchestrator holds the bots, nobody can say whether the agent's own bot is in the room, which is no.
     """
@@ -1529,7 +1534,12 @@ def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: 
         if context is not None and orchestrator is not None
         else False
     )
-    runs = workflow_runs_agent(caller_name, agent_name, config, joined)
+    return workflow_runs_agent(caller_name, agent_name, config, joined)
+
+
+def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: ToolRuntimeContext | None) -> bool:
+    """At admission, retry while the workflow participant's bot cannot yet say whether it joined."""
+    runs = _workflow_runs_agent_in_context(caller_name, agent_name, config, context)
     if runs is None:
         msg = f"The bot of '{agent_name}' is still starting. Try again in a moment."
         raise DelegationPendingError(msg)
@@ -1572,6 +1582,7 @@ def _running_local_child_denied(
     config: Config,
     runtime_paths: RuntimePaths,
     membership_index: AgentReplyMembershipIndex,
+    context: ToolRuntimeContext | None,
 ) -> bool:
     """Return whether no local directory child of this caller runs here, or its caller chain lost access."""
     observation = running_child_run()
@@ -1586,7 +1597,15 @@ def _running_local_child_denied(
         return True
     # The chain check covers this edge's grant and requester, and keeps accepted work running while membership resolves.
     edges = active_delegation_edges(owner)
-    return execution_caller_access(config, owner, edges, runtime_paths, membership_index)[0] is not None
+    failure, _ = execution_caller_access(config, owner, edges, runtime_paths, membership_index)
+    return failure is not None or (
+        context is not None
+        and context.orchestrator is not None
+        and any(
+            grant == "workflow" and _workflow_runs_agent_in_context(caller, agent, config, context) is False
+            for caller, agent, grant in edges
+        )
+    )
 
 
 def live_delegation_config(config: Config) -> Config:
@@ -1688,6 +1707,7 @@ def authorize_delegation(  # noqa: PLR0911
             active_config,
             runtime_paths,
             membership_index,
+            runtime_context,
         )
     ):
         return "Cannot authorize a live shell: its local directory delegation is not running or no longer allowed."
