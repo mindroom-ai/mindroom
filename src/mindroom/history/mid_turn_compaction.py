@@ -1074,16 +1074,17 @@ async def _compact_scope(
 
     plan = inputs.execution_plan
     snapshots = _snapshots(record, layout, inputs)
-    # An approval rebuilds history from storage. Keep it unchanged when this or a later request can bind thinking
-    # to that prefix, even if the current primary's predicate would not bind it yet.
+    # An approval rebuilds history from storage. Keep the prefix unchanged if native replay or strict thinking
+    # can bind to it, even if the request does not yet carry bound state.
     active_model = compaction.config.models.get(compaction.model_name)
-    can_bind_thinking = (
-        compaction.model.capabilities.strict_thinking_prefix is not None
+    can_bind_prefix = (
+        live_request.native_compaction is not None
+        or compaction.model.capabilities.strict_thinking_prefix is not None
         or has_in_turn_fallback(messages)
         or bool(active_model and active_model.fallbacks)
     )
     checkpoint_run_limit = (
-        _checkpoint_run_limit(layout, basis) if basis_matches and focus is None and not can_bind_thinking else 0
+        _checkpoint_run_limit(layout, basis) if basis_matches and focus is None and not can_bind_prefix else 0
     )
 
     conversation_changed = False

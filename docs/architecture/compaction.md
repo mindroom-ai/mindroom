@@ -99,7 +99,8 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   A conversation's first turn has no stored history yet, but its fold is still scoped.
 - A scoped mid-turn fold can save an intermediate XML summary only when it covers whole runs from the start of the stored history and fits the reply's history budget on its own.
   Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
-  Intermediate rows are also disabled when the primary can bind signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
+  Intermediate rows are also disabled when native replay is enabled, the primary can bind signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
+  An approval resume rebuilds history from storage, so saving an intermediate row could invalidate a native checkpoint or signed thinking that still depends on the old prefix.
   Saving stops at the first chunk that cannot be saved independently, including a chunk with a budget-truncated run or a replayed pruned inline result that an approval resume might no longer be able to look up.
   That chunk and all later chunks stay in memory until the final fold.
   A restart can reuse a saved prefix, but later runs appended to storage during the fold are not absorbed into its proof or summary.

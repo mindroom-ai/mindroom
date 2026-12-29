@@ -2555,7 +2555,7 @@ async def test_cancelling_during_the_historical_write_keeps_the_prefix_without_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ineligible", ["limited replay", "focus", "oversize"])
+@pytest.mark.parametrize("ineligible", ["limited replay", "focus", "oversize", "native replay"])
 async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
     summary_calls: SummaryCalls,
@@ -2592,6 +2592,7 @@ async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
         storage,
         before_request=(_before_each_request(request_focused_fold),),
         lifecycle=lifecycle,
+        native_compaction=_native(2000) if ineligible == "native replay" else None,
     )
     record = await _run(agent, "Do the task")
 
