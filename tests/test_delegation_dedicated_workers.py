@@ -66,7 +66,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool
 from tests.identity_helpers import entity_ids
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.test_tool_hooks import _plugin
-from tests.tool_job_helpers import DelegatingLeader, tool_job_runtime
+from tests.tool_job_helpers import DelegatingLeader, ResolvingMembership, tool_job_runtime
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -973,6 +973,65 @@ async def test_named_local_shell_rechecks_live_delegation(
     subagent_id_from_result(result)
     [refusal] = [message for message in model.requests[1].messages if message.tool_call_id == "revoked"]
     assert refusal.content == "Local directory sandbox shell access was revoked."
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("enforce_turn_authorization", "require_bubblewrap")
+async def test_named_local_shell_allows_pending_requester_membership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pending membership cannot admit a named child but does not stop its accepted shell until denial."""
+    paths = _local_shell_paths(tmp_path, {})
+    config = _named_local_config(paths)
+    with_responder_access(config, "leader", users=[_REQUESTER])
+    with_responder_access(config, "helper", current_room_members=True)
+    project = agent_workspace_root_path(paths.storage_root, "leader") / "project"
+    project.mkdir(parents=True)
+    membership = ResolvingMembership()
+
+    def unexpected_probe(*_args: object) -> None:
+        pytest.fail("Removed requester reached mount validation")
+
+    async def refresh() -> None:
+        membership.state = "pending"
+
+    async def remove() -> None:
+        membership.state = "removed"
+        monkeypatch.setattr("mindroom.custom_tools.local_subagent_shell.local_child_launch_settings", unexpected_probe)
+
+    helper = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "first", args="printf before > before")),
+            [Await(refresh), *calls(tool_call("run_shell_command", "pending", args="printf during > during"))],
+            [Await(remove), *calls(tool_call("run_shell_command", "removed", args="printf after > after"))],
+            answer("Helper finished"),
+        ],
+    )
+    ScriptedAgents({"helper": helper}).install(monkeypatch)
+    context = _delegate_runtime_context(config, paths, execution_identity=_identity())
+    tools = _tools(config, paths)
+    with tool_runtime_context(replace(context, agent_reply_memberships=membership)):
+        refusal = await tools.run_subagent("Check", agent_name="helper", mount_dir="project", network=False)
+        assert "not allowed to reply to you" in direct_failure_text(refusal)
+        assert not helper.requests
+
+        membership.state = "member"
+        accepted = await tools.run_subagent("Check", agent_name="helper", mount_dir="project", network=False)
+        subagent_id = subagent_id_from_result(accepted)
+
+        membership.state = "pending"
+        refusal = await tools.continue_subagent(subagent_id, "Continue")
+        assert "not allowed to reply to you" in direct_failure_text(refusal)
+
+    assert (project / "before").read_text() == "before"
+    [pending] = [message for message in helper.requests[-1].messages if message.tool_call_id == "pending"]
+    assert pending.tool_call_error is not True, pending.content
+    assert (project / "during").read_text() == "during"
+    [removed] = [message for message in helper.requests[-1].messages if message.tool_call_id == "removed"]
+    assert removed.content == "Local directory sandbox shell access was revoked."
+    assert not (project / "after").exists()
 
 
 @pytest.mark.asyncio

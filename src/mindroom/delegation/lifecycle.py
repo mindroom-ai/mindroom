@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from math import inf
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
@@ -169,6 +169,7 @@ __all__ = [
     "prepare_child_turn",
     "price_child",
     "reauthorize_child",
+    "reauthorize_local_shell",
     "receiving_budget_status",
     "record_child_budget_stop",
     "reload_stopped_child_result",
@@ -193,6 +194,10 @@ __all__ = [
 logger = get_logger(__name__)
 
 type _DelegationGrant = Literal["delegate", "workflow"]
+type _TargetAccess = Callable[
+    [_DelegationGrant, str, str, str | None, Config, RuntimePaths, AgentReplyMembershipIndex],
+    bool,
+]
 
 
 @dataclass
@@ -1441,10 +1446,49 @@ def reauthorize_child(
     config: Config,
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
-    check_mount: bool = True,
 ) -> Config | str:
     """Recheck a started child's saved model, storage scope, and caller's grant against live policy."""
-    authorized = authorize_delegation(
+    return _reauthorize_child(
+        child,
+        task,
+        config,
+        runtime_paths,
+        execution_identity,
+        _answers_requester,
+        check_mount=True,
+    )
+
+
+def reauthorize_local_shell(
+    child: DelegationChild,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    caller: ToolExecutionIdentity,
+) -> Config | str:
+    """Recheck a running local shell's immediate target, without probing its mount."""
+    return _reauthorize_child(
+        child,
+        child.task,
+        config,
+        runtime_paths,
+        caller,
+        _live_shell_target_access,
+        check_mount=False,
+    )
+
+
+def _reauthorize_child(
+    child: DelegationChild,
+    task: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+    target_access: _TargetAccess,
+    *,
+    check_mount: bool,
+) -> Config | str:
+    """Share the saved child checks between admission and an already accepted shell."""
+    authorized = _authorize_delegation(
         child.caller_agent_name,
         child.child_agent_name,
         task,
@@ -1454,6 +1498,7 @@ def reauthorize_child(
         depth=child.depth - 1,
         saved_model=child.requested_model_name,
         grant=delegation_grant(child),
+        target_access=target_access,
     )
     if isinstance(authorized, str):
         return authorized
@@ -1536,14 +1581,43 @@ def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: 
     return runs
 
 
-def _answers_requester(grant: _DelegationGrant, requester_id: str, agent_name: str, *access: Any) -> bool:  # noqa: ANN401
+def _answers_requester(
+    grant: _DelegationGrant,
+    requester_id: str,
+    agent_name: str,
+    room_id: str | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> bool:
     """Return whether the agent may reply to the requester; for a workflow run, raise while that is undecided."""
     try:
         options = {"require_resolved_membership": True} if grant == "workflow" else {}
-        return is_sender_allowed_for_responder(requester_id, agent_name, *access, **options)
+        return is_sender_allowed_for_responder(
+            requester_id,
+            agent_name,
+            room_id,
+            config,
+            runtime_paths,
+            membership_index,
+            **options,
+        )
     except ReplyMembershipPendingError as exc:
         msg = f"Whether '{agent_name}' may reply to you is still loading. Try again in a moment."
         raise DelegationPendingError(msg) from exc
+
+
+def _live_shell_target_access(
+    _grant: _DelegationGrant,
+    requester_id: str,
+    agent_name: str,
+    room_id: str | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> bool:
+    """Keep the direct target grant even when a team grants access to the root caller."""
+    return requester_access(config, requester_id, room_id, (agent_name,), runtime_paths, membership_index) != "denied"
 
 
 def _target_refusal(
@@ -1605,7 +1679,7 @@ def _model_refusal(
     return f"Cannot delegate: {detail}."
 
 
-def authorize_delegation(  # noqa: PLR0911
+def authorize_delegation(
     caller_name: str,
     agent_name: str,
     task: str,
@@ -1614,6 +1688,36 @@ def authorize_delegation(  # noqa: PLR0911
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
     depth: int,
+    model: str | None = None,
+    saved_model: str | None = None,
+    grant: _DelegationGrant = "delegate",
+) -> Config | str:
+    """Require resolved requester authority to admit or continue a child."""
+    return _authorize_delegation(
+        caller_name,
+        agent_name,
+        task,
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=execution_identity,
+        depth=depth,
+        model=model,
+        saved_model=saved_model,
+        grant=grant,
+        target_access=_answers_requester,
+    )
+
+
+def _authorize_delegation(  # noqa: PLR0911
+    caller_name: str,
+    agent_name: str,
+    task: str,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+    depth: int,
+    target_access: _TargetAccess,
     model: str | None = None,
     saved_model: str | None = None,
     grant: _DelegationGrant = "delegate",
@@ -1658,7 +1762,7 @@ def authorize_delegation(  # noqa: PLR0911
     # A workflow participant is the caller's own copy inside the caller's tool call, so the requester
     # the caller already serves, possibly only through a team's access, keeps that access. So does the copy of
     # itself that a workflow run's script runs; any other agent of a run must answer the requester, as a subagent.
-    if (grant == "delegate" or (grant == "workflow" and agent_name != caller_name)) and not _answers_requester(
+    if (grant == "delegate" or (grant == "workflow" and agent_name != caller_name)) and not target_access(
         grant,
         requester_id,
         agent_name,

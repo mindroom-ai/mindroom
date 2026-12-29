@@ -304,13 +304,13 @@ def test_team_access_grants_its_members(api: _ApiHarness) -> None:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
 @pytest.mark.usefixtures("require_bubblewrap")
-@pytest.mark.parametrize("revocation", ["access", "team_removed"])
+@pytest.mark.parametrize("revocation", ["access", "team_removed", "target_access"])
 def test_mapped_team_can_launch_local_self_copy_until_revoked(
     api: _ApiHarness,
     monkeypatch: pytest.MonkeyPatch,
     revocation: str,
 ) -> None:
-    """A mounted self-copy uses the mapped team's live grant, not an agent with the decoded name."""
+    """A mounted self-copy requires both the mapped team's live grant and its own target grant."""
     config = api.config
     eligible = config.agents["leader"]
     eligible.tools = ["shell", "delegate"]
@@ -338,6 +338,8 @@ def test_mapped_team_can_launch_local_self_copy_until_revoked(
         if revocation == "team_removed":
             del live.teams["squad"]
             live.agents["squad"] = eligible
+        elif revocation == "target_access":
+            live.agents["leader"].access = ResponderAccessConfig(users=["@bob:example.org"])
         else:
             live.teams["squad"].access = ResponderAccessConfig(users=["@bob:example.org"])
         publish_api_config(api.client.app, live)
