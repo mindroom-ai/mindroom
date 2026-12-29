@@ -967,6 +967,7 @@ async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
     "case",
     [
         "thread",
+        "scheduled-thread",
         "mixed",
         "mixed-auto",
         "redacted",
@@ -990,7 +991,7 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
 ) -> None:
     """Drive the original and the steward's response through event intake, not through fabricated plans."""
     models = {"default": [], "writer-model": []}
-    seed = case != "probe"
+    seed = case not in {"probe", "scheduled-thread"}
     general = await _turn(tmp_path, monkeypatch, streaming=True, tools=[_TOOL], scripts=models, seed_source=seed)
     router, writer = _thread_observers(general)
     steward = {"self": general, "other-steward": writer}.get(case, router)
@@ -1123,6 +1124,21 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
         if case == "probe":
             initial = text | {"body": "General, start.", "m.mentions": {"user_ids": [_AGENT_ID]}}
             await _dispatch_room_message(general, _SOURCE, 3, initial)
+        elif case == "scheduled-thread":
+            await _dispatch_room_message(
+                general,
+                _SOURCE,
+                3,
+                {
+                    "body": "Check for changes.",
+                    "msgtype": "m.text",
+                    "m.mentions": {"user_ids": [_AGENT_ID]},
+                    "m.relates_to": {"rel_type": "m.thread", "event_id": thread},
+                    SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                    ORIGINAL_SENDER_KEY: _REQUESTER,
+                },
+                sender=_AGENT_ID,
+            )
         else:
             await general.runner.generate_response(request)
         await drain_coalescing(general.bot)
@@ -2209,7 +2225,7 @@ async def test_scheduled_fire_steers_for_its_human_requester_only(
 ) -> None:
     """A schedule binds its stamped human for direct Steer without changing its unjudgeable queue fallback."""
     steers = case in {"owner", "silent", "approval"}
-    judge = case in {"other-judged", "queue", "auto"}
+    judge = case in {"owner", "other-judged", "queue", "auto"}
     mode = {"queue": MidTurnMode.QUEUE, "auto": MidTurnMode.AUTO}.get(case, MidTurnMode.STEER)
     first_batch = calls(tool_call("echo", "call-1", text="hi")) if case == "approval" else _FIRST_BATCH
     turn = await _flow(
@@ -2258,6 +2274,9 @@ async def test_scheduled_fire_steers_for_its_human_requester_only(
         assert notice is not None
         notices.append(notice)
         conversation = coordinator._conversation_for(target)
+        assert not judge or (
+            (gate := conversation.mid_turn_gate) is not None and gate.requester_id is None and gate.active_text is None
+        )
         snapshots.append((conversation.active_requester_id, conversation.pending_mid_turn_snapshot()))
 
     tools.during = arrive

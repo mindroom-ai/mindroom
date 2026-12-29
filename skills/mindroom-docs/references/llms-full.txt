@@ -3965,7 +3965,9 @@ There is no config setting for this; the mode travels on each message.
 
 **Steer** redirects the running reply when the person it answers sends a message that does not address someone else.
 The person being answered can steer without a mention, even when several agents are present or new conversations require a mention.
-You can also steer a visible or silent run of a task you scheduled by sending a Steer message in the same conversation.
+The current human requester of a scheduled task can steer its visible or silent run by sending a Steer message in the same conversation.
+A substantive edit through the `scheduler` tool can transfer steering to the human who requested the edit.
+In room mode, even a human reply sent in a thread joins the room conversation and cannot steer a scheduled run in its own thread.
 Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
 If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
 A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
