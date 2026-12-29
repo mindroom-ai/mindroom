@@ -504,9 +504,15 @@ class RunService:
         if not (row.restarts or row.cancel_requested or row.state == "waiting"):
             return _Resumed(prompt, metadata)
         recovered = await _recover(row, config, self.paths)
-        if row.cancel_requested:
-            return _Ending("cancelled", cost=recovered.cost)
         paused = recovered.paused
+        if row.cancel_requested:
+            budget = None
+            # A running cancellation may have dispatched beyond its last saved record.
+            if row.state == "waiting" and paused is not None:
+                request = next((event for event in reversed(events) if event.kind == "approval_requested"), None)
+                if request is not None and request.data["approval_id"] in pending_approval_ids(paused):
+                    budget = turn_budget_quote(paused, config, completed=False, require_dated=True)
+            return _Ending("cancelled", cost=recovered.cost, budget_cost=budget)
         last = next((event.kind for event in reversed(events) if event.kind != "restarted"), None)
         # Any later event means the approved calls may have started, so their answers no longer apply.
         ids = tuple(pending_approval_ids(paused)) if paused else ()
