@@ -57,7 +57,7 @@ from mindroom.delegation.lifecycle import (
     active_delegation_edges,
     execution_caller_access,
     live_delegation_config,
-    reauthorize_local_shell,
+    reauthorize_child,
     running_child_job_turn,
     running_child_run,
 )
@@ -2272,7 +2272,14 @@ def _create_sandbox_agent(
             edges = active_delegation_edges(target_identity)
             if not edges:
                 return None
-            authorized = reauthorize_local_shell(child, live_delegation_config(config), runtime_paths, caller_identity)
+            authorized = reauthorize_child(
+                child,
+                child.task,
+                config=live_delegation_config(config),
+                runtime_paths=runtime_paths,
+                execution_identity=caller_identity,
+                purpose="live_shell",
+            )
             if isinstance(authorized, str):
                 return None
             if (context := get_tool_runtime_context()) is not None:
