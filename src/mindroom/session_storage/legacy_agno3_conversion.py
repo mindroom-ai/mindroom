@@ -24,7 +24,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import count
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import (
@@ -103,6 +103,11 @@ _COMPACT_FREE_SHARE = 0.25
 
 # Only the startup sweeps share this cache. An ordinary store open still runs its own preflight.
 type StartupConversationPreparations = set[tuple[Path, bool]]
+
+
+def should_sweep_startup_sqlite(backend: Literal["sqlite", "postgres"], *, session_v2_converged: bool) -> bool:
+    """Sweep live SQLite stores and check retained SQLite on PostgreSQL only until the session volume reaches v2."""
+    return backend == "sqlite" or not session_v2_converged
 
 
 def convert_conversation_database(
@@ -1045,4 +1050,5 @@ __all__ = [
     "convert_conversation_database",
     "migrate_configured_conversation_storage",
     "migrate_conversation_storage",
+    "should_sweep_startup_sqlite",
 ]

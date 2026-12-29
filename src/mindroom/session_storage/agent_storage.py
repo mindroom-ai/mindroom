@@ -25,6 +25,7 @@ from mindroom.session_storage.activity import SessionActivityScope
 from mindroom.session_storage.legacy_agno3_conversion import (
     convert_conversation_database,
     migrate_configured_conversation_storage,
+    should_sweep_startup_sqlite,
 )
 from mindroom.session_storage.legacy_session_columns import upgrade_layout
 from mindroom.session_storage.postgres_backend import StoreKey, get_postgres_backend
@@ -368,8 +369,8 @@ async def prepare_configured_conversation_storage(
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
         await run_blocking_until_complete(partial(get_postgres_backend, settings, verify=True))
-        if session_v2_converged:
-            return
+    if not should_sweep_startup_sqlite(settings.backend, session_v2_converged=session_v2_converged):
+        return
     await migrate_configured_conversation_storage(
         runtime_paths,
         config,

@@ -304,10 +304,7 @@ def agent_instances(
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
     Exceptions that escape the scan or routing check propagate; diagnostics collected by the scan do not.
     """
-    listing = discover_agent_instances(config, runtime_paths, agent_names)
-    if listing.errors:
-        raise listing.errors[0]
-    return listing.instances
+    return _instances_or_raise(discover_agent_instances(config, runtime_paths, agent_names))
 
 
 @dataclass(frozen=True)
@@ -319,6 +316,13 @@ class AgentInstanceListing:
     uncertain_scopes: frozenset[tuple[str, Path | None]]
     # Exceptions that escaped a scan or routing check, not the scan's ordinary per-entry diagnostics.
     errors: tuple[Exception, ...] = ()
+
+
+def _instances_or_raise(listing: AgentInstanceListing) -> list[tuple[str, str | None]]:
+    """Return verified instances unless a scan or routing check raised."""
+    if listing.errors:
+        raise listing.errors[0]
+    return listing.instances
 
 
 def discover_agent_instances(
@@ -396,8 +400,7 @@ def agent_execution_instances(
     for agent_name in agent_names:
         try:
             listing = discover_agent_instances(config, runtime_paths, (agent_name,))
-            # Preserve agent_instances() behavior for an aborted scan or routing check.
-            for agent, requester in () if listing.errors else listing.instances:
+            for agent, requester in _instances_or_raise(listing):
                 yield (
                     agent,
                     (

@@ -26,7 +26,7 @@ from mindroom.orchestration.agent_state_migration import migrate_agent_state, ne
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.reminders.legacy_migration import migrate_legacy_reminders_database
 from mindroom.session_storage.agent_storage import prepare_configured_conversation_storage, session_database_settings
-from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
+from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage, should_sweep_startup_sqlite
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
 from mindroom.storage_format import check_storage_format
 from mindroom.workers.backends.docker import migrate_docker_worker_metadata
@@ -104,12 +104,12 @@ async def prepare_runtime_storage(  # noqa: C901, PLR0912 - one ordered startup 
         logger.warning("Reminders database migration skipped", error_type=type(exc).__name__)
     if before_conversion is not None:
         await before_conversion()
-    defer = session_database_settings(runtime_paths).backend == "postgres"
-    if not (defer and session_v2_converged):
+    backend = session_database_settings(runtime_paths).backend
+    if should_sweep_startup_sqlite(backend, session_v2_converged=session_v2_converged):
         await migrate_conversation_storage(
             runtime_paths,
             blockers=blockers,
-            defer=defer,
+            defer=backend == "postgres",
             completed=completed_conversations,
         )
     await run_blocking_until_complete(
