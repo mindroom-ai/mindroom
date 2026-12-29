@@ -56,6 +56,7 @@ from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLi
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_record import SourceDisposition
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import (
     live_turn_claim,
     make_ingress_facts,
@@ -73,20 +74,64 @@ async def _wait_for(condition: Callable[[], bool], *, deadline_seconds: float = 
     """Poll until a test condition becomes true."""
     ready = asyncio.Event()
     loop = asyncio.get_running_loop()
+    poll: asyncio.TimerHandle | None = None
 
     def _mark_ready() -> None:
+        nonlocal poll
         if condition():
             ready.set()
             return
-        loop.call_later(0.001, _mark_ready)
+        poll = loop.call_later(0.001, _mark_ready)
 
     _mark_ready()
     try:
         async with asyncio.timeout(deadline_seconds):
             await ready.wait()
     except TimeoutError as exc:
+        # Honor a condition already observed by the poll, even if its state changed again.
+        if ready.is_set() or condition():
+            return
         msg = "Timed out waiting for async test condition"
         raise AssertionError(msg) from exc
+    finally:
+        if poll is not None:
+            poll.cancel()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_handles_timeout_without_leaking_polls() -> None:
+    """Completion on the timeout tick succeeds; a genuine timeout stops polling."""
+    ready = asyncio.Event()
+    # Both the condition and the zero-delay timeout fire on the next loop tick.
+    asyncio.get_running_loop().call_soon(ready.set)
+    await _wait_for(ready.is_set, deadline_seconds=0)
+
+    polls = 0
+
+    def never_ready() -> bool:
+        nonlocal polls
+        polls += 1
+        return False
+
+    with pytest.raises(AssertionError, match="Timed out waiting for async test condition"):
+        await _wait_for(never_ready, deadline_seconds=0)
+
+    polls_at_timeout = polls
+    # Wait past the next 1 ms poll to detect a callback left behind by the timeout.
+    await asyncio.sleep(0.01)
+    assert polls == polls_at_timeout
+
+
+@pytest.mark.asyncio
+async def test_wait_for_keeps_readiness_observed_on_the_timeout_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A poll that observed readiness on the timeout tick wins without rechecking the condition."""
+    loop = asyncio.get_running_loop()
+    # Run the first poll on the same tick as the zero-delay timeout.
+    monkeypatch.setattr(loop, "call_later", lambda _delay, callback: loop.call_at(loop.time(), callback))
+    ready: list[bool] = []
+    loop.call_soon(ready.append, True)
+
+    await _wait_for(lambda: bool(ready) and ready.pop(), deadline_seconds=0)
 
 
 def _text_event(
@@ -1627,11 +1672,15 @@ def _split_reply_gate(batches: list[PreparedTurn]) -> CoalescingGate:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("thread_id", ["$thread:localhost", None])
-async def test_a_split_reply_waits_for_all_its_segments_and_answers_as_its_first(thread_id: str | None) -> None:
+async def test_a_split_reply_waits_for_all_its_segments_and_answers_as_its_first(
+    thread_id: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The first segment of a split reply waits for its continuations and leads the one turn they make together.
 
     At room level, where each top-level message is otherwise its own turn, the segments still share one.
     """
+    monkeypatch.setattr(gate_module, "_SPLIT_REPLY_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     batches: list[PreparedTurn] = []
     gate = _split_reply_gate(batches)
     key = CoalescingKey("!room:localhost", thread_id, RequesterCoalescingOwner("@mindroom_research:localhost"))
@@ -1643,7 +1692,7 @@ async def test_a_split_reply_waits_for_all_its_segments_and_answers_as_its_first
     assert batches == []
     await _admit_ready(gate, key, _split_reply_segment("$three:localhost", thread_id=thread_id))
 
-    await _wait_for(lambda: len(batches) == 1)
+    await _wait_for(lambda: len(batches) == 1, deadline_seconds=SETTLE_TIMEOUT_SECONDS)
     assert list(batches[0].handled_turn.source_event_ids) == ["$one:localhost", "$two:localhost", "$three:localhost"]
     assert batches[0].event.event_id == "$one:localhost"
     assert all(f"part ${name}:localhost" in batches[0].event.body for name in ("one", "two", "three"))

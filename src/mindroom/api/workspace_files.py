@@ -39,11 +39,11 @@ if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
 
 __all__ = [
-    "DIRECT_HTTP_ONLY_ENDPOINTS",
     "OpenWorkspace",
     "RawTicket",
     "create_raw_ticket",
     "delete",
+    "direct_router",
     "follow_changes",
     "list_folder",
     "list_workspaces",
@@ -56,6 +56,7 @@ __all__ = [
 ]
 
 router = APIRouter(prefix="/api/rooms/{room_id}", tags=["workspace-files"])
+direct_router = APIRouter(prefix=router.prefix, tags=router.tags)
 
 _Room = Annotated[RoomReader, Depends(require_room_reader)]
 _RAW_TICKET_KEY = secrets.token_bytes(32)
@@ -201,7 +202,7 @@ def _raw_root_id(root: Path) -> str:
     return hmac.digest(_RAW_TICKET_KEY, b"workspace-root\0" + os.fsencode(root), "sha256").hex()
 
 
-@router.post("/agents/{agent_user_id}/workspace/raw-ticket")
+@direct_router.post("/agents/{agent_user_id}/workspace/raw-ticket")
 async def create_raw_ticket(
     response: Response,
     room: _Room,
@@ -303,7 +304,7 @@ async def _raw_file_response(
 
 
 # FastAPI assigns a single OpenAPI operation ID to a multi-method route.
-@router.api_route("/agents/{agent_user_id}/workspace/raw", methods=["GET", "HEAD"], include_in_schema=False)
+@direct_router.api_route("/agents/{agent_user_id}/workspace/raw", methods=["GET", "HEAD"], include_in_schema=False)
 async def read_raw_file(request: Request, room_id: str, agent_user_id: str, ticket: str | None = None) -> Response:
     """Stream a confined file (or a byte range) if the ticket's user can still read it."""
     claims = _require_raw_ticket(ticket)
@@ -315,9 +316,6 @@ async def read_raw_file(request: Request, room_id: str, agent_user_id: str, tick
         raise HTTPException(403, "The agent's workspace moved for you.")
     opened = await _open_raw(operations.reopen_raw_file, workspace.root, claims.path)
     return await _raw_file_response(request, opened.fd, opened.size, opened.name)
-
-
-DIRECT_HTTP_ONLY_ENDPOINTS: frozenset[object] = frozenset({create_raw_ticket, read_raw_file})
 
 
 @router.put("/agents/{agent_user_id}/workspace/file", response_model=operations.Saved)
@@ -366,7 +364,7 @@ async def delete(room: _Room, agent_user_id: str, path: str) -> None:
     await asyncio.to_thread(operations.delete, workspace.root, path)
 
 
-@router.websocket("/agents/{agent_user_id}/workspace/changes")
+@direct_router.websocket("/agents/{agent_user_id}/workspace/changes")
 async def follow_changes(websocket: WebSocket, room_id: str, agent_user_id: str) -> None:
     """Send ``{"type": "ready"}`` once following, then ``{"type": "changed", "paths": [...]}`` for each batch of changes.
 

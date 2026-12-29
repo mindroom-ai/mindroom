@@ -51,7 +51,12 @@ from mindroom.path_confinement import open_directory_within_root, open_regular_f
 from mindroom.timing import emit_elapsed_timing
 
 from .ids import normalize_attachment_id
-from .legacy_attachments import adopt_legacy_attachment, migrate_legacy_attachment_records
+from .legacy_attachments import (
+    adopt_legacy_attachment,
+    attachment_records_checked,
+    mark_attachment_records_checked,
+    migrate_legacy_attachment_records,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -1329,7 +1334,12 @@ def load_attachment(storage_path: Path, attachment_id: str) -> AttachmentRecord 
 
 def migrate_legacy_attachments(storage_path: Path, *, blockers: list[str] | None = None) -> None:
     """Repair relocated retained records and adopt legacy in-place records at startup."""
-    incoming_media = _incoming_media_dir(storage_path.resolve())
+    storage_root = storage_path.resolve()
+    incoming_media = _incoming_media_dir(storage_root)
+    # Reading every record can take minutes on network storage, so ordinary restarts must not repeat a finished scan.
+    if attachment_records_checked(storage_root, incoming_media):
+        return
+    pending: list[str] = []
 
     def migrate(path: Path) -> bool:
         try:
@@ -1346,10 +1356,14 @@ def migrate_legacy_attachments(storage_path: Path, *, blockers: list[str] | None
         ):
             return False
         return (
-            _recover_attachment_record(storage_path, path.stem, payload, incoming_media, blockers=blockers) is not None
+            _recover_attachment_record(storage_path, path.stem, payload, incoming_media, blockers=pending) is not None
         )
 
-    migrate_legacy_attachment_records(_attachments_dir(storage_path), migrate=migrate, blockers=blockers)
+    scanned = migrate_legacy_attachment_records(_attachments_dir(storage_root), migrate=migrate, pending=pending)
+    if scanned and not pending:
+        mark_attachment_records_checked(storage_root, incoming_media)
+    if blockers is not None:
+        blockers.extend(pending)
 
 
 def resolve_attachments(storage_path: Path, attachment_ids: list[str]) -> list[AttachmentRecord]:

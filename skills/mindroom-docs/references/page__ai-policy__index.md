@@ -199,10 +199,10 @@ Duplicates are rejected, and `"any"` is reserved for allowlists, not a tag.
 A `model@level` [reasoning variant](https://docs.mindroom.chat/configuration/models/#reasoning-levels) inherits its base model's tags.
 If the primary model is allowed, its `fallbacks` chain skips disallowed models; a policy denial on the primary does not trigger the chain.
 
-These 20 built-in toolkits are governed by `ai_tool`:
+These 21 built-in toolkits are governed by `ai_tool`:
 
 - `openai`, `gemini`, `groq`, `cartesia`, `eleven_labs`, `fal`, `replicate`, `modelslabs`, `lumalabs`, `claude_agent`, `mem0`, `zep`
-- `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`
+- `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`, `tinyfish`
 
 [Plugins](https://docs.mindroom.chat/plugins/#decorator-fields) can declare `ai_service_tool=True` to opt a toolkit into the same policy.
 Avatar generation also uses `ai_tool`, with tags from `ai_policy.tool_tags.avatar_generation`.
