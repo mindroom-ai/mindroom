@@ -575,6 +575,12 @@ def _named_local_config(paths: RuntimePaths) -> Config:
     return config
 
 
+def _local_shell_paths(root: Path, extra_env: dict[str, str]) -> RuntimePaths:
+    """Keep the test environment minimal while finding Bash on hosts such as NixOS."""
+    bash_dir = Path(shutil.which("bash") or "/bin/bash").parent
+    return _paths(root, {**_DOCKER, "PATH": f"{os.defpath}{os.pathsep}{bash_dir}", **extra_env})
+
+
 @pytest.fixture
 def local_sandbox_available(monkeypatch: pytest.MonkeyPatch) -> None:
     """Offer local sandbox placement without requiring namespaces for policy-only tests."""
@@ -702,14 +708,7 @@ async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - 
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise the actual child response, shell-only tool surface, and persisted mount through the delegate API."""
-    paths = _paths(
-        tmp_path / "runtime",
-        {
-            **_DOCKER,
-            "PATH": os.defpath + ":" + str(Path(shutil.which("bash") or "/bin/bash").parent),
-            "PARENT_SECRET": "synthetic",
-        },
-    )
+    paths = _local_shell_paths(tmp_path / "runtime", {"PARENT_SECRET": "synthetic"})
     config = _local_config(paths)
     workspace = agent_workspace_root_path(paths.storage_root, "leader")
     project = workspace / "project"
@@ -980,7 +979,7 @@ async def test_named_local_shell_rechecks_live_delegation(
 @pytest.mark.usefixtures("require_bubblewrap")
 async def test_named_local_directory_continues_after_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A named child can use the mount across turns and an abandoned persisted turn without either self-grant."""
-    paths = _paths(tmp_path / "runtime", {**_DOCKER, "PARENT_ONLY": "synthetic"})
+    paths = _local_shell_paths(tmp_path / "runtime", {"PARENT_ONLY": "synthetic"})
     config = _named_local_config(paths)
     project = agent_workspace_root_path(paths.storage_root, "leader") / "project"
     project.mkdir(parents=True)
