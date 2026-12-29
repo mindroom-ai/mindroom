@@ -101,6 +101,7 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from mindroom.turns.dispatch import TurnDispatcher, _attachment_parts
 from mindroom.turns.facts import command_for
+from mindroom.turns.queued_notice import pending_ingress_event
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
 from tests.journal_helpers import admit_dispatch_event
@@ -353,7 +354,7 @@ async def _enqueue_for_dispatch(
         # Ingress claims a source before it reaches the gate.
         assert await ticket.claim_turn(TurnRecord.create([event.event_id], completed=False)) is None
         await bot._turn_ingress._enqueue_for_dispatch(
-            bot._turn_ingress._pending_event(room, event, facts),
+            pending_ingress_event(bot._turn_ingress.deps, room, event, facts),
             ticket=ticket,
             coalescing_key=coalescing_key
             or requester_coalescing_key(

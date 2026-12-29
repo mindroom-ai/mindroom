@@ -36,6 +36,7 @@ from mindroom.matrix.thread_membership import ThreadResolution
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.turns.dispatch import TurnDispatcher
+from mindroom.turns.queued_notice import pending_ingress_event
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
 from tests.runtime_fakes import ready_runtime
@@ -955,7 +956,8 @@ async def test_voice_and_text_followups_during_streaming_coalesce_in_receive_ord
         ):
             ticket = bot._turn_ingress.reserve_prompt_ingress_order(room, "@user:example.com")
             await bot._turn_ingress._enqueue_for_dispatch(
-                bot._turn_ingress._pending_event(
+                pending_ingress_event(
+                    bot._turn_ingress.deps,
                     room,
                     streaming_event,
                     bot._ingress_validator.classify(streaming_event, room_id=room.room_id),

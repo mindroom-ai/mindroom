@@ -731,6 +731,7 @@ def _approval_wait_reactions(turn: _Turn, monkeypatch: pytest.MonkeyPatch) -> As
         ("transcript", "inherited", "during reply"),
         ("transcript", "inherited", "after reply"),
         ("transcript", "off-room", "during reply"),
+        ("transcript", "filename", "during reply"),
     ],
 )
 async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR0915 - exercise both sides of the same readiness boundary
@@ -745,6 +746,8 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
     other = _RESEARCH_ID
     turn.bot.client.rooms[_ROOM] = _research_room(turn, joined=recipient != "off-room")
     transcribed = first_kind == "transcript"
+    filename = recipient == "filename"
+    addressed_to_self = recipient in {"self", "filename"}
     turn.bot.config.voice.enabled = transcribed
     release_voice = asyncio.Event()
     premature_notices = []
@@ -760,7 +763,7 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
 
     monkeypatch.setattr(TurnDispatcher, "dispatch_turn", dispatch)
     if transcribed:
-        address = "@general" if recipient in {"other", "off-room"} else "@research"
+        address = "@general" if recipient in {"other", "off-room", "filename"} else "@research"
 
         async def transcribe(*_args: object, **_kwargs: object) -> str:
             await release_voice.wait()
@@ -776,20 +779,23 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
             await asyncio.sleep(0.001)
 
     async def send_last() -> None:
+        media = filename or not transcribed
         last = {
-            "msgtype": "m.text" if transcribed else "m.image",
+            "msgtype": "m.file" if filename else "m.image" if media else "m.text",
             "body": "Use the recording" if transcribed else "photo.png",
             "m.mentions": {"user_ids": [_AGENT_ID if recipient == "self" else other]},
             MID_TURN_MODE_KEY: "steer",
             SUBMISSION_CONTENT_KEY: {"id": "multipart", "more": False},
         }
-        if recipient in {"inherited", "off-room"}:
+        if recipient in {"inherited", "off-room", "filename"}:
             last.pop("m.mentions")
         if recipient == "off-room":
             last["body"] = "@research Use the recording"
-        if not transcribed:
+        if filename:
+            last["body"] = "@research meeting notes.pdf"
+        if media:
             last["url"] = "mxc://localhost/photo"
-        await _dispatch_room_message(turn, _STEER, 3, last, kind=EventKind.MESSAGE if transcribed else EventKind.MEDIA)
+        await _dispatch_room_message(turn, _STEER, 3, last, kind=EventKind.MEDIA if media else EventKind.MESSAGE)
 
     async def arrive() -> None:
         nonlocal premature_reaction
@@ -834,8 +840,8 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
         await drain_coalescing(turn.bot)
     assert not premature_notices
     assert not premature_reaction
-    assert reactions.call_count == int(recipient == "self")
-    steers = recipient == "self" and last_arrives == "during reply"
+    assert reactions.call_count == int(addressed_to_self)
+    steers = addressed_to_self and last_arrives == "during reply"
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
     # Off-room mentions keep ordinary reply eligibility but cannot stop the running reply.
@@ -843,9 +849,11 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
     assert not turn.models["judge"].requests
     if recipient == "off-room":
         assert [source["body"] for source in mention_sources] == ["@research Use the recording"]
+    if filename:
+        assert [source["body"] for source in mention_sources] == [f"{_AGENT_ID} listen"]
     for event_id in (first_id, _STEER):
         assert not await turn.bot.journal_principal().is_pending(event_id)
-    if recipient == "self":
+    if addressed_to_self:
         record = await turn.bot._turn_store.get_turn_record(_STEER)
         assert record is not None
         assert record.source_event_ids == (first_id, _STEER)
@@ -1097,6 +1105,71 @@ async def test_missing_submission_close_preserves_waiting_turns(
         assert any("Focus on color" in content for content in _contents(model.requests[-2]))
         assert not _current_images(model.requests[-2])
     assert _current_images(model.requests[-1]) == [image_bytes()]
+
+
+@pytest.mark.usefixtures("tools")
+async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An off-room caption splits queued sends without losing either photo to newer plain text."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    turn.bot.client.rooms[_ROOM] = _research_room(turn, joined=False)
+    thread = "$thread"
+    visible = [make_visible_message(sender=_AGENT_ID, body="Earlier reply", thread_id=thread)]
+
+    async def read_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+        return thread_history_result(visible, is_full_history=True)
+
+    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", read_history)
+    monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", read_history)
+    photos = {"plain": image_bytes(), "marked": image_bytes((80, 61))}
+
+    async def download(mxc: str, **_kwargs: object) -> nio.DownloadResponse:
+        media_id = mxc.rsplit("/", 1)[-1]
+        return nio.DownloadResponse(body=photos[media_id], content_type="image/png", filename=f"{media_id}.png")
+
+    turn.bot.client.download = AsyncMock(side_effect=download)
+    relation = {"rel_type": "m.thread", "event_id": thread}
+    mark = {"id": "photo-send", "more": True}
+    events = [
+        ("$plain", {"msgtype": "m.image", "body": "plain.png", "url": "mxc://localhost/plain"}),
+        (
+            "$marked",
+            {"msgtype": "m.image", "body": "marked.png", "url": "mxc://localhost/marked", SUBMISSION_CONTENT_KEY: mark},
+        ),
+        (
+            "$caption",
+            {
+                "msgtype": "m.text",
+                "body": "Research, check this one",
+                "m.mentions": {"user_ids": [_RESEARCH_ID]},
+                SUBMISSION_CONTENT_KEY: mark | {"more": False},
+            },
+        ),
+        ("$text", {"msgtype": "m.text", "body": "Now check the colors"}),
+    ]
+
+    async def arrive() -> None:
+        for timestamp, (event_id, body) in enumerate(events, start=2):
+            content = body | {MID_TURN_MODE_KEY: "queue", "m.relates_to": relation}
+            kind = EventKind.MEDIA if "url" in content else EventKind.MESSAGE
+            await _dispatch_room_message(turn, event_id, timestamp, content, kind=kind)
+            visible.append(
+                make_visible_message(event_id=event_id, content=content, timestamp=timestamp, thread_id=thread),
+            )
+
+    model = turn.models["default"]
+    model.turns.extend(
+        [_first_batch_during(arrive), answer("Finished."), answer("First."), answer("Second."), answer("Text.")],
+    )
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request(thread_id=thread))
+        await drain_coalescing(turn.bot)
+
+    assert [_current_images(request) for request in model.requests[2:]] == [[photos["plain"]], [photos["marked"]], []]
+    assert any("Now check the colors" in content for content in _contents(model.requests[-1]))
 
 
 @pytest.mark.usefixtures("tools")

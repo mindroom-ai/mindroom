@@ -259,7 +259,7 @@ class TurnIngress:
             )
             if root.resolved_thread_id == event.event_id:
                 conversations.hold_interrupted_replay(ticket.claim, room.room_id, event.event_id)
-        pending_event = self._pending_event(room, event, facts)
+        pending_event = pending_ingress_event(self.deps, room, event, facts)
         prepare_waiting_notice(self.deps, pending_event, target)
         ticket.notice = pending_event.notice
         await self._enqueue_for_dispatch(
@@ -644,9 +644,6 @@ class TurnIngress:
             requester_user_id=facts.lane_requester_id,
         )
         return selected.debounce_seconds if selected is not None else 0.0
-
-    def _pending_event(self, room: nio.MatrixRoom, event: PreparedIngress, facts: IngressFacts) -> PendingEvent:
-        return pending_ingress_event(self.deps, room, event, facts)
 
     async def _enqueue_for_dispatch(
         self,

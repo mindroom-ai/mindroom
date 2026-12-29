@@ -308,7 +308,7 @@ class CoalescingGate:
         new_content: Mapping[str, Any],
         for_another_participant: bool | None,
     ) -> tuple[CoalescingKey, PendingEvent, dict[str, PendingEvent]] | None:
-        """Give a text message still waiting in a queue the text its sender edited it to; return it and its queue's key.
+        """Apply an edit and return the queue key, edited event, and pre-edit send addresses.
 
         A message a flush already claimed answers the text it had then.
         """
@@ -346,12 +346,33 @@ class CoalescingGate:
         gate = self._gates.get(key)
         return tuple(queued.pending_event for queued in gate.queue) if gate is not None else ()
 
-    def queues_other_run(self, key: CoalescingKey, run_identity: RunIdentity) -> bool:
-        """Return whether a queue still holds a run other than this run identity's own messages for this agent."""
-        return any(
-            pending_event.facts.run_identity != run_identity or pending_event.event.for_another_participant
-            for pending_event in self._queued_pending_events(key)
+    def queues_other_run(
+        self,
+        key: CoalescingKey,
+        run_identity: RunIdentity,
+        *,
+        current: list[PendingEvent] | None = None,
+    ) -> bool:
+        """Keep later prompts from superseding this turn across a queued requester or send address boundary."""
+        if (gate := self._gates.get(key)) is None or not gate.queue:
+            return False
+        current_other = any(
+            submission_marker(group[0]) is not None and submission_part_addressing(submission_address(group))
+            for group in submission_groups(current or (), pending_event=lambda part: part)
         )
+        for window in self._queued_windows(gate):
+            for group in self._group_submissions(window):
+                first = group[0].pending_event
+                if first.facts.run_identity != run_identity:
+                    return True
+                other = (
+                    bool(first.event.for_another_participant)
+                    if submission_marker(first) is None
+                    else self._submission_for_another(group)
+                )
+                if other != current_other:
+                    return True
+        return False
 
     def _gate_owns_source_event(self, source_event_id: str) -> bool:
         """Return whether one live coalescing gate owns this exact source."""
@@ -838,7 +859,7 @@ class CoalescingGate:
         turn = build_prepared_turn(
             key,
             pending_events,
-            queues_other_run=partial(self.queues_other_run, key),
+            queues_other_run=partial(self.queues_other_run, key, current=pending_events),
             # Follow-ups held back by a requester split waited on the response that just
             # finished; left pending, their notices would cut this turn short and hand its
             # unfinished work to the next requester's turn.

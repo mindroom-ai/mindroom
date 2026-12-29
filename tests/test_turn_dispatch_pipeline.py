@@ -78,6 +78,7 @@ from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import UNRESTRICTED
 from mindroom.turn_store import ClaimContended, TurnClaim
 from mindroom.turns.dispatch import TurnDispatcher
+from mindroom.turns.queued_notice import pending_ingress_event
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import (
     AgentBotTestBase,
@@ -1041,7 +1042,7 @@ class TestAgentBot(AgentBotTestBase):
             )
             facts = bot._ingress_validator.classify(event, room_id=room.room_id)
             await bot._turn_ingress._enqueue_for_dispatch(
-                bot._turn_ingress._pending_event(room, prepared, facts),
+                pending_ingress_event(bot._turn_ingress.deps, room, prepared, facts),
                 ticket=ticket,
                 coalescing_key=requester_coalescing_key(room.room_id, None, "@user:localhost"),
             )

@@ -343,8 +343,8 @@ def _render_coalesced_prompt(
 def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPayloadMetadata:
     """Aggregate canonical per-event payload metadata for one prepared turn.
 
-    Mentions come only from events that do not ask receivers to ignore them, so a
-    file sent with that flag cannot erase the mention in text batched with it.
+    Mentions come from each unmarked event and the effective address of each marked send.
+    Trusted events that skip mentions contribute no mention sources.
     """
     event_metadata = [
         payload_metadata_from_source(

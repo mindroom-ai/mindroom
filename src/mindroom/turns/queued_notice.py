@@ -84,7 +84,11 @@ def pending_ingress_event(
     facts: IngressFacts,
 ) -> PendingEvent:
     """Freeze the address for the queue without relabeling an ordinary room message."""
-    analysis, addressing = message_addressing(support, room, event.source, facts)
+    source = event.source
+    if event.raw_event is not None and isinstance(content := source.get("content"), dict):
+        # Use the prepared media caption rather than the raw body, which may be a filename.
+        source = {**source, "content": {**content, "body": event.body}}
+    analysis, addressing = message_addressing(support, room, source, facts)
     return PendingEvent(
         event=replace(
             event,
