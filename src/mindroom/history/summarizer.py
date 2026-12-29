@@ -77,6 +77,7 @@ _FORK_FALLBACK_REASONS: tuple[tuple[type[Exception], str], ...] = (
     (ProviderError, "provider_error"),
 )
 _FOCUS_BUDGET_ERROR = "Not enough summary input budget; shorten focus and try again."
+_warning_payload_vetoed = partial(payload_logging_vetoed, provider_warnings=True)
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,7 @@ class Summarizer:
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
     allow_warm_fork: bool = True
-    payload_vetoed: Callable[[], bool] = payload_logging_vetoed
+    payload_vetoed: Callable[[], bool] = _warning_payload_vetoed
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
@@ -259,7 +260,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     active_config = active_config or config
     active_route = active_config.models.get(plan.active_model_name)
     agent_name = execution_identity.agent_name if execution_identity is not None else scope.scope_id
-    payload_vetoed = partial(payload_logging_vetoed, config, agent_name, bound_scope=current_ai_policy_scope())
+    payload_vetoed = partial(_warning_payload_vetoed, config, agent_name, bound_scope=current_ai_policy_scope())
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):

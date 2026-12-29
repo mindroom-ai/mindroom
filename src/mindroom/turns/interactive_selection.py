@@ -9,7 +9,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom import interactive
-from mindroom.ai_policy import current_ai_policy_scope, entity_ai_policy_scope
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
@@ -439,10 +438,7 @@ class InteractiveSelections:
         the notice, so it is sent directly and the turn records it as its answer.
         """
         config = self.deps.response_runner.deps.runtime.config
-        # Dispatch can fail before the team turn binds its member principals.
-        scope = current_ai_policy_scope()
-        with nullcontext() if scope and scope.principals else entity_ai_policy_scope(config, self.deps.agent_name):
-            info = log_reply_error(error, self.deps.agent_name, config=config, runtime_paths=self.deps.runtime_paths)
+        info = log_reply_error(error, self.deps.agent_name, config=config, runtime_paths=self.deps.runtime_paths)
         error_info = info.to_wire()
         error_text = info.plain_text
         if await self.deps.delivery_gateway.fail_reply_dispatch(

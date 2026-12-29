@@ -216,6 +216,7 @@ async def compact_recent_oversized_skill(
     on_applied: Callable[[AutoCompactionOutcome], None] | None = None,
     excluded_directories: Collection[str] = (),
     retry_order: tuple[str, ...] = (),
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> AutoCompactionOutcome:
     """Prepare and rewrite at most one recently used skill without locking the library during inference."""
     outcome = AutoCompactionOutcome("none")
@@ -269,6 +270,7 @@ async def compact_recent_oversized_skill(
             timeout_seconds=timeout_seconds,
             may_dispatch=can_apply,
             on_usage=on_usage,
+            logging_config_provider=logging_config_provider,
         )
         outcome.summary = redact_sensitive_text(plan.summary, max_length=500)
 

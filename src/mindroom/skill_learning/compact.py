@@ -506,6 +506,7 @@ async def plan_compaction(
     on_usage: Callable[[HelperUsage], Awaitable[None]],
     timeout_seconds: float = DEFAULT_COMPACTION_TIMEOUT_SECONDS,
     may_dispatch: Callable[[], bool] = lambda: True,
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> tuple[CompactedSkill, dict[str, bytes], SkillSize]:
     """Request and validate a replacement, allowing one repair within the original time budget."""
     clock = asyncio.get_running_loop().time
@@ -517,6 +518,7 @@ async def plan_compaction(
             alias,
             execution_identity=identity,
             purpose="memory",
+            logging_config_provider=logging_config_provider,
         )
         if not may_dispatch():
             raise CompactionCancelledError

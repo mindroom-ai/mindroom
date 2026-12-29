@@ -166,6 +166,7 @@ class SkillReviewRunner:
 
     runtime_paths: RuntimePaths
     bot_provider: Callable[[str], _NoticeBot | None]
+    logging_config_provider: Callable[[], Config | None] | None = None
     _watermarks: OrderedDict[str, str] = field(default_factory=OrderedDict, init=False)
     _last_attempt_at: OrderedDict[str, float] = field(default_factory=OrderedDict, init=False)
     _pending: OrderedDict[str, P3Evidence] = field(default_factory=OrderedDict, init=False)
@@ -418,6 +419,12 @@ class SkillReviewRunner:
         state: _WorkspaceCompactionState,
     ) -> None:
         log_context = _review_log_context(scope, correlation_id)
+        payload_vetoed = partial(
+            payload_logging_vetoed,
+            config,
+            scope.agent,
+            logging_config_provider=self.logging_config_provider,
+        )
 
         def cool_off() -> None:
             state.agent = scope.agent
@@ -437,7 +444,7 @@ class SkillReviewRunner:
                 before=outcome.before,
                 after=outcome.after,
                 backup_path=outcome.backup_path,
-                summary=None if payload_logging_vetoed(config, scope.agent) else outcome.summary,
+                summary=None if payload_vetoed() else outcome.summary,
             )
 
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
@@ -465,6 +472,7 @@ class SkillReviewRunner:
                         directory for directory, next_at in relevant_failures if now < next_at
                     ),
                     retry_order=tuple(directory for directory, _ in relevant_failures),
+                    logging_config_provider=self.logging_config_provider,
                 )
             except Exception as exc:
                 outcome = AutoCompactionOutcome(
@@ -502,7 +510,7 @@ class SkillReviewRunner:
                 logger.warning(
                     "Automatic skill compaction failed",
                     skill=outcome.name,
-                    error=None if payload_logging_vetoed(config, scope.agent) else outcome.error,
+                    error=None if payload_vetoed() else outcome.error,
                     backoff=backoff,
                 )
 
@@ -539,6 +547,7 @@ class SkillReviewRunner:
                     skills_root=skills_root,
                     progress=progress,
                     transcript=transcript,
+                    logging_config_provider=self.logging_config_provider,
                 ),
                 timeout=settings.timeout_seconds,
             )
@@ -546,7 +555,14 @@ class SkillReviewRunner:
             logger.info("Skill review reached its timeout")
             return None
         except Exception:
-            logger.exception("Skill review failed", exc_info=not payload_logging_vetoed(config, scope.agent))
+            logger.exception(
+                "Skill review failed",
+                exc_info=not payload_logging_vetoed(
+                    config,
+                    scope.agent,
+                    logging_config_provider=self.logging_config_provider,
+                ),
+            )
             return None
         finally:
             # The notice runs on its own, so a new response that stops the review after its writes landed cannot stop

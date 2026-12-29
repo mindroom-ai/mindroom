@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import threading
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -34,6 +35,7 @@ from mindroom.ai_policy import (
     agent_ai_policy_scope,
     current_ai_policy_scope,
     rebind_ai_policy_scope,
+    refresh_active_ai_policy_scope,
     subagent_ai_policy_scope,
     team_ai_policy_scope,
 )
@@ -109,6 +111,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import StreamEvent
     from mindroom.llm.usage import HelperUsage, ProviderCall
+    from tests.providers.golden_support import SentRequest
 
 _GOOGLE_TOKEN = "parity-google-token"  # noqa: S105 - synthetic SDK credential
 _BAD_REQUEST = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad", "code": 400}}
@@ -1402,6 +1405,66 @@ async def test_shared_provider_respects_scopes_before_fallback_attribution(
     assert request["body"]["messages"][-1]["content"] == "distinct target payload"
     assert usage["record"] == "response"
     assert usage["request_log_id"] == request["request_log_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team", "debug"),
+    [("bound", False), ("active", True), (None, False)],
+    ids=["bound-team", "active-team-debug", "ordinary-agent"],
+)
+async def test_team_retry_and_fallback_warnings_omit_provider_echo(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    team: str | None,
+    debug: bool,
+) -> None:
+    config = _debug_logging_config()
+    config.debug.log_llm_requests = debug
+    primary = config.models["default"]
+    primary.id = f"primary-{team}"
+    primary.fallbacks = ["backup"]
+    config.models["backup"] = primary.model_copy(update={"id": "backup", "fallbacks": []})
+    response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
+    prompt, vendor_code = "synthetic prompt echo", "synthetic_vendor_code"
+
+    def respond(request: SentRequest) -> httpx.Response:
+        if json.loads(request.content)["model"] == "backup":
+            return encoded_response(response)
+        return httpx.Response(
+            503,
+            headers={"retry-after": "0.001"},
+            json={"error": {"message": prompt, "code": vendor_code}},
+        )
+
+    wire.replies.append(respond)
+    team_scope = team_ai_policy_scope(config, ["normal"], team_name="squad") if team == "bound" else nullcontext()
+    with team_scope, agent_ai_policy_scope(config, "normal"), refresh_active_ai_policy_scope(config):
+        provider = build_model_provider(config, runtime_paths)
+    team_scope = team_ai_policy_scope(config, ["normal"]) if team == "active" else nullcontext()
+    with team_scope, capture_logs() as logs:
+        turn = await complete(provider, ModelRequest(messages=[_user(prompt)]))
+
+    assert [wire.body(i)["model"] for i in range(len(wire.requests))] == [primary.id] * 5 + ["backup"]
+    assert turn.message.meta.fallback_model == "backup"
+    retries = [entry for entry in logs if entry["event"] == "provider_request_retried"]
+    assert len(retries) == 4
+    [fallback] = [entry for entry in logs if entry["event"] == "model_fallback_used"]
+    for warning in [*retries, fallback]:
+        assert (warning["error_type"], warning["status_code"]) == ("ProviderUnavailable", 503)
+        if team:
+            assert warning.get("error") is None
+            assert vendor_code not in str(warning)
+        else:
+            assert prompt in warning["error"]
+    assert fallback["provider_code"] == (None if team else vendor_code)
+    assert fallback["error_code"] is None
+    records = _debug_records(runtime_paths)
+    if debug:
+        assert any(record.get("body", {}).get("messages", [{}])[-1].get("content") == prompt for record in records)
+        assert any(record.get("record") == "response" and record["model_name"] == "backup" for record in records)
+    else:
+        assert not records
 
 
 @pytest.mark.asyncio

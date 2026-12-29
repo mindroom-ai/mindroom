@@ -12380,7 +12380,6 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.interactive_selection"
 depends_on = [
-    "mindroom.ai_policy",
     "mindroom.ai_run_metadata",
     "mindroom.matrix_content_keys",
     "mindroom.delivery_gateway",

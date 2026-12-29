@@ -171,6 +171,8 @@ async def _triage(
     owner: HelperUsageOwner,
     limit: int,
     sections: Sequence[tuple[str, str]],
+    *,
+    logging_config_provider: Callable[[], Config | None] | None,
 ) -> _TriageDecision | None:
     try:
         model = await provider_registry.abuild_model_provider(
@@ -179,6 +181,7 @@ async def _triage(
             model_name,
             execution_identity=identity,
             purpose="memory",
+            logging_config_provider=logging_config_provider,
         )
         prompt = config.get_prompt("SKILL_TRIAGE_PROMPT")
         system = join_sections((prompt, output_format_prompt(model.capabilities, _TriageDecision)))
@@ -200,7 +203,10 @@ async def _triage(
             requester_id=identity.requester_id if identity is not None else None,
         )
     except Exception:
-        logger.exception("Skill review triage failed", exc_info=not payload_logging_vetoed(config))
+        logger.exception(
+            "Skill review triage failed",
+            exc_info=not payload_logging_vetoed(config, logging_config_provider=logging_config_provider),
+        )
         return None
     decision = result.content
     return decision if isinstance(decision, _TriageDecision) else None
@@ -264,6 +270,7 @@ async def review_conversation(
     skills_root: Path,
     progress: ReviewProgress,
     transcript: str,
+    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> bool:
     """Report whether the review succeeded, recording each skill write as it lands."""
     storage = partial(create_session_storage, agent_name, config, runtime_paths, execution_identity=identity)
@@ -283,7 +290,16 @@ async def review_conversation(
     owner = HelperUsageOwner(storage_factory=storage, session_id=session_id)
     if (triage_model := settings.triage_model) is not None:
         triage_limit = _input_limit(config, triage_model, settings.max_input_tokens)
-        hypothesis = await _triage(config, runtime_paths, triage_model, identity, owner, triage_limit, sections)
+        hypothesis = await _triage(
+            config,
+            runtime_paths,
+            triage_model,
+            identity,
+            owner,
+            triage_limit,
+            sections,
+            logging_config_provider=logging_config_provider,
+        )
         if hypothesis is None:
             return False
         if hypothesis.decision == "NO_OP":
@@ -304,6 +320,7 @@ async def review_conversation(
         model_name,
         execution_identity=identity,
         purpose="memory",
+        logging_config_provider=logging_config_provider,
     )
     limit = _input_limit(config, model_name, settings.max_input_tokens)
     tools = SkillTools(skills_root, catalog.entries, catalog.reserved_names, progress, configured=catalog.skills)

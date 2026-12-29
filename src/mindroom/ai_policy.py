@@ -64,6 +64,7 @@ class AIPolicyScope:
     label: str
     # Names are kept only in process, so retained work can check the new config.
     principals: tuple[str, ...] = ()
+    team: bool = False
 
 
 type _Scope = AbstractContextManager[None]
@@ -96,7 +97,12 @@ def rebind_ai_policy_scope(scope: AIPolicyScope | None) -> Iterator[None]:
     if (outer := current_ai_policy_scope()) is not None:
         allowed = intersect_allowlists(outer.allowed, scope.allowed)
         label = " ∩ ".join(dict.fromkeys((outer.label, scope.label))) if allowed != outer.allowed else outer.label
-        scope = AIPolicyScope(allowed, label, tuple(dict.fromkeys((*outer.principals, *scope.principals))))
+        scope = AIPolicyScope(
+            allowed,
+            label,
+            tuple(dict.fromkeys((*outer.principals, *scope.principals))),
+            team=outer.team or scope.team,
+        )
     token = _POLICY_SCOPE.set(scope)
     try:
         yield
@@ -109,9 +115,10 @@ def _narrow_ai_policy_scope(
     *,
     label: str,
     principals: tuple[str, ...] = (),
+    team: bool = False,
 ) -> _Scope:
     """Bind an additional ceiling and remember its owners for live in-process checks."""
-    return rebind_ai_policy_scope(AIPolicyScope(intersect_allowlists(tags), label, principals))
+    return rebind_ai_policy_scope(AIPolicyScope(intersect_allowlists(tags), label, principals, team=team))
 
 
 def _principal_allowlist(config: Config, names: Sequence[str]) -> frozenset[str] | None:
@@ -175,6 +182,7 @@ def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_na
         _principal_allowlist(config, member_names),
         label=label,
         principals=tuple(member_names),
+        team=True,
     )
 
 

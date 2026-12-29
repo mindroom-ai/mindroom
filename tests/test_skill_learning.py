@@ -104,6 +104,7 @@ from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.token_counter import fake_token_counter
 from tests.reply_turn_helpers import runner_for
+from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.support.sessions import delete_runs, seed_session
 from tests.support.turn_inputs import request_envelope
@@ -3527,14 +3528,19 @@ async def test_compaction_reports_cancelled_when_fenced_during_provider_build(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opt_out", [True, False], ids=["published-opt-out", "inherited-logging"])
 async def test_reload_drains_applied_compaction_and_preserves_workspace_cooldown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    opt_out: bool,
 ) -> None:
     """The accepted write and its success bookkeeping finish before reload clears old failure backoff."""
     config, paths = _learner(tmp_path)
     config.agents["mind"].skill_learning.cooldown_seconds = 0
-    runner = _runner(paths)
+    runtime = ready_runtime(config, paths)
+    runner = runtime.skill_reviews
+    published = config.model_copy(deep=True)
+    published.agents["mind"].log_llm_requests = False if opt_out else None
     root = _skills_root(config, paths)
     second = _oversized_recent_skill(root, "weekly-checks")
     first = _oversized_recent_skill(root)
@@ -3553,8 +3559,9 @@ async def test_reload_drains_applied_compaction_and_preserves_workspace_cooldown
     applying, reloading, release = asyncio.Event(), asyncio.Event(), Event()
 
     async def reload() -> None:
+        runtime.config = published  # The orchestrator publishes before awaiting the drain.
         reloading.set()
-        await runner.on_config_reload(config, config)
+        await runner.on_config_reload(config, published)
 
     monkeypatch.setattr(
         auto_compact,
@@ -3576,11 +3583,11 @@ async def test_reload_drains_applied_compaction_and_preserves_workspace_cooldown
     assert task.cancelled()
     assert first.read_text() == LEARNED
     assert runner._compaction_state[root].next_at == 100 + AUTO_COMPACTION_COOLDOWN_SECONDS
-    successes = [call for call in logger.info.call_args_list if call.args[0] == "Automatically compacted learned skill"]
-    [success] = successes
+    [success] = [call for call in logger.info.call_args_list if call.args[0] == "Automatically compacted learned skill"]
     assert success.kwargs["backup_path"].is_dir()
+    assert success.kwargs["summary"] == (None if opt_out else "Kept smoke test.")
     clock.monotonic.return_value = 99 + AUTO_COMPACTION_COOLDOWN_SECONDS
-    await _complete_compaction_review(runner, config, "second")
+    await _complete_compaction_review(runner, published, "second")
     await asyncio.gather(*(task for _, task in runner._compactions.values()))
     assert review.await_count == 2
     assert len(model.requests) == 1

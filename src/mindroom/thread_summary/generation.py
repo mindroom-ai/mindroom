@@ -178,10 +178,13 @@ def _summary_provider(
             {**config.models, base_name: model_config.model_copy(update={"extra_kwargs": extra_kwargs})},
         )
         config = config.model_copy(update={"models": models})
-    build = provider_registry.build_model_provider
-    if logging_config_provider is None:
-        return build(config, runtime_paths, model_name, purpose="summary")
-    return build(config, runtime_paths, model_name, purpose="summary", logging_config_provider=logging_config_provider)
+    return provider_registry.build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        purpose="summary",
+        logging_config_provider=logging_config_provider,
+    )
 
 
 def resolve_thread_summary_model_name(

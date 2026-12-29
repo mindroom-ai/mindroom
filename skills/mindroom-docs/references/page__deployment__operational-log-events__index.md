@@ -359,7 +359,7 @@ A reply whose request fails every retry logs [`agent_error`](#agent_error).
 | `reason` | `transient_error` for a failure the provider or the network reported, `stream_stalled` for a [stream that went silent past its idle limit](https://docs.mindroom.chat/configuration/models/#stalled-streams), or `stream_degenerate` for a stream that repeated the same output |
 | `error_type` | `RateLimited` for a throttled request, otherwise `ProviderUnavailable` |
 | `status_code` | HTTP status of the failure, `504` for a stalled stream, or `null` when there is none, as for a dropped connection |
-| `error` | The failure's message, redacted and truncated, or `null` when payload logging is vetoed |
+| `error` | The failure's message, redacted and truncated, or `null` for team calls or when payload logging is vetoed |
 | `attempt` | Number of this retry within its retry budget, starting at `1` |
 | `max_retries` | Retries allowed within that budget |
 | `delay_seconds` | Seconds waited before this retry: `0` for a stalled or repeating stream; for transient errors, the provider's `Retry-After` or Azure's `retry-after-ms` when it asked for at most a minute, otherwise a backoff that doubles with each retry |
@@ -442,6 +442,7 @@ Changing this field takes effect on config reload and does not delete existing l
 The change does not normally restart an agent, but an authored config change while a voice call is active can restart the bot handling that call.
 It covers calls made for the agent, including helper and fallback model calls and teams in which it participates, but data handed off to another named agent follows that agent's setting.
 It does not change model inputs, tool results, conversation history, user-visible tool traces, or usage and cost accounting, and does not redact all logs or control external providers or plugins.
+Provider retry and fallback warnings for team calls omit upstream error messages and provider-supplied error codes even if request JSONL logging is on.
 
 Export `MINDROOM_TIMING=1` before startup to log timing for tool calls and one INFO-level `Dispatch pipeline timing` summary per turn, including `time_to_model_request_ms` and context, queue, payload, agent-build, and model spans.
 A reply whose tool call waited more than 1.5 seconds for a worker to start, or whose worker failed to start, also carries `worker_wait_ms`, the longest such wait, which matches `wait_ms` of that start's [`worker_cold_start`](#worker_cold_start) record; a streamed reply also shows a warmup notice during that wait.

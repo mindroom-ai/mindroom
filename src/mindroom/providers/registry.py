@@ -408,6 +408,7 @@ def _build_model_provider(
         bound_scope=bound_scope,
         logging_config_provider=logging_config_provider,
     )
+    warning_payload_vetoed = partial(payload_vetoed, provider_warnings=True)
     build = partial(
         _build_single_provider,
         config,
@@ -417,6 +418,7 @@ def _build_model_provider(
         bound_scope=bound_scope,
         binding=binding,
         payload_vetoed=payload_vetoed,
+        warning_payload_vetoed=warning_payload_vetoed,
         logging_config_provider=logging_config_provider,
     )
     provider = build(model_name)
@@ -433,7 +435,7 @@ def _build_model_provider(
             fallback_stream,
             model_name=model_name,
             chain=chain,
-            payload_vetoed=payload_vetoed,
+            payload_vetoed=warning_payload_vetoed,
             cooldown_key=_cooldown_key(
                 config,
                 model_name,
@@ -625,6 +627,7 @@ def _build_single_provider(
     bound_scope: AIPolicyScope | None,
     binding: StageBinding | None,
     payload_vetoed: Callable[[], bool],
+    warning_payload_vetoed: Callable[[], bool],
     logging_config_provider: Callable[[], Config | None] | None,
     fallback: bool = False,
 ) -> ModelProvider:
@@ -677,6 +680,7 @@ def _build_single_provider(
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
+        warning_payload_vetoed=warning_payload_vetoed,
         model_stage=model_stage,
     )
     return WrappedProvider(provider, policy_guard)
