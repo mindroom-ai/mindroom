@@ -358,6 +358,8 @@ async def test_backend_unavailable_never_runs_unsandboxed(
 @pytest.mark.parametrize("session_root", ["storage", ".", " \t "], ids=["storage-root", "hidden-parent", "blank"])
 async def test_read_only_does_not_write_from_parent(policy: LocalSandboxPolicy, session_root: str) -> None:
     """Normal workspaces remain usable without letting the primary save output in read-only mode."""
+    build = policy.workspace / "build"
+    build.mkdir()
     paths = resolve_runtime_paths(
         config_path=policy.storage_root.parent / "config.yaml",
         storage_path=policy.storage_root,
@@ -377,14 +379,17 @@ async def test_read_only_does_not_write_from_parent(policy: LocalSandboxPolicy, 
     )
     function = toolkit_function(toolkit, "run_shell_command")
     assert function is not None
-    command = [str(Path(sys.executable).resolve()), "-I", "-c", "print('output' * 10000)"]
+    code = "import os; assert os.environ['HOME'] == os.environ['TMPDIR']; print('output' * 10000); print(os.getcwd())"
+    command = [str(Path(sys.executable).resolve()), "-I", "-c", code]
     refused = await function.entrypoint(args=command, mindroom_output_path="refused.txt")
     assert isinstance(refused, ToolOutcome)
     assert "read_only mode" in refused.content
-    output = await function.entrypoint(args=command)
+    output = await function.entrypoint(args=command, workdir="~/build")
     assert isinstance(output, str)
     assert "outputoutput" in output
-    assert not list(policy.workspace.iterdir())
+    assert output.endswith(f"\n{build.resolve()}")
+    assert list(policy.workspace.iterdir()) == [build]
+    assert not list(build.iterdir())
 
 
 @pytest.mark.asyncio
