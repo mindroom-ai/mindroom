@@ -24,7 +24,7 @@ The [schema goldens](../../tests/tool_system/test_toolkits.py) pin the static to
 Scripted agent flows and discovery ranking tests check intent scoring and discovery without a model provider, live browser, or Matrix server.
 
 ```bash
-uv run --extra browser pytest -n 0 --no-cov tests/evals/test_tool_calling.py tests/test_dynamic_toolkits.py
+uv run --extra browser --extra website pytest -n 0 --no-cov tests/evals/test_tool_calling.py tests/test_dynamic_toolkits.py
 ```
 
 ## Opt-in model comparison
