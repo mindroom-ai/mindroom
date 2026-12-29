@@ -557,7 +557,11 @@ _KEPT_PROMPT = "Plan my packing."
 _READABLE = {
     "image": ("images", Image(id="att_kept", content=b"PNG photo", mime_type="image/png"), b"PNG photo"),
     "file": ("files", File(id="att_kept", content=b"%PDF-1.4 report", filename="kept.pdf"), b"%PDF-1.4 report"),
-    "audio": ("audio", Audio(id="att_kept", content=b"RIFF clip", format="wav"), b"RIFF clip"),
+    "audio": (
+        "audio",
+        Audio(id="att_kept", content=b"RIFF\x00\x00\x00\x00WAVEdata", format="wav"),
+        b"RIFF\x00\x00\x00\x00WAVEdata",
+    ),
 }
 
 

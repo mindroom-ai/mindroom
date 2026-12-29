@@ -419,6 +419,33 @@ async def test_openrouter_rejecting_file_data_preserves_images_and_audio(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["router", "headers", "combination"])
+async def test_request_local_video_rejection_does_not_teach_the_route(tmp_path: Path, scope: str) -> None:
+    """Retry without video without generalizing a routing or combination rejection to future sends."""
+    extra: dict[str, Any] = {"extra_body": {"models": ["z-ai/alternate"]}} if scope == "router" else {}
+    spec = replace(
+        FAMILIES["openai_chat"],
+        config={"provider": "openrouter", "id": f"z-ai/{scope}", "api_key": "test-key", "extra_kwargs": extra},
+    )
+    error = "Video input is not supported with files" if scope == "combination" else "Video input is not supported"
+    wire = Wire(_rejected({"message": error}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    video = Video(id="att_video", content=b"mp4 video")
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, videos=[video], files=[_REPORT])])
+
+    if scope == "headers":
+        with bind_request_headers(lambda: {"X-Test-Route": "other"}):
+            await complete(provider, request)
+    else:
+        await complete(provider, request)
+    assert sends(wire.body(0), b"mp4 video")
+    assert not sends(wire.body(1), b"mp4 video")
+    assert sends(wire.body(1), b"%PDF-1.4 report")
+    await complete(provider, request)
+    assert sends(wire.body(2), b"mp4 video")
+
+
+@pytest.mark.asyncio
 async def test_openrouter_404_video_rejection_preserves_other_media_and_learns_gap(tmp_path: Path) -> None:
     """OpenRouter's 404 video capability gap retries without video, keeps other media, and skips video next turn."""
     spec = replace(
@@ -449,6 +476,30 @@ async def test_openrouter_404_video_rejection_preserves_other_media_and_learns_g
     assert prompt_text(second) == f"{_PROMPT}\n\n{_NOTE}"
     assert [part["type"] for part in user_parts(second)] == ["text", "image_url", "input_audio", "file"]
     assert not sends(second, b"mp4 video")
+
+
+@pytest.mark.asyncio
+async def test_ollama_rejects_incorrect_audio_bytes_by_id_without_teaching_a_kind_ban(tmp_path: Path) -> None:
+    """Reject a forged WAV by ID before dispatch, while keeping the other inputs and leaving the source intact."""
+    spec = FAMILIES["ollama"]
+    wire = Wire(spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    bad = replace(_CLIP, content=b"RIFF-not-wave", id="att_bad")
+    wav = replace(_CLIP, content=b"RIFF\x00\x00\x00\x00WAVEdata")
+    ogg = replace(_CLIP, content=b"OggS-not-wave", id="att_ogg")
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[bad, wav, ogg])
+
+    await complete(provider, ModelRequest(messages=[message]))
+    await complete(provider, ModelRequest(messages=[replace(message, audio=[wav])]))
+
+    assert len(wire.requests) == 2
+    assert prompt_text(wire.body(0)) == _named("audio (att_bad)", "audio (att_ogg)")
+    assert prompt_text(wire.body(1)) == _PROMPT
+    assert all(
+        sends(wire.body(index), data) for index in (0, 1) for data in (b"RIFF\x00\x00\x00\x00WAVEdata", b"PNG photo")
+    )
+    assert not any(sends(wire.body(0), item.content or b"") for item in (bad, ogg))
+    assert message.audio == [bad, wav, ogg]
 
 
 @pytest.mark.asyncio
@@ -617,27 +668,34 @@ async def test_chat_animated_webp_with_allowlist_including_webp_retries_without_
 
 
 @pytest.mark.asyncio
-async def test_chat_http_415_webp_rejection_transcodes_preserves_pdf_and_learns(tmp_path: Path) -> None:
-    """HTTP 415 Unsupported Media Type for ``image/webp`` transcodes to PNG, keeps the PDF, and learns."""
+@pytest.mark.parametrize("dynamic", [False, True])
+async def test_webp_retry_keeps_pdf_and_learns_only_on_fixed_routes(tmp_path: Path, *, dynamic: bool) -> None:
+    """HTTP 415 transcodes only WebP, and bound headers neither learn nor inherit a route ban."""
     spec = FAMILIES["openai_chat"]
     webp = _webp_photo()
     rejection = httpx.Response(415, json={"error": {"message": "Unsupported MIME type: image/webp"}})
-    wire = Wire(rejection, spec.reply(), spec.reply())
+    wire = Wire(rejection, *(spec.reply() for _ in range(3)))
     provider = pipeline_provider(spec.adapter(tmp_path, wire))
     message = Message(role="user", content=_PROMPT, images=[webp], files=[_REPORT])
 
-    turn_1 = await complete(provider, ModelRequest(messages=[message]))
-    turn_2 = await complete(provider, ModelRequest(messages=[message]))
+    def headers() -> dict[str, str]:
+        return {"X-Test-Route": "other"}
 
-    assert (turn_1.content, turn_2.content, len(wire.requests)) == ("ok", "ok", 3)
-    assert user_parts(wire.body(0))[1]["image_url"]["url"].startswith("data:image/webp;base64,")
-    for idx in (1, 2):
+    request = ModelRequest(messages=[message])
+    with bind_request_headers(headers if dynamic else None):
+        await complete(provider, request)
+    await complete(provider, request)
+    with bind_request_headers(headers):
+        await complete(provider, request)
+
+    assert len(wire.requests) == 4
+    for idx, fmt in enumerate(("webp", "png", "webp" if dynamic else "png", "webp")):
         assert prompt_text(wire.body(idx)) == _PROMPT
         url = user_parts(wire.body(idx))[1]["image_url"]["url"]
-        assert url.startswith("data:image/png;base64,")
-        assert image_format(base64.b64decode(url.split(",", 1)[1])) == "png"
+        assert url.startswith(f"data:image/{fmt};base64,")
+        assert image_format(base64.b64decode(url.split(",", 1)[1])) == fmt
         assert sends(wire.body(idx), b"%PDF-1.4 report")
-    assert webp_stage.LEARNED_WEBP_UNSUPPORTED
+    assert bool(webp_stage.LEARNED_WEBP_UNSUPPORTED) is not dynamic
 
 
 @pytest.mark.asyncio
@@ -685,7 +743,9 @@ async def test_learned_webp_route_attributed_413_on_pdf_drops_only_pdf_and_keeps
     )
     wire = Wire(rejection, spec.reply())
     adapter = spec.adapter(tmp_path, wire)
-    webp_stage.LEARNED_WEBP_UNSUPPORTED.add(webp_stage.media_route(adapter))
+    route = webp_stage.media_route(adapter)
+    assert route is not None
+    webp_stage.LEARNED_WEBP_UNSUPPORTED.add(route)
     provider = pipeline_provider(adapter)
     message = Message(role="user", content=_PROMPT, images=[webp], files=[_REPORT])
 
@@ -1636,7 +1696,7 @@ async def test_responses_rejecting_one_kind_retries_without_that_kind(
     [
         pytest.param(
             {"provider": "openai", "api": "responses", "id": "gpt-6.3-astra", "api_key": "test-key"},
-            {"message": "Could not decode audio format"},
+            {"message": "Audio is not supported in this format"},
             False,
             id="decode-failure",
         ),
@@ -1735,7 +1795,7 @@ async def test_learned_responses_audio_rejection_stays_on_the_model_sent_on_the_
 async def test_responses_rejecting_an_extension_leaves_the_continued_response_chained(tmp_path: Path) -> None:
     """Only the files the request sent are named, so the stored response's conversation stays as it was.
 
-    This Responses route omits audio, so the earlier turn keeps the plain note it was stored with.
+    Answered audio is replaced by the same note on both attempts, so it does not affect their chain.
     """
     earlier = Message(
         role="user",
@@ -1744,7 +1804,14 @@ async def test_responses_rejecting_an_extension_leaves_the_continued_response_ch
         files=[File(id="att_old_notes", content=b"# notes one", filename="notes.md", mime_type="text/markdown")],
     )
     # The stored response recorded the conversation as its request sent it, the audio replaced by the note.
-    sent_earlier = replace(earlier, audio=None, content=f"Read these notes.\n\n{_NOTE}")
+    sent_earlier = replace(
+        earlier,
+        audio=None,
+        content=(
+            "Read these notes.\n\n[Earlier inline audio omitted]\nNot sent: audio (att_old_clip).\n"
+            'Call attachment(action="get", attachment_id=..., view=True) to inspect the audio if needed.'
+        ),
+    )
     stored = {"response_id": "resp_1", "mindroom_conversation_sha256": conversation_digest([sent_earlier])}
     reply = Message(role="assistant", content="Read.", provider_data=stored)
     notes = File(id="att_notes", content=b"# notes two", filename="notes.md", mime_type="text/markdown")

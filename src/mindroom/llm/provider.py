@@ -72,8 +72,9 @@ class Capabilities:
     omitted_media: frozenset[MediaKind] = frozenset()
     url_media: frozenset[MediaKind] = frozenset()
     media_protocol: str | None = None
-    # Model overrides on the wire must not teach media limits to the configured model.
+    # Learn against the model sent on the wire, and only if the route pins that model.
     media_model_id: str | None = None
+    media_learning: bool = True
     live_screen: bool = False
     native_tool_search: bool = False
     native_compaction: bool = False

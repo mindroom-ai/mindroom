@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 from mindroom.constants import PROVIDER_ENV_KEYS
@@ -131,7 +132,6 @@ class _ChatRoute:
     base_url: str | None = None
     accepted: frozenset[str] = CHAT_FIELDS
     structured_output: StructuredOutput = "native"
-    omitted_media: frozenset[MediaKind] = frozenset({"video"})
     # The runtime env variable that sets the endpoint when the config sets none.
     base_url_variable: str | None = None
 
@@ -152,7 +152,6 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
         base_url=OPENROUTER_BASE_URL_DEFAULT,
         api_key_env=PROVIDER_ENV_KEYS["openrouter"],
         accepted=CHAT_FIELDS | {"models", "extended_cache_time"},
-        omitted_media=frozenset(),
     ),
     "deepseek": _ChatRoute(
         base_url=DEEPSEEK_BASE_URL_DEFAULT,
@@ -164,7 +163,6 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
     "llama_cpp": _ChatRoute(
         api_key_env=None,
         base_url="http://127.0.0.1:8080/v1",
-        omitted_media=frozenset(),
         accepted=CHAT_FIELDS | {"replay_reasoning_content"},
     ),
     "kimi": _ChatRoute(
@@ -176,16 +174,22 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
         api_key_env=PROVIDER_ENV_KEYS["groq"],
         accepted=GROQ_FIELDS,
         structured_output="forced_tool",
-        omitted_media=frozenset({"audio", "file", "video"}),
         base_url_variable="GROQ_BASE_URL",
     ),
     "cerebras": _ChatRoute(
         api_key_env=PROVIDER_ENV_KEYS["cerebras"],
         accepted=CEREBRAS_FIELDS,
         structured_output="json_schema",
-        omitted_media=frozenset({"audio", "image", "file", "video"}),
         base_url_variable="CEREBRAS_BASE_URL",
     ),
+}
+# The public Chat APIs' user-content unions, not particular models' abilities.
+_CEREBRAS_HOST = urlsplit(CEREBRAS_HOST_DEFAULT).hostname
+_CHAT_MEDIA_LIMITS: dict[str | None, frozenset[MediaKind]] = {
+    urlsplit(OPENAI_BASE_URL_DEFAULT).hostname: frozenset({"video"}),
+    urlsplit(DEEPSEEK_BASE_URL_DEFAULT).hostname: frozenset({"video"}),
+    urlsplit(GROQ_HOST_DEFAULT).hostname: frozenset({"audio", "file", "video"}),
+    _CEREBRAS_HOST: frozenset({"audio", "file", "video"}),
 }
 # The endpoint variable of every route that reads one, by route.
 ENDPOINT_VARIABLES = {key: route.base_url_variable for key, route in _CHAT_ROUTES.items() if route.base_url_variable}
@@ -520,11 +524,22 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     if route_key == "deepseek" and deepseek_request_thinks(settings):
         # DeepSeek rejects a forced tool call in thinking mode (https://api-docs.deepseek.com/api/create-chat-completion).
         structured_output = "json_mode"
+    host = urlsplit(base_url).hostname
+    omitted: frozenset[MediaKind] = _CHAT_MEDIA_LIMITS.get(host, frozenset())
+    # Without a custom base URL the Azure client uses its own deployment protocol.
+    if (route_key == "azure" and not base_url) or (host and host.endswith(".openai.azure.com")):
+        omitted = frozenset({"video"})
     capabilities = Capabilities(
         structured_output=structured_output,
-        omitted_media=route.omitted_media,
+        omitted_media=omitted,
         media_protocol="chat",
-        url_media=frozenset({"image"}),
+        media_model_id=sent_model_id,
+        media_learning=settings.pins_media_model(
+            sent_model_id,
+            openrouter=is_openrouter_endpoint(route_key, identity.endpoint),
+        ),
+        # Cerebras takes image_url parts, but their URLs must be inline data.
+        url_media=frozenset() if host == _CEREBRAS_HOST else frozenset({"image"}),
         provider_default_sampling=_provider_default_sampling(sent_model_id or identity.id),
         prompt_cache=configured_prompt_cache_policy(model_config),
     )
@@ -747,9 +762,6 @@ def _build_responses(
     openrouter = wire_route == "openai" and endpoint == OPENROUTER_BASE_URL_DEFAULT
     sent_model_id = settings.sent_model_id(model_id, openrouter=openrouter)
     fixed_model_id = sent_model_id or ""
-    inline_audio = (route_key == "openai" and endpoint == OPENAI_BASE_URL_DEFAULT) or (
-        route_key == "codex" and endpoint == CODEX_BASE_URL
-    )
     if openrouter and store is None:
         # OpenRouter's Responses endpoint stores no response and rejects ``store: true``, which an unset one sends.
         store = False
@@ -771,9 +783,10 @@ def _build_responses(
     capabilities = Capabilities(
         structured_output="native",
         # Official hosted video cannot share a request with client-side function tools.
-        omitted_media=frozenset({"audio"} if openrouter else {"video"} if inline_audio else {"audio", "video"}),
+        omitted_media=frozenset({"video"}) if endpoint in {OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL} else frozenset(),
         media_protocol="responses",
-        media_model_id=sent_model_id if inline_audio else None,
+        media_model_id=sent_model_id,
+        media_learning=settings.pins_media_model(sent_model_id, openrouter=is_openrouter_endpoint(route_key, endpoint)),
         url_media=frozenset({"file", "image"}),
         live_screen=supports_live_image(identity, settings),
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),

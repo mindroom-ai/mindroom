@@ -19,6 +19,7 @@ from mindroom.llm.image_encoding import (
     encode_png_or_jpeg,
 )
 from mindroom.llm.media import IMAGE_HEADER_BYTES, image_format
+from mindroom.llm.request_context import has_bound_request_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -80,10 +81,12 @@ class MediaRoute:
 LEARNED_WEBP_UNSUPPORTED: set[MediaRoute] = set()
 
 
-def media_route(inner: ModelProvider) -> MediaRoute:
-    """Return the process-local route key for ``inner``."""
+def media_route(inner: ModelProvider) -> MediaRoute | None:
+    """Return a process-local route key only when the destination and model are pinned."""
     identity = inner.identity
     capabilities = inner.capabilities
+    if not capabilities.media_learning or has_bound_request_headers():
+        return None
     model_id = identity.id if capabilities.media_model_id is None else capabilities.media_model_id
     return MediaRoute(identity.provider.lower(), model_id, identity.endpoint, capabilities.media_protocol)
 

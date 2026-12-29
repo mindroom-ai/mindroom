@@ -249,18 +249,20 @@ def _without_media(
     return stripped
 
 
-def _named_capability_gaps(text: str, *, ignore_mime_types: bool = False) -> frozenset[MediaKind]:
+def _named_capability_gaps(text: str, *, for_learning: bool = False) -> frozenset[MediaKind]:
     """Return kinds explicitly described as unsupported, ignoring unrelated media mentions."""
     limit = webp.MAX_SCANNED_ERROR_CHARS
     window = text[:limit]
     kind_text = window
-    if ignore_mime_types:
+    if for_learning:
         # Mask in place so the original clause spans stay valid and no new clauses are matched.
         # Read two extra characters to mask a MIME token whose "/x" falls just past the cutoff.
         kind_text = _MIME_TYPE.sub(lambda token: "_" * len(token[0]), text[: limit + 2])
     return frozenset(
         kind
         for clause in _CAPABILITY_GAP_ERRORS.finditer(window)
+        # A capability clause qualified by "with …" describes this combination, not a kind-wide ban.
+        if not for_learning or not window[clause.end() :].lstrip().startswith("with ")
         for kind, name in _MEDIA_KIND_NAMES.items()
         if re.search(rf"\b{name}\b", kind_text[clause.start() : clause.end()])
     )
@@ -278,7 +280,7 @@ def _names_capability_gap(
     error: ProviderError,
     removed: frozenset[MediaKind],
     *,
-    ignore_mime_types: bool = False,
+    for_learning: bool = False,
 ) -> frozenset[MediaKind]:
     """Return explicitly unsupported kinds fully removed by a successful retry, excluding input-specific errors."""
     if isinstance(error, ContextWindowExceeded) or error.status_code == webp.PAYLOAD_TOO_LARGE_STATUS:
@@ -286,7 +288,7 @@ def _names_capability_gap(
     text = str(error).lower()
     if any(marker in text for marker in _INPUT_SPECIFIC_ERROR_MARKERS):
         return frozenset()
-    return _named_capability_gaps(text, ignore_mime_types=ignore_mime_types) & removed
+    return _named_capability_gaps(text, for_learning=for_learning) & removed
 
 
 def _selective_removal(
@@ -311,7 +313,9 @@ def _selective_removal(
 
 def _unsupported_kinds(inner: ModelProvider) -> frozenset[MediaKind]:
     """Return the media kinds ``inner`` is never sent: those its route omits and those it learned the model rejects."""
-    return frozenset(_LEARNED_UNSUPPORTED.get(webp.media_route(inner), ())) | inner.capabilities.omitted_media
+    route = webp.media_route(inner)
+    learned = _LEARNED_UNSUPPORTED.get(route, ()) if route is not None else ()
+    return frozenset(learned) | inner.capabilities.omitted_media
 
 
 def _first_attempt(inner: ModelProvider, request: ModelRequest, *, fallback_prompt: str) -> ModelRequest:
@@ -397,7 +401,7 @@ class _FallbackState:
 
 def _remember_successful_omissions(
     state: _FallbackState,
-    route: webp.MediaRoute,
+    route: webp.MediaRoute | None,
     request: ModelRequest,
     answered_route: str | None,
 ) -> None:
@@ -415,6 +419,8 @@ def _remember_successful_omissions(
         # Distinct aliases can have the same cache fingerprint but different credentials.
         key = (answered_route, request.fallback_model)
         files[key] = files.get(key, frozenset()) | inline.ids
+    if route is None:
+        return
     if (
         state.transcoded_webp
         and not state.stripped_image
@@ -423,7 +429,7 @@ def _remember_successful_omissions(
     ):
         webp.LEARNED_WEBP_UNSUPPORTED.add(route)
     # Successful removal of a whole named kind can teach the route; partial item removal cannot.
-    if failure is not None and (learned := _names_capability_gap(failure, state.removed_kinds, ignore_mime_types=True)):
+    if failure is not None and (learned := _names_capability_gap(failure, state.removed_kinds, for_learning=True)):
         _LEARNED_UNSUPPORTED.setdefault(route, set()).update(learned)
 
 

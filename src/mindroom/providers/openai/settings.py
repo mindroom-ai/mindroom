@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.providers.extra_kwargs import SECRET
+from mindroom.providers.names import is_unpinned_openrouter_route
 from mindroom.providers.wire_options import (
     merge_headers,
     non_secret_routing_headers,
@@ -112,6 +113,15 @@ class _WireSettings:
         if not isinstance(sent, str) or (openrouter and "@preset/" in sent.lower()):
             return None
         return sent
+
+    def pins_media_model(self, sent_model_id: str | None, *, openrouter: bool) -> bool:
+        """Return whether a media rejection can be attributed to the model the request sends."""
+        if not sent_model_id:
+            return False
+        return not openrouter or not is_unpinned_openrouter_route(
+            sent_model_id,
+            {**self._body_request_params(), **self.effective_extra_body()},
+        )
 
     def effective_prompt_cache_options(self) -> Mapping[str, Any] | None:
         """Resolve SDK cache defaults without counting diagnostic comparisons as routing."""
