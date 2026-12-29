@@ -1969,11 +1969,19 @@ async def test_llama_cpp_sends_native_video(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("provider", "mime_type"), [("openai", "audio/x-mpeg"), ("codex", "audio/mpeg")])
+@pytest.mark.parametrize(
+    ("provider", "mime_type", "base_url"),
+    [
+        ("openai", "audio/x-mpeg", None),
+        pytest.param("openai", "audio/x-mpeg", "HTTPS://API.OPENAI.COM:443/v1/", id="official-url-variant"),
+        ("codex", "audio/mpeg", None),
+    ],
+)
 async def test_official_responses_omits_video_without_disrupting_audio_or_tools(
     tmp_path: Path,
     provider: str,
     mime_type: str,
+    base_url: str | None,
 ) -> None:
     """A mixed-media turn keeps the attachment function callable without a separate upload or model request."""
     model_id = "audio-capable-test-model"
@@ -1986,6 +1994,8 @@ async def test_official_responses_omits_video_without_disrupting_audio_or_tools(
             "extra_kwargs": {"codex_home": "<codex_home>"},
         }
     )
+    if base_url is not None:
+        config["extra_kwargs"] = {"client_params": {"base_url": base_url}}
     tool = ToolSpec(
         name="attachment",
         description="Get a retained attachment by ID.",

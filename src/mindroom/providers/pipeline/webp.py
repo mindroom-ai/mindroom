@@ -77,6 +77,7 @@ class MediaRoute:
     model_id: str
     endpoint: str | None
     protocol: str | None
+    deployment: str | None
 
 
 # Learned WebP limits live for the process only; a provider may add support at any time.
@@ -90,7 +91,13 @@ def media_route(inner: ModelProvider) -> MediaRoute | None:
     if not capabilities.media_learning or has_bound_request_headers():
         return None
     model_id = identity.id if capabilities.media_model_id is None else capabilities.media_model_id
-    return MediaRoute(identity.provider.lower(), model_id, identity.endpoint, capabilities.media_protocol)
+    return MediaRoute(
+        identity.provider.lower(),
+        model_id,
+        identity.endpoint,
+        capabilities.media_protocol,
+        capabilities.media_deployment,
+    )
 
 
 def local_image_ids(messages: Sequence[Message]) -> frozenset[str]:

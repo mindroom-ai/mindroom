@@ -180,7 +180,7 @@ class ChatAdapter:
         client = settings.client_params or {}
         azure_routing = (
             (
-                client.get("azure_deployment", settings.azure_deployment),
+                settings.effective_azure_deployment,
                 client.get("api_version", settings.api_version or AZURE_OPENAI_API_VERSION_DEFAULT),
             )
             if self.wire.route == "azure"

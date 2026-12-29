@@ -236,6 +236,11 @@ class ChatSettings(_WireSettings):
     kimi_home: str | None = None
     prompt_cache_key: str | None = None
 
+    @property
+    def effective_azure_deployment(self) -> str | None:
+        """The deployment the Azure client receives, including an explicit client override."""
+        return (self.client_params or {}).get("azure_deployment", self.azure_deployment)
+
     def request_fields(self) -> dict[str, Any]:
         """Return the request fields a Chat request sends from these settings, unset ones as None.
 

@@ -112,8 +112,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-# Routes whose public endpoint and model ids support Responses native compaction.
-_NATIVE_COMPACTION_ENDPOINTS = frozenset({OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL})
+_OFFICIAL_RESPONSES_ENDPOINTS = frozenset({OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL})
 _NATIVE_COMPACTION_AUTHORED_KEYS = frozenset({"context_management", "previous_response_id", "background", "store"})
 # Request fields that let OpenRouter answer with another model than the configured id names.
 _MODEL_REROUTING_KEYS = OPENROUTER_DYNAMIC_ROUTING_KEYS | {"model"}
@@ -538,6 +537,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         structured_output=structured_output,
         omitted_media=omitted,
         media_protocol="chat",
+        media_deployment=settings.effective_azure_deployment if route_key == "azure" and not base_url else None,
         media_model_id=sent_model_id,
         media_learning=settings.pins_media_model(sent_model_id),
         # Cerebras takes image_url parts, but their URLs must be inline data.
@@ -596,7 +596,7 @@ def _native_compaction_supported(
     """
     if (
         store is True
-        or (not openrouter and endpoint not in _NATIVE_COMPACTION_ENDPOINTS)
+        or (not openrouter and endpoint not in _OFFICIAL_RESPONSES_ENDPOINTS)
         or settings.has_body_overrides(_NATIVE_COMPACTION_AUTHORED_KEYS)
         or (openrouter and settings.has_body_overrides(_MODEL_REROUTING_KEYS))
     ):
@@ -783,10 +783,13 @@ def _build_responses(
         and endpoint != CODEX_BASE_URL.rstrip("/")
         and not settings.has_body_overrides(("input",))
     )
+    # Normalize only for media policy; other endpoint identities and feature gates stay unchanged.
+    url = urlsplit(endpoint)
+    media_endpoint = url._replace(netloc=url.netloc.lower().removesuffix(":443")).geturl()
     capabilities = Capabilities(
         structured_output="native",
         # Official hosted video cannot share a request with client-side function tools.
-        omitted_media=frozenset({"video"}) if endpoint in {OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL} else frozenset(),
+        omitted_media=frozenset({"video"}) if media_endpoint in _OFFICIAL_RESPONSES_ENDPOINTS else frozenset(),
         media_protocol="responses",
         media_model_id=sent_model_id,
         media_learning=settings.pins_media_model(sent_model_id),

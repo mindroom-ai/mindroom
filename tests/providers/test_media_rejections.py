@@ -799,6 +799,35 @@ async def test_learned_video_rejection_stays_on_the_provider_and_wire_that_rejec
         assert user_parts(wire.body())[1]["type"] == part
 
 
+@pytest.mark.asyncio
+async def test_learned_azure_media_rejection_stays_on_the_effective_deployment(tmp_path: Path) -> None:
+    """Identical model bodies can target different Azure deployment paths through client overrides."""
+    model = "same-wire-model"
+    reply = FAMILIES["openai_chat"].reply
+    wire = Wire(_rejected({"message": "This model does not support audio input"}), reply(), reply(), reply())
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, audio=[_CLIP])])
+    config = {"provider": "azure", "id": "configured-model", "api_key": "test-key"}
+
+    for index, deployment in enumerate(("rejects-audio", "accepts-audio", "rejects-audio")):
+        root = tmp_path / str(index)
+        root.mkdir()
+        extra = {
+            "azure_endpoint": "https://resource.openai.azure.com",
+            "azure_deployment": "shadowed",
+            "client_params": {"azure_deployment": deployment},
+            "request_params": {"model": model},
+        }
+        adapter = openai_family_adapter({**config, "extra_kwargs": extra}, root, wire.respond)
+        assert (await complete(pipeline_provider(adapter), request)).content == "ok"
+
+    assert [sent.url.path for sent in wire.requests] == [
+        f"/openai/deployments/{deployment}/chat/completions"
+        for deployment in ("rejects-audio", "rejects-audio", "accepts-audio", "rejects-audio")
+    ]
+    assert [wire.body(i)["model"] for i in range(4)] == [model] * 4
+    assert [sends(wire.body(i), b"RIFF clip") for i in range(4)] == [True, False, True, False]
+
+
 def _webp_photo(*, animated: bool = False) -> Image:
     from PIL import Image as PILImage  # noqa: PLC0415
 

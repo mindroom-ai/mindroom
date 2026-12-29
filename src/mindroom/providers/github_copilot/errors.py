@@ -128,8 +128,15 @@ def attribute_document_rejection(
     if not documents or not isinstance(error, InvalidRequest):
         return error
     names = {value.casefold() for value in codes if value}
-    detail = re.search(r"\b(?:invalid|malformed|corrupt(?:ed)?) (pdf|document)\b", message[:2000], re.IGNORECASE)
-    if detail or names & {"invalid_document", "invalid_pdf"}:
+    diagnostic = message[:2000]
+    detail = re.search(r"\b(?:invalid|malformed|corrupt(?:ed)?) (pdf|document)\b", diagnostic, re.IGNORECASE)
+    corrupted_upload = error.status_code == 400 and re.search(
+        r"\bthe file you uploaded is [^.!?\n]{0,60}\bor corrupted[.!]?\s+"
+        r"please [\w-]+ the file and try again\b",
+        diagnostic,
+        re.IGNORECASE,
+    )
+    if detail or names & {"invalid_document", "invalid_pdf"} or corrupted_upload:
         pdf_only = "invalid_pdf" in names or (detail is not None and detail[1].casefold() == "pdf")
         ids = frozenset(mid for mid, mime in documents.values() if not pdf_only or mime == "application/pdf")
         if rejected := ids.union(undelivered or ()):

@@ -464,6 +464,9 @@ async def test_copilot_skips_all_unreadable_documents_on_one_retry(tmp_path: Pat
     assert current.files == [missing, pdf]
 
 
+_CORRUPTED_FILE = "The file you uploaded is unreadable or corrupted. Please replace the file and try again."
+
+
 @pytest.mark.parametrize(
     "rejection",
     [
@@ -475,6 +478,7 @@ async def test_copilot_skips_all_unreadable_documents_on_one_retry(tmp_path: Pat
         "named-path",
         "missing-blob",
         "invalid",
+        "corrupted",
     ],
 )
 async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to_the_loop(
@@ -504,6 +508,7 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
         },
         "missing-blob": {"supportedNativeDocumentMimeTypes": [_PDF, _DOCX]},
         "invalid": {"supportedNativeDocumentMimeTypes": [_PDF, _DOCX]},
+        "corrupted": {"supportedNativeDocumentMimeTypes": [_PDF]},
     }[rejection]
     keep_good = rejection in {"unsupported", "named-path", "missing-blob", "invalid"}
     refused = {
@@ -521,6 +526,14 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
             "errorCode": "invalid_document",
             "message": "Invalid PDF at /private/scratch/a.pdf",
         }
+    if rejection == "corrupted":
+        refused["session_error"] = {
+            "errorType": "api_error",
+            "statusCode": 400,
+            "errorCode": "invalid_request_error",
+            "providerErrorCode": "invalid_request_error",
+            "message": _CORRUPTED_FILE,
+        }
     recovered = {"text": ["Saw the siblings."], "user_message": {"supportedNativeDocumentMimeTypes": [_DOCX]}}
     accepted_again = {"text": ["Read the original."], "user_message": {"supportedNativeDocumentMimeTypes": [bad_mime]}}
     cli = fake_cli(tmp_path, refused, recovered, recovered, accepted_again, models=[], auto=auto_metadata(enabled=True))
@@ -532,6 +545,8 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
     events = await drain(provider, request)
     assert [event.text for event in events if isinstance(event, TextDelta)] == ["Saw the siblings."]
     assert not any(isinstance(event, ReasoningDelta | ToolCallReady) for event in events)
+    kept = ["image/png", _DOCX] if keep_good else ["image/png"]
+    assert [item["mimeType"] for item in cli.rpc("session.send")[1].get("attachments", [])] == kept
     assert (await complete(provider, request)).content == "Saw the siblings."
     # On a new loop, Auto can send the same document to a model that accepts it.
     new_loop = replace(request, messages=[replace(message, files=[bad])], rejected_inline_files={})
@@ -540,10 +555,10 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
     assert [item["mimeType"] for item in same_file["attachments"]] == ["image/png", bad_mime]
     assert base64.b64decode(same_file["attachments"][-1]["data"]) == bad.content
     assert "att_bad" not in same_file["prompt"]
-    kept = ["image/png", _DOCX] if keep_good else ["image/png"]
     assert [item["mimeType"] for item in first["attachments"]] == ["image/png", bad_mime, *kept[1:]]
     for sent in (retry, next_step):
         assert [item["mimeType"] for item in sent["attachments"]] == kept
+        assert base64.b64decode(sent["attachments"][0]["data"]) == image.content
         assert "att_bad" in sent["prompt"]
         assert "/private/" not in sent["prompt"]
     assert message.files == ([bad, good] if keep_good else [bad])
@@ -682,7 +697,7 @@ async def test_session_refusals_do_not_retry_without_media(
     fields: dict[str, str],
     hint: str,
 ) -> None:
-    error = {"errorType": "runtime", "statusCode": 403, "message": "Invalid document.", **fields}
+    error = {"errorType": "runtime", "statusCode": 403, "message": _CORRUPTED_FILE, **fields}
     cli = fake_cli(tmp_path, {"session_error": error}, {"text": ["Answered without the image."]})
     provider = WrappedProvider(cli.provider(), partial(media_fallback_stream, fallback_prompt="Image omitted."))
     image = Image(content=base64.b64decode(_PNG), format="png")
@@ -749,7 +764,7 @@ async def test_cyber_policy_refusal_calls_configured_fallback(tmp_path: Path) ->
         (401, "rejected credential", AuthenticationFailed, 401, None),
         (-32603, "missing entitlement", AuthenticationFailed, 403, None),
         (-32603, "rate_limit_error", RateLimited, 429, None),
-        (429, "account quota exceeded", ProviderError, 402, QUOTA_EXHAUSTED),
+        (429, f"Account quota exceeded. {_CORRUPTED_FILE}", ProviderError, 402, QUOTA_EXHAUSTED),
         (403, "prompt_dlp_blocked", ProviderError, 403, DLP_BLOCKED),
         (-32603, "maximum context length exceeded", ContextWindowExceeded, None, None),
         (-32602, "parameters rejected", InvalidRequest, 400, None),
