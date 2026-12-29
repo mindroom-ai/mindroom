@@ -427,29 +427,28 @@ def _terms(words: str) -> set[str]:
     return terms
 
 
-def _matches(words: str, terms: set[str], text: str) -> bool:
-    return all(word in text for word in words.split()) or (bool(terms) and terms <= _terms(text))
-
-
-def _rank(declaration: _Declaration, words: str, terms: set[str]) -> int:
-    if not words:
+def _rank(declaration: _Declaration, query: str) -> int:
+    if not query:
         return 1
     title = _words(declaration.title)
     key = _words(declaration.id)
     aliases = declaration.aliases if isinstance(declaration, _DestinationEntry) else ()
-    if words in {title, key} or any(words == _words(alias) for alias in aliases):
+    if query in {title, key} or any(query == _words(alias) for alias in aliases):
         return 5
-    if words in title or words in key:
+    if query in title or query in key:
         return 4
     synonyms = " ".join((*declaration.keywords, *aliases, declaration.kind))
     primary = f"{title} {key} {_words(synonyms)}"
-    if _matches(words, terms, primary):
+    terms = query.split()
+    if all(term in primary for term in terms):
         return 3
-    return 2 if _matches(words, terms, f"{primary} {_words(declaration.description)}") else 0
+    texts = f"{primary} {_words(declaration.description)}"
+    return 2 if all(term in texts for term in terms) else 0
 
 
-def _rank_guides(guides: tuple[_Guide, ...], words: str, terms: set[str]) -> list[_Guide]:
-    """Rank guides by how much of the question they cover, counting rare words more and answer-only words half."""
+def _rank_guides(guides: tuple[_Guide, ...], query: str) -> list[tuple[float, _Guide]]:
+    """Return guides with the share of the question they cover, counting rare words more and answer-only words half."""
+    terms = _terms(query)
     fields = [
         (guide, _terms(_words(" ".join((guide.id, guide.question, *guide.keywords)))), _terms(_words(guide.answer)))
         for guide in guides
@@ -457,14 +456,16 @@ def _rank_guides(guides: tuple[_Guide, ...], words: str, terms: set[str]) -> lis
     counts = Counter(term for _, primary, answer in fields for term in primary | answer)
     # An unseen word counts as rare too: matching only "thread" must not answer an unknown thread question.
     rarity = {term: 1 / (1 + log(max(1, counts[term]))) for term in terms}
-    minimum = _MIN_GUIDE_COVERAGE * fsum(rarity.values())
+    total = fsum(rarity.values())
     ranked = []
     for guide, primary, answer in fields:
-        exact = words in {_words(guide.question), _words(guide.id)}
+        if query in {_words(guide.question), _words(guide.id)}:
+            return [(1, guide)]
         score = fsum(rarity[term] * (1 if term in primary else 0.5) for term in terms & (primary | answer))
-        if exact or (terms & primary and score >= minimum):
-            ranked.append((not exact, -score, guide.id, guide))
-    return [guide for *_, guide in sorted(ranked, key=lambda item: item[:3])]
+        if terms & primary and score >= _MIN_GUIDE_COVERAGE * total:
+            ranked.append((score / total, guide))
+    ranked.sort(key=lambda item: (-item[0], item[1].id))
+    return ranked
 
 
 def _bind_room(
@@ -514,21 +515,25 @@ def search_ui_destinations(
     """Return how-to guides, copyable destination links, and optional enabled-plugin templates."""
     catalog = _load_catalog()
     words = _words(query)
-    terms = _terms(words)
+    matches = _rank_guides(catalog.guides, words) if kind is None and words else []
+    bases = {entry.id: entry for entry in catalog.destinations if not entry.fixed_params}
     guides: list[dict[str, object]] = []
-    if kind is None and words:
-        bases = {entry.id: entry for entry in catalog.destinations if not entry.fixed_params}
-        for guide in _rank_guides(catalog.guides, words, terms)[:3]:
-            links = []
-            for link in guide.links:
-                params = _bind_room(bases[link.destination], link.params, room_id, thread_id)
-                links.append(_markdown_link(link.title, _format_url(link.destination, params)))
-            guides.append({"question": guide.question, "answer": guide.answer, "links": links})
-    ranked = [
-        (score, entry)
-        for entry in (*catalog.destinations, *catalog.patterns)
-        if (kind is None or entry.kind == kind) and (score := _rank(entry, words, terms))
-    ]
+    for _, guide in matches[:3]:
+        links = []
+        for link in guide.links:
+            params = _bind_room(bases[link.destination], link.params, room_id, thread_id)
+            links.append(_markdown_link(link.title, _format_url(link.destination, params)))
+        guides.append({"question": guide.question, "answer": guide.answer, "links": links})
+    ranked: list[tuple[int, _DestinationEntry | _DestinationPattern]] = []
+    # Match the query as written first, then its meaningful words alone.
+    for text in (words, " ".join(sorted(_terms(words)))):
+        ranked = [
+            (score, entry)
+            for entry in (*catalog.destinations, *catalog.patterns)
+            if (kind is None or entry.kind == kind) and (score := _rank(entry, text))
+        ]
+        if ranked or not text:
+            break
     ranked.sort(key=lambda item: (-item[0], item[1].id))
     results: list[dict[str, object]] = []
     patterns: list[dict[str, object]] = []
@@ -552,6 +557,6 @@ def search_ui_destinations(
             metadata["advanced"] = True
         results.append(metadata)
     response: dict[str, object] = {"guides": guides, "results": results, "patterns": patterns}
-    if kind is None and not guides:
+    if kind is None and (not matches or matches[0][0] < 1):
         response["topics"] = [guide.question for guide in catalog.guides]
     return response

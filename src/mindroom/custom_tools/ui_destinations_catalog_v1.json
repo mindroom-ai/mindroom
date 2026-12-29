@@ -7016,6 +7016,26 @@
       "question": "What does Activity show?"
     },
     {
+      "answer": "Open the room menu (“More Options”, ⋯) and choose Room Settings → MindRoom. Set “Agents answer” to “Only when mentioned”, or to “Any message” to turn automatic answers back on, if you can edit room settings. Agents can still answer follow-ups in a thread they already replied in.",
+      "id": "answer-when-mentioned",
+      "keywords": [
+        "auto",
+        "respond",
+        "every message",
+        "quiet"
+      ],
+      "links": [
+        {
+          "destination": "room/settings/mindroom",
+          "params": {
+            "setting": "reply_mode"
+          },
+          "title": "Agents answer"
+        }
+      ],
+      "question": "How do I make agents answer only when mentioned instead of replying automatically?"
+    },
+    {
       "answer": "Go to Settings → Language & region → App Language. Applies to menus and interface text. Message content is never translated.",
       "id": "app-language",
       "keywords": [
@@ -7456,6 +7476,26 @@
       "question": "What is the difference between pinning a message and pinning a thread?"
     },
     {
+      "answer": "Open the room menu (“More Options”, ⋯) and choose Room Settings → General. Press “Edit” to change the name or topic, then “Save”; use “Upload” for the picture. These buttons only appear if you are allowed to change them.",
+      "id": "rename-room",
+      "keywords": [
+        "name",
+        "title",
+        "description",
+        "avatar",
+        "icon",
+        "edit"
+      ],
+      "links": [
+        {
+          "destination": "room/settings/general",
+          "params": {},
+          "title": "General"
+        }
+      ],
+      "question": "How do I rename a room or change its topic or picture?"
+    },
+    {
       "answer": "Click “Undo” while the notice is still up. Otherwise, in Compact view, use the filter icon in the room header or room menu (“More Options”, ⋯) if the filter bar is hidden. Go to “Filters” → “Visibility” and set “Status” to “Done” or “All”. On the thread’s card, choose “Thread options” (⋯) → “Reopen thread”.",
       "id": "reopen-thread",
       "keywords": [
@@ -7893,12 +7933,14 @@
       "question": "How do I approve a tool call, auto-approve for a time, or stop auto-approval?"
     },
     {
-      "answer": "Use the phone icon in the room header when calling is supported: “Start a call” opens the call panel, and “Join” there starts the call. If the header also has an agent call button, pressing it calls the agent, or lets you choose one if several can take calls.",
+      "answer": "Use the phone icon in the room header, shown when calls are available. If it is labeled “Start a call”, it opens the call panel, and “Join” there starts the call. In a room with an agent that can take voice calls, the icon calls that agent instead, or lets you choose one if there are several (“Call an agent”).",
       "id": "voice-call",
       "keywords": [
         "talk",
         "ring",
-        "meeting"
+        "meeting",
+        "phone",
+        "agent"
       ],
       "links": [],
       "question": "How do I start a voice call?"

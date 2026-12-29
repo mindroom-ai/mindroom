@@ -151,7 +151,6 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         assert found["topics"] == list(guide_catalog.values())
     else:
         assert found["guides"][0]["question"] == guide_catalog[guide_id]
-        assert "topics" not in found
 
 
 @pytest.mark.parametrize(
@@ -163,6 +162,10 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         ("record voice", "voice-message"),
         ("Can I hide a thread until tomorrow?", "snooze-thread"),
         ("mute room", "room-notifications"),
+        ("How do I rename a room?", "rename-room"),
+        ("How do I rename a thread?", "thread-titles"),
+        ("How do I stop the agent replying automatically in this room?", "answer-when-mentioned"),
+        ("call an agent", "voice-call"),
     ],
 )
 def test_published_guides_answer_common_questions(query: str, guide_id: str) -> None:
@@ -176,6 +179,7 @@ def test_published_guides_answer_common_questions(query: str, guide_id: str) -> 
     [
         ("How do I turn on dark mode?", "Theme"),
         ("change the font size", "Page Zoom"),
+        ("tokens", "Show usage details"),
         ("How to stop a reply?", None),
     ],
 )
@@ -183,6 +187,13 @@ def test_published_destinations_match_every_meaningful_word(query: str, title: s
     """Filler words do not hide a setting, and one shared word does not offer an unrelated one."""
     titles = [result["title"] for result in search_ui_destinations(query)["results"]]
     assert title in titles if title is not None else titles == []
+
+
+def test_discovery_lists_topics_when_a_guide_only_covers_part_of_the_question(guide_catalog: dict[str, str]) -> None:
+    """A loose match must not hide the question that would find the right guide."""
+    found = search_ui_destinations("hide the thread sidebar")
+    assert found["guides"]
+    assert found["topics"] == list(guide_catalog.values())
 
 
 def test_discovery_topics_can_be_reused_as_exact_questions(guide_catalog: dict[str, str]) -> None:
