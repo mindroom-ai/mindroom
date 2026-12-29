@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import chain
 from math import isfinite
@@ -197,12 +197,10 @@ def turn_budget_quote(
         # A legacy aggregate has no ledger identity, and a member alone does not own its team's spend.
         return None
     calls = carry_provider_calls(record)
-    # Recovered amounts have no pinned original tariff. Use the verified counters, as the scan does.
-    snapshots = tuple(replace(call, cost_usd=None) for call in calls.value) if require_dated else calls.value
     provider, model_id = _turn_model_identity(record, generation)
     evidence = live_evidence(
         turn_metrics(record),
-        snapshots,
+        calls.value,
         model_provider=provider,
         model_id=model_id,
         attempts_complete=calls.complete,
@@ -229,13 +227,9 @@ def _dated_dispatch_month(evidence: BillableEvidence, roots: frozenset[str]) -> 
     calls = tuple(item.call for item in evidence.attempts)
     if not calls or {call.run_id for call in calls} != roots:
         return None
-    for item in evidence.attempts:
-        call = item.call
+    for call in calls:
         if (
-            item.partial
-            or call.cost_unknown
-            or call.tokens is None
-            or "unknown" in usage_model_key(call.provider, call.model_id)
+            "unknown" in usage_model_key(call.provider, call.model_id)
             or call.parent_run_id is not None
             or call.workflow_run_id is not None
             or not (

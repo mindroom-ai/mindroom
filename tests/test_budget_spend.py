@@ -228,7 +228,10 @@ async def test_finish_debits_only_work_missing_from_the_last_successful_scan(  #
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("covered", ["current", "mixed-month", "old-month", "unidentified"])
+@pytest.mark.parametrize(
+    "covered",
+    ["current", "mixed-month", "old-month", "unidentified", "settled-without-counters", "interrupted"],
+)
 async def test_dated_turn_replaces_only_covered_current_month_roots(tmp_path: Path, covered: str) -> None:
     config, paths = _config(), usage_paths(tmp_path)
     monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config, clock=lambda: NOW)
@@ -254,6 +257,13 @@ async def test_dated_turn_replaces_only_covered_current_month_roots(tmp_path: Pa
         run_id=None if covered == "unidentified" else "last",
         started_at=old if covered == "old-month" else NOW.timestamp(),
     )
+    if covered == "settled-without-counters":
+        # With no verified tariff or counters, even a currently unpriced model cannot clear this old quote.
+        config.models["astra"].pricing = None
+        first = replace(first, outcome="failed", tokens=None)
+    if covered == "interrupted":
+        config.models["astra"].pricing = None
+        first = replace(first, outcome="interrupted", cost_usd=None)
     record = RunRecord(
         run_id="last",
         session_id="session",
@@ -262,7 +272,7 @@ async def test_dated_turn_replaces_only_covered_current_month_roots(tmp_path: Pa
         metrics=metrics,
         provider_calls=[last],
         prior_provider_calls=Decoded((first,)),
-        metadata=with_prior_usage(None, {"first": metrics}),
+        metadata=with_prior_usage(None, {"first": RunMetrics() if first.tokens is None else metrics}),
     )
     quote = turn_budget_quote(record, config, completed=True, require_dated=True)
     monitor.response_finished(ALICE, quote, NOW)

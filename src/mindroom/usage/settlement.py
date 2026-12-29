@@ -71,6 +71,7 @@ def _settle_attempts(
     *,
     unpriced_as_zero: bool = False,
     settled_prices: _Prices | None = None,
+    reprice_settled: bool = False,
 ) -> tuple[tuple[ProviderCall, ...], bool]:
     calls = []
     for attempt in attempts:
@@ -78,14 +79,18 @@ def _settle_attempts(
         amount = call.cost_usd
         key = usage_model_key(call.provider, call.model_id)
         unknown = call.cost_unknown or attempt.partial
-        if amount is not None and settled_prices is not None and settled_prices.get(key) != prices.get(key):
-            # A changed tariff invalidates settled USD, not missing usage or an incomplete dispatch.
+        if amount is not None and (
+            reprice_settled or (settled_prices is not None and settled_prices.get(key) != prices.get(key))
+        ):
+            # A different or unverified tariff invalidates settled USD, not missing usage or incomplete dispatches.
             if call.tokens is None or unknown:
                 calls.append(replace(call, cost_usd=None, cost_unknown=True))
                 continue
             amount = None
         if unpriced_as_zero and amount is None and _unpriced_model(key, prices):
-            calls.append(replace(call, cost_usd=None, cost_unknown=False))
+            # Only a completed call's missing counters are immaterial at a known zero tariff.
+            unknown &= not (call.outcome == "completed" and call.tokens is None)
+            calls.append(replace(call, cost_usd=None, cost_unknown=unknown))
             continue
         if amount is None:
             values, partial = _quote(attempt.pieces, prices, unpriced_as_zero=unpriced_as_zero)
@@ -134,12 +139,14 @@ def _price_evidence(
     *,
     unpriced_as_zero: bool,
     settled_prices: _Prices | None = None,
+    reprice_settled: bool = False,
 ) -> tuple[float | None, bool, tuple[ProviderCall, ...]]:
     priced, unknown = _settle_attempts(
         evidence.attempts,
         prices,
         unpriced_as_zero=unpriced_as_zero,
         settled_prices=settled_prices,
+        reprice_settled=reprice_settled,
     )
     amounts, partial = _quote(evidence.residual, prices, unpriced_as_zero=unpriced_as_zero)
     amounts.extend(Decimal(str(call.cost_usd)) for call in priced if call.cost_usd is not None)
@@ -168,6 +175,8 @@ class BudgetQuote:
             model_prices(config),
             unpriced_as_zero=self.completed,
             settled_prices=self.old_prices,
+            # Dated ledger settlements cannot attribute each stored quote to an original tariff.
+            reprice_settled=self.usage_month is not None,
         )
         return None if unknown else (0.0 if amount is None and self.completed else amount)
 
@@ -182,11 +191,11 @@ def budget_evidence_quote(
     usage_month: date | None = None,
 ) -> BudgetQuote:
     """Keep only interpreted usage and the old tariffs of attempts that already have a quote."""
-    prices = model_prices(generation)
     settled = {
         usage_model_key(call.provider, call.model_id)
         for attempt in evidence.attempts
         if (call := attempt.call).cost_usd is not None
     }
+    prices = model_prices(generation) if settled and usage_month is None else {}
     old_prices = {key: prices[key] for key in settled if key in prices}
     return BudgetQuote(evidence, old_prices, completed, session_id, run_ids, usage_month)

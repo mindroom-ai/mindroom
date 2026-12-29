@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 from contextlib import aclosing
 from datetime import datetime
@@ -17,13 +18,20 @@ from mindroom.api.response_activity import router as activity_router
 from mindroom.api.run_service import RunService
 from mindroom.api.runs import _follow, router
 from mindroom.approval import manager
+from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.budgets import BudgetsConfig
+from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.llm.provider import TextDelta
+from mindroom.llm.errors import RateLimited
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted
+from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.redaction import REDACTION_FAILED
 from tests.api.conftest import publish_api_config
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import registered_probe_tools
 from tests.support.turn_mocks import install_model_providers
@@ -31,6 +39,83 @@ from tests.test_api_run_service import PERSON, api_run_runtime, gated_run_config
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("priced", [True, False], ids=["rate-limit-retry", "unpriced-no-counters"])
+async def test_run_http_settles_known_usage_without_recount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    priced: bool,
+) -> None:
+    """A rejected 429 adds no usage to the metered retry, and an unpriced completion has no charge."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "fixture-key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"fixture-key": PERSON}),
+        },
+    )
+    config = run_config()
+    if not priced:
+        config.models["default"].pricing = None
+    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
+    config.budgets = BudgetsConfig(monthly_limit_usd=0.10, fallback_model="fallback")
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    await monitor._scan(requested=True)
+    app = openai_compat_app(paths, budget_monitor=monitor)
+
+    async def rate_limit() -> None:
+        msg = "Throttled before doing work"
+        raise RateLimited(msg, provider="Ollama", status_code=429, explicit_rejection=True)
+
+    monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    steps = (
+        [[Await(rate_limit)], answer("Done.", usage(120_000, 0)), answer("Wrong primary.", usage(0, 0))]
+        if priced
+        else [
+            [TextDelta("Done."), TurnCompleted(message=Message(role="assistant", content="Done."), stop_reason="end")],
+        ]
+    )
+    primary = ScriptedModel(steps, identity=ModelIdentity(id="test-model", provider="Ollama"))
+    fallback = ScriptedModel(
+        [answer("Fallback.", usage(0, 0))],
+        identity=ModelIdentity(id="fallback", provider="Ollama"),
+    )
+    install_model_providers(
+        monkeypatch,
+        {"default": pipeline_provider(primary), "fallback": pipeline_provider(fallback)},
+    )
+    async with (
+        api_run_runtime(tmp_path, paths, app=app, config=config) as (_, _, service),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client,
+    ):
+        app.include_router(router)
+        app_state(app).run_service = service
+        await service.start()
+
+        async def run() -> dict:
+            headers = {"Authorization": "Bearer fixture-key"}
+            response = await client.post("/v1/runs", json={"agent": "general", "input": "Work"}, headers=headers)
+            assert response.status_code == 202, response.text
+            run_id = response.json()["id"]
+            if (live := service.live(run_id)) is not None:
+                await asyncio.wait_for(live.task, 8)
+            result = await client.get(f"/v1/runs/{run_id}", headers=headers)
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        first = await run()
+        assert first["output"] == "Done.", first
+        assert first["cost_usd"] == (pytest.approx(0.12) if priced else None)
+        if priced:
+            assert (await run())["output"] == "Fallback."
+        assert len(primary.requests) == (2 if priced else 1)
+        assert monitor._spend_usd(PERSON) == pytest.approx(0.12 if priced else 0.0)
+        assert not monitor._wake.is_set()
+        await monitor._scan(requested=True)
+        assert monitor._spend_usd(PERSON) == pytest.approx(0.12 if priced else 0.0)
 
 
 @pytest.mark.asyncio
