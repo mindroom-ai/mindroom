@@ -545,7 +545,7 @@ def _destination_topics(
     return {
         **{group: list(dict.fromkeys(titles)) for group, titles in by_kind.items()},
         **{
-            group: {page: list(dict.fromkeys(tiles)) for page, tiles in pages.items()}
+            group: {page: list(dict.fromkeys(titles)) for page, titles in pages.items()}
             for group, pages in settings.items()
         },
     }
