@@ -1854,6 +1854,49 @@ async def test_unsupported_claude_documents_do_not_drop_their_siblings(tmp_path:
     assert message.files == [bad, pdf, other]
 
 
+async def test_claimed_session_document_retry_waits_for_its_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready.")]}, {"turns": [text_turn("Saw the image.")]})
+    idle_limit = 1.0
+    provider = pipeline_provider(cli.provider(execution_identity=CONVERSATION), idle_timeout_seconds=idle_limit)
+    first = user("Get ready.")
+    ready = await complete(provider, ModelRequest(messages=[first], tools=[LOOKUP]))
+    assert len(SESSIONS.resting) == 1
+    closing, release = asyncio.Event(), asyncio.Event()
+    original_close = ClaudeProcess.close
+
+    async def hold_first_close(process: ClaudeProcess) -> None:
+        if not closing.is_set():
+            closing.set()
+            await release.wait()
+        await original_close(process)
+
+    monkeypatch.setattr(ClaudeProcess, "close", hold_first_close)
+    bad = File(id="att_bad", content=b"not a pdf", mime_type="application/pdf")
+    next_user = replace(user("Compare these."), files=[bad], images=[Image(content=PNG, format="png")])
+    request = ModelRequest(messages=[first, ready.message, next_user], tools=[LOOKUP])
+    with capture_logs() as logs:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            turn = tasks.create_task(complete(provider, request))
+            try:
+                await closing.wait()
+                # Closing the claimed process must not run inside the adapter read deadline.
+                await asyncio.sleep(idle_limit + 0.1)
+            finally:
+                release.set()
+
+    assert [entry for entry in logs if entry["event"] == "provider_request_retried"] == []
+    assert turn.result().content == "Saw the image."
+    assert len(cli.events("spawn")) == 2
+    _, retry = cli.events("user")
+    assert [block["type"] for block in retry["content"]] == ["text", "image"]
+    assert base64.b64decode(retry["content"][-1]["source"]["data"]) == PNG
+    assert "att_bad" in retry["content"][0]["text"]
+
+
 async def test_a_user_message_after_the_results_of_a_parked_turn_rebuilds_as_a_user_message(tmp_path: Path) -> None:
     cli = fake_cli(tmp_path, {"turns": [[{"tools": [call("toolu_a", "a")]}]]}, {"turns": [text_turn("Rebuilt.")]})
     provider = cli.provider()

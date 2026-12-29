@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, Self
 from mindroom.llm.usage import MessageMetrics
 
 if TYPE_CHECKING:
+    from asyncio import Future
     from collections.abc import Iterable
 
     from mindroom.llm.provider import ModelIdentity
@@ -141,6 +142,7 @@ class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
 
     inline_file_rejection: InlineFileRejection | None = None  # None means no recognized inline file rejection.
+    session_retirement: Future[None] | None = None  # The rejected CLI attempt's shielded slot release.
 
     def rejecting_files(self, ids: Iterable[str], route: str | None = None) -> Self:
         """Return this error naming ``ids`` as the only inline files it rejects, which the media retry then omits."""

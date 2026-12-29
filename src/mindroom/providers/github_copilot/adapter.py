@@ -14,7 +14,7 @@ from copilot.rpc import HandlePendingToolCallRequest
 from copilot.session_events import ExternalToolRequestedData, SessionErrorData, SessionIdleData
 from copilot.tools import tool_result_to_external_tool_text_result_for_llm
 
-from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
+from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderUnavailable
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
@@ -201,7 +201,7 @@ class GitHubCopilotProvider:
         ):
             session = SESSIONS.claim((conversation, prefix, tuple(call["id"] for call in tail[0].tool_calls or ())))
         rests = False
-        closed_early = False
+        failure: BaseException | None = None
         no_tools = disables_tools(request.tool_choice)
         keep_idle = self.scope is not None and not is_one_off(request)
         turn_id = uuid4().hex
@@ -266,14 +266,15 @@ class GitHubCopilotProvider:
             msg = "GitHub Copilot disconnected unexpectedly."
             raise ProviderUnavailable(msg, provider=self.identity.provider) from None
         except JsonRpcError as error:
-            raise classify_copilot_error(error, self.identity.provider) from None
-        except GeneratorExit:
-            closed_early = True
+            failure = classify_copilot_error(error, self.identity.provider)
+            raise failure from None
+        except (GeneratorExit, InvalidRequest) as error:
+            failure = error
             raise
         finally:
             if session is not None and not rests:
-                retirement = SESSIONS.retire(session)
-                if closed_early:
+                retirement = SESSIONS.retire(session, error=failure)
+                if isinstance(failure, GeneratorExit):
                     # A guard retry can start as soon as aclose() returns.
                     await retirement
 

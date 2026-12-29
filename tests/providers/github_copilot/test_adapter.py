@@ -46,7 +46,7 @@ from mindroom.llm.provider import (
     complete,
 )
 from mindroom.llm.usage import RunMetrics, TokenCounts
-from mindroom.providers.github_copilot.session import SESSIONS
+from mindroom.providers.github_copilot.session import SESSIONS, LiveSession
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -566,6 +566,55 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
         assert "att_bad" in sent["prompt"]
         assert "/private/" not in sent["prompt"]
     assert message.files == ([bad, good] if keep_good else [bad])
+    assert all(session["tools"]["definitions"][0]["name"] == _LOOKUP.name for session in cli.rpc("session.create"))
+
+
+async def test_remote_document_retry_keeps_an_unrelated_parked_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 2)
+    other = fake_cli(tmp_path / "other", {"calls": [["call_parked", "a"]]})
+    await complete(
+        other.provider(execution_identity=_CONVERSATION),
+        ModelRequest(messages=[_user("Look up a.")], tools=[_LOOKUP]),
+    )
+    parked = SESSIONS.resting.copy()
+    assert len(parked) == 1
+
+    refusal = {
+        "user_message": {"supportedNativeDocumentMimeTypes": [_PDF]},
+        "session_error": {"errorType": "api_error", "statusCode": 400, "message": "Bad request"},
+    }
+    cli = fake_cli(tmp_path / "request", refusal, {"text": ["Retried."]})
+    idle_limit = 1.0
+    provider = pipeline_provider(cli.provider(), idle_timeout_seconds=idle_limit)
+    closing, release = asyncio.Event(), asyncio.Event()
+    original_close = LiveSession.close
+
+    async def hold_first_close(session: LiveSession) -> None:
+        if not closing.is_set():
+            closing.set()
+            await release.wait()
+        await original_close(session)
+
+    monkeypatch.setattr(LiveSession, "close", hold_first_close)
+    document = File(id="att_pdf", content=b"%PDF-1.4 synthetic", mime_type=_PDF)
+    request = ModelRequest(messages=[replace(_user("Read this."), files=[document])], tools=[_LOOKUP])
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        turn = tasks.create_task(complete(provider, request))
+        try:
+            await closing.wait()
+            # Closing the rejected process must not run inside the adapter read deadline.
+            await asyncio.sleep(idle_limit + 0.1)
+        finally:
+            release.set()
+
+    assert turn.result().content == "Retried."
+    assert SESSIONS.resting == parked
+    first, retry = cli.rpc("session.send")
+    assert [attachment["mimeType"] for attachment in first["attachments"]] == [_PDF]
+    assert not retry.get("attachments")
     assert all(session["tools"]["definitions"][0]["name"] == _LOOKUP.name for session in cli.rpc("session.create"))
 
 

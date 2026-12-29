@@ -377,6 +377,13 @@ def _remember_inline_retry(
         files[key] = files.get(key, frozenset()) | inline_retry.ids
 
 
+async def _wait_for_rejected_session(error: ProviderError) -> None:
+    """Wait for the retry's own slot outside the timed stream read, so slow teardown cannot mask the rejection."""
+    if isinstance(error, InvalidRequest) and (retirement := error.session_retirement) is not None:
+        # The registry releases the slot and reports close errors independently of the retry.
+        await asyncio.gather(retirement, return_exceptions=True)
+
+
 async def media_fallback_stream(
     inner: ModelProvider,
     request: ModelRequest,
@@ -411,6 +418,7 @@ async def media_fallback_stream(
             or error.code in _NOT_MEDIA_RELATED_CODES
         ):
             return None
+        await _wait_for_rejected_session(error)
         remaining = frozenset(sent.values())
         log = partial(
             logger.warning,

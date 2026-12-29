@@ -11,7 +11,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks, wait_for_future_until_complete
-from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.errors import InvalidRequest, ProviderUnavailable
 from mindroom.runtime_shutdown import close_at_process_shutdown
 
 if TYPE_CHECKING:
@@ -193,9 +193,12 @@ class SessionRegistry[Session: LiveProcess]:
             self.retire(other)
         return session
 
-    def retire(self, session: Session) -> asyncio.Future[None]:
+    def retire(self, session: Session, *, error: BaseException | None = None) -> asyncio.Future[None]:
         """Close a process once, even if the request waiting for teardown is cancelled."""
-        return self._retire(session, transfer=False)
+        retirement = self._retire(session, transfer=False)
+        if isinstance(error, InvalidRequest):
+            error.session_retirement = retirement
+        return retirement
 
     def _forget_rest(self, session: Session) -> None:
         for key in [key for key, resting in self.resting.items() if resting is session]:
