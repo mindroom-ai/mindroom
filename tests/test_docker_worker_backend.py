@@ -5368,6 +5368,39 @@ def test_docker_worker_restarts_when_its_agent_knowledge_changes(
     assert set(projected["knowledge_bases"]) == {"a", "b"}
 
 
+def test_docker_projection_rechecks_nested_assets_without_repeated_classification(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A ready check needs at most a walk and a fingerprint stat per leaf, even for a deep source."""
+    config_text, sources = _projected_config_fixture(tmp_path)
+    guide = sources["knowledge_root"] / "guide" / "nested" / "intro.md"
+    guide.parent.mkdir(parents=True)
+    guide.write_bytes(b"intro")
+    backend, _, _ = _backend(monkeypatch, tmp_path, config_text=config_text)
+    manager = backend._projection_manager
+    launch = _launch(backend._runtime_paths)
+    paths = local_worker_state_paths_for_root(tmp_path / "workers" / "worker")
+
+    initial = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
+    original_stat = Path.stat
+    checks = 0
+
+    def count_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        nonlocal checks
+        if path == guide:
+            checks += 1
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", count_stat)
+    reused = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY, materialize=False)
+    assert reused == initial
+    assert 1 <= checks <= 2
+    guide.write_bytes(b"second version")
+    rotated = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
+    assert rotated.root != initial.root
+
+
 def test_docker_projection_leaves_the_shared_launch_config_data_unchanged(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

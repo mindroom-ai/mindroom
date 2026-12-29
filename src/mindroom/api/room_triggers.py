@@ -189,13 +189,9 @@ async def _list_trigger_rows(
         and isinstance(record.source, ScriptCheckSourceSpec)
     }
 
-    def _load_checkpoints() -> dict[str, ScriptCheckCheckpoint | None]:
-        return {
-            trigger_id: reactive_store.get_script_check_checkpoint(trigger_id, expected_rule_uid=rule_uid)
-            for trigger_id, rule_uid in script_checks.items()
-        }
-
-    checkpoints = await _run_store(_load_checkpoints) if script_checks else {}
+    checkpoints = (
+        await _run_store(partial(reactive_store.get_script_check_checkpoints, script_checks)) if script_checks else {}
+    )
     room_states: dict[str, RoomStateSnapshot | None] = {}
 
     async def _load_room_state(target_room_id: str) -> RoomStateSnapshot | None:
