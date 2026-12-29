@@ -35,7 +35,7 @@ from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOu
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, is_compaction_status_message
-from mindroom.llm.provider import TurnCompleted
+from mindroom.llm.provider import Capabilities, TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
@@ -634,6 +634,55 @@ async def test_approval_resume_after_mid_turn_compaction(
     assert summary.content == paused_summary.content
     paused_contents = [str(message.content) for message in paused_request.messages]
     assert [str(message.content) for message in resumed.messages][: len(paused_contents)] == paused_contents
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_approval_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    gate = calls(tool_call("approve_me", "gate"))
+    assert isinstance(gate[-1], TurnCompleted)
+    thinking = {
+        "claude_blocks": [{"type": "thinking", "thinking": "Check the measurement.", "signature": "synthetic"}],
+    }
+    gate[-1].message.provider_data = thinking
+    model = ScriptedModel(
+        [calls(tool_call("compact_context", "fold")), gate, answer("Done")],
+        capabilities=Capabilities(strict_thinking_prefix=lambda _: True),
+    )
+    agent = _resumable(
+        tmp_path,
+        monkeypatch,
+        model,
+        context_window=100_000,
+        replays_history=True,
+        with_compaction_tool=True,
+    )
+    agent.config.models["summary"].context_window = 6_000
+    # Each historical run fits whole, but two runs do not fit the same summary request.
+    counter = TokenCounter(estimate=lambda text: len(text) + 2_000 * text.count("<run "))
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=counter)})
+
+    async def fail_second_chunk(**kwargs: Any) -> str:  # noqa: ANN401
+        summary_calls.fail = bool(summary_calls.inputs)
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_second_chunk)
+    paused = await _pause(agent)
+    assert "q1" in summary_calls.inputs[0]
+    assert "q2" not in summary_calls.inputs[0]
+    assert "q2" in summary_calls.inputs[1]
+    finished = await _resume(agent, paused)
+
+    assert finished.status is RunStatus.completed
+    _, paused_request, resumed = model.requests
+    assert [m.content for m in paused_request.messages if m.from_history] == ["q1", "a1", "q2", "a2"]
+    assert [m.content for m in resumed.messages if m.from_history] == ["q1", "a1", "q2", "a2"]
+    assert any(m.provider_data == thinking for m in resumed.messages)
+    assert summary_rows_of(agent.store, TEST_AGENT_SCOPE.key) == []
 
 
 @pytest.mark.asyncio

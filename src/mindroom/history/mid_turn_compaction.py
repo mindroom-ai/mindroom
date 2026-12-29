@@ -1069,6 +1069,7 @@ async def _compact_scope(
 
     plan = inputs.execution_plan
     snapshots = _snapshots(record, layout, inputs)
+    strict_prefix = compaction.model.capabilities.strict_thinking_prefix
 
     conversation_changed = False
 
@@ -1122,7 +1123,12 @@ async def _compact_scope(
                         policy.inputs.history_settings,
                         size_request,
                     )
-                    if basis.runs and basis_matches and focus is None
+                    # An approval resume rebuilds history from storage, so it must not pick up a partial rewrite
+                    # that the still-running turn did not see when the provider bound its thinking to the prefix.
+                    if basis.runs
+                    and basis_matches
+                    and focus is None
+                    and (strict_prefix is None or not strict_prefix(live_request))
                     else None
                 ),
                 progress=progress,

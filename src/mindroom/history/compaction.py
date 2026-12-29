@@ -648,11 +648,15 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
 
 
 async def _report_failed_prefix(report: Callable[[], Coroutine[Any, Any, None]], *, session_id: str) -> None:
-    try:
-        await run_coroutine_until_complete(report())
-    except (Exception, asyncio.CancelledError):
-        # Observer failures must not replace the error from the rewrite.
-        logger.exception("Could not report committed compaction prefix", session_id=session_id)
+    async def report_safely() -> None:
+        try:
+            await report()
+        except (Exception, asyncio.CancelledError):
+            # Observer failures must not replace the error from the rewrite.
+            logger.exception("Could not report committed compaction prefix", session_id=session_id)
+
+    # Cancellation of the owning task still propagates after the observer finishes.
+    await run_coroutine_until_complete(report_safely())
 
 
 class ConversationChangedError(RuntimeError):
