@@ -28,7 +28,6 @@ summary covered to replay (see ``tests/test_compaction_fuzz.py`` for the invaria
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
@@ -51,6 +50,7 @@ from mindroom.session_storage import summary_rows
 from mindroom.session_storage.codec import seen_event_ids, source_event_ids
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import ConversationStore, save_compaction_usage
+from mindroom.session_storage.summary_rows import HistoricalCheckpointPausedError
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.summary_rows import Fold, FoldBasis, StoredPrefixProof
 
 __all__ = [
+    "HistoricalCheckpointPausedError",
     "append_compaction_chunk",
     "append_fold",
     "has_queued_force_compaction",
@@ -409,20 +410,20 @@ def append_compaction_chunk(
     summary: str,
     require_unmodified_tail: bool = False,
     fence_run: tuple[str, str | None] | None = None,
-    reject_paused: bool = False,
+    skip_if_paused: bool = False,
 ) -> int | None:
-    """Return the id of a chunk appended against ``basis`` if it is still valid and the fenced run was not removed."""
+    """Append a chunk if its proof and fence hold; raise on a pause-only mid-turn checkpoint conflict."""
     if require_unmodified_tail and basis.tail is None:
         return None
-    proof = basis.subset(included_run_ids, keep_tail_guard=require_unmodified_tail)
     return summary_rows.append_summary(
         storage,
         session_id=session.session_id,
         scope_key=owner_scope(session).key,
-        proof=replace(proof, reject_paused=True) if reject_paused else proof,
+        proof=basis.subset(included_run_ids, keep_tail_guard=require_unmodified_tail),
         summary=summary,
         fence_run=fence_run,
         session=session,
+        skip_if_paused=skip_if_paused,
     )
 
 

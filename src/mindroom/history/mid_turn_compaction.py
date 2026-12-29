@@ -1074,11 +1074,15 @@ async def _compact_scope(
 
     plan = inputs.execution_plan
     snapshots = _snapshots(record, layout, inputs)
-    # An approval rebuilds history from storage. Its replay window can move or its prefix can already be bound.
+    # Approval replay can move a finite window (including a per-turn cap), or be bound to the old prefix.
+    replay_plan = compaction.replay_plan
     active_model = compaction.config.models.get(compaction.model_name)
     keep_prefix = (
         basis.has_paused_run
         or not policy.inputs.history_settings.replays_whole_history
+        or replay_plan is None
+        or replay_plan.num_history_runs is not None
+        or replay_plan.num_history_messages is not None
         or live_request.native_compaction is not None
         or compaction.model.capabilities.strict_thinking_prefix is not None
         or has_in_turn_fallback(messages)

@@ -17,6 +17,7 @@ from mindroom.history.replay import (
     scope_visible_runs,
 )
 from mindroom.history.storage import (
+    HistoricalCheckpointPausedError,
     append_compaction_chunk,
     append_fold,
     read_chunk_basis,
@@ -743,8 +744,11 @@ async def compact_running_turn(
         except SummaryBudgetExceededError:
             return False  # Later chunks would build on an unpublished prefix.
         remaining = basis.runs[end:]
-        if original_replay_tokens is None:
-            original_replay_tokens = await asyncio.to_thread(estimate_replay, basis.summary, basis.runs)
+        original_replay_tokens = (
+            await asyncio.to_thread(estimate_replay, basis.summary, basis.runs)
+            if original_replay_tokens is None
+            else original_replay_tokens
+        )
         # An approval replays the uncovered suffix and paused exchanges too; the summary's cap alone is not enough.
         if await asyncio.to_thread(estimate_replay, chunk.summary, remaining) > original_replay_tokens:
             return False
@@ -762,19 +766,22 @@ async def compact_running_turn(
             workspace_root=workspace_root,
         )
         summarizer.check_request_allowed()
-        row_id = await run_session_storage_operation(
-            lambda: storage,
-            partial(
-                append_compaction_chunk,
-                session=session,
-                basis=proof,
-                included_run_ids=tuple(run.run_id for run in chunk.included_runs),
-                summary=chunk.summary,
-                fence_run=(fold.run.run_id, fold.run.parent_run_id),
-                reject_paused=True,
-            ),
-            session_id=session.session_id,
-        )
+        try:
+            row_id = await run_session_storage_operation(
+                lambda: storage,
+                partial(
+                    append_compaction_chunk,
+                    session=session,
+                    basis=proof,
+                    included_run_ids=tuple(run.run_id for run in chunk.included_runs),
+                    summary=chunk.summary,
+                    fence_run=(fold.run.run_id, fold.run.parent_run_id),
+                    skip_if_paused=True,
+                ),
+                session_id=session.session_id,
+            )
+        except HistoricalCheckpointPausedError:
+            return False
         if row_id is None:
             raise ConversationChangedError
         checkpointed = end

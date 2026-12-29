@@ -28,20 +28,16 @@ from mindroom.config.models import CompactionConfig, ModelConfig, ToolConfigEntr
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import approval_arguments_digest
+from mindroom.execution_preparation import prepared_history_with_scheduled_limit
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
 from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
-from mindroom.history.replay import (
-    HistorySummaryBudgetError,
-    configured_replay_plan,
-    estimate_summary_text_tokens,
-    prompt_visible_history,
-)
+from mindroom.history.replay import HistorySummaryBudgetError, configured_replay_plan, estimate_summary_text_tokens
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
-from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request
+from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, replayed_history
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.storage import (
@@ -64,6 +60,7 @@ from mindroom.history.types import (
     CompactionOutcome,
     HistoryScope,
     MidTurnCompactionRequest,
+    PreparedHistoryState,
     with_force_compaction,
 )
 from mindroom.history.unread_tool_results import unread_tool_result_hooks
@@ -167,6 +164,7 @@ from tests.history_helpers import (
     record_native_checkpoint,
     seed_summary,
     seeded_storage,
+    stored_run_ids,
     summary_rows_of,
 )
 from tests.support.sessions import seed_session
@@ -182,7 +180,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.types import CompactionLifecycle
+    from mindroom.history.types import CompactionLifecycle, ResolvedReplayPlan
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import AdaptedToolkit
@@ -248,6 +246,7 @@ class _Agent:
     store: ConversationStore | None = None
     replays_history: bool = False
     folds_into_scope: bool = False
+    scheduled_history_limit: int | None = None
     lifecycle: CompactionLifecycle | None = None
     turn_recorder: TurnRecorder | None = None
     native_compaction: NativeCompactionReplay | None = None
@@ -303,7 +302,18 @@ async def _run(
         scope=TEST_AGENT_SCOPE,
     )
     settings = agent.config.resolve_scope("test_agent").history_settings
-    history = prompt_visible_history(session, settings) if agent.replays_history else []
+    replay_plan: ResolvedReplayPlan | None = configured_replay_plan(history_settings=settings, estimated_tokens=0)
+    if agent.scheduled_history_limit is not None:
+        replay_plan = prepared_history_with_scheduled_limit(
+            PreparedHistoryState(replay_plan=replay_plan, replays_persisted_history=True, native_history=None),
+            agent.scheduled_history_limit,
+        ).replay_plan
+    history, summary = replayed_history(
+        session,
+        TEST_AGENT_SCOPE,
+        settings,
+        replay_plan if agent.replays_history else None,
+    )
     offer, optional_input, consume = unread_tool_result_hooks()
     run_storage = RunStorage(store=store, session=session, scope=TEST_AGENT_SCOPE)
     checkpoint = checkpoint_hooks(run_storage) if agent.checkpoints else None
@@ -315,9 +325,7 @@ async def _run(
         model=agent.model,
         history_settings=settings,
         storage=run_storage,
-        replay_plan=configured_replay_plan(history_settings=settings, estimated_tokens=0)
-        if agent.folds_into_scope
-        else None,
+        replay_plan=replay_plan if agent.folds_into_scope else None,
         prompt_id=turn.prompt.id,
         lifecycle=agent.lifecycle,
         turn_recorder=agent.turn_recorder,
@@ -333,7 +341,7 @@ async def _run(
     events = run_agent(
         agent.spec(),
         build_request(
-            summary=session.summary if agent.replays_history else None,
+            summary=summary,
             history=history,
             turn=turn,
             media=media or MediaInputs(),
@@ -2433,6 +2441,8 @@ def _apply_prefix_rebase_race(storage: ConversationStore, race: str) -> None:
         [run] = session.runs
         run.messages[0].content = "Rewritten history"
         assert storage.save_interrupted_record(session, run) == "written"
+        # A pause must not mask a stale proof in the same transaction.
+        storage.save_run(session, _paused_checkpoint_neighbor(), record_usage=False)
     elif race == "redaction":
         assert cut_at_event(
             storage,
@@ -2489,14 +2499,15 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
             "Do the task",
         )
 
-    if race == "tail":
-        assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) == 3  # two prefixes and one atomic final fold
+    if race in {"tail", "paused"}:
+        rows = summary_rows_of(storage, TEST_AGENT_SCOPE.key)
+        assert len(rows) == (3 if race == "tail" else 2)
+        assert rows[0].summary == "SUMMARY-1"
         assert [fold.run_id for fold in folds_of(storage, TEST_AGENT_SCOPE.key)] == [record.run_id]
         assert folded_run_ids(storage) == ["FIRST-HISTORY", "SECOND-HISTORY"]
-        assert "TAIL-HISTORY" not in "\n".join(summary_calls.inputs)
-        session = storage.load_session("session-1")
-        assert session is not None
-        assert "TAIL-HISTORY" in {run.run_id for run in session.runs}
+        neighbor = "TAIL-HISTORY" if race == "tail" else "PAUSED-HISTORY"
+        assert neighbor not in "\n".join(summary_calls.inputs)
+        assert neighbor in stored_run_ids(storage)
         assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
         assert [ctx.event_name for ctx in hooks] == [
             EVENT_COMPACTION_BEFORE,
@@ -2507,7 +2518,8 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
         first, second, final_before, final_after = hooks
         assert first.transcript[0].text.startswith("FIRST-HISTORY ")
         assert second.transcript[0].text.startswith("SECOND-HISTORY ")
-        assert final_after.transcript == (*first.transcript, *second.transcript, *final_before.transcript)
+        committed_second = second.transcript if race == "tail" else ()
+        assert final_after.transcript == (*first.transcript, *committed_second, *final_before.transcript)
         assert hooks[-1].compacted_run_count == 3
     else:
         assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
@@ -2515,8 +2527,8 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
         assert lifecycle.events[-1].failure_reason == "The conversation changed during compaction."
         if race == "redaction":
             assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
-        if race in {"rewrite", "paused"}:
-            # The next write checks both the frozen messages and whether an approval is pending.
+        if race == "rewrite":
+            # The stale proof aborts the next write despite the pending approval.
             assert len(summary_calls.inputs) == 2
             assert "SECOND-HISTORY" in summary_calls.inputs[1]
             assert folded_run_ids(storage) == ["FIRST-HISTORY"]
@@ -2563,7 +2575,17 @@ async def test_cancelling_during_the_historical_write_keeps_the_prefix_without_r
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "ineligible",
-    ["limited replay", "run limit", "message limit", "tool limit", "paused", "focus", "oversize", "native replay"],
+    [
+        "limited replay",
+        "run limit",
+        "message limit",
+        "scheduled limit",
+        "tool limit",
+        "paused",
+        "focus",
+        "oversize",
+        "native replay",
+    ],
 )
 async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
@@ -2612,9 +2634,15 @@ async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
         before_request=(_before_each_request(request_focused_fold),),
         lifecycle=lifecycle,
         native_compaction=_native(2000) if ineligible == "native replay" else None,
+        scheduled_history_limit=2 if ineligible == "scheduled limit" else None,
     )
     record = await _run(agent, "Do the task")
 
+    if ineligible == "scheduled limit":
+        assert [str(message.content).split()[0] for message in model.requests[0].messages if message.from_history] == [
+            "FIRST-HISTORY",
+            "SECOND-HISTORY",
+        ]
     assert len(summary_calls.inputs) > 1
     assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
     assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) == 1

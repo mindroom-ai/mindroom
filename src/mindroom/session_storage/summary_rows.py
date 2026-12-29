@@ -67,6 +67,7 @@ if TYPE_CHECKING:
 __all__ = [
     "Fold",
     "FoldBasis",
+    "HistoricalCheckpointPausedError",
     "StoredPrefixProof",
     "append_summary",
     "attach_native_after_checkpoint",
@@ -83,6 +84,10 @@ __all__ = [
     "retire",
     "summarized_tool_call_ids",
 ]
+
+
+class HistoricalCheckpointPausedError(RuntimeError):
+    """An otherwise valid historical checkpoint would change history under a paused turn."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,8 +398,9 @@ def append_summary(
     fence_run: tuple[str, str | None] | None = None,
     session: ConversationSession | None = None,
     initial_session: ConversationSession | None = None,
+    skip_if_paused: bool = False,
 ) -> int | None:
-    """Append one summary row after the newest covered run, unless ``proof`` went stale; return its id."""
+    """Append a summary unless its proof or fence failed; raise on a pause-only historical checkpoint conflict."""
     names = storage.names
 
     if fold is not None:
@@ -406,6 +412,9 @@ def append_summary(
         validated = _validate_prefix_proof(connection, names, session_id=session_id, scope_key=scope_key, proof=proof)
         if validated is None:
             return None, False
+        # A pause blocks historical checkpoints, but does not invalidate the final fold's proof.
+        if skip_if_paused and _has_paused_run(connection, names, session_id):
+            raise HistoricalCheckpointPausedError
         _, through, run_metadata = validated
         empty = [] if isinstance(connection, PostgresSession) else None
         provenance = (None, empty, empty)
