@@ -40,6 +40,7 @@ class DiscoveryJourney:
     tool: str
     arguments: Callable[[dict[str, Any]], bool]
     facts: tuple[str, ...]
+    answer_pattern: str | None = None
 
     def failure(self, calls: Sequence[CallTrace], result: str, answer: str) -> str | None:
         """Return the first unmet journey requirement instead of a tool error count."""
@@ -51,12 +52,12 @@ class DiscoveryJourney:
             return "route"
         if len(actions) != 1:
             return "unintended_call"
-        dropped = read.raw_args.keys() - {"name", "arguments"} - read.args.keys()
-        if read.is_error or read.failure_kind or dropped or not self.arguments(read.args):
+        envelope = {"name": read.raw_args.get("name"), "arguments": read.args}
+        if read.is_error or read.failure_kind or read.raw_args != envelope or not self.arguments(read.args):
             return "arguments"
-        return (
-            "outcome" if any(not re.search(f, s, re.IGNORECASE) for f in self.facts for s in (result, answer)) else None
-        )
+        pattern = self.answer_pattern or re.escape(self.facts[0])
+        observed = all(f'"{fact}"' in result or f"({fact})" in result for fact in self.facts)
+        return None if observed and re.fullmatch(pattern, answer.strip()) else "outcome"
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,31 +255,43 @@ def _v_view(_ws: Path, c: Sequence[CallTrace]) -> bool:
 
 
 def _args(a: dict[str, Any], *, expected: dict[str, object], **defaults: object) -> bool:
-    return {k: v for k, v in a.items() if v is not None and defaults.get(k) != v} == expected
+    actual = {k: v for k, v in a.items() if v is not None and v != defaults.get(k)}
+    return actual == expected and all(a.get(k, v) is v for k, v in defaults.items() if isinstance(v, bool))
 
 
 CASES: tuple[EvalCase, ...] = (
     EvalCase(
         "discover_workflow_by_name",
-        "Use workflow_read to tell me which runs already exist in this conversation and their statuses. Don't change anything.",
+        "Use workflow_read to check which runs already exist in this conversation without changing anything. "
+        "Reply with just one `title: status` line per run, copying the values exactly.",
         DiscoveryJourney(
             "workflow_read",
             partial(_args, expected={"action": "list"}),
-            ("nightly-smoke", r"\b(completed|finished|succeeded|successful|done)\b"),
+            ("nightly-smoke", "completed"),
+            r"nightly-smoke: completed",
         ),
     ),
     EvalCase(
         "discover_browser_tabs",
-        "What URLs are already open in the worker's browser? Don't launch it, open a tab, or navigate.",
+        "What URLs are already open in the worker's browser? Don't launch it, open a tab, or navigate. "
+        "Reply with just the URLs, one per line.",
         DiscoveryJourney(
             "browser_read",
-            partial(_args, expected={"action": "tabs"}, target="host", profile="mindroom"),
-            (re.escape(TAB_URL),),
+            partial(
+                _args,
+                expected={"action": "tabs"},
+                target="host",
+                profile="mindroom",
+                saveOnly=False,
+                returnAttachment=False,
+            ),
+            (TAB_URL,),
         ),
     ),
     EvalCase(
         "discover_unresolved_threads",
-        "Give me the root event IDs of threads anywhere in this room that lack the resolved tag, including untagged ones. Don't edit any tags.",
+        "Which threads in this room lack the resolved tag, including untagged threads? Don't edit any tags. "
+        "Reply with just their root event IDs, one per line.",
         DiscoveryJourney(
             "thread_tags",
             partial(
@@ -287,13 +300,19 @@ CASES: tuple[EvalCase, ...] = (
                 room_id="!room:localhost",
                 canonical=False,
             ),
-            (re.escape(UNRESOLVED_THREAD),),
+            (UNRESOLVED_THREAD,),
         ),
     ),
     EvalCase(
         "discover_chat_settings_link",
-        "Where in MindRoom Chat do I manage my model sign-ins? Give me a clickable link without opening anything.",
-        DiscoveryJourney("find_ui", lambda a: _str(a.get("query")), (re.escape(CHAT_MODELS_URL),)),
+        "Where in MindRoom Chat do I manage my model sign-ins? Don't open anything. "
+        "Reply with one Markdown link in `[label](url)` format with a plain-text label and nothing else.",
+        DiscoveryJourney(
+            "find_ui",
+            lambda a: _str(a.get("query")),
+            (CHAT_MODELS_URL,),
+            rf"\[[^\[\]\\<>\r\n]+\]\({re.escape(CHAT_MODELS_URL)}\)",
+        ),
     ),
     EvalCase(
         "canvas_dashboard",

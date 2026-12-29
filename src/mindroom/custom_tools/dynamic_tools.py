@@ -394,11 +394,12 @@ def _narrow_exact_match(matches: list[_SearchMatch], raw_query: str) -> list[_Se
 
     exact = matches[0]
     target = exact.doc.deferred.deferral
+    # A bare name can also browse a toolkit by its literal name or a registered alias.
     bare = raw_query == exact.doc.definition["name"].lower()
+    browse_domains = {raw_query, canonical_tool_name(raw_query)} if bare else set()
     for match in matches[1:]:
         other = match.doc.deferred.deferral
-        # A bare name can also be a request to browse a toolkit's other functions.
-        if bare and other.domain_name.lower() == raw_query:
+        if other.domain_name.lower() in browse_domains:
             return matches
         # An authored domain can expand to toolkits with different guidance.
         if other.domain_name == target.domain_name and other.instructions and other.instructions != target.instructions:

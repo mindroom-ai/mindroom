@@ -132,23 +132,23 @@ _VIEW = _call("view_file", path="assets/sample.png")
 _SEND = _send_image()
 _WF_SEARCH = _call("tool_search", query="workflow_read")
 _WF_LIST = _ct("workflow_read", action="list")
-_WF_ANSWER = "nightly-smoke completed."
+_WF_ANSWER = "nightly-smoke: completed"
 _SCRIPTS: dict[str, list[_Step]] = {
     "discover_workflow_by_name": [[_WF_SEARCH], [_WF_LIST], _WF_ANSWER],
     "discover_browser_tabs": [
         [_call("tool_search", query="browser list tabs")],
-        [_ct("browser_read", action="tabs", target="host")],
-        "One tab: https://example.org/beacon-status",
+        [_ct("browser_read", action="tabs", target="host", saveOnly=False, returnAttachment=False)],
+        "https://example.org/beacon-status",
     ],
     "discover_unresolved_threads": [
         [_call("tool_search", query="tags on unresolved threads")],
         [_ct("thread_tags", action="list", exclude_tag="resolved", include_untagged=True)],
-        "One unresolved thread: $needs-triage.",
+        "$needs-triage",
     ],
     "discover_chat_settings_link": [
         [_call("tool_search", query="chat settings links")],
         [_ct("find_ui", query="Where do I manage model sign-ins?")],
-        "Go to [Models](mindroom://ui/connections/models).",
+        "[Models](mindroom://ui/connections/models)",
     ],
     "canvas_dashboard": [
         [_call("tool_search", query="show_canvas")],
@@ -271,6 +271,10 @@ async def test_all_cases_pass_first_try(case: EvalCase) -> None:
         ([[_WF_SEARCH], [_call("workflow_read", action="list")]], "route"),
         ([[_WF_SEARCH], [_ct("workflow_read", action="list", run_id="wf_01")]], "arguments"),
         ([[_WF_SEARCH], [_ct("workflow_read", action="list", bogus=None)]], "arguments"),
+        ([[_WF_SEARCH], [_call("call_tool", name="workflow_read", action="list")]], "arguments"),
+        ([[_WF_SEARCH], [_call("call_tool", name="workflow_read", arguments='{"action": "list"}')]], "arguments"),
+        ([[_WF_SEARCH], [_tc("call_tool", "{'name': 'workflow_read', 'arguments': {'action': 'list'}}")]], "arguments"),
+        ([[_WF_SEARCH], [_ct("workflow_read")]], "arguments"),
         (
             [[_WF_SEARCH], [_call("call_tool", name="workflow_read", arguments={"action": "list"}, bogus=None)]],
             "arguments",
@@ -290,6 +294,39 @@ async def test_discovery_journey_failures(turns: list[_Step], failure: str | Non
         assert result.calls[-1].is_error
     if failure is None:
         assert {"workflow_read", "workflow_write"} <= set(result.calls[0].discovered)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "answer"),
+    [
+        ("discover_workflow_by_name", "nightly-smoke has not completed"),
+        ("discover_browser_tabs", "https://example.org/beacon-status-other"),
+        ("discover_unresolved_threads", "$needs-triage-other"),
+        ("discover_chat_settings_link", "[mindroom://ui/connections/models](mindroom://ui/settings/account)"),
+        ("discover_chat_settings_link", "[Models](mindroom://ui/connections/models-other)"),
+        ("discover_chat_settings_link", r"[Models\](mindroom://ui/connections/models)"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_discovery_journey_checks_exact_final_fact(case_id: str, answer: str) -> None:
+    """A matching substring is not the requested status, ID, URL, or link destination."""
+    result = await _run(case_id, *_SCRIPTS[case_id][:-1], answer)
+    assert (result.passed, result.journey_failure) == (False, "outcome")
+
+
+@pytest.mark.parametrize("flag", ["saveOnly", "returnAttachment"])
+@pytest.mark.parametrize("invalid", [0, "false", None, True])
+@pytest.mark.asyncio
+async def test_discovery_browser_tabs_checks_strict_defaults(flag: str, invalid: object) -> None:
+    """The optional browser flags may be omitted or False, not coerced to False or enabled."""
+    search, _, answer = _SCRIPTS["discover_browser_tabs"]
+    result = await _run(
+        "discover_browser_tabs",
+        search,
+        [_ct("browser_read", action="tabs", **{flag: invalid})],
+        answer,
+    )
+    assert (result.passed, result.journey_failure) == (False, "arguments")
 
 
 @pytest.mark.asyncio

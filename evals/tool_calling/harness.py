@@ -24,7 +24,6 @@ from mindroom.agents import create_agent
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths, workspace_home_identity_env
 from mindroom.custom_tools.thread_tags import _validate_thread_tags_params
-from mindroom.custom_tools.ui_destinations import search_ui_destinations
 from mindroom.custom_tools.workflow import _validate_workflow_params
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.llm.events import RunFinished
@@ -261,7 +260,7 @@ def _stateful_stub(name: str, action: str, kw: Mapping[str, Any], state: dict[st
     return stubs.get(name, {"status": "ok", "tool": name})
 
 
-def _validate_and_stub(call: ToolCall, workspace: Path, state: dict[str, Any]) -> str:
+async def _validate_and_stub(call: ToolCall, call_next: ToolNext, workspace: Path, state: dict[str, Any]) -> object:
     kw = model_arguments(call.arguments, call.function)
     sig, props = inspect.signature(call.function.entrypoint), call.function.parameters.get("properties", {})
     out = "mindroom_output_path"
@@ -279,7 +278,7 @@ def _validate_and_stub(call: ToolCall, workspace: Path, state: dict[str, Any]) -
     action = str(bind_kw.get("action") or "")
     _check_semantics(name, action, bind_kw, workspace)
     if name == "find_ui":
-        return json.dumps({"status": "ok", "action": name, **search_ui_destinations(**bind_kw)})
+        return await call_next(bind_kw)
     return json.dumps(_stateful_stub(name, action, bind_kw, state))
 
 
@@ -297,7 +296,7 @@ def _is_error_result(text: str, resolved_name: str) -> bool:
     )
 
 
-def _parse_raw_args(fn: object) -> dict[str, Any]:
+def _parse_raw_args(fn: object, *, strict: bool = False) -> dict[str, Any]:
     if not isinstance(fn, Mapping):
         return {}
     raw = fn.get("arguments")
@@ -305,6 +304,9 @@ def _parse_raw_args(fn: object) -> dict[str, Any]:
         return raw
     if not (isinstance(raw, str) and raw.strip()):
         return {}
+    if strict:
+        parsed = _try_json(raw)
+        return parsed if isinstance(parsed, dict) else {"_raw": raw[:160]}
     return call_arguments(fn) or ({} if _try_json(raw) in ({}, []) else {"_raw": raw[:160]})
 
 
@@ -492,7 +494,8 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
             for tc in calls:
                 call_id, fn = str(tc.get("id") or ""), tc.get("function")
                 raw_name = str(fn.get("name") or "") if isinstance(fn, Mapping) else ""
-                raw_history.append((call_id, current_turn, raw_name, _parse_raw_args(fn)))
+                strict = raw_name == "call_tool" and isinstance(case.verify, DiscoveryJourney)
+                raw_history.append((call_id, current_turn, raw_name, _parse_raw_args(fn, strict=strict)))
                 batch_raw[call_id] = raw_name
             return resolve_call_tool_calls(calls, fns) if deferred.portable else calls
 
@@ -509,7 +512,11 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
                 if call.function.name == "thread_tags":
                     _need(call.arguments.get("action") == "list", "This journey does not change tags.")
             is_real = call.function.toolkit in _REAL_TOOLKITS or call.function.name == "view_file"
-            return await call_next(call.arguments) if is_real else _validate_and_stub(call, workspace, stub_state)
+            return (
+                await call_next(call.arguments)
+                if is_real
+                else await _validate_and_stub(call, call_next, workspace, stub_state)
+            )
 
         output_limit = OutputLimitPolicy()
         hooks = LoopHooks(

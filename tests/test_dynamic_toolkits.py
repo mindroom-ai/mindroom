@@ -1872,6 +1872,27 @@ def test_tool_search_keeps_toolkit_browsing_for_a_bare_same_name_query() -> None
         assert names("WEATHER") == ["weather"]
 
 
+@pytest.mark.parametrize("domain", ["file", "filesystem"])
+def test_tool_search_keeps_toolkit_browsing_for_alias_collisions(domain: str) -> None:
+    """An exact bare name can also browse a toolkit by its literal name or its alias."""
+
+    @tool(name="file")
+    def document_details() -> str:
+        return "Document metadata"
+
+    def read_text() -> str:
+        return "Workspace text"
+
+    toolkit = _search_toolkit(
+        _deferred(Toolkit(name="documents", tools=[document_details]), "Document index"),
+        _deferred(Toolkit(name=domain, tools=[read_text]), "Workspace contents"),
+    )
+
+    for query, expected in (("FILE", ["file", "read_text"]), ("documents.file", ["file"])):
+        matches = _tool_payload(toolkit.tool_search(query))["matches"]
+        assert [match["name"] for match in matches] == expected
+
+
 def test_tool_search_clamps_max_results() -> None:
     """max_results is clamped to at least one and at most the search limit."""
     toolkit = _search_toolkit(_deferred(_CrmTools(), "Customer records"))
