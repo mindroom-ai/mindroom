@@ -71,6 +71,7 @@ On later steps of the same turn, MindRoom tries models that haven't refused firs
 A fallback that has `fallbacks` of its own tries them right after itself, and when every model fails the reply reports the last model's error.
 The exception is a safeguard refusal followed only by Codex models that were not tried because their included usage is exhausted: the reply then reports the refusal.
 When a provider says when its limit resets, as Codex and Claude subscriptions do, MindRoom tries that model last until then; an uncommitted unavailability failure without a reset time also moves that model last for 2 minutes.
+Verified Codex exhaustion before a request is sent is an exception: MindRoom caps its cooldown at 15 minutes to check for an early reset, or uses two minutes if there is no reset hint.
 If MindRoom stops a stream because the model is repeating itself, the current request can still switch models before any output has been committed, but the next request can try the same model immediately.
 A reply at `name@level` runs each fallback at that level when the fallback lists it, and at the fallback's default level otherwise.
 A fallback whose `context_window` is too small for the conversation is skipped, so give fallbacks at least the first model's window.

@@ -1290,20 +1290,24 @@ async def test_guarded_chain_checks_each_login_before_considering_the_api_fallba
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("windows", "delay"),
+    ("windows", "delay", "recheck_allowed"),
     [
-        pytest.param(((100, 90, 1000), (100, 0, 27)), 27, id="earliest-exhausted-window"),
-        pytest.param(((100, 85, 8), (99, 5, 5)), 85, id="ignore-window-with-remaining-usage"),
-        pytest.param(((95, 24, 1000), (90, 32, 1000)), 24, id="no-individually-exhausted-window"),
-        pytest.param(((100, 0, -2), (100, 0, 0)), 120, id="missing-reset-hint"),
+        pytest.param(((100, 90, 1000), (100, 0, 27)), 27, True, id="earliest-exhausted-window"),
+        pytest.param(((100, 85, 8), (99, 5, 5)), 85, True, id="ignore-window-with-remaining-usage"),
+        pytest.param(((95, 24, 1000), (90, 32, 1000)), 24, True, id="no-individually-exhausted-window"),
+        pytest.param(((100, 0, -2), (100, 0, 0)), 120, True, id="missing-reset-hint"),
+        pytest.param(((100, 604_800, 604_800), (100, 0, 0)), 900, True, id="weekly-recovery"),
+        pytest.param(((100, 604_800, 604_800), (100, 0, 0)), 900, False, id="weekly-still-exhausted"),
     ],
 )
-async def test_verified_exhaustion_skips_probes_until_the_primary_reset(
+async def test_verified_exhaustion_skips_probes_until_cooldown_expires(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     traffic: _Traffic,
     windows: tuple[tuple[int, int, int], ...],
     delay: int,
+    *,
+    recheck_allowed: bool,
 ) -> None:
     wall, mono = _fake_clock(monkeypatch, 1_900_000_000)
     primary, secondary = (
@@ -1331,7 +1335,7 @@ async def test_verified_exhaustion_skips_probes_until_the_primary_reset(
                     ],
                 },
             ),
-            httpx.Response(200, json=_PAYLOAD),
+            httpx.Response(200, json=_PAYLOAD | {"rate_limit": _ALLOWED if recheck_allowed else _DENIED}),
         ],
     )
 
@@ -1340,10 +1344,11 @@ async def test_verified_exhaustion_skips_probes_until_the_primary_reset(
     wall[0] += delay - 1
     assert (await complete(provider, _REQUEST)).message.meta.fallback_model == "api"
     assert traffic.order == ["usage", "openrouter.ai", "openrouter.ai"]
+    traffic.order.clear()
     mono[0] += 1
     wall[0] += 1
-    assert (await complete(provider, _REQUEST)).message.meta.fallback_model is None
-    assert traffic.order[-2:] == ["usage", "chatgpt.com"]
+    assert (await complete(provider, _REQUEST)).message.meta.fallback_model == (None if recheck_allowed else "api")
+    assert traffic.order == ["usage", "chatgpt.com" if recheck_allowed else "openrouter.ai"]
 
 
 @pytest.mark.asyncio

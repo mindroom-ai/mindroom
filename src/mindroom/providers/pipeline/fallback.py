@@ -3,9 +3,11 @@
 The chain wraps the full request pipeline of each model, so every model keeps its own retries, media fallback,
 idle limit, and request log. A failure after the caller received output or a hosted tool committed is final, as is
 any failure another model would repeat (invalid request, context-window overflow, enterprise DLP, cancellation).
-A failure that names when its limit resets moves that route to the end of the chain until then; an uncommitted
-failure without a reset hint cools that route down for a short default window if the provider was unavailable or
-Codex's included usage was verified exhausted. Repeating model output does not need to affect the next request.
+A failure that names when its limit resets moves that route to the end of the chain until then, but verified
+pre-send Codex exhaustion caps its cooldown at 15 minutes so the next request can check for an early reset.
+An uncommitted failure without a reset hint cools that route down for a short default window if the provider
+was unavailable or Codex's included usage was verified exhausted.
+Repeating model output does not need to affect the next request.
 A safeguard refusal never starts a cooldown. Within the same model loop, later requests prefer routes that have
 not refused, while keeping routes that have refused available as a last resort within their cooldown tier.
 Pre-send Codex exhaustion does not replace a pending safeguard refusal.
@@ -67,6 +69,7 @@ logger = get_logger(__name__)
 # When each route/account fingerprint may be tried again, on the ``time.monotonic`` clock.
 _COOLDOWN_UNTIL: dict[str, float] = {}
 _UNAVAILABLE_COOLDOWN_SECONDS = 120.0
+_CODEX_EXHAUSTION_RECHECK_SECONDS = 15 * 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +155,8 @@ def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) 
         return
     if (hint := error.retry_after_seconds) is not None and hint > 0:
         cooldown_seconds = hint
+        if not committed and isinstance(error, CodexIncludedUsageExhausted):
+            cooldown_seconds = min(cooldown_seconds, _CODEX_EXHAUSTION_RECHECK_SECONDS)
     elif not committed and (
         isinstance(error, CodexIncludedUsageExhausted)
         or (isinstance(error, ProviderUnavailable) and error.code != STREAM_DEGENERATE)
