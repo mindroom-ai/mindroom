@@ -20,11 +20,13 @@ from typing import TYPE_CHECKING, NoReturn, cast
 
 import aiohttp
 import httpx
+import httpx2
 import nio
 import pytest
 import structlog
 import uvicorn
 from fastapi import FastAPI, WebSocket
+from fastapi.responses import RedirectResponse
 from mem0 import AsyncMemory
 from uvicorn.logging import AccessFormatter
 
@@ -1366,6 +1368,84 @@ def test_outbound_sdk_log_records_keep_only_safe_diagnostics(
     with caplog.at_level(logging.DEBUG, logger=logger_name):
         logging.getLogger(logger_name).log(logging.DEBUG, template, *args)
     assert caplog.messages == [expected]
+
+
+def test_arxiv_log_does_not_require_the_optional_sdk(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Synthetic arXiv error records can be filtered without loading the optional package."""
+    monkeypatch.setitem(sys.modules, "arxiv", None)
+    with caplog.at_level(logging.DEBUG, logger="arxiv"):
+        logging.getLogger("arxiv").debug("Giving up (try %d): %s", 1, ValueError("invented search"))
+    assert caplog.messages == ["Giving up (try 1): ValueError"]
+
+
+@pytest.mark.parametrize(("name", "url_type"), [("httpx", httpx.URL), ("httpx2", httpx2.URL)])
+def test_httpx_filters_keep_url_arguments_typed(
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    url_type: type[httpx.URL | httpx2.URL],
+) -> None:
+    """The central filter handles typed URL arguments even outside the standard request template."""
+    url = url_type("https://search.example/find?q=synthetic-search")
+    with caplog.at_level(logging.DEBUG, logger=name):
+        logging.getLogger(name).debug("Request target: %s", url)
+    assert caplog.messages == ["Request target: https://search.example/find"]
+    [record] = caplog.records
+    assert isinstance(record.args, tuple)
+    assert isinstance(record.args[0], url_type)
+    assert url.params["q"] == "synthetic-search"
+
+
+def test_anthropic_debug_omits_request_options_only(caplog: pytest.LogCaptureFixture) -> None:
+    """The pinned SDK options record can include messages, unlike its separate transport event."""
+    logger = logging.getLogger("anthropic._base_client")
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        logger.debug("Request options: %s", {"json_data": {"messages": [{"content": "synthetic user text"}]}})
+        logger.debug("Sending HTTP Request: %s %s", "POST", "https://api.example/v1/messages")
+    assert caplog.messages == ["Sending HTTP Request: POST https://api.example/v1/messages"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("client_type", "name"), [(httpx.AsyncClient, "httpx"), (httpx2.AsyncClient, "httpx2")])
+async def test_outbound_redirect_debug_omits_header_contents(
+    caplog: pytest.LogCaptureFixture,
+    client_type: type[httpx.AsyncClient | httpx2.AsyncClient],
+    name: str,
+) -> None:
+    """Exercise both real HTTP transports rather than bypassing their loggers with MockTransport."""
+    app = FastAPI()
+
+    @app.get("/find")
+    async def redirect() -> RedirectResponse:
+        return RedirectResponse("/result?q=synthetic-search-marker")
+
+    @app.get("/result")
+    async def result(q: str) -> str:
+        return q
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    try:
+        with caplog.at_level(logging.DEBUG):
+            async with client_type(base_url=base_url, follow_redirects=True, trust_env=False) as client:
+                response = await client.get("/find")
+    finally:
+        server.should_exit = True
+        await serving
+
+    assert response.json() == "synthetic-search-marker"
+    assert "synthetic-search-marker" not in caplog.text
+    core = "httpcore" if name == "httpx" else "httpcore2"
+    core_messages = [record.getMessage() for record in caplog.records if record.name == f"{core}.http11"]
+    assert core_messages.count("receive_response_headers.complete") == 2
+    assert [record.getMessage() for record in caplog.records if record.name == name] == [
+        f'HTTP Request: GET {base_url}/find "HTTP/1.1 307 Temporary Redirect"',
+        f'HTTP Request: GET {base_url}/result "HTTP/1.1 200 OK"',
+    ]
 
 
 @pytest.mark.asyncio

@@ -27,8 +27,6 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import TextIO
 
-    import httpx
-    import httpx2
     from structlog.typing import ExceptionRenderer, ExcInfo, Processor
 
     from mindroom.constants import RuntimePaths
@@ -148,10 +146,39 @@ def _scrub_request_record(record: logging.LogRecord) -> bool:
 
 def _scrub_httpx_request_record(record: logging.LogRecord) -> bool:
     """Remove the query without changing the URL type used by existing path-token filters."""
-    if record.msg == 'HTTP Request: %s %s "%s %d %s"' and isinstance(record.args, tuple) and len(record.args) == 5:
-        method, url, version, status, reason = record.args
-        target = cast("httpx.URL | httpx2.URL", url).copy_with(query=None)
-        record.args = (method, target, version, status, reason)
+    if not isinstance(record.args, tuple) or not record.args:
+        return True
+    if record.name == "httpx":
+        from httpx import URL  # noqa: PLC0415 - keep clients out of logging startup
+    else:
+        from httpx2 import URL  # noqa: PLC0415 - keep clients out of logging startup
+
+    record.args = tuple(arg.copy_with(query=None) if isinstance(arg, URL) else arg for arg in record.args)
+    return True
+
+
+def _scrub_httpcore_response_headers(record: logging.LogRecord) -> bool:
+    """Keep the receive trace event, not its rendered response headers."""
+    received = "receive_response_headers.complete"
+    if (
+        record.levelno == logging.DEBUG
+        and isinstance(record.msg, str)
+        and record.msg.startswith(f"{received} return_value=")
+    ):
+        record.msg, record.args = received, ()
+    return True
+
+
+def _scrub_oxylabs_http_error(record: logging.LogRecord) -> bool:
+    """The realtime SDK logs both the exception message and raw response body inside its HTTPError handler."""
+    if record.funcName != "_get_http_response" or record.levelno != logging.ERROR:
+        return True
+    from requests import HTTPError  # noqa: PLC0415 - Oxylabs already uses requests here
+
+    if isinstance(error := sys.exception(), HTTPError):
+        status = error.response.status_code if error.response is not None else None
+        record.args = (type(error).__name__, status, text_shape(record.getMessage()))
+        record.msg = "Oxylabs request failed: %s status=%s text_shape=%s"
     return True
 
 
@@ -178,7 +205,7 @@ _SDK_LOG_TARGETS: dict[str, dict[str, tuple[int, ...]]] = {
 
 def _sdk_error_label(error: BaseException, logger_name: str) -> str:
     error_type = type(error).__name__
-    if logger_name == "arxiv":
+    if logger_name == "arxiv" and sys.modules.get("arxiv") is not None:
         from arxiv import HTTPError  # noqa: PLC0415 - keep the optional SDK out of logging startup
 
         if isinstance(error, HTTPError):
@@ -188,17 +215,18 @@ def _sdk_error_label(error: BaseException, logger_name: str) -> str:
 
 def _scrub_sdk_request_record(record: logging.LogRecord) -> bool:
     """Scrub only the query and error arguments of known outbound request records."""
-    if isinstance(record.msg, str) and isinstance(record.args, tuple):
-        targets = _SDK_LOG_TARGETS[record.name].get(record.msg)
-        if targets is not None:
-            record.args = tuple(
-                str(arg).partition("?")[0]
-                if index in targets
-                else _sdk_error_label(arg, record.name)
-                if isinstance(arg, BaseException)
-                else arg
-                for index, arg in enumerate(record.args)
-            )
+    if not isinstance(record.msg, str) or not isinstance(record.args, tuple):
+        return True
+    targets = _SDK_LOG_TARGETS[record.name].get(record.msg)
+    if targets is None:
+        return True
+    args = list(record.args)
+    for index, arg in enumerate(args):
+        if index in targets:
+            args[index] = str(arg).partition("?")[0]
+        elif isinstance(arg, BaseException):
+            args[index] = _sdk_error_label(arg, record.name)
+    record.args = tuple(args)
     return True
 
 
@@ -712,7 +740,12 @@ if not structlog.is_configured():
 logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
 logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
 logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)
+logging.getLogger("anthropic._base_client").addFilter(lambda record: record.msg != "Request options: %s")
+logging.getLogger("oxylabs.internal.api").addFilter(_scrub_oxylabs_http_error)
 for _httpx_logger in ("httpx", "httpx2"):
     logging.getLogger(_httpx_logger).addFilter(_scrub_httpx_request_record)
+for _httpcore in ("httpcore", "httpcore2"):
+    for _protocol in ("http11", "http2"):
+        logging.getLogger(f"{_httpcore}.{_protocol}").addFilter(_scrub_httpcore_response_headers)
 for _sdk_logger in _SDK_LOG_TARGETS:
     logging.getLogger(_sdk_logger).addFilter(_scrub_sdk_request_record)

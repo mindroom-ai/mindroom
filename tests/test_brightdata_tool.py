@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 from inspect import signature
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -253,6 +254,69 @@ async def test_browserbase_actions_connect_only_to_the_service_session(
     assert await tool.browserbase("get_page_content") == "Test content"
     browserbase_sessions.create.assert_called_once_with(project_id="p")
     connect.assert_awaited_once_with(session.connect_url)
+
+
+def test_oxylabs_sdk_rate_limit_logs_status_not_response_body(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The real SDK logs an HTTP status without echoing the posted search or response."""
+    query = "invented search"
+
+    def send(_session: requests.Session, request: requests.PreparedRequest, **_kwargs: object) -> requests.Response:
+        assert isinstance(request.body, (str, bytes))
+        assert json.loads(request.body)["query"] == query
+        response = requests.Response()
+        response.url = request.url
+        response.status_code = 429
+        response.reason = "Too Many Requests"
+        response.encoding = "utf-8"
+        response._content = f"private response echo: {query}".encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    toolkit = oxylabs_tools()(username="u", password="p")  # noqa: S106
+    with caplog.at_level(logging.ERROR, logger="oxylabs.internal.api"):
+        result = toolkit.oxylabs("search_google", query=query)
+
+    assert json.loads(result) == {"tool": "search_google", "query": query, "results": []}
+    assert "429" in caplog.text
+    assert "private response echo" not in caplog.text
+    assert "invented search" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("action", "source", "result_tool", "prefix"),
+    [
+        ("search_google", "google", "search_google", "Google search failed"),
+        ("search_amazon", "amazon", "search_amazon_products", "Amazon search failed"),
+    ],
+)
+def test_oxylabs_search_failure_keeps_error_in_result_only(
+    monkeypatch: pytest.MonkeyPatch,
+    action: Literal["search_google", "search_amazon"],
+    source: str,
+    result_tool: str,
+    prefix: str,
+) -> None:
+    """The tools preserve SDK error messages in results but log only safe fields."""
+    query = "invented search 雪"
+    fake_sdk = ModuleType("oxylabs")
+    client = SimpleNamespace(**{source: SimpleNamespace(scrape_search=Mock(side_effect=ValueError(query)))})
+    fake_sdk.RealtimeClient = Mock(return_value=client)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "oxylabs", fake_sdk)
+    toolkit = oxylabs_tools()(username="u", password="p")  # noqa: S106
+
+    with capture_logs() as logs:
+        result = toolkit.oxylabs(action, query=query)
+
+    assert json.loads(result) == {"tool": result_tool, "error": f"{prefix}: {query}", "context": {"query": query}}
+    [event] = logs
+    assert event["log_level"] == "error"
+    assert event["error_type"] == "ValueError"
+    assert event["query_shape"] == {"chars": len(query), "lines": 1, "triple_backticks": 0, "ascii": False}
+    assert "exc_info" not in event
+    assert query not in repr(event)
 
 
 def test_oxylabs_and_spider_actions_preserve_payloads(monkeypatch: pytest.MonkeyPatch) -> None:
