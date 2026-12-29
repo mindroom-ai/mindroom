@@ -358,10 +358,10 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         )
         for pending_event in pending_events
     ]
-    address_ids = {
-        id(submission_address(group))
-        for group in submission_groups(pending_events, pending_event=lambda pending: pending)
-    }
+    addresses = [
+        submission_address(group) for group in submission_groups(pending_events, pending_event=lambda pending: pending)
+    ]
+    address_ids = {id(address) for address in addresses}
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
             merge_attachment_ids(*(list(metadata.attachment_ids or ()) for metadata in event_metadata)),
@@ -378,6 +378,7 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
             if id(pending) in address_ids
             for content in metadata.mention_sources or ()
         ),
+        off_room_address=any(address.off_room_address for address in addresses),
     )
 
 

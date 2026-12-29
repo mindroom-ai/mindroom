@@ -93,6 +93,7 @@ class DispatchPayloadMetadata:
     voice_transcript: bool | None = None
     # Visible content of each contributing event, preserving that event's mention semantics.
     mention_sources: tuple[dict[str, object], ...] | None = None
+    off_room_address: bool = False
 
 
 def dispatch_prompt_for_event(event: DispatchEvent) -> str:

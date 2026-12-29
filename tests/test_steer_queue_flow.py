@@ -1659,7 +1659,7 @@ async def test_untranscribed_audio_keeps_steer_when_the_steward_relays_it(
     assert not turn.models["judge"].requests
 
 
-@pytest.mark.usefixtures("tools")
+@pytest.mark.usefixtures("tools", "enforce_turn_authorization")
 @pytest.mark.parametrize(
     "case",
     [
@@ -1674,8 +1674,12 @@ async def test_untranscribed_audio_keeps_steer_when_the_steward_relays_it(
         "posts",
         "multi-human",
         "mentions",
-        "unreadable",
+        "mentions-hidden",
+        "mentions-unknown",
+        "thread-hidden",
+        "thread-unknown",
         "unjoined",
+        "unreadable",
         "probe",
         "restart",
     ],
@@ -1697,7 +1701,7 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
     await writer.bot._reply_runtime.start()
     if case in {"mixed", "mixed-auto", "redacted"}:
         monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
-    thread = None if case == "mentions" else "$thread"
+    thread = None if case.startswith("mentions") else "$thread"
     if thread is None:
         for name in ("general", "writer"):
             general.bot.config.agents[name].thread_mode = "room"
@@ -1705,10 +1709,24 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
     text = {"msgtype": "m.text", "body": _STEER_TEXT, MID_TURN_MODE_KEY: "steer"}
     if thread is not None:
         text["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread}
-    if case == "unjoined":
-        general.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
-        persist_entity_accounts(general.bot.config, general.bot.runtime_paths)
-        text["m.mentions"] = {"user_ids": ["@mindroom_research:localhost"]}
+    config = general.bot.config
+    for name in ("general", "writer"):
+        config.agents[name].access = ResponderAccessConfig(users=[_REQUESTER])
+    mention = "research" if case == "unjoined" else case.partition("-")[-1]
+    if mention in {"hidden", "unknown", "research"}:
+        config.agents["hidden"] = AgentConfig(
+            display_name="Hidden",
+            access=ResponderAccessConfig(users=["@owner:localhost"], current_room_members=False),
+        )
+        if mention == "research":
+            config.agents[mention] = AgentConfig(
+                display_name="Research",
+                access=ResponderAccessConfig(users=[_REQUESTER]),
+            )
+        persist_entity_accounts(config, general.bot.runtime_paths)
+        text["m.mentions"] = {"user_ids": [f"@mindroom_{mention}:localhost"]}
+        if case.startswith("mentions"):
+            text[SUBMISSION_CONTENT_KEY] = {"id": "steer", "more": False}
     observers = (general, writer, router) if steward is router else (general, writer)
     for observer in observers:
         room = _room()
@@ -1834,6 +1852,7 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
             await general.runner.inbox.finish_process_shutdown(timeout_seconds=4)
             recovered = await _restart(general, monkeypatch, tmp_path, answer("Recovered steer answer."))
             recovered.bot.config.agents["general"].thread_mode = "thread"
+            recovered.bot.config.agents["general"].access = config.agents["general"].access
             recovered.bot.orchestrator.steward = ROUTER_AGENT_NAME
             recovered.bot.client.rooms[_ROOM] = general.bot.client.rooms[_ROOM]
             await recovered.bot._take_over_replies()
@@ -1882,6 +1901,11 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
         expected == "writer",
     )
     assert judge.await_count == (case in {"late", "unjoined"})
+    if mention in {"hidden", "unknown"}:
+        assert [route[ROUTE_EVENT_TYPE]["entity"] for route in routes] == ([] if thread is None else [_AGENT_ID])
+        reply = await _reply(general, _STEER if thread is None else "$route0")
+        assert reply.event_id is not None
+        assert visible_content_from_content(_last_edit(general, reply.event_id))["body"] == "General answers."
     if case in {"mixed", "redacted", "mixed-auto"}:
         expected_sources = {"mixed": [_STEER, "$queued"], "redacted": [_STEER], "mixed-auto": ["$queued", _STEER]}
         assert [route[ROUTE_EVENT_TYPE]["event_ids"] for route in routes] == [expected_sources[case]]

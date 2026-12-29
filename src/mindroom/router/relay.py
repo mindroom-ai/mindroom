@@ -416,7 +416,7 @@ async def execute_router_relay(  # noqa: PLR0911
     handled_turn: TurnRecord | None = None,
     prompt_is_structured: bool = False,
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
-    has_unjoined_mentions: bool = False,
+    off_room_address: bool = False,
 ) -> ResponseAction | None:
     """Route as the room's steward, returning a response action only when the steward answers locally."""
     source_turn = handled_turn or TurnRecord.create([event.event_id])
@@ -428,7 +428,7 @@ async def execute_router_relay(  # noqa: PLR0911
     responder_pool = await deps.turn_policy.responder_candidates_for_room(room, requester_user_id)
     current_source_ids = {*source_turn.source_event_ids, event.event_id}
     fixed_reply = disposition is not None and disposition.fixed_reply is not None
-    prefer_steered = mid_turn_mode is MidTurnMode.STEER and not (fixed_reply or has_unjoined_mentions)
+    prefer_steered = mid_turn_mode is MidTurnMode.STEER and not (fixed_reply or off_room_address)
     bots = deps.runtime.orchestrator.agent_bots.items() if prefer_steered else ()
     steered = [
         name
