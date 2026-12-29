@@ -7317,7 +7317,7 @@
       "question": "How do I filter or sort threads in a room?"
     },
     {
-      "answer": "When offered in an open thread, “Fork thread” under “Thread options” (⋯ or ⋮) branches from the latest message. To branch from an earlier sent message, look for “Fork from here” in its “More Options” (⋮) menu. Send the draft’s first message to create a separate thread without changing the original.",
+      "answer": "When offered in an open thread, “Fork thread” under “Thread options” (⋮) branches from the latest message. To branch from an earlier sent message, look for “Fork from here” in its “More Options” (⋮) menu. Send the draft’s first message to create a separate thread without changing the original.",
       "id": "fork-thread",
       "keywords": [
         "split",
@@ -7974,7 +7974,7 @@
       "question": "How do thread titles work?"
     },
     {
-      "answer": "Open the request in the thread or in Activity to review the call and choose “Approve” (some requests say “Approve once” or “Approve this exact call” instead) or “Deny”. If “Auto-approve for” is offered, choose a duration; use “Stop auto-approval” on your active approval to end it early.",
+      "answer": "Open the request in the thread or in Activity to review the call and choose “Approve” (some requests say “Approve once” or “Approve this exact call” instead) or “Deny”, which asks for an optional reason before you confirm. If “Auto-approve for” is offered, choose a duration; use “Stop auto-approval” on your active approval to end it early.",
       "id": "tool-approvals",
       "keywords": [
         "permission",
@@ -7991,7 +7991,7 @@
       "question": "How do I approve a tool call, auto-approve for a time, or stop auto-approval?"
     },
     {
-      "answer": "Use the phone icon in the room header, shown when calls are available. If it is labeled “Start a call”, it opens the call panel, and “Join” there starts the call. In a room with an agent that can take voice calls, the icon calls that agent instead, or lets you choose one if there are several (“Call an agent”).",
+      "answer": "Use the phone icon in the room header, shown when calls are available. If it is labeled “Start a call”, it opens the call panel, and “Join” there starts the call. In a room with agents that can take voice calls, the icon can instead say “Call” with an agent’s name, which calls that agent, or “Call an agent”, which lets you choose one.",
       "id": "voice-call",
       "keywords": [
         "talk",

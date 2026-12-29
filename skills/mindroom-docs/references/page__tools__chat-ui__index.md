@@ -28,7 +28,7 @@ The agent cannot choose the recipient, room, thread, or an external URL for an o
 
 Before answering how MindRoom Chat works or where something is, pass the question to `find_ui`, for example `find_ui(query="How do I hide a thread until later?")`.
 Use the matching guides for the steps and paste their Markdown links when helpful.
-`topics` lists guide questions and the names of pages and settings unless the query exactly matches a guide question or ID, or `kind` is set.
+`topics` lists guide questions and the names of pages and settings unless the query exactly matches a guide question or `kind` is set.
 If the guides and results do not answer the question, pass the closest topic back to `find_ui` verbatim.
 If nothing fits, say you don't know rather than guessing button names.
 `find_ui` also returns matching destination IDs, parameters, and ready-to-paste Markdown links, plus any matching plugin destination templates.
