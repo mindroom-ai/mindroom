@@ -460,8 +460,10 @@ The check does not change billing or reserve usage: a single large request or si
 
 If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
 MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
-An exhausted route stays in cooldown until the earliest relevant reported reset or for 15 minutes, whichever comes first, so MindRoom can check sooner if the included allowance returns early.
-If there is no reset hint, the cooldown is two minutes.
+For verified exhaustion before sending, MindRoom uses the time until the earliest relevant future reset as the cooldown, capped at 15 minutes.
+Without a future reset hint, it uses two minutes.
+Neither shortens an existing longer cooldown, such as one from a quota rejection after sending.
+MindRoom rechecks allowance when an eligible request next tries the route, not on a background timer.
 If the allowance check returns `401 Unauthorized`, MindRoom tries to refresh the managed Codex login once and checks the allowance again before sending.
 If the login needs to be reconnected or the fresh check still returns `401`, MindRoom raises `AuthenticationFailed`, which can trigger a configured fallback.
 A temporary refresh outage is handled as provider unavailability and can also trigger a configured fallback.
@@ -992,7 +994,7 @@ On later steps of the same turn, MindRoom tries models that haven't refused firs
 A fallback that has `fallbacks` of its own tries them right after itself, and when every model fails the reply reports the last model's error.
 The exception is a safeguard refusal followed only by Codex models that were not tried because their included usage is exhausted: the reply then reports the refusal.
 When a provider says when its limit resets, as Codex and Claude subscriptions do, MindRoom tries that model last until then; an uncommitted unavailability failure without a reset time also moves that model last for 2 minutes.
-Verified Codex exhaustion before a request is sent is an exception: MindRoom caps its cooldown at 15 minutes to check for an early reset, or uses two minutes if there is no reset hint.
+Verified Codex exhaustion before sending follows the [included-usage cooldown rules](#stop-codex-before-continuing-on-paid-credits).
 If MindRoom stops a stream because the model is repeating itself, the current request can still switch models before any output has been committed, but the next request can try the same model immediately.
 A reply at `name@level` runs each fallback at that level when the fallback lists it, and at the fallback's default level otherwise.
 A fallback whose `context_window` is too small for the conversation is skipped, so give fallbacks at least the first model's window.

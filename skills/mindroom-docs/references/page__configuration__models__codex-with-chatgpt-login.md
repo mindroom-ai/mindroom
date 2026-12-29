@@ -119,8 +119,10 @@ The check does not change billing or reserve usage: a single large request or si
 
 If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
 MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
-An exhausted route stays in cooldown until the earliest relevant reported reset or for 15 minutes, whichever comes first, so MindRoom can check sooner if the included allowance returns early.
-If there is no reset hint, the cooldown is two minutes.
+For verified exhaustion before sending, MindRoom uses the time until the earliest relevant future reset as the cooldown, capped at 15 minutes.
+Without a future reset hint, it uses two minutes.
+Neither shortens an existing longer cooldown, such as one from a quota rejection after sending.
+MindRoom rechecks allowance when an eligible request next tries the route, not on a background timer.
 If the allowance check returns `401 Unauthorized`, MindRoom tries to refresh the managed Codex login once and checks the allowance again before sending.
 If the login needs to be reconnected or the fresh check still returns `401`, MindRoom raises `AuthenticationFailed`, which can trigger a configured fallback.
 A temporary refresh outage is handled as provider unavailability and can also trigger a configured fallback.
