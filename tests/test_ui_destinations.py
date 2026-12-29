@@ -275,6 +275,27 @@ def test_discovery_guides_have_copyable_links_and_their_own_limit(guide_catalog:
     assert (filtered["guides"], filtered["topics"]) == (unfiltered["guides"], unfiltered["topics"])
 
 
+def test_guide_ranking_halves_answer_words_breaks_ties_and_stops_at_five(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A word found only in the answer counts half, a shorter question wins a tie, and the sixth match is dropped."""
+    questions = {
+        "both": ("Where is the red kite?", ""),
+        "short": ("Red?", ""),
+        "long": ("Red bicycle bell shop?", ""),
+        "answer-two": ("Oak?", "A red kite."),
+        "answer-one": ("Elm?", "A kite."),
+        "answer-one-long": ("Elm maple birch?", "A kite."),
+    }
+    data = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
+    data["guides"] = [
+        {"id": guide_id, "question": question, "answer": answer or "Nothing.", "keywords": [], "links": []}
+        for guide_id, (question, answer) in reversed(questions.items())
+    ]
+    catalog = _parse_catalog(json.dumps(data))
+    monkeypatch.setattr(ui_destinations, "_load_catalog", lambda: catalog)
+    found = [guide["question"] for guide in search_ui_destinations("red kite")["guides"]]
+    assert found == [questions[guide_id][0] for guide_id in ("both", "short", "answer-two", "long", "answer-one")]
+
+
 @pytest.mark.parametrize(
     ("destination", "params"),
     [

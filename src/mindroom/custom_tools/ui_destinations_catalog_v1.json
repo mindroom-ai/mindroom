@@ -7016,7 +7016,7 @@
       "question": "What does Activity show?"
     },
     {
-      "answer": "Open “Usage” in the sidebar; if you hid that button, use “Home Options” (⋮) in “Home”. Activity and spending there cover the last 7 days, so there is no monthly total. “My Codex accounts” shows the activity and quota of your own Codex connections; the rest is for everyone using that MindRoom, with “7-day est. spend” and, for plans with limits, “Subscription quotas”. Each part appears only when a connected MindRoom reports it, and amounts are estimates, not bills.",
+      "answer": "Open “Usage” in the sidebar; if it isn’t there, use “Home Options” (⋮) in “Home”. Activity and spending there cover the last 7 days, so there is no monthly total. “My Codex accounts” shows the activity and quota of your own Codex connections; the rest is for everyone using that MindRoom, with “7-day est. spend” and, for plans with limits, “Subscription quotas”. Each part appears only when a connected MindRoom reports it, and amounts are estimates, not bills.",
       "id": "ai-spending",
       "keywords": [
         "cost",
@@ -7103,6 +7103,8 @@
         "upload",
         "image",
         "photo",
+        "picture",
+        "pdf",
         "document",
         "attachment"
       ],
@@ -7110,7 +7112,7 @@
       "question": "How do I attach files to a message?"
     },
     {
-      "answer": "Go to Settings → Privacy & security → Encryption Backup to check the server backup; select “Turn on backup” if offered on your verified session. For a password-protected file, open “Advanced” on that same page and use “Export Messages Data”.",
+      "answer": "Go to Settings → Privacy & security → Encryption Backup to check the server backup. If your verified session offers “Turn on backup”, choose it, enter your recovery password or key, and press “Turn on backup” again. For a password-protected file, open “Advanced” on that same page and choose “Expand” beside “Export Messages Data”. Enter a new password of at least 12 characters twice and press “Export”.",
       "id": "back-up-encryption-keys",
       "keywords": [
         "recovery",
@@ -7154,7 +7156,7 @@
       "question": "Where are sub-agents and background jobs, and how do I stop them?"
     },
     {
-      "answer": "Click or tap the person in the room’s member list to open their profile card, then choose “Block User” or “Unblock User” (under “More” on an agent’s card). You can also unblock people in Settings → Privacy & security → “Blocked Users”. If you have permission, use “Kick”, “Ban”, or “Unban” on the same profile card when offered.",
+      "answer": "Click or tap the person in the room’s member list to open their profile card, then choose “Block User” or “Unblock User” (under “More” on an agent’s card). You can also unblock people in Settings → Privacy & security → “Blocked Users”. If you have permission, choose “Kick” or “Ban” on the same profile card, add a reason if you want, and press the same button again. To lift a ban, switch the member list from “Joined” to “Banned”, open the person, and choose “Unban”.",
       "id": "block-or-remove-person",
       "keywords": [
         "unblock",
@@ -7178,7 +7180,7 @@
       "question": "How do I block someone or remove them from a room?"
     },
     {
-      "answer": "Settings has no option for changing the password you log in with. The login page offers “Forgot Password?” where password login is available: enter your account’s email and a new password, choose “Reset Password”, open the link in the email you get, then return to that page and choose “Continue”. That sets the new password and logs out your other sessions. It only works if your server sends these emails, so ask its admin before you log out to try it. If you log in through a provider such as Google, change the password there. The password for your encrypted messages is separate: when offered, choose “Change” or “Set recovery password” under Settings → Privacy & security → “Recovery password”.",
+      "answer": "Settings has no option for changing the password you log in with. The login page offers “Forgot Password?” where password login is available: enter your account’s email and a new password, choose “Reset Password”, open the link in the email you get, then return to that page and choose “Continue”. That sets the new password and logs out your other sessions. It only works if your server sends these emails, so ask its admin before you log out to try it. If you log in through a provider such as Google, change the password there. The password for your encrypted messages is separate: when offered, choose “Change” or “Set recovery password” under Settings → Privacy & security → “Recovery password”. Enter the current password or key, press “Continue”, then enter the new password twice and press “Change”.",
       "id": "change-password",
       "keywords": [
         "forgot",
@@ -7251,7 +7253,7 @@
       "question": "Where can I watch an agent use its computer?"
     },
     {
-      "answer": "Open Connections from the sidebar, or use “Open Connections” in Settings → Agents & servers. On an available server, use the model-account section for sign-ins, the keys section for API keys, or the external-apps section for tool access.",
+      "answer": "Choose “Open Connections” in Settings → Agents & servers, or “Connections” in the sidebar or “Home Options” (⋮). You see only the sections your server offers. For a service such as Google or GitHub, open “Agents & tools” and press “Connect” beside it. For a model account, open “Model accounts” and press “Connect Codex”. For an API key, open “Agent Keys”, expand the agent, press “Set key” beside a service (or “Add service” for a new one), paste the key, and save. “External apps” is the reverse: it lets other apps use your agents’ tools.",
       "id": "connect-model-key-app",
       "keywords": [
         "add",
@@ -7263,7 +7265,11 @@
         "integration",
         "openai",
         "claude",
-        "google"
+        "google",
+        "github",
+        "codex",
+        "sign in",
+        "subscription"
       ],
       "links": [
         {
@@ -7275,7 +7281,7 @@
       "question": "How do I connect a model account, an API key, or an external app?"
     },
     {
-      "answer": "Open the message’s “More Options” (⋮) menu and choose “Copy Text” to copy the text, not a link. This is for text messages, not pictures or file attachments. For replies with tool calls, “Copy Text with Tool Calls” may be a terminal icon beside it instead of a separate row. For a message that offers “Forward”, use that to pick where to forward it instead.",
+      "answer": "Open the message’s “More Options” (⋮) menu and choose “Copy Text” to copy the text, not a link. This is for text messages, not pictures or file attachments. For replies with tool calls, “Copy Text with Tool Calls” may be a terminal icon beside it instead of a separate row. To forward a message that offers “Forward”, choose that, pick a destination, tick “Allow agents in this destination to respond” if you want agents there to answer, and press “Send”. Text from an encrypted room can’t be forwarded, and its attachments can only go to another encrypted room.",
       "id": "copy-or-forward-message",
       "keywords": [
         "copy contents",
@@ -7285,12 +7291,14 @@
       "question": "How do I copy a message without its link or forward it?"
     },
     {
-      "answer": "If you have invite permission, use “Invite” in the room menu (“More Options”, ⋮) to add an existing agent. If you can edit room settings, use that same menu’s “Room Settings” → “MindRoom” to change room-wide agent instructions, the default model, and reply behavior. Create agents and change their underlying configuration in MindRoom itself, not in those room settings.",
+      "answer": "If you have invite permission, use “Invite” in the room menu (“More Options”, ⋮), find the agent, and press “Invite” beside it to add an existing agent. If you can edit room settings, use that same menu’s “Room Settings” → “MindRoom” to change room-wide agent instructions, the default model, and reply behavior. Create agents and change their underlying configuration in MindRoom itself, not in those room settings.",
       "id": "create-or-configure-agent",
       "keywords": [
         "bot",
         "persona",
-        "system prompt"
+        "system prompt",
+        "new",
+        "make"
       ],
       "links": [
         {
@@ -7314,7 +7322,7 @@
       "question": "How do I create a poll?"
     },
     {
-      "answer": "Open the command palette with Ctrl+K or ⌘K or “Find anything”, then choose “Create Room” or “Create Space” if offered. On Home, the plus by “Outside spaces” can also offer “New Space”. In a room that supports sub-rooms, open the room menu (“More Options”, ⋮) and choose “New Sub-room” if you have permission.",
+      "answer": "Open the command palette with Ctrl+K or ⌘K or “Find anything”, then choose “Create Room” or “Create Space” if offered, enter a name, and press “Create”. On Home, the plus by “Outside spaces” can also offer “New Space”. In a room that supports sub-rooms, open the room menu (“More Options”, ⋮) and choose “New Sub-room” if you have permission.",
       "id": "create-room-or-space",
       "keywords": [
         "add",
@@ -7363,7 +7371,7 @@
       "question": "How do I start a direct message with a person or an agent?"
     },
     {
-      "answer": "Open the message’s “More Options” (⋮) and choose “Edit Message” on your own editable message. Choose “Delete” when you are allowed to remove the message, and confirm. For someone else’s sent message, choose “Report Message” and confirm to send a report to your server, which may notify people who can act on it.",
+      "answer": "Open the message’s “More Options” (⋮) and choose “Edit Message” on your own editable message, change the text, and press “Save”. Choose “Delete” when you are allowed to remove the message, and confirm. For someone else’s sent message, choose “Report Message” and confirm to send a report to your server, which may notify people who can act on it.",
       "id": "edit-delete-message",
       "keywords": [
         "correct",
@@ -7376,7 +7384,7 @@
       "question": "How do I edit or delete a message?"
     },
     {
-      "answer": "If the filter bar is hidden in Compact view, use the filter icon in the room header or look for “Thread filters” or “Thread filters (active)” in the room menu (“More Options”, ⋮). Use “Time” to narrow by recent activity or “Filters” to choose what to show. In the list layout, click the sort button (“Natural” or “Last Reply”) to change the order.",
+      "answer": "If the filter bar is hidden, use the filter icon in the room header or look for “Thread filters” or “Thread filters (active)” in the room menu (“More Options”, ⋮). Use “Time” to narrow by recent activity or “Filters” to choose what to show. In the list layout, click the sort button (“Natural” or “Last Reply”) to change the order.",
       "id": "filter-threads",
       "keywords": [
         "narrow",
@@ -7408,7 +7416,7 @@
       "question": "How do I branch a thread from an earlier message?"
     },
     {
-      "answer": "With a supported Mac and an eligible agent, use “Give Mac Access” in the room header or room menu (“More Options”, ⋮), or “Mac Access” if access is already active. In the native app, “/desktop” by itself also opens the dialog when access is available. In the Mac app, choose the agent, then “Choose limits...” to set limits or “Allow Full Access” to allow full access.",
+      "answer": "With a supported Mac and an eligible agent, use “Give Mac Access” in the room header or room menu (“More Options”, ⋮), or “Mac Access” if access is already active. In the native app, “/desktop” by itself also opens the dialog when access is available. In the Mac app, choose the agent, then “Allow Full Access” to allow everything, or “Choose limits...” to pick apps, folders, and commands and confirm with “Allow with limits”. Screen control also needs macOS Accessibility and Screen Recording permission for MindRoom.",
       "id": "give-mac-access",
       "keywords": [
         "pair",
@@ -7426,16 +7434,27 @@
       "question": "How do I give an agent access to my Mac?"
     },
     {
-      "answer": "Choose “Not for me” in “Thread options” (⋯ or ⋮) to hide the thread from your lists until you are mentioned or reply to it. To bring it back manually, open the thread and choose “Stop ignoring”.",
+      "answer": "Choose “Not for me” in “Thread options” (⋯ or ⋮) to hide the thread from your lists until you are mentioned or reply to it. To bring it back, use “Undo” while the notice is still up. Otherwise, in Compact view, use the filter icon in the room header or room menu (“More Options”, ⋮) if the filter bar is hidden, then go to “Filters” → “Visibility” and set “Ignored” to “Show”. On the thread’s card, choose “Thread options” (⋯ or ⋮) → “Stop ignoring”.",
       "id": "ignore-thread",
       "keywords": [
         "silence",
         "mute",
         "follow",
         "unfollow",
-        "unhide"
+        "unhide",
+        "unignore",
+        "notifications"
       ],
-      "links": [],
+      "links": [
+        {
+          "destination": "dialog/tour",
+          "params": {
+            "level": "full",
+            "step": "filters"
+          },
+          "title": "Show how"
+        }
+      ],
       "question": "How do I stop following a thread or make it show up again?"
     },
     {
@@ -7457,7 +7476,7 @@
       "question": "How do I invite a person or an agent to a room?"
     },
     {
-      "answer": "On the “Rooms” tab in Home, choose “Join a Room” directly if Home is empty, or from the plus menu by “Outside spaces” otherwise. Search or paste a Matrix address or link. You can also browse public rooms and spaces in “Explore Community” and open a result to join or request access if offered. For an invite, go to Activity and open the invite there.",
+      "answer": "On the “Rooms” tab in Home, choose “Join a Room” directly if Home is empty, or from the plus menu by “Outside spaces” otherwise. Search or paste a Matrix address or link, then press “Join” or “Request to join” beside the result. To browse public rooms and spaces, choose “Browse more on Explore” there, or “Explore Community” in the sidebar or “Home Options” (⋮). For an invite, press “Join” on it in Activity, or “Accept” in the list of invites.",
       "id": "join-room-or-space",
       "keywords": [
         "room address",
@@ -7500,11 +7519,12 @@
       "question": "How do I jump to messages on a certain date?"
     },
     {
-      "answer": "Choose “Leave Room” in the room menu (“More Options”, ⋮) and confirm with “Leave” (or “Leave and forget” if you turned on forgetting). For a space, choose “Leave Space” in its menu, or “Leave Space” in the header menu of its overview. An individual room’s menu in the space overview also offers “Leave” when you’re a member. If you just want to hide the room without leaving it, use “Archive Room” instead.",
+      "answer": "Choose “Leave Room” in the room menu (“More Options”, ⋮) and confirm with “Leave” (or “Leave and forget” if you turned on forgetting). For a space, choose “Leave Space” in its menu, or “Leave Space” in the header menu of its overview, then confirm with “Leave”. An individual room’s menu in the space overview also offers “Leave” when you’re a member. If you just want to hide the room without leaving it, use “Archive Room” instead.",
       "id": "leave-room",
       "keywords": [
         "quit",
         "exit",
+        "member",
         "membership"
       ],
       "links": [],
@@ -7586,7 +7606,7 @@
       "question": "How do I search messages? Does it work in encrypted rooms?"
     },
     {
-      "answer": "When canvases are enabled and you have one to view, look for Canvases in the sidebar. In a conversation with a canvas, use “Show Canvas” or the Canvases chooser in the header or the room menu (“More Options”, ⋮).",
+      "answer": "When canvases are enabled and you have one to view, open “Canvases” in the sidebar or, if it isn’t there, in “Home Options” (⋮) in “Home”. In a conversation with a canvas, use “Show Canvas” or the Canvases chooser in the header or the room menu (“More Options”, ⋮).",
       "id": "open-canvas",
       "keywords": [
         "artifact",
@@ -7673,7 +7693,7 @@
       "question": "How do I rename a room or change its topic or picture?"
     },
     {
-      "answer": "Click “Undo” while the notice is still up. Otherwise, in Compact view, use the filter icon in the room header or room menu (“More Options”, ⋮) if the filter bar is hidden. Go to “Filters” → “Visibility” and set “Status” to “Done” or “All”. On the thread’s card, choose “Thread options” (⋯) → “Reopen thread”.",
+      "answer": "Click “Undo” while the notice is still up. Otherwise, in Compact view, use the filter icon in the room header or room menu (“More Options”, ⋮) if the filter bar is hidden, then go to “Filters” → “Visibility” and set “Status” to “Done” or “All”. On the thread’s card, choose “Thread options” (⋯ or ⋮) → “Reopen thread”.",
       "id": "reopen-thread",
       "keywords": [
         "undo",
@@ -7736,7 +7756,7 @@
       "question": "How do I reply to one specific message?"
     },
     {
-      "answer": "In the message’s “More Options” (⋮), choose “Report a bug” if your server accepts bug reports. Otherwise, when developer tools are on, “Download bug report” saves a local report instead.",
+      "answer": "In the message’s “More Options” (⋮), choose “Report a bug” if your server accepts bug reports, then press “Send report”. In an encrypted room the text is left out unless you tick “Include message text”. Otherwise, when developer tools are on, “Download bug report” saves a local report instead.",
       "id": "report-a-bug",
       "keywords": [
         "broken",
@@ -7789,7 +7809,7 @@
       "question": "How do I turn on encryption in a room, and can I turn it off again?"
     },
     {
-      "answer": "Open the room menu (“More Options”, ⋮), choose Notifications, and pick “Mute” or another mode. To get notifications for specific words, go to Settings → Notifications → “Keyword Messages” to add words that should notify you. To notify everyone, type “@room” in the composer and pick the suggestion labeled “Notify everyone in the room” if you have permission.",
+      "answer": "Open the room menu (“More Options”, ⋮), choose Notifications, and pick “Mute” or another mode. To get notifications for specific words, go to Settings → Notifications → “Keyword Messages”, type a word that should notify you, and press “Save”. To notify everyone, type “@room” in the composer and pick the suggestion labeled “Notify everyone in the room” if you have permission.",
       "id": "room-notifications",
       "keywords": [
         "silence",
@@ -7810,7 +7830,7 @@
       "question": "How do I mute a room or change notifications and keywords?"
     },
     {
-      "answer": "In a room that has triggers, look for “Triggers” and its count in the room header or room menu (“More Options”, ⋮). Expand a trigger to see what it runs; if you can manage it, use “Disable” or “Enable” when offered.",
+      "answer": "In a room that has triggers, look for “Triggers” and its count in the room header or room menu (“More Options”, ⋮). Triggers that are off are under “Off” or “All”. Expand a trigger to see what it runs; if you can manage it, use “Disable” or “Enable” when offered.",
       "id": "room-triggers",
       "keywords": [
         "automation",
@@ -7827,7 +7847,7 @@
       "question": "How do I see or switch off triggers for an agent?"
     },
     {
-      "answer": "On a sent message, open “More Options” (⋮) and choose “Save for later” or, if reminders are available, “Remind me” and pick a time. Use “Remove from Saved” on a saved message to remove it from the list. Find them in Activity under Saved or Reminders.",
+      "answer": "On a sent message, open “More Options” (⋮) and choose “Save for later” or, if reminders are available, “Remind me”, pick a time, and press “Save reminder”. Use “Remove from Saved” on a saved message to remove it from the list. Find them in Activity under Saved or Reminders.",
       "id": "save-or-remind-message",
       "keywords": [
         "bookmark",
@@ -7871,7 +7891,7 @@
       "question": "Can I schedule a message to send automatically tomorrow at 9?"
     },
     {
-      "answer": "For a room, choose “Copy Link” in the room menu (“More Options”, ⋮). For a thread, use “Copy thread link” in “Thread options” (⋯ or ⋮); for a sent message, choose “Copy Link” in its “More Options” (⋮) menu. For a space, use “Copy Link” in the space’s menu. Paste the copied link where you want to share it. To connect two threads without copying messages, use “Link a thread…” in the thread menu when offered and pick a different thread or paste its link, then choose “Link thread”.",
+      "answer": "For a room, choose “Copy Link” in the room menu (“More Options”, ⋮). For a thread, use “Copy thread link” in “Thread options” (⋯ or ⋮); for a sent message, choose “Copy Link” in its “More Options” (⋮) menu. For a space, use “Copy Link” in the space’s menu. For a person, open their profile card, press “Share”, and choose “Copy User Link” or “Copy User ID”. Paste the copied link where you want to share it. To connect two threads without copying messages, use “Link a thread…” in the thread menu when offered and pick a different thread or paste its link, then choose “Link thread”.",
       "id": "share-link",
       "keywords": [
         "permalink",
@@ -7879,7 +7899,7 @@
         "url"
       ],
       "links": [],
-      "question": "How do I share a link to a room, thread, or message?"
+      "question": "How do I share a link to a room, thread, message, or person?"
     },
     {
       "answer": "Send message: Enter or ↵; New line: Shift+Enter or ⇧↵; Edit your last message (in an empty composer): ↑; Hold to record a voice message, tap to start or send: Ctrl+Shift+Space or ⌃⇧Space; Dictate to composer: Ctrl+Shift+D or ⌘⇧D; AI edit: Ctrl+Shift+E or ⌘⇧E; Bold: Ctrl+B or ⌘B; Italic: Ctrl+I or ⌘I; Underline: Ctrl+U or ⌘U; Strike Through: Ctrl+Shift+X or ⌘⇧X; Inline code: Ctrl+E or ⌘E; Spoiler: Ctrl+Shift+H or ⌘⇧H. On phones and tablets, or if your Enter setting differs, check the shortcuts dialog for the keys to send or insert a new line.",
@@ -7997,7 +8017,7 @@
       "question": "How do I choose which buttons show in the sidebar?"
     },
     {
-      "answer": "For tomorrow morning, choose “Tomorrow 09:00” under “Thread options” (⋯ or ⋮) → “Snooze”. Pinned or resolved threads cannot be snoozed. To lift an existing snooze early, choose “Unsnooze” when offered.",
+      "answer": "For tomorrow morning, choose “Tomorrow 09:00” under “Thread options” (⋯ or ⋮) → “Snooze”. Pinned or resolved threads cannot be snoozed. To lift a snooze early, in Compact view, use the filter icon in the room header or room menu (“More Options”, ⋮) if the filter bar is hidden, then go to “Filters” → “Visibility” and set “Schedule” to “Later”. On the thread’s card, choose “Thread options” (⋯ or ⋮) → “Unsnooze”.",
       "id": "snooze-thread",
       "keywords": [
         "later",
@@ -8031,7 +8051,7 @@
       "question": "How do I sort the room list or choose where a space opens?"
     },
     {
-      "answer": "If you can manage what’s in the space, open its menu and expand “Add to space”, or use the “Add” chip by an editable subspace in the overview. Choose “Add Existing Room” or “Add Existing Sub-space” to link one you already have, or “New Room” or “New Sub-space” to make one there. If you can edit the space, “Remove” in a room’s overview row menu only unlinks it; it does not make you leave the room. To take a sub-room off its parent room, open the sub-room’s room menu (“More Options”, ⋮), select the removal entry that names the parent, when offered, then confirm with “Remove”; this removes the listing without deleting the room. If you can edit the space, use “Set Suggested” in a room’s overview row menu to show a “Suggested” badge, or “Unset Suggested” to take it off.",
+      "answer": "If you can manage what’s in the space, open its menu and expand “Add to space”, or use the “Add” chip by an editable subspace in the overview. Choose “Add Existing Room” or “Add Existing Sub-space” to link one you already have: tick it and press “Apply Changes”. Choose “New Room” or “New Sub-space” to make one there. If you can edit the space, “Remove” in a room’s overview row menu only unlinks it; it does not make you leave the room. To take a sub-room off its parent room, open the sub-room’s room menu (“More Options”, ⋮), select the removal entry that names the parent, when offered, then confirm with “Remove”; this removes the listing without deleting the room. If you can edit the space, use “Set Suggested” in a room’s overview row menu to show a “Suggested” badge, or “Unset Suggested” to take it off.",
       "id": "space-contents",
       "keywords": [
         "space hierarchy",
@@ -8044,7 +8064,7 @@
       "question": "How do I add an existing room or create a subspace inside a space?"
     },
     {
-      "answer": "If the composer at the bottom of the room says it will start a new thread, write your first message there and send it. In Compact view that opens the new thread right away.",
+      "answer": "If the composer at the bottom of the room says it will start a new thread, write your first message there and send it. In Compact view that opens the new thread right away. Otherwise, choose “Reply in Thread” in the menu of a room message to start one from it.",
       "id": "start-thread",
       "keywords": [
         "compose",
@@ -8071,7 +8091,8 @@
         "cancel",
         "interrupt",
         "response",
-        "follow-up"
+        "follow-up",
+        "queue"
       ],
       "links": [
         {
@@ -8085,7 +8106,7 @@
       "question": "How do I stop a reply, and what happens if I send while the agent is replying?"
     },
     {
-      "answer": "Open the account menu from your avatar in the sidebar or the phone’s top bar and choose “Add account” to sign into another account. Choose a listed account to switch to it. Choose “Manage accounts” in the same menu when offered.",
+      "answer": "Open the account menu from your avatar in the sidebar or the phone’s top bar and choose “Add account” to sign into another account. Choose a listed account to switch to it. To take an account off this device, choose “Manage accounts” in the same menu when offered, then “Remove from Device” beside that account, and confirm.",
       "id": "switch-accounts",
       "keywords": [
         "account switcher",
@@ -8129,7 +8150,7 @@
       "question": "How do I use another model in just one thread instead of changing the room default?"
     },
     {
-      "answer": "When the list is sorted by “Last Reply” (newest first) and sorting isn’t paused, new activity can move a thread up. Pinned threads stay at the top of the list or their section.",
+      "answer": "When the list is sorted by “Last Reply” (newest first), new activity moves a thread up. To stop that, use “Lock sort order” beside the sort button when offered. Pinned threads stay at the top of the list or their section.",
       "id": "thread-order",
       "keywords": [
         "reorder",
@@ -8187,7 +8208,7 @@
       "question": "How do thread titles work?"
     },
     {
-      "answer": "Open the request in the thread or in Activity to review the call and choose “Approve” (some requests say “Approve once” or “Approve this exact call” instead) or “Deny”. In the thread, “Deny” asks for an optional reason before you confirm; in Activity it denies right away. If “Auto-approve for” is offered, choose a duration; use “Stop auto-approval” on your active approval to end it early.",
+      "answer": "Open the request in the thread or in Activity to review the call and choose “Approve” (some requests say “Approve once” or “Approve this exact call” instead) or “Deny”. In the thread, “Deny” asks for an optional reason before you confirm; in Activity it denies right away. If “Auto-approve for” is offered, choose a duration. To end it early, open “1 active permission” (or more) at the top of the thread and choose “Stop auto-approval”. If the thread shows “Auto-approve” there instead, send “/auto_approve off” in the thread.",
       "id": "tool-approvals",
       "keywords": [
         "permission",
@@ -8204,7 +8225,7 @@
       "question": "How do I approve a tool call, auto-approve for a time, or stop auto-approval?"
     },
     {
-      "answer": "Use the phone icon in the room header, shown when calls are available. If it is labeled “Start a call”, it opens the call panel, and “Join” there starts the call. In a room with agents that can take voice calls, the icon can instead say “Call” with an agent’s name, which calls that agent, or “Call an agent”, which lets you choose one. Separately, on a supported Mac in an eligible unencrypted room, the room menu (“More Options”, ⋮) can offer “Transcribe a meeting”; confirm the recording in the Mac prompt. In a regular call, use “Start Screenshare” to share your screen when offered, or the gear (“Settings”) to choose a microphone or camera when available.",
+      "answer": "Use the phone icon in the room header, shown when calls are available. If it says “Start a call” or “Join the call”, it opens the call panel; press “Join” there to enter. During a call it says “Show the call” or “Hide the call”, and “End” in the panel leaves the call. In a room with agents that can take voice calls, the icon can instead say “Call” with an agent’s name, which calls that agent, or “Call an agent”, which lets you choose one. Separately, on a supported Mac in an eligible unencrypted room, the room menu (“More Options”, ⋮) can offer “Transcribe a meeting”; confirm the recording in the Mac prompt. In a regular call, use “Start Screenshare” to share your screen when offered, or the gear (“Settings”) to choose a microphone or camera when available.",
       "id": "voice-call",
       "keywords": [
         "talk",
