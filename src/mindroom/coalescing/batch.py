@@ -129,6 +129,8 @@ class PendingEvent:
     room: nio.MatrixRoom
     facts: IngressFacts
     mention_analysis: RoomMentionAnalysis | None = None
+    # An address the sender can use outside the room, not a change to room-relative eligibility.
+    off_room_address: bool = False
     enqueue_time: float = field(default_factory=time.time)
     text_debounce_seconds: float = 0.0
     claim: TurnClaim | None = None

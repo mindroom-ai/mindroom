@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Protocol
 
 from mindroom.background_tasks import create_background_task
 from mindroom.coalescing.batch import PendingEvent
-from mindroom.coalescing.policy import submission_marker, submission_part_addressing
+from mindroom.coalescing.policy import submission_marker
 from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.dispatch_source import VOICE_SOURCE_KIND
-from mindroom.thread_utils import message_mention_addressing
+from mindroom.thread_utils import message_mention_addressing, sender_visible_mention_members
 
 if TYPE_CHECKING:
     import nio
@@ -63,9 +63,9 @@ def message_addressing(
     room: nio.MatrixRoom,
     source: dict,
     facts: IngressFacts,
-) -> tuple[RoomMentionAnalysis, bool | None]:
-    """Read both the explicit address and the ordinary room-relative eligibility at ingress."""
-    return message_mention_addressing(
+) -> tuple[RoomMentionAnalysis, bool | None, bool]:
+    """Freeze room-relative eligibility and any sender-visible off-room address at ingress."""
+    analysis, addressing = message_mention_addressing(
         source,
         support.matrix_id,
         support.runtime.config,
@@ -75,6 +75,23 @@ def message_addressing(
         membership_index=support.runtime.agent_reply_memberships,
         trust_skip_mentions=facts.sender_is_managed,
     )
+
+    off_room_address = bool(
+        addressing is None
+        and analysis.unjoined_mentioned_agents
+        and not facts.acts_for_requester
+        and sender_visible_mention_members(
+            analysis.unjoined_mentioned_agents,
+            (),
+            facts.physical_sender,
+            support.runtime.config,
+            support.runtime_paths,
+            support.runtime.agent_reply_memberships,
+            room_id=room.room_id,
+            answering_agent=support.matrix_id,
+        ),
+    )
+    return analysis, addressing, off_room_address
 
 
 def pending_ingress_event(
@@ -88,7 +105,7 @@ def pending_ingress_event(
     if event.raw_event is not None and isinstance(content := source.get("content"), dict):
         # Use the prepared media caption rather than the raw body, which may be a filename.
         source = {**source, "content": {**content, "body": event.body}}
-    analysis, addressing = message_addressing(support, room, source, facts)
+    analysis, addressing, off_room_address = message_addressing(support, room, source, facts)
     return PendingEvent(
         event=replace(
             event,
@@ -98,6 +115,7 @@ def pending_ingress_event(
         room=room,
         facts=facts,
         mention_analysis=analysis,
+        off_room_address=off_room_address,
     )
 
 
@@ -140,7 +158,7 @@ def refresh_waiting_notice(
         envelope,
         steering=conversations.is_requester_steer(envelope, mode),
         analysis=address.mention_analysis,
-        include_unjoined=marked,
+        off_room_address=address.off_room_address,
     ):
         if publish and notice is not None:
             if notice.active and not marked:
@@ -154,8 +172,7 @@ def refresh_waiting_notice(
         return True
     voice = facts.source_kind == VOICE_SOURCE_KIND
     transcribed = voice and event.source["content"].get(VOICE_RAW_AUDIO_FALLBACK_KEY) is not True
-    addressing = submission_part_addressing(address) if marked else address.event.for_another_participant
-    mentions_nobody = addressing is None and (not voice or transcribed)
+    mentions_nobody = address.event.for_another_participant is None and (not voice or transcribed)
     transcript = event.body if transcribed else None
     if notice is None:
         pending.notice = conversations.reserve_waiting_human_message(

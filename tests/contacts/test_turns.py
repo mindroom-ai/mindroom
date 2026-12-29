@@ -24,6 +24,7 @@ from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.constants import SUBMISSION_CONTENT_KEY
 from mindroom.contacts.flow import ContactActor, announce_acceptance
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import (
@@ -90,7 +91,7 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy, TurnPolicyDeps
-from mindroom.turns.queued_notice import message_addressing
+from mindroom.turns.queued_notice import message_addressing, pending_ingress_event
 from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import _hook_plugin, dispatch_reaction_durably, make_test_agent_bot, unique_room_send_responses
 from tests.contacts.test_tools import _setup as setup_without_contacts
@@ -654,9 +655,12 @@ def _bot(config: Config, paths: RuntimePaths) -> AgentBot:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("alias", ["hidden", "unknown"])
+@pytest.mark.parametrize("marked", [False, True], ids=["legacy", "marked"])
 async def test_contact_counterparty_cannot_split_a_batch_by_naming_the_owners_private_agent(
     tmp_path: Path,
     alias: str,
+    *,
+    marked: bool,
 ) -> None:
     """Busy contact threads do not surface a team request using the agent owner's grants."""
     config, paths = _setup(tmp_path)
@@ -682,13 +686,15 @@ async def test_contact_counterparty_cannot_split_a_batch_by_naming_the_owners_pr
         wait_for_thread_response_idle=wait_until_idle,
     )
     try:
-        for index, (body, addressing) in enumerate((("@mind_bob, follow-up", False), (f"@dev @{alias}", None))):
+        last_body = f"@{alias}" if marked else f"@dev @{alias}"
+        for index, (body, addressing) in enumerate((("@mind_bob, follow-up", False), (last_body, None))):
             event = nio.RoomMessageText.from_dict(
                 {
                     "content": {
                         "body": body,
                         "msgtype": "m.text",
                         "m.relates_to": {"rel_type": "m.thread", "event_id": THREAD_ID},
+                        **({SUBMISSION_CONTENT_KEY: {"id": "contact", "more": index == 0}} if marked else {}),
                     },
                     "type": "m.room.message",
                     "sender": DAVE,
@@ -700,7 +706,13 @@ async def test_contact_counterparty_cannot_split_a_batch_by_naming_the_owners_pr
             assert facts.run_requester_id == CO_OWNER
             actual = message_addressing(bot._turn_ingress.deps, room, event.source, facts)[1]
             assert actual is addressing
-            assert not await bot._turn_dispatcher._for_another_participant(room, event.event_id, event.source, facts)
+            if not marked:
+                assert not await bot._turn_dispatcher._for_another_participant(
+                    room,
+                    event.event_id,
+                    event.source,
+                    facts,
+                )
             pending = make_pending_event(
                 event,
                 room,
@@ -708,7 +720,7 @@ async def test_contact_counterparty_cannot_split_a_batch_by_naming_the_owners_pr
                 active_follow_up=True,
                 facts=facts,
             )
-            pending.event = replace(pending.event, for_another_participant=actual)
+            pending = pending_ingress_event(bot._turn_ingress.deps, room, pending.event, facts)
             assert pending_event_addressing(pending) is False
             await gate.admit(
                 active_follow_up_coalescing_key(room.room_id, THREAD_ID),
@@ -721,13 +733,15 @@ async def test_contact_counterparty_cannot_split_a_batch_by_naming_the_owners_pr
     [call] = dispatch.await_args_list
     [turn] = call.args
     assert turn.handled_turn.source_event_ids == ("$event-0", "$event-1")
+    if marked:
+        assert [source["body"] for source in turn.payload.mention_sources or ()] == ["@mind_bob, follow-up"]
     prepared = await bot._turn_dispatcher._prepare_dispatch(turn)
     assert prepared is not None
     policy = bot._turn_policy
     assert policy._context_team_mentions(prepared.context, CO_OWNER, room_id=room.room_id) is None
     # Outside the contact room, the same requester really could ask for both agents.
     assert (policy._context_team_mentions(prepared.context, CO_OWNER, room_id=OTHER_ROOM) is not None) is (
-        alias == "hidden"
+        not marked and alias == "hidden"
     )
     plan = await policy.plan_turn(room, prepared, has_active_response_for_target=lambda _: True)
     assert (plan.kind, _action(plan)) == ("respond", "individual")

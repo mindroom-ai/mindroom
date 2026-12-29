@@ -34,7 +34,6 @@ __all__ = [
     "submission_groups",
     "submission_marker",
     "submission_marker_from_source",
-    "submission_part_addressing",
 ]
 
 
@@ -119,18 +118,12 @@ def submission_groups[T](
     return groups
 
 
-def submission_part_addressing(pending: PendingEvent) -> bool | None:
-    """Marked parts keep an explicit off-room address even when it is not an ordinary room mention."""
-    if (addressing := pending.event.for_another_participant) is not None:
-        return addressing
-    if pending.mention_analysis is not None and pending.mention_analysis.raw_mentioned_agents:
-        return True
-    return None
-
-
 def submission_address(parts: Sequence[PendingEvent]) -> PendingEvent:
-    """Use the latest addressed part, or the last part when none mentions anyone."""
-    return next((part for part in reversed(parts) if submission_part_addressing(part) is not None), parts[-1])
+    """Use the latest part that addresses someone in reach, or the final part otherwise."""
+    return next(
+        (part for part in reversed(parts) if part.event.for_another_participant is not None or part.off_room_address),
+        parts[-1],
+    )
 
 
 def pending_events_sent_together(earlier: PendingEvent, later: PendingEvent, *, window_seconds: float) -> bool:

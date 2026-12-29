@@ -425,7 +425,7 @@ class TurnIngress:
         )
         if body is None or content is None:
             return False
-        analysis, addressing = message_addressing(self.deps, room, {"content": content}, facts)
+        analysis, addressing, off_room_address = message_addressing(self.deps, room, {"content": content}, facts)
         edited = self.deps.coalescing_gate.apply_pending_edit(
             room_id=room.room_id,
             source_event_id=original_event_id,
@@ -438,6 +438,7 @@ class TurnIngress:
             return False
         key, pending_event, previous_addresses = edited
         pending_event.mention_analysis = analysis
+        pending_event.off_room_address = off_room_address and not pending_event.facts.acts_for_requester
         edited_facts = self.deps.ingress.classify(pending_event.event, room_id=room.room_id)
         # Keep admission-time provenance; only the command's mention facts follow the edited content.
         pending_event.facts = replace(

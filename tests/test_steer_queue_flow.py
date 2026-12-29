@@ -731,6 +731,7 @@ def _approval_wait_reactions(turn: _Turn, monkeypatch: pytest.MonkeyPatch) -> As
         ("transcript", "inherited", "during reply"),
         ("transcript", "inherited", "after reply"),
         ("transcript", "off-room", "during reply"),
+        ("transcript", "off-room-queue", "during reply"),
         ("transcript", "filename", "during reply"),
     ],
 )
@@ -744,7 +745,8 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
     """One send is one message: its first part neither steers nor is answered before the last part gives the address."""
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": []}, judge=True)
     other = _RESEARCH_ID
-    turn.bot.client.rooms[_ROOM] = _research_room(turn, joined=recipient != "off-room")
+    off_room = recipient.startswith("off-room")
+    turn.bot.client.rooms[_ROOM] = _research_room(turn, joined=not off_room)
     transcribed = first_kind == "transcript"
     filename = recipient == "filename"
     addressed_to_self = recipient in {"self", "filename"}
@@ -763,7 +765,7 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
 
     monkeypatch.setattr(TurnDispatcher, "dispatch_turn", dispatch)
     if transcribed:
-        address = "@general" if recipient in {"other", "off-room", "filename"} else "@research"
+        address = "@general" if off_room or recipient in {"other", "filename"} else "@research"
 
         async def transcribe(*_args: object, **_kwargs: object) -> str:
             await release_voice.wait()
@@ -784,12 +786,12 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
             "msgtype": "m.file" if filename else "m.image" if media else "m.text",
             "body": "Use the recording" if transcribed else "photo.png",
             "m.mentions": {"user_ids": [_AGENT_ID if recipient == "self" else other]},
-            MID_TURN_MODE_KEY: "steer",
+            MID_TURN_MODE_KEY: "queue" if recipient == "off-room-queue" else "steer",
             SUBMISSION_CONTENT_KEY: {"id": "multipart", "more": False},
         }
-        if recipient in {"inherited", "off-room", "filename"}:
+        if off_room or recipient in {"inherited", "filename"}:
             last.pop("m.mentions")
-        if recipient == "off-room":
+        if off_room:
             last["body"] = "@research Use the recording"
         if filename:
             last["body"] = "@research meeting notes.pdf"
@@ -840,14 +842,14 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
         await drain_coalescing(turn.bot)
     assert not premature_notices
     assert not premature_reaction
-    assert reactions.call_count == int(addressed_to_self)
+    assert reactions.call_count == int(addressed_to_self or recipient == "off-room-queue")
     steers = addressed_to_self and last_arrives == "during reply"
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
     # Off-room mentions keep ordinary reply eligibility but cannot stop the running reply.
     assert len(model.requests) == (2 if steers or recipient in {"other", "inherited"} else 3)
     assert not turn.models["judge"].requests
-    if recipient == "off-room":
+    if off_room:
         assert [source["body"] for source in mention_sources] == ["@research Use the recording"]
     if filename:
         assert [source["body"] for source in mention_sources] == [f"{_AGENT_ID} listen"]
@@ -1108,14 +1110,21 @@ async def test_missing_submission_close_preserves_waiting_turns(
 
 
 @pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("following", ["plain", "joined", "open"])
 async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    following: str,
 ) -> None:
-    """An off-room caption splits queued sends without losing either photo to newer plain text."""
+    """Off-room mentions preserve ordinary batching, and open sends protect earlier queued photos."""
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
     turn.bot.config.agents["general"].thread_mode = "thread"
-    turn.bot.client.rooms[_ROOM] = _research_room(turn, joined=False)
+    room = _research_room(turn, joined=False)
+    turn.bot.client.rooms[_ROOM] = room
+    human = "@writer:localhost"
+    room.add_member(human, None, None)
+    if following == "open":
+        monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.15)
     thread = "$thread"
     visible = [make_visible_message(sender=_AGENT_ID, body="Earlier reply", thread_id=thread)]
 
@@ -1151,6 +1160,11 @@ async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
         ("$text", {"msgtype": "m.text", "body": "Now check the colors"}),
     ]
 
+    if following == "joined":
+        events[-1][1]["m.mentions"] = {"user_ids": [human]}
+    if following == "open":
+        events.pop(2)
+
     async def arrive() -> None:
         for timestamp, (event_id, body) in enumerate(events, start=2):
             content = body | {MID_TURN_MODE_KEY: "queue", "m.relates_to": relation}
@@ -1168,8 +1182,13 @@ async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
         await turn.runner.generate_response(_first_request(thread_id=thread))
         await drain_coalescing(turn.bot)
 
-    assert [_current_images(request) for request in model.requests[2:]] == [[photos["plain"]], [photos["marked"]], []]
-    assert any("Now check the colors" in content for content in _contents(model.requests[-1]))
+    expected = [[photos["plain"]], [photos["marked"]]] if following == "open" else [list(photos.values())]
+    assert [_current_images(request) for request in model.requests[2:]] == expected
+    assert any(
+        "Now check the colors" in str(message.content)
+        for message in model.requests[-1].messages
+        if not message.from_history
+    ) is (following != "joined")
 
 
 @pytest.mark.usefixtures("tools")

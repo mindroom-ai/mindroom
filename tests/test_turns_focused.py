@@ -11176,8 +11176,13 @@ async def test_command_addressed_to_an_absent_agent_requires_a_pill(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_hidden_team_mentions_do_not_change_the_live_queue_indicator(config: Config, tmp_path: Path) -> None:
-    """Bob's Auto follow-up must look the same with a hidden or nonexistent agent while Alice gets an answer."""
+@pytest.mark.parametrize("mode", ["legacy-auto", "legacy-steer", "auto", "steer"])
+async def test_hidden_team_mentions_do_not_change_the_live_queue_indicator(
+    config: Config,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """A hidden agent behaves like a nonexistent agent, even for a marked requester Steer."""
     alice, bob = "@alice:localhost", "@bob:localhost"
     config.agents["dev"] = AgentConfig(display_name="Dev")
     config.agents["hidden"] = AgentConfig(display_name="Hidden")
@@ -11192,13 +11197,17 @@ async def test_hidden_team_mentions_do_not_change_the_live_queue_indicator(confi
     target = MessageTarget.resolve(room.room_id, _THREAD_ROOT, "$active")
     queue = lifecycle._conversation_for(target)
     queue.begin_response_turn()
-    queue.bind_active_requester(alice)
+    steers = mode.endswith("steer")
+    queue.bind_active_requester(bob if steers else alice)
 
     try:
-        with patch.object(harness.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0)):
+        with (
+            patch.object(harness.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0)),
+            patch.object(lifecycle, "approval_holds", return_value=("$approval",)),
+        ):
             for name in ("unknown", "hidden"):
                 event = _text_event(
-                    f"@dev @{name} compare these",
+                    f"@dev @{name} compare these" if mode == "legacy-auto" else f"@{name} look again",
                     sender=bob,
                     event_id=f"${name}",
                     thread_id=_THREAD_ROOT,
@@ -11211,13 +11220,25 @@ async def test_hidden_team_mentions_do_not_change_the_live_queue_indicator(confi
                     {"content": event.source["content"]},
                     facts,
                 )
+                if not mode.startswith("legacy-"):
+                    event.source["content"].update(
+                        {
+                            constants.SUBMISSION_CONTENT_KEY: {"id": name, "more": False},
+                            constants.MID_TURN_MODE_KEY: mode,
+                        },
+                    )
                 await harness.ingress.handle_text_event(room, event)
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                while harness.gate.lanes.has_pending_source_event("$hidden"):  # noqa: ASYNC110 - wait for admission
+                    await asyncio.sleep(0.001)
+            await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=harness.ingress.deps.runtime)
 
         assert [(message.event_id, message.mentions_nobody) for message in queue.pending_message_snapshot()] == [
             ("$unknown", True),
             ("$hidden", True),
         ]
-        assert queue.pending_mid_turn_snapshot() == ()
+        assert harness.gateway.reactions == [(f"${name}", "⏳", "approval_wait") for name in ("unknown", "hidden")]
+        assert len(queue.pending_mid_turn_snapshot()) == (2 if steers else 0)
     finally:
         queue.finish_response_turn()
         await harness.gate.drain_all()

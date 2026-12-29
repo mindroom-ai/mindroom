@@ -59,6 +59,7 @@ __all__ = [
     "mentions_owner_alone",
     "merge_mention_analyses",
     "message_mention_addressing",
+    "sender_visible_mention_members",
     "thread_participation_messages",
     "thread_requires_explicit_agent_targeting",
     "unjoined_mentions_in_sources",
@@ -292,26 +293,47 @@ def explicit_team_request_members(
         for agent in dict.fromkeys(group)
         if registry.current_entity_name_for_user_id(agent.full_id, include_router=False) in config.agents
     ]
-    # A contact turn runs as the owner. Its counterparty must not learn which off-room agents the owner can address.
-    if len(agents) < 2 or contact_room(
+    if len(agents) < 2:
+        return None
+    members = sender_visible_mention_members(
+        agents,
+        live,
+        requester_user_id,
         config,
         runtime_paths,
-        room_id,
-        registry.entity_name_or_username(answering_agent),
-    ):
-        return None
+        membership_index,
+        room_id=room_id,
+        answering_agent=answering_agent,
+    )
+    return members if len(members) >= 2 else None
+
+
+def sender_visible_mention_members(
+    group: Sequence[MatrixID],
+    live: Collection[MatrixID],
+    sender_user_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+    *,
+    room_id: str,
+    answering_agent: MatrixID,
+) -> list[MatrixID]:
+    """Resolve mention targets using off-room permissions, never the grants of a contact-room owner."""
+    registry = entity_identity_registry(config, runtime_paths)
+    if contact_room(config, runtime_paths, room_id, registry.entity_name_or_username(answering_agent)):
+        return []
     visible = set(live).union(
         authorization.filter_responders_by_sender_permissions(
-            [agent for agent in agents if agent not in live],
-            requester_user_id,
+            [agent for agent in group if agent not in live],
+            sender_user_id,
             config,
             runtime_paths,
             membership_index,
             room_id=None,
         ),
     )
-    members = [agent for agent in agents if agent in visible]
-    return members if len(members) >= 2 else None
+    return [agent for agent in group if agent in visible]
 
 
 def message_mention_addressing(

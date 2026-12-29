@@ -53,7 +53,6 @@ from .policy import (
     submission_address,
     submission_groups,
     submission_marker,
-    submission_part_addressing,
 )
 
 if TYPE_CHECKING:
@@ -346,33 +345,17 @@ class CoalescingGate:
         gate = self._gates.get(key)
         return tuple(queued.pending_event for queued in gate.queue) if gate is not None else ()
 
-    def queues_other_run(
-        self,
-        key: CoalescingKey,
-        run_identity: RunIdentity,
-        *,
-        current: list[PendingEvent] | None = None,
-    ) -> bool:
-        """Keep later prompts from superseding this turn across a queued requester or send address boundary."""
-        if (gate := self._gates.get(key)) is None or not gate.queue:
+    def queues_other_run(self, key: CoalescingKey, run_identity: RunIdentity) -> bool:
+        """Protect an earlier turn from supersession across a queued run, address, or unfinished send."""
+        if (gate := self._gates.get(key)) is None:
             return False
-        current_other = any(
-            submission_marker(group[0]) is not None and submission_part_addressing(submission_address(group))
-            for group in submission_groups(current or (), pending_event=lambda part: part)
+        return any(
+            group[0].pending_event.facts.run_identity != run_identity
+            or self._submission_for_another(group)
+            or ((marker := submission_marker(group[-1].pending_event)) is not None and marker.more)
+            for window in self._queued_windows(gate)
+            for group in self._group_submissions(window)
         )
-        for window in self._queued_windows(gate):
-            for group in self._group_submissions(window):
-                first = group[0].pending_event
-                if first.facts.run_identity != run_identity:
-                    return True
-                other = (
-                    bool(first.event.for_another_participant)
-                    if submission_marker(first) is None
-                    else self._submission_for_another(group)
-                )
-                if other != current_other:
-                    return True
-        return False
 
     def _gate_owns_source_event(self, source_event_id: str) -> bool:
         """Return whether one live coalescing gate owns this exact source."""
@@ -799,7 +782,7 @@ class CoalescingGate:
 
     @staticmethod
     def _submission_for_another(group: list[_QueuedEvent]) -> bool:
-        return bool(submission_part_addressing(CoalescingGate._submission_address(group)))
+        return bool(CoalescingGate._submission_address(group).event.for_another_participant)
 
     def _enqueue_path(self, kind: QueueKind, pending_event: PendingEvent) -> str:
         if kind is QueueKind.BYPASS:
@@ -859,7 +842,7 @@ class CoalescingGate:
         turn = build_prepared_turn(
             key,
             pending_events,
-            queues_other_run=partial(self.queues_other_run, key, current=pending_events),
+            queues_other_run=partial(self.queues_other_run, key),
             # Follow-ups held back by a requester split waited on the response that just
             # finished; left pending, their notices would cut this turn short and hand its
             # unfinished work to the next requester's turn.

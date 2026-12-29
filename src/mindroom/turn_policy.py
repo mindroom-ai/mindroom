@@ -901,7 +901,7 @@ class TurnPolicy:
         *,
         steering: bool = False,
         analysis: RoomMentionAnalysis | None = None,
-        include_unjoined: bool = False,
+        off_room_address: bool = False,
     ) -> bool:
         """Return whether this agent is sure not to answer this arriving message, before any thread is read.
 
@@ -939,8 +939,9 @@ class TurnPolicy:
         )
         if explicit_members is not None:
             return not self._surfaces_requested_team(room, envelope, explicit_members)
-        mentions_agent = analysis.raw_mentioned_agents if steering or include_unjoined else analysis.mentioned_agents
-        return not analysis.am_i_mentioned and bool(mentions_agent or analysis.has_non_agent_mentions)
+        return not analysis.am_i_mentioned and bool(
+            analysis.mentioned_agents or analysis.has_non_agent_mentions or (steering and off_room_address),
+        )
 
     def _surfaces_requested_team(
         self,

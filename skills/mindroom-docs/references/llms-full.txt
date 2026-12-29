@@ -3953,6 +3953,7 @@ A file, image, or voice message uses the same mode as text.
 Auto can judge ordinary typed text or a voice transcript, not a media caption, filename, or raw recording.
 A client-marked [submission](https://docs.mindroom.chat/attachments/#files-sent-with-text) cannot interrupt until its last event and earlier parts are ready.
 Its latest explicitly addressed part decides who it is for, and its last part supplies the live mode and any judgeable text.
+A mention of an absent agent counts toward that address or blocks a direct Steer only if the sender can address the agent outside the room and the message is not in a contact room.
 There is no config setting for this; the mode travels on each message.
 
 ```json
