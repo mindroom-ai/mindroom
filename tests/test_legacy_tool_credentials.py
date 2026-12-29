@@ -6,6 +6,7 @@ import base64
 import os
 import stat
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
@@ -126,14 +127,10 @@ async def test_current_startup_fails_if_credentials_cannot_be_secured_after_prob
     statuses = finalize_storage_format(paths)
     assert statuses[0].v2_converged
     _reset_credentials_manager_cache()
-    probes_started = False
-
-    def start_probes() -> None:
-        nonlocal probes_started
-        probes_started = True
+    start_probes = Mock()
 
     def fail_to_harden(*_args: object, **_kwargs: object) -> None:
-        assert probes_started
+        assert start_probes.called
         msg = "Cannot secure credential path"
         raise PermissionError(msg)
 

@@ -101,9 +101,6 @@ _STARTUP_LOCK_TIMEOUT_SECONDS = 0.0
 # The dropped Agno tables leave their pages free; compacting the file pays off once they are a quarter of it.
 _COMPACT_FREE_SHARE = 0.25
 
-# Only the startup sweeps share this cache. An ordinary store open still runs its own preflight.
-type StartupConversationPreparations = set[tuple[Path, bool]]
-
 
 def should_sweep_startup_sqlite(backend: Literal["sqlite", "postgres"], *, session_v2_converged: bool) -> bool:
     """Sweep live SQLite stores and check retained SQLite on PostgreSQL only until the session volume reaches v2."""
@@ -187,7 +184,7 @@ async def migrate_conversation_storage(
     *,
     blockers: list[str] | None = None,
     defer: bool = False,
-    completed: StartupConversationPreparations | None = None,
+    completed: set[Path] | None = None,
 ) -> None:
     """Convert conversation databases under the session root, or report pending conversions without writing."""
     await run_blocking_until_complete(
@@ -204,7 +201,7 @@ async def migrate_configured_conversation_storage(
     *,
     blockers: list[str] | None = None,
     defer: bool = False,
-    completed: StartupConversationPreparations | None = None,
+    completed: set[Path] | None = None,
 ) -> None:
     """Prepare existing configured databases the directory-based sweep could not identify."""
     await run_blocking_until_complete(
@@ -231,12 +228,16 @@ def _prepare_discovered_database(
     blockers: list[str] | None,
     *,
     defer: bool,
-    completed: StartupConversationPreparations | None,
+    completed: set[Path] | None,
 ) -> None:
-    """Prepare an existing database at most once per startup for the same read/write mode."""
+    """Prepare an existing database at most once across the startup sweeps.
+
+    Each sweep uses ``TableNames`` that matches the database filename. Only startup sweeps share this cache;
+    ordinary store opens still run their own preflight.
+    """
     if not _is_startup_database(path):
         return
-    key = (path.resolve(), defer)
+    key = path.resolve()
     if completed is not None and key in completed:
         return
     if _prepare_at_startup(path, names, owner, blockers, defer=defer) and completed is not None:
@@ -273,7 +274,7 @@ def _migrate_configured_databases(
     blockers: list[str] | None,
     *,
     defer: bool,
-    completed: StartupConversationPreparations | None,
+    completed: set[Path] | None,
 ) -> None:
     for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
         try:
@@ -311,7 +312,7 @@ def _migrate_databases(
     blockers: list[str] | None,
     *,
     defer: bool,
-    completed: StartupConversationPreparations | None,
+    completed: set[Path] | None,
 ) -> None:
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
     agent_root = agent_session_namespace_for_roots(runtime_paths.storage_root, root)
@@ -1046,7 +1047,6 @@ def _write_meta(connection: sqlite3.Connection, names: TableNames, next_seq: int
 
 
 __all__ = [
-    "StartupConversationPreparations",
     "convert_conversation_database",
     "migrate_configured_conversation_storage",
     "migrate_conversation_storage",

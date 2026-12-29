@@ -848,7 +848,7 @@ class _MultiAgentOrchestrator:
         await self._tool_job_runtime.sync()
         await self._script_runtime.start()
         await self._workflow_runtime.start()
-        await self._knowledge_source_watcher.schedule_chroma_migrations(self.config, before_watchers=True)
+        await self._knowledge_source_watcher.schedule_chroma_migrations(self.config)
 
     async def _setup_startup_rooms_and_memberships(self, bots: list[AgentBot]) -> None:
         """Run startup room setup, then publish trigger delivery runtime."""
@@ -2802,7 +2802,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
                     raise PermanentStartupError(str(exc)) from exc
                 runtime_lifetime.callback(clear_pinned_database_settings, runtime_paths)
 
-            completed_conversations: set[tuple[Path, bool]] = set()
+            completed_conversations: set[Path] = set()
             pre_blockers = await prepare_runtime_storage(
                 runtime_paths,
                 start_probes=start_probes if api else None,
@@ -2818,6 +2818,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 initial_statuses=initial_statuses,
                 completed_conversations=completed_conversations,
             )
+            completed_conversations.clear()
 
             logger.info("Starting orchestrator...")
             orchestrator = _MultiAgentOrchestrator(

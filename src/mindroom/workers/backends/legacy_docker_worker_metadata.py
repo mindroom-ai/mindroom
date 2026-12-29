@@ -21,7 +21,7 @@ __all__ = ["discard_retired_control_record_keys", "migrate_legacy_docker_worker_
 
 logger = logging.getLogger(__name__)
 
-_LEGACY_METADATA_PATH = ("metadata", "worker.json")
+_RECORD_PATH = ("metadata", "worker.json")
 
 
 def _path_mode(path: Path) -> int:
@@ -33,15 +33,13 @@ def _path_mode(path: Path) -> int:
 
 def _worker_record_path(worker_root: Path) -> Path | None:
     """Find the fixed record path without following links or treating denied lookups as absence."""
-    directory = worker_root / _LEGACY_METADATA_PATH[0]
-    record = directory / _LEGACY_METADATA_PATH[1]
-    if (
+    record = worker_root.joinpath(*_RECORD_PATH)
+    is_record = (
         stat.S_ISDIR(_path_mode(worker_root))
-        and stat.S_ISDIR(_path_mode(directory))
+        and stat.S_ISDIR(_path_mode(record.parent))
         and stat.S_ISREG(_path_mode(record))
-    ):
-        return record
-    return None
+    )
+    return record if is_record else None
 
 
 # LEGACY_COMPAT: Docker worker lifecycle records inside the bind-mounted worker state root.
@@ -63,7 +61,7 @@ def _worker_record_path(worker_root: Path) -> Path | None:
 # tests/test_docker_worker_backend.py::test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers.
 
 
-def _legacy_docker_worker_keys(workers_root: Path, *, control_root: Path, blockers: list[str] | None) -> list[str]:
+def _legacy_docker_worker_keys(workers_root: Path, *, control_root: Path, blockers: list[str]) -> list[str]:
     """Return verified keys of workers whose only lifecycle record sits inside their mounted state root."""
     worker_keys: list[str] = []
     with os.scandir(workers_root) as entries:
@@ -76,14 +74,14 @@ def _legacy_docker_worker_keys(workers_root: Path, *, control_root: Path, blocke
         )
     for worker_name in candidates:
         try:
-            if os.path.lexists(control_root.joinpath(worker_name, *_LEGACY_METADATA_PATH)) or (
+            if os.path.lexists(control_root.joinpath(worker_name, *_RECORD_PATH)) or (
                 _worker_record_path(workers_root / worker_name) is None
             ):
                 continue
             with open_worker_state_root(workers_root, workers_subpath=(), worker_name=worker_name) as state:
                 if state.worker_fd is None:
                     continue
-                record = read_worker_identity_record(state.worker_fd, identity_path=_LEGACY_METADATA_PATH)
+                record = read_worker_identity_record(state.worker_fd, identity_path=_RECORD_PATH)
             container_name = record.get("container_name")
             if (
                 not isinstance(container_name, str)
@@ -97,7 +95,7 @@ def _legacy_docker_worker_keys(workers_root: Path, *, control_root: Path, blocke
                 continue
             worker_keys.append(worker_key)
         except (OSError, RecursionError, TypeError, UnicodeError, ValueError) as exc:
-            if blockers is not None and isinstance(exc, OSError):
+            if isinstance(exc, OSError):
                 blockers.append(f"docker_worker_metadata: could not read {worker_name}")
             logger.warning("Skipping unreadable legacy Docker worker record in %r", worker_name, exc_info=True)
     return worker_keys
@@ -142,7 +140,7 @@ def discard_retired_control_record_keys(record: dict[str, object]) -> bool:
     return bool(retired)
 
 
-def _drop_retired_docker_worker_record_keys(control_root: Path, blockers: list[str] | None) -> int:
+def _drop_retired_docker_worker_record_keys(control_root: Path, blockers: list[str]) -> int:
     """Rewrite every control record that still holds a retired key without it."""
     updated = 0
     for worker_root in sorted(control_root.iterdir()):
@@ -163,7 +161,7 @@ def _drop_retired_docker_worker_record_keys(control_root: Path, blockers: list[s
             )
             updated += 1
         except (OSError, RecursionError, ValueError) as exc:
-            if blockers is not None and isinstance(exc, OSError):
+            if isinstance(exc, OSError):
                 blockers.append(f"docker_worker_metadata: could not read or update {worker_root}")
             logger.warning("Skipping unreadable Docker control record in %s", worker_root, exc_info=True)
     return updated
@@ -181,7 +179,7 @@ def migrate_legacy_docker_worker_records(
     pending = [] if blockers is None else blockers
     try:
         workers_mode = _path_mode(workers_root)
-        if not workers_mode:
+        if not (stat.S_ISDIR(workers_mode) or stat.S_ISLNK(workers_mode)):
             return
         control_mode = _path_mode(control_root) if stat.S_ISDIR(workers_mode) else 0
         if stat.S_ISLNK(workers_mode) or (control_mode and not stat.S_ISDIR(control_mode)):
@@ -191,14 +189,12 @@ def migrate_legacy_docker_worker_records(
                 control_root,
             )
             return
-        if not stat.S_ISDIR(workers_mode):
-            return
         updated = (
-            _drop_retired_docker_worker_record_keys(control_root, blockers)
+            _drop_retired_docker_worker_record_keys(control_root, pending)
             if control_mode and rewrite_control_records
             else 0
         )
-        keys = _legacy_docker_worker_keys(workers_root, control_root=control_root, blockers=blockers)
+        keys = _legacy_docker_worker_keys(workers_root, control_root=control_root, blockers=pending)
     except OSError:
         pending.append(f"docker_worker_metadata: cannot scan {workers_root}")
         logger.warning("Could not scan legacy Docker worker metadata", exc_info=True)

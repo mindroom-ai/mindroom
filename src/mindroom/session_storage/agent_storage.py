@@ -55,7 +55,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_resolution import ResolvedAgentExecution
-    from mindroom.session_storage.legacy_agno3_conversion import StartupConversationPreparations
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
@@ -363,7 +362,7 @@ async def prepare_configured_conversation_storage(
     *,
     blockers: list[str] | None = None,
     session_v2_converged: bool = False,
-    completed: StartupConversationPreparations | None = None,
+    completed: set[Path] | None = None,
 ) -> None:
     """Prepare existing configured agent and team databases before translating older progress cursors."""
     settings = session_database_settings(runtime_paths, config)

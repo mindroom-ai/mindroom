@@ -1753,7 +1753,7 @@ async def test_source_watcher_sync_converts_chroma_era_bases_once(
     await source_watcher.schedule_chroma_migrations(config)
     await _wait_until(lambda: bool(refreshed), "the Chroma-era base was not refreshed")
     # A config reload syncs again while the conversion runs; that must not queue a second conversion.
-    await source_watcher.sync(config)
+    await source_watcher.sync(config.model_copy(deep=True))
     if not stop_while_refreshing:
         release.set()
         await _wait_until(lambda: not scheduler._tasks, "the conversion did not finish")
@@ -1765,6 +1765,25 @@ async def test_source_watcher_sync_converts_chroma_era_bases_once(
     assert cancelled.is_set() == stop_while_refreshing
 
 
+def _save_chroma_era_publication(
+    storage_path: Path,
+    settings: IndexingSettings,
+    *,
+    collection: str = "legacy",
+    indexed_count: int = 1,
+) -> None:
+    save_publication(
+        storage_path,
+        new_publication(
+            settings=replace(settings, vector_store=""),
+            collection=collection,
+            indexed_count=indexed_count,
+            source_signature="published",
+            published_revision=None,
+        ),
+    )
+
+
 @pytest.mark.asyncio
 async def test_early_chroma_discovery_is_reused_but_failed_refreshes_can_retry(
     tmp_path: Path,
@@ -1774,15 +1793,10 @@ async def test_early_chroma_discovery_is_reused_but_failed_refreshes_can_retry(
     config = _config(tmp_path, bases={"legacy": tmp_path / "legacy"}, agent_bases=["legacy"])
     paths = runtime_paths_for(config)
     manager = KnowledgeManager("legacy", config=config, runtime_paths=paths)
-    save_publication(
+    _save_chroma_era_publication(
         manager._base_storage_path,
-        new_publication(
-            settings=replace(manager._indexing_settings, vector_store=""),
-            collection=manager._collections._default_collection,
-            indexed_count=1,
-            source_signature="published",
-            published_revision=None,
-        ),
+        manager._indexing_settings,
+        collection=manager._collections._default_collection,
     )
     discover = Mock(wraps=chroma_era_refreshes)
     monkeypatch.setattr("mindroom.knowledge.watch.chroma_era_refreshes", discover)
@@ -1791,7 +1805,7 @@ async def test_early_chroma_discovery_is_reused_but_failed_refreshes_can_retry(
     scheduler = KnowledgeRefreshScheduler()
     watcher = KnowledgeSourceWatcher(scheduler, paths)
     try:
-        await watcher.schedule_chroma_migrations(config, before_watchers=True)
+        await watcher.schedule_chroma_migrations(config)
         await _wait_until(lambda: not scheduler._tasks, "The early refresh did not settle")
         await watcher.sync(config)
         await _wait_until(lambda: not scheduler._tasks, "The retry did not settle")
@@ -1816,15 +1830,10 @@ async def test_startup_retries_a_chroma_publication_read_that_failed_early(
     config = _config(tmp_path, bases={"legacy": tmp_path / "legacy"}, agent_bases=["legacy"])
     paths = runtime_paths_for(config)
     manager = KnowledgeManager("legacy", config=config, runtime_paths=paths)
-    save_publication(
+    _save_chroma_era_publication(
         manager._base_storage_path,
-        new_publication(
-            settings=replace(manager._indexing_settings, vector_store=""),
-            collection=manager._collections._default_collection,
-            indexed_count=1,
-            source_signature="published",
-            published_revision=None,
-        ),
+        manager._indexing_settings,
+        collection=manager._collections._default_collection,
     )
     publication = publication_path(manager._base_storage_path)
     read_text = Path.read_text
@@ -1844,7 +1853,7 @@ async def test_startup_retries_a_chroma_publication_read_that_failed_early(
     scheduler = KnowledgeRefreshScheduler()
     watcher = KnowledgeSourceWatcher(scheduler, paths)
     try:
-        await watcher.schedule_chroma_migrations(config, before_watchers=True)
+        await watcher.schedule_chroma_migrations(config)
         assert reads == 1
         refresh.assert_not_awaited()
 
@@ -1890,23 +1899,14 @@ async def test_startup_retries_chroma_discovery_after_private_owner_lookup_fails
         base_id, effective = memory.base_id, memory.config
     assert base_id is not None
     key = resolve_published_index_key(base_id, config=effective, runtime_paths=paths, execution_identity=identity)
-    save_publication(
-        published_index_storage_path(key),
-        new_publication(
-            settings=replace(key.indexing_settings, vector_store=""),
-            collection="legacy",
-            indexed_count=1,
-            source_signature="published",
-            published_revision=None,
-        ),
-    )
+    _save_chroma_era_publication(published_index_storage_path(key), key.indexing_settings)
     scheduler = _RecordingScheduler()
     watcher = KnowledgeSourceWatcher(scheduler, paths)
     try:
         with monkeypatch.context() as denied:
             lookup = Mock(side_effect=PermissionError("owner record is temporarily unreadable"))
             denied.setattr(private_instance_identity_store, "load_private_instance_identity", lookup)
-            await watcher.schedule_chroma_migrations(config, before_watchers=True)
+            await watcher.schedule_chroma_migrations(config)
             assert lookup.called
             scheduler.schedule_refresh.assert_not_called()
 
@@ -1922,12 +1922,9 @@ async def test_startup_retries_chroma_discovery_after_private_owner_lookup_fails
         await watcher.stop()
 
 
-@pytest.mark.asyncio
-async def test_startup_uses_private_chroma_marker_when_publication_is_unreadable(
+def _private_knowledge_index(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Both startup passes can schedule a private rebuild even if the current publication cannot be read."""
+) -> tuple[Config, RuntimePaths, str, ToolExecutionIdentity, knowledge_registry.PublishedIndexKey]:
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config(
@@ -1954,6 +1951,16 @@ async def test_startup_uses_private_chroma_marker_when_publication_is_unreadable
         execution_identity=identity,
         create=True,
     )
+    return config, paths, base, identity, key
+
+
+@pytest.mark.asyncio
+async def test_startup_uses_private_chroma_marker_when_publication_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both startup passes can schedule a private rebuild even if the current publication cannot be read."""
+    config, paths, base, identity, key = _private_knowledge_index(tmp_path)
     state_root = resolve_agent_storage("agent_a", config, paths, identity).state_root
     released = (
         state_root / "knowledge_db" / knowledge_indexing_config.storage_key_for_base(base, Path(key.knowledge_path))
@@ -1976,7 +1983,7 @@ async def test_startup_uses_private_chroma_marker_when_publication_is_unreadable
     scheduler = _RecordingScheduler()
     watcher = KnowledgeSourceWatcher(scheduler, paths)
     try:
-        await watcher.schedule_chroma_migrations(config, before_watchers=True)
+        await watcher.schedule_chroma_migrations(config)
         scheduler.schedule_refresh.assert_called_once_with(
             base,
             config=config,
@@ -1995,32 +2002,7 @@ async def test_startup_uses_private_chroma_marker_when_publication_is_unreadable
 @pytest.mark.asyncio
 async def test_startup_rebuilds_released_private_chroma_storage(tmp_path: Path) -> None:
     """Ignore linked old indexes, rebuild from source only, and never enqueue again after publication."""
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(
-        Config(
-            agents={
-                "agent_a": AgentConfig(
-                    display_name="Agent A",
-                    private=AgentPrivateConfig(per="user", knowledge=AgentPrivateKnowledgeConfig(path="knowledge")),
-                ),
-            },
-        ),
-        paths,
-    )
-    base = config.resolve_agent("agent_a").policy.private_knowledge_base_id
-    assert base is not None
-    identity = build_requester_execution_identity(
-        agent_name="agent_a",
-        runtime_paths=paths,
-        requester_id="@owner:localhost",
-    )
-    key = resolve_published_index_key(
-        base,
-        config=config,
-        runtime_paths=paths,
-        execution_identity=identity,
-        create=True,
-    )
+    config, paths, base, identity, key = _private_knowledge_index(tmp_path)
     source = Path(key.knowledge_path)
     source.mkdir(parents=True, exist_ok=True)
     (source / "note.md").write_text("Rebuild this workspace document", encoding="utf-8")
@@ -2105,16 +2087,7 @@ async def test_chroma_startup_schedules_verified_private_and_file_memory_refresh
         (1, orphan_memory.base_id, orphan_memory.config, unverified),
     ):
         key = resolve_published_index_key(base_id, config=effective, runtime_paths=paths, execution_identity=identity)
-        save_publication(
-            published_index_storage_path(key),
-            new_publication(
-                settings=replace(key.indexing_settings, vector_store=""),
-                collection="legacy",
-                indexed_count=count,
-                source_signature="published",
-                published_revision=None,
-            ),
-        )
+        _save_chroma_era_publication(published_index_storage_path(key), key.indexing_settings, indexed_count=count)
 
     scheduler = _RecordingScheduler()
     watcher = KnowledgeSourceWatcher(scheduler, paths)
@@ -2155,16 +2128,7 @@ async def test_queued_chroma_refresh_rechecks_the_agents_allowlist(
         assert memory is not None
         base_ids.append(memory.base_id)
         key = resolve_published_index_key(memory.base_id, config=memory.config, runtime_paths=paths)
-        save_publication(
-            published_index_storage_path(key),
-            new_publication(
-                settings=replace(key.indexing_settings, vector_store=""),
-                collection="legacy",
-                indexed_count=count,
-                source_signature="published",
-                published_revision=None,
-            ),
-        )
+        _save_chroma_era_publication(published_index_storage_path(key), key.indexing_settings, indexed_count=count)
     live = incoming = config
     scheduler = KnowledgeRefreshScheduler(
         max_concurrent_refreshes=1,

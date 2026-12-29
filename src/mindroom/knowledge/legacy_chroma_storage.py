@@ -28,7 +28,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -117,17 +117,14 @@ def _has_released_private_chroma(
     return False
 
 
-def _published_chroma_refreshes(
-    candidates: Iterator[_ChromaCandidate | None],
+def _published_chroma_refreshes(  # noqa: C901 - publication I/O can still fall back to a private marker.
+    candidates: Iterator[_ChromaCandidate],
     runtime_paths: RuntimePaths,
-) -> ChromaEraDiscovery:
+    *,
+    on_incomplete: Callable[[], None] | None = None,
+) -> list[ChromaEraRefresh]:
     found: dict[KnowledgeRefreshTarget, ChromaEraRefresh] = {}
-    complete = True
-    for candidate in candidates:
-        if candidate is None:
-            complete = False
-            continue
-        base_id, config, identity, agent = candidate
+    for base_id, config, identity, agent in candidates:
         try:
             key = resolve_published_index_key(
                 base_id,
@@ -141,7 +138,8 @@ def _published_chroma_refreshes(
             try:
                 publication = load_publication(published_index_storage_path(key), strict_io=True)
             except OSError as exc:
-                complete = False
+                if on_incomplete is not None:
+                    on_incomplete()
                 logger.warning("Could not read a legacy knowledge publication", base_id=base_id, error=str(exc))
                 # An unreadable publication doesn't rule out rebuilding from a released private index marker.
                 publication = None
@@ -171,9 +169,10 @@ def _published_chroma_refreshes(
                 policy_agent=agent,
             )
         except (OSError, ValueError, RuntimeError) as exc:
-            complete = False
+            if on_incomplete is not None:
+                on_incomplete()
             logger.warning("Could not inspect a legacy knowledge publication", base_id=base_id, error=str(exc))
-    refreshes = sorted(
+    return sorted(
         found.values(),
         key=lambda refresh: (
             refresh.indexed_count is None,
@@ -181,31 +180,29 @@ def _published_chroma_refreshes(
             refresh.target.base_id,
         ),
     )
-    return ChromaEraDiscovery(refreshes, complete=complete)
 
 
 type _ChromaCandidate = tuple[str, Config, ToolExecutionIdentity | None, str | None]
 
 
-def _chroma_candidates(config: Config, runtime_paths: RuntimePaths) -> Iterator[_ChromaCandidate | None]:
-    incomplete = False
-
-    def mark_incomplete() -> None:
-        nonlocal incomplete
-        incomplete = True
-
+def _chroma_candidates(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    on_incomplete: Callable[[], None],
+) -> Iterator[_ChromaCandidate]:
     for base_id, identity in configured_knowledge_instances(
         config,
         runtime_paths,
         include=lambda base: base.mode == "semantic",
-        on_incomplete=mark_incomplete,
+        on_incomplete=on_incomplete,
     ):
         yield base_id, config, identity, identity.agent_name if identity is not None else None
     for agent, identity in agent_execution_instances(
         config,
         runtime_paths,
         config.agents,
-        on_incomplete=mark_incomplete,
+        on_incomplete=on_incomplete,
     ):
         try:
             file_memory = resolve_agent_file_memory_knowledge(agent, config, runtime_paths, identity)
@@ -213,14 +210,23 @@ def _chroma_candidates(config: Config, runtime_paths: RuntimePaths) -> Iterator[
                 yield file_memory.base_id, file_memory.config, identity, agent
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Could not inspect a file-memory knowledge publication", agent=agent, error=str(exc))
-            mark_incomplete()
-    if incomplete:
-        yield None  # Discovery could not enumerate every binding.
+            on_incomplete()
 
 
 def chroma_era_refreshes(config: Config, runtime_paths: RuntimePaths) -> ChromaEraDiscovery:
     """Find every configured binding still published from Chroma, without inspecting orphaned indexes."""
-    return _published_chroma_refreshes(_chroma_candidates(config, runtime_paths), runtime_paths)
+    complete = True
+
+    def mark_incomplete() -> None:
+        nonlocal complete
+        complete = False
+
+    refreshes = _published_chroma_refreshes(
+        _chroma_candidates(config, runtime_paths, on_incomplete=mark_incomplete),
+        runtime_paths,
+        on_incomplete=mark_incomplete,
+    )
+    return ChromaEraDiscovery(refreshes, complete=complete)
 
 
 def retry_chroma_era_refreshes(
@@ -234,7 +240,7 @@ def retry_chroma_era_refreshes(
             for refresh in refreshes
         ),
         runtime_paths,
-    ).refreshes
+    )
 
 
 # LEGACY_COMPAT: Chroma-era knowledge index files.

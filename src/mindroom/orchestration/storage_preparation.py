@@ -34,10 +34,10 @@ from mindroom.workers.backends.legacy_state_root_mounts import retire_state_root
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.session_storage.legacy_agno3_conversion import StartupConversationPreparations
     from mindroom.storage_format import VolumeFormatStatus
 
 __all__ = ["prepare_configured_storage", "prepare_runtime_storage"]
@@ -51,7 +51,7 @@ async def prepare_runtime_storage(  # noqa: C901, PLR0912 - one ordered startup 
     start_probes: Callable[[], None] | None = None,
     before_conversion: Callable[[], Awaitable[None]] | None = None,
     initial_statuses: tuple[VolumeFormatStatus, ...] | None = None,
-    completed_conversations: StartupConversationPreparations | None = None,
+    completed_conversations: set[Path] | None = None,
 ) -> tuple[str, ...]:
     """Run pre-config startup migrations in the order they depend on.
 
@@ -127,7 +127,7 @@ async def prepare_configured_storage(
     config: Config,
     *,
     initial_statuses: tuple[VolumeFormatStatus, ...] | None = None,
-    completed_conversations: StartupConversationPreparations | None = None,
+    completed_conversations: set[Path] | None = None,
 ) -> tuple[str, ...]:
     """Convert configured stores before the runtime or its services use them."""
     statuses = initial_statuses or await run_blocking_until_complete(check_storage_format, runtime_paths)

@@ -151,7 +151,7 @@ async def test_sqlite_startup_prepares_an_existing_database_once(tmp_path: Path)
         "connect_conversation_database",
         wraps=connect_conversation_database,
     ) as opened:
-        completed: set[tuple[Path, bool]] = set()
+        completed: set[Path] = set()
         assert not await prepare_runtime_storage(paths, completed_conversations=completed)
         late = create_session_storage("late", config, paths, None)
         assert not await prepare_configured_storage(paths, config, completed_conversations=completed)
@@ -1220,14 +1220,14 @@ async def test_post_config_sweep_upgrades_an_empty_configured_team_database(
 
         with monkeypatch.context() as denied:
             denied.setattr(Path, "lstat", deny_sessions)
-            completed: set[tuple[Path, bool]] = set()
+            completed: set[Path] = set()
             pre = await prepare_runtime_storage(paths, completed_conversations=completed)
             post = await prepare_configured_storage(paths, config, completed_conversations=completed)
             assert any(blocker.startswith("conversation_storage: skipped") for blocker in pre)
             assert "conversation_storage: skipped team crew: PermissionError" in post
             [status] = finalize_storage_format(paths, blockers=(*pre, *post))
             assert not status.stamp_path.exists()
-    completed: set[tuple[Path, bool]] = set()
+    completed: set[Path] = set()
     await prepare_runtime_storage(paths, completed_conversations=completed)
     with closing(sqlite3.connect(database)) as db:
         assert layout_version(db, names) == 3

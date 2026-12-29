@@ -775,7 +775,7 @@ async def _prepare_postgres_storage(paths: RuntimePaths, config: Config) -> tupl
 
     try:
         initial_statuses = check_storage_format(paths)
-        completed_conversations: set[tuple[Path, bool]] = set()
+        completed_conversations: set[Path] = set()
         before = await prepare_runtime_storage(
             paths,
             before_conversion=pin_config,
@@ -809,9 +809,9 @@ async def test_postgres_startup_skips_only_the_sweeps_on_converged_volumes(
     primary = tmp_path / "data"
     session = tmp_path / "sessions" if session_version is not None else None
     paths = _paths(primary, session)
-    _write(primary / "tracking/storage_format.json", json.dumps({"format_version": primary_version}).encode())
-    if session is not None:
-        _write(session / "tracking/storage_format.json", json.dumps({"format_version": session_version}).encode())
+    _stamp(primary, primary_version)
+    if session is not None and session_version is not None:
+        _stamp(session, session_version)
     with (
         patch.object(storage_preparation, "migrate_knowledge_index_state") as knowledge,
         patch.object(storage_preparation, "migrate_docker_worker_metadata") as docker,
