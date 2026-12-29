@@ -14129,6 +14129,8 @@ depends_on = [
     "mindroom.mcp_gateway.selection",
     "mindroom.mcp_gateway.execution",
     "mindroom.config.tool_aliases",
+    "mindroom.api.openai_compat",
+    "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.api.app_state",
 ]

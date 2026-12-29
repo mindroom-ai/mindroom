@@ -197,7 +197,7 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.plugins import publish_plugins
-from mindroom.tool_system.runtime_context import member_tool_scope, tool_runtime_context
+from mindroom.tool_system.runtime_context import member_tool_scope, payload_logging_vetoed, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -7756,6 +7756,7 @@ async def _cold_cache_reply_model(
     cold_cache_enabled: bool = True,
     thread_id: str | None = "$event",
     replies: int = 1,
+    observe_selection: Callable[[AgentBot, Config], Awaitable[None]] | None = None,
 ) -> tuple[list[str | None], list[dict[str, object]]]:
     """Run replies for a cold-cache agent and return the models they used and the selector calls."""
     bot = _bot(tmp_path)
@@ -7786,6 +7787,8 @@ async def _cold_cache_reply_model(
 
     async def fake_select(settings: ColdCacheConfig, *, cheap_model: str, **kwargs: object) -> str:
         selector_calls.append({"cheap_model": cheap_model, "threshold": settings.threshold, **kwargs})
+        if observe_selection is not None:
+            await observe_selection(bot, config)
         return cheap_model
 
     async def fake_ai_response(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> str:
@@ -7830,6 +7833,34 @@ async def test_cold_cache_model_used_for_reply(tmp_path: Path) -> None:
     assert call["idle_seconds"] is None
     assert call["context"] == ()
     assert call["prompt"] == "hello"
+
+
+@pytest.mark.asyncio
+async def test_cold_cache_selection_uses_the_live_logging_veto(tmp_path: Path) -> None:
+    """A held selection uses the same live veto as provider warnings and request logs, not its pinned config."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    decisions: list[bool] = []
+    owners: list[AgentBot] = []
+
+    async def observe(bot: AgentBot, pinned: Config) -> None:
+        decisions.append(payload_logging_vetoed(pinned))
+        owners.append(bot)
+        entered.set()
+        await release.wait()
+        decisions.append(payload_logging_vetoed(pinned))
+
+    async with asyncio.TaskGroup() as tasks:
+        reply = tasks.create_task(_cold_cache_reply_model(tmp_path, observe_selection=observe))
+        await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        [bot] = owners
+        live = bot.config.model_copy(deep=True)
+        live.agents["general"].log_llm_requests = False
+        bot.orchestrator.config = live
+        release.set()
+
+    assert decisions == [False, True]
+    assert reply.result()[0] == ["cheap"]
 
 
 @pytest.mark.asyncio

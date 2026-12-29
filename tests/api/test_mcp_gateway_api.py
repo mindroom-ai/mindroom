@@ -41,6 +41,7 @@ from mindroom.tool_system.plugins import ConfigPlugins
 from mindroom.tool_system.runtime_context import current_execution_identity
 from tests.api.conftest import commit_tool_change, trusted_upstream_jwks, trusted_upstream_jwt, trusted_upstream_jwt_key
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.runtime_fixture_helpers import flush_tool_call_logs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -540,6 +541,91 @@ def test_native_dispatch_rejects_changed_publication(
     else:
         assert events == ["close"], "Stale provider body ran after configuration publication"
         assert result == {"error": {"code": "tool_unavailable", "message": "This tool is currently unavailable."}}
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["success", "raised"])
+@pytest.mark.parametrize("opt_out", [False, True], ids=["inherited", "opt-out"])
+def test_native_dispatch_diagnostics_follow_reload_after_tool_entry(
+    gateway_client: TestClient,
+    gateway_app: FastAPI,
+    signed_headers: Callable[[str], dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    raises: bool,
+    opt_out: bool,
+) -> None:
+    """An admitted tool's result and failure stay the same, but payload diagnostics follow a later opt-out."""
+    state = config_lifecycle.require_api_state(gateway_app)
+    paths = state.snapshot.runtime_paths
+    assert state.snapshot.runtime_config is not None
+    payload = state.snapshot.runtime_config.authored_model_dump()
+    payload.setdefault("debug", {})["log_llm_requests"] = not raises
+    commit_tool_change(payload, paths)
+    token = _exchange(gateway_client, *_code(gateway_client, signed_headers("alice"))).json()["access_token"]
+    entered = threading.Event()
+    release = threading.Event()
+    arguments = {"value": "synthetic argument"}
+    detail = "synthetic tool output"
+
+    async def diagnostic(value: str) -> str:
+        assert value == arguments["value"]
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 10), "Tool was never released"
+        if raises:
+            raise ValueError(detail)
+        return detail
+
+    monkeypatch.setattr(
+        toolkit_builder,
+        "build_agent_toolkit",
+        lambda *_args, **_kwargs: Toolkit(name="calculator", tools=[diagnostic]),
+    )
+    with capture_logs() as logs, ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(
+            gateway_client.post,
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "invoke_tool",
+                    "arguments": {
+                        "agent": "personal",
+                        "toolkit": "calculator",
+                        "function": "diagnostic",
+                        "arguments": arguments,
+                    },
+                },
+            },
+            headers={**MCP_HEADERS, "Authorization": f"Bearer {token}"},
+        )
+        try:
+            assert entered.wait(10), "Authorized tool never entered"
+            if opt_out:
+                payload["agents"]["personal"]["log_llm_requests"] = False
+                commit_tool_change(payload, paths)
+        finally:
+            release.set()
+        response = pending.result(timeout=10)
+
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]["structuredContent"]
+    if raises:
+        assert result == {"error": {"code": "tool_unavailable", "message": "This tool is currently unavailable."}}
+        [warning] = [entry for entry in logs if entry["event"] == "tool_call_failed"]
+        assert warning["error_type"] == "ValueError"
+        assert (detail in warning["error_message"]) is not opt_out
+    else:
+        assert result == {"result": detail}
+
+    flush_tool_call_logs()
+    raw = (paths.storage_root / "tracking" / "tool_calls.jsonl").read_text(encoding="utf-8")
+    [record] = [json.loads(line) for line in raw.splitlines()]
+    assert record["success"] is not raises
+    assert record["arguments"] == ({} if opt_out else arguments)
+    assert record["duration_ms"] >= 0
+    assert (detail in raw) is not opt_out
 
 
 @pytest.mark.parametrize("operation", ["get_tool", "invoke_tool"])
