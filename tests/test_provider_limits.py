@@ -2753,6 +2753,45 @@ def test_fit_to_device_budget_progressive_shedding_order() -> None:
     assert len(stage3["accounts"][0]["model_keys"]) < 40
 
 
+@pytest.mark.parametrize(
+    ("base_cost", "codex_cost", "claude_cost", "expected_cost"),
+    [(None, None, None, None), (None, None, 0.0, 0.0), (0.1001, 0.2, 0.3, 0.6001)],
+)
+def test_fit_to_device_budget_keeps_totals_when_accounts_are_evicted(
+    base_cost: float | None,
+    codex_cost: float | None,
+    claude_cost: float | None,
+    expected_cost: float | None,
+) -> None:
+    """Evicting v1 account rows must not lose known seven-day usage or change the source snapshot."""
+    retained = {"id": "codex:default", "model_keys": [], "tokens_7d": 19, "cost_usd_7d": 0.5}
+    payload: dict[str, object] = {
+        "partial": False,
+        "accounts": [
+            retained | {"model_keys": ["shared"]},
+            {"id": "codex:2", "model_keys": [], "tokens_7d": 2, "cost_usd_7d": None},
+            {"id": "codex:provider", "model_keys": [], "tokens_7d": 10, "cost_usd_7d": codex_cost},
+            {"id": "claude_code:provider", "model_keys": [], "tokens_7d": 0, "cost_usd_7d": claude_cost},
+        ],
+        "daily_7d": [{"day": "2026-11-23", "by_account": {"codex:provider": 10}, "unattributed_tokens": 4}],
+        "unattributed_tokens_7d": 4,
+        "unattributed_cost_usd_7d": base_cost,
+    }
+    expected = payload | {
+        "partial": True,
+        "accounts": [retained],
+        "daily_7d": [],
+        "unattributed_tokens_7d": 16,
+        "unattributed_cost_usd_7d": expected_cost,
+    }
+    original = json.dumps(payload)
+    max_bytes = len(json.dumps(expected).encode("utf-8"))
+    fitted = fit_to_device_budget(payload, max_bytes=max_bytes)
+    assert fitted == expected
+    assert len(json.dumps(fitted).encode("utf-8")) <= max_bytes
+    assert json.dumps(payload) == original
+
+
 @pytest.mark.asyncio
 async def test_single_pass_clamped_cache_read_reconciles_accounts_models_and_agents(
     tmp_path: Path,

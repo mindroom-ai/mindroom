@@ -521,11 +521,23 @@ def _encoded_size(payload: Mapping[str, object]) -> int:
     return len(json.dumps(payload).encode("utf-8"))
 
 
+def _fold_evicted_usage(payload: dict[str, object], account: object) -> None:
+    if not isinstance(account, dict):
+        return
+    if isinstance(tokens := account.get("tokens_7d"), int) and tokens:
+        base_tokens = payload.get("unattributed_tokens_7d")
+        payload["unattributed_tokens_7d"] = (base_tokens if isinstance(base_tokens, int) else 0) + tokens
+    if isinstance(cost := account.get("cost_usd_7d"), (int, float)):
+        base_cost = payload.get("unattributed_cost_usd_7d")
+        payload["unattributed_cost_usd_7d"] = round((base_cost if isinstance(base_cost, (int, float)) else 0) + cost, 4)
+
+
 def fit_to_device_budget(payload: dict[str, object], max_bytes: int = 48_000) -> dict[str, object]:
     """Fit a serialized snapshot under ``max_bytes`` UTF-8 by shedding rich analytics, ``daily_7d``, then ``model_keys``.
 
     Stripping optional additive rich analytics (stage 1) leaves ``partial`` unchanged; ``partial`` flips to ``True``
     only once core payload fields (``daily_7d``, ``model_keys``, or ``accounts``) are dropped.
+    Evicted accounts' seven-day totals are folded into Unattributed.
     """
     result = copy.deepcopy(payload)
     if _encoded_size(result) <= max_bytes:
@@ -552,5 +564,5 @@ def fit_to_device_budget(payload: dict[str, object], max_bytes: int = 48_000) ->
                 break
             longest["model_keys"].pop()
         while _encoded_size(result) > max_bytes and accounts:
-            accounts.pop()
+            _fold_evicted_usage(result, accounts.pop())
     return result
