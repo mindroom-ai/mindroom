@@ -167,6 +167,10 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         ("How do I turn on encryption?", "room-encryption"),
         ("How do I make text bold?", "shortcuts-composer"),
         ("How do I reset zoom?", "shortcuts-general"),
+        ("How do I call someone?", "voice-call"),
+        ("How do I send a voice message on my phone?", "voice-message"),
+        ("How do I hide a thread from the list for a day?", "snooze-thread"),
+        ("How do I start a new conversation in a room?", "start-thread"),
     ],
 )
 def test_published_guides_answer_common_questions(query: str, guide_id: str) -> None:

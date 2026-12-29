@@ -7738,18 +7738,14 @@
         "keybind",
         "hotkey",
         "keypress",
-        "Send message",
-        "New line",
-        "Edit your last message (in an empty composer)",
-        "Hold to record a voice message, tap to start or send",
-        "Dictate to composer",
-        "AI edit",
-        "Bold",
-        "Italic",
-        "Underline",
-        "Strike Through",
-        "Inline code",
-        "Spoiler"
+        "bold",
+        "italic",
+        "underline",
+        "strikethrough",
+        "spoiler",
+        "formatting",
+        "newline",
+        "dictate"
       ],
       "links": [
         {
@@ -7767,18 +7763,7 @@
         "keybind",
         "hotkey",
         "keypress",
-        "Search and commands",
-        "Search messages",
-        "Find in conversation",
-        "Find next",
-        "Find previous",
-        "Open settings",
-        "Show keyboard shortcuts",
-        "Show or hide the room list",
-        "Go to the call",
-        "Zoom in",
-        "Zoom out",
-        "Reset zoom"
+        "zoom"
       ],
       "links": [
         {
@@ -7796,22 +7781,9 @@
         "keybind",
         "hotkey",
         "keypress",
-        "Previous room",
-        "Next room",
-        "Previous unread room",
-        "Next unread room",
-        "Move the focused room or space up",
-        "Move the focused room or space down",
-        "Focus the previous thread",
-        "Focus the next thread",
-        "Go to the threads, then open the focused one",
-        "Open the focused thread in a second column",
-        "Choose the recommended answer",
-        "Leave the open thread, then the threads",
-        "Show or hide members",
-        "Mark as read and go to the composer",
-        "Resolve or reopen the open or focused thread",
-        "Undo thread resolve"
+        "next",
+        "previous",
+        "jump"
       ],
       "links": [
         {
@@ -7828,8 +7800,7 @@
       "keywords": [
         "keybind",
         "hotkey",
-        "keypress",
-        "Search settings"
+        "keypress"
       ],
       "links": [
         {
