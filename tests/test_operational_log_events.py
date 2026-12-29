@@ -271,7 +271,7 @@ async def test_tool_call_failed_keeps_its_name_and_fields() -> None:
     with capture_logs() as logs, pytest.raises(ValueError, match="boom"):
         await tool_policy(HookRegistry.empty())("explode", explode, {})
 
-    _assert_logged(logs, "tool_call_failed")
+    assert _assert_logged(logs, "tool_call_failed")["error_message"] == "boom"
 
 
 @pytest.mark.asyncio

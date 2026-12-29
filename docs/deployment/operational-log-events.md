@@ -254,7 +254,7 @@ A call stopped together with its turn logs `error_type` `CancelledError`.
 | `tool_name` | Name of the tool function |
 | `agent_name` | Agent that made the call, or `null` |
 | `error_type` | Class name of the error the tool raised |
-| `error_message` | The error's message, with credentials redacted |
+| `error_message` | The error's message, with credentials redacted, or a summary such as the error class and HTTP status for an arXiv API failure. |
 | `duration_ms` | Milliseconds from the call's start until it failed |
 | `correlation_id` | ID shared by the tool calls that answer one message |
 | `channel` | `matrix`, `openai_compat`, `headless`, `mcp`, or `null` |

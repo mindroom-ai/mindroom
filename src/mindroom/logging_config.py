@@ -37,6 +37,7 @@ __all__ = [
     "current_log_file",
     "exception_frames",
     "exception_log_fields",
+    "exception_log_label",
     "get_logger",
     "setup_logging",
     "setup_subprocess_logging",
@@ -204,16 +205,6 @@ _SDK_LOG_TARGETS: dict[str, dict[str, tuple[int, ...]]] = {
 }
 
 
-def _sdk_error_label(error: BaseException, logger_name: str) -> str:
-    error_type = type(error).__name__
-    if logger_name == "arxiv" and sys.modules.get("arxiv") is not None:
-        from arxiv import HTTPError  # noqa: PLC0415 - keep the optional SDK out of logging startup
-
-        if isinstance(error, HTTPError):
-            return f"{error_type} (HTTP {error.status})"
-    return error_type
-
-
 def _scrub_sdk_request_record(record: logging.LogRecord) -> bool:
     """Scrub only the query and error arguments of known outbound request records."""
     if not isinstance(record.msg, str) or not isinstance(record.args, tuple):
@@ -226,7 +217,8 @@ def _scrub_sdk_request_record(record: logging.LogRecord) -> bool:
         if index in targets:
             args[index] = str(arg).partition("?")[0]
         elif isinstance(arg, BaseException):
-            args[index] = _sdk_error_label(arg, record.name)
+            label = exception_log_label(arg) if record.name == "arxiv" else None
+            args[index] = label or type(arg).__name__
     record.args = tuple(args)
     return True
 
@@ -704,6 +696,19 @@ def exception_log_fields(error: BaseException) -> dict[str, object]:
         "error_shape": text_shape(str(error)),
         "error_frames": exception_frames(error),
     }
+
+
+def exception_log_label(error: BaseException) -> str | None:
+    """Return a log label for known exceptions whose messages include request queries."""
+    if sys.modules.get("arxiv") is None:
+        return None
+    from arxiv import ArxivError, HTTPError  # noqa: PLC0415 - keep the optional SDK out of logging startup
+
+    if isinstance(error, HTTPError):
+        return f"{type(error).__name__} (HTTP {error.status})"
+    if isinstance(error, ArxivError):
+        return type(error).__name__
+    return None
 
 
 class _Logger:

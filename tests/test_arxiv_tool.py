@@ -14,10 +14,14 @@ import arxiv
 import pytest
 import requests
 from reportlab.pdfgen import canvas
+from structlog.testing import capture_logs
 
 from mindroom.custom_tools import arxiv as arxiv_module
 from mindroom.custom_tools.arxiv import _download_pdf
+from mindroom.hooks.registry import HookRegistry
 from mindroom.tools.arxiv import arxiv_tools
+from tests.agent_tool_helpers import tool_policy
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -152,11 +156,13 @@ def test_search_and_page_bounds(
     assert zero_pages[0]["content"] == []
 
 
-def test_arxiv_retry_logs_keep_http_status_without_the_query(
+@pytest.mark.asyncio
+async def test_arxiv_failed_search_logs_keep_http_status_without_the_query(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
 ) -> None:
-    """Exercise the SDK's actual page and retry logs without sending a request externally."""
+    """An exhausted SDK search keeps the status but not the query in ordinary logs."""
     query = "invented search 雪"
 
     def send(_session: requests.Session, request: requests.PreparedRequest, **_kwargs: object) -> requests.Response:
@@ -167,16 +173,37 @@ def test_arxiv_retry_logs_keep_http_status_without_the_query(
         return response
 
     monkeypatch.setattr(requests.Session, "send", send)
-    client = arxiv.Client(delay_seconds=0, num_retries=1)
-    with caplog.at_level(logging.DEBUG, logger="arxiv"), pytest.raises(arxiv.HTTPError, match="HTTP 429"):
-        list(client.results(arxiv.Search(query=query)))
+    toolkit = arxiv_tools()()
+    toolkit.client.delay_seconds = 0
+    toolkit.client.num_retries = 1
+    runtime_paths = test_runtime_paths(tmp_path)
+    bridge = tool_policy(HookRegistry.empty(), runtime_paths=runtime_paths)
 
-    assert caplog.messages == [
+    async def search(query: str) -> str:
+        return toolkit.arxiv_search(query)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="arxiv"),
+        capture_logs() as logs,
+        pytest.raises(arxiv.HTTPError, match="HTTP 429") as exc_info,
+    ):
+        await bridge("arxiv_search", search, {"query": query})
+
+    assert [record.getMessage() for record in caplog.records if record.name == "arxiv"] == [
         "Requesting page (first: True, try: 0): https://export.arxiv.org/api/query",
         "Got error (try 0): HTTPError (HTTP 429)",
         "Requesting page (first: True, try: 1): https://export.arxiv.org/api/query",
         "Giving up (try 1): HTTPError (HTTP 429)",
     ]
+    assert exc_info.value.retry == 1
+    assert parse_qs(urlparse(exc_info.value.url).query)["search_query"] == [query]
+    flush_tool_call_logs()
+    log_path = runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
+    assert json.loads(log_path.read_text(encoding="utf-8"))["error_message"] == str(exc_info.value)
+
+    [warning] = [entry for entry in logs if entry["event"] == "tool_call_failed"]
+    assert warning["error_type"] == "HTTPError"
+    assert warning["error_message"] == "HTTPError (HTTP 429)"
 
 
 @pytest.mark.usefixtures("arxiv_http")
