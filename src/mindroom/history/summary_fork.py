@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.history.policy import fork_input_limit_tokens
 from mindroom.history.request_messages import request_layout, scope_history_messages
+from mindroom.history.summary_focus import format_summary_body_budget
 from mindroom.history.summary_message import compaction_summary_text, is_scope_summary
 from mindroom.history.types import replayed_summary_text
 from mindroom.llm.errors import WarmCacheUnavailableError
@@ -115,7 +116,13 @@ def holds_fold_basis(
     )
 
 
-def _build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt_kept: bool = True) -> str:
+def _build_fork_compaction_prompt(
+    summary_prompt: str,
+    *,
+    mid_turn: bool,
+    prompt_kept: bool,
+    summary_body_tokens: int | None,
+) -> str:
     """Wrap ``summary_prompt`` verbatim with no-tool-call, no-reply fork compaction framing."""
     if mid_turn and not prompt_kept:
         scope_note = (
@@ -145,7 +152,7 @@ def _build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt
         "- Any earlier `<compacted_history>...</compacted_history>` message above is `<previous_summary>`.\n"
         "- The conversation messages and tool activity after it (excluding this compaction directive) are `<new_conversation>`.\n"
         f"- {scope_note}\n\n"
-        f"{summary_prompt}"
+        f"{summary_prompt}{format_summary_body_budget(summary_body_tokens)}"
     )
 
 
@@ -179,6 +186,7 @@ def prepare_fork_request(
     *,
     summary_prompt: str,
     summary_model_identity: ModelIdentity,
+    summary_body_tokens: int | None = None,
     now: float | None = None,
     fork_only: bool = False,
     clock: Callable[[], float] = time.time,
@@ -191,7 +199,14 @@ def prepare_fork_request(
     prompt_message = Message(
         role="user",
         content=render_transient_context(
-            [_build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn, prompt_kept=fork.prompt_kept)],
+            [
+                _build_fork_compaction_prompt(
+                    summary_prompt,
+                    mid_turn=fork.mid_turn,
+                    prompt_kept=fork.prompt_kept,
+                    summary_body_tokens=summary_body_tokens,
+                ),
+            ],
         ),
     )
     fork_request = compaction_fork_request(

@@ -6038,6 +6038,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summary_fork"
 depends_on = [
+    "mindroom.history.summary_focus",
     "mindroom.native_compaction",
     "mindroom.history.policy",
     "mindroom.history.request_messages",
@@ -6065,6 +6066,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summary_call"
 depends_on = [
+    "mindroom.history.replay",
     "mindroom.native_compaction",
     "mindroom.cancellation",
     "mindroom.history.types",
@@ -15239,6 +15241,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.history.summary_call",
     "mindroom.plugin_loop_hooks",
     "mindroom.history.context_gauge",
     "mindroom.history.native_checkpoint",
@@ -18639,7 +18642,7 @@ visibility = ["mindroom.ai", "mindroom.history.mid_turn_compaction", "mindroom.l
 [[modules]]
 path = "mindroom.history.summary_focus"
 depends_on = ["mindroom.token_counting.counts"]
-visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
+visibility = ["mindroom.history.manual", "mindroom.history.summarizer", "mindroom.history.summary_fork"]
 
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
