@@ -57,7 +57,7 @@ from mindroom.constants import EXECUTION_ENV_TOOL_NAMES
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.file_access import agent_file_access
 from mindroom.logging_config import get_logger
-from mindroom.media_delivery import view_agent_image
+from mindroom.media_delivery import media_error, view_agent_media
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.runtime_env_policy import (
     CONTROL_STATE_PATH_ENV,
@@ -81,7 +81,7 @@ from mindroom.timing import elapsed_ms_between, elapsed_ms_since
 from mindroom.tool_jobs.control import JobControl, job_control_context, job_owns_execution
 from mindroom.tool_system.declarations import ToolManagedInitArg, ToolMetadata, ToolValidationInfo
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
-from mindroom.tool_system.media_transport import encode_media_result
+from mindroom.tool_system.media_transport import encode_media_result, media_limits
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
@@ -2327,7 +2327,7 @@ async def save_attachment_to_worker(  # noqa: PLR0911
 
 @router.post("/view-file")
 async def view_file_in_worker(request: Request, payload: ViewFileRequest) -> ViewFileResponse | WorkerFailure:
-    """View an image only after resolving the request's workspace."""
+    """View media only after resolving the request's workspace."""
     route = await _prepare_route_beside_setup(request.app, payload)
     if isinstance(route, WorkerFailure):
         return route
@@ -2343,8 +2343,12 @@ async def view_file_in_worker(request: Request, payload: ViewFileRequest) -> Vie
 
 
 def _view_file_result_envelope(path: str, workspace: Path, file_access: FileAccess) -> dict[str, object]:
-    """Read, decode, and encode one image outside the runner event loop."""
-    return encode_media_result(view_agent_image(path, workspace=workspace, file_access=file_access))
+    """Prepare and encode a media result outside the runner event loop."""
+    result = view_agent_media(path, workspace=workspace, file_access=file_access)
+    _, item_limit, _ = media_limits()
+    if result.videos and len(result.videos[0].content or b"") > item_limit:
+        result = media_error(f"Video exceeds the worker's {item_limit}-byte transfer limit.", metadata={"path": path})
+    return encode_media_result(result)
 
 
 async def _execute_worker_browser(

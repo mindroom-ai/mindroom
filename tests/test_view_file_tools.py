@@ -5,18 +5,23 @@ import json
 import stat
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from PIL import Image
 
+from mindroom.agent_loop.tools import media_follow_up
 from mindroom.attachments.storage import load_attachment, register_local_attachment
 from mindroom.config.models import FileAccess, ModelConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.llm.media import Video
+from mindroom.llm.messages import Message
 from mindroom.tool_system import media_attachments
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from tests.support.delivery import patch_send_file_outcome
+from tests.support.video import clip_bytes
 from tests.test_attachments_tool import _tool_context
 from tests.test_media_delivery import image_bytes
 
@@ -120,14 +125,18 @@ async def test_view_file_requires_a_path(tmp_path: Path, path: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_attachment_view_denies_wrong_room_even_when_listed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["image", "video"])
+async def test_get_attachment_view_denies_wrong_room_even_when_listed(
+    tmp_path: Path,
+    kind: Literal["image", "video"],
+) -> None:
     """Viewing an attachment from another room fails even when the context lists its ID."""
-    path = tmp_path / "image.png"
-    path.write_bytes(image_bytes())
+    path = tmp_path / ("image.png" if kind == "image" else "clip.mp4")
+    path.write_bytes(image_bytes() if kind == "image" else clip_bytes())
     record = register_local_attachment(
         tmp_path,
         path,
-        kind="image",
+        kind=kind,
         room_id="!elsewhere:localhost",
         thread_id="$thread:localhost",
     )
@@ -244,3 +253,68 @@ async def test_retained_copy_is_created_with_private_permissions(
     saved = list((tmp_path / "incoming_media").glob("att_*"))
     assert len(saved) == 1
     assert stat.S_IMODE(saved[0].stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_view_video_retains_original_and_reopens_without_registering_again(tmp_path: Path) -> None:
+    """The one path viewer returns original video bytes through the ordinary media follow-up."""
+    data = clip_bytes()
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(data)
+    context = _tool_context(tmp_path)
+    tools = AttachmentTools(tool_output_workspace_root=tmp_path)
+    with tool_runtime_context(context):
+        result = await tools.view_file(path=source.name)
+        assert result.videos
+        assert not result.images
+        assert result.videos[0].content == source.read_bytes() == data
+        receipt = json.loads(result.content)
+        assert receipt["view_status"] == "ready"
+        handle = receipt["attachment_id"]
+        assert handle == result.videos[0].id
+        source.unlink()
+        reopened = await tools.attachment("get", attachment_id=handle, view=True)
+        saved = await tools.attachment("get", attachment_id=handle, mindroom_output_path="copy.mp4")
+    assert isinstance(reopened, ToolValue)
+    assert reopened.videos == result.videos
+    assert (tmp_path / "copy.mp4").read_bytes() == data
+    assert json.loads(saved)["status"] == "ok"
+    assert context.runtime_attachment_ids == [handle]
+    follow_up = media_follow_up([Message(role="tool", content=result.content, videos=list(result.videos))])
+    assert follow_up is not None
+    assert follow_up.role == "user"
+    assert follow_up.videos == list(result.videos)
+
+
+@pytest.mark.asyncio
+async def test_video_view_without_room_or_storage_does_not_require_a_handle(tmp_path: Path) -> None:
+    """Headless runs can view a workspace video without registering an attachment."""
+    (tmp_path / "clip.mp4").write_bytes(data := clip_bytes())
+    result = await AttachmentTools(tool_output_workspace_root=tmp_path).view_file(path="clip.mp4")
+    assert result.videos
+    assert result.videos[0].content == data
+    assert "attachment_id" not in json.loads(result.content)
+
+
+@pytest.mark.asyncio
+async def test_worker_video_authority_uses_only_inline_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker cannot assign a primary ID or cause its supplied path or metadata to be used."""
+
+    def worker_result(**_kwargs: object) -> ToolValue:
+        receipt = {"view_status": "ready", "path": str(tmp_path / "primary.mp4"), "attachment_id": "att_foreign"}
+        return ToolValue(content=json.dumps(receipt), videos=(Video(id="att_foreign", content=data),))
+
+    data = clip_bytes()
+    (tmp_path / "primary.mp4").write_bytes(b"different primary bytes")
+    monkeypatch.setattr("mindroom.custom_tools.attachments.view_file_from_worker", worker_result)
+    context = _tool_context(tmp_path)
+    tools = AttachmentTools(runtime_paths=context.runtime_paths, workspace_in_worker=True)
+    with tool_runtime_context(context):
+        result = await tools.view_file(path="clip.mp4")
+    receipt = json.loads(result.content)
+    assert receipt["path"] == "clip.mp4"
+    handle = receipt["attachment_id"]
+    assert handle != "att_foreign"
+    assert handle == result.videos[0].id
+    assert (retained := load_attachment(tmp_path, handle)) is not None
+    assert retained.local_path.read_bytes() == data

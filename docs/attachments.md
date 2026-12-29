@@ -95,7 +95,7 @@ agents:
 | `attachment(action="get", attachment_id=..., mindroom_output_path=None, view=False)` | Return metadata, save the file into the workspace, or show its content to the model |
 | `attachment(action="register", path=...)` | Turn a local file into a new attachment ID for this conversation |
 | `attachment(action="inline_image", ...)` (`attachment_id=...` or `path=...`, `alt=None`) | Upload an image (by context `attachment_id` or local `path`) and return Markdown to embed it in a reply |
-| `view_file(path)` | Show an image from the workspace to the model |
+| `view_file(path)` | Show an image or video from the workspace to the model |
 
 ```python
 attachment(action="list")
@@ -120,7 +120,11 @@ The model and its provider must support that media type and may have stricter li
 `view=True` cannot be combined with `mindroom_output_path`.
 If the model cannot take the media, the agent is told so and can save the file and use other extraction or transcription tools instead.
 
-`view_file` shows one image to the calling model in one call; to view an attachment, use `attachment(action="get", attachment_id=..., view=True)`, and use `read_file` for ordinary text and code.
+`view_file` opens an image or video for the calling model.
+To view a retained attachment, use `attachment(action="get", attachment_id=..., view=True)`.
+Use `read_file` for ordinary text and code.
+Video views retain the original bytes and require a provider that can inspect video.
+A worker can return up to 10 MiB per media item.
 Workspace paths resolve inside the agent's worker when it has one, otherwise inside its workspace, or in a [headless run](headless.md#files) with a `workdir`, inside that directory.
 Turns without a Matrix room, in [headless runs](headless.md) and through the [OpenAI-compatible API](openai-api.md), offer `view_file` alone of the `attachments` functions.
 It accepts PNG, JPEG, GIF, and WebP images up to 20 MiB and 40 million pixels.

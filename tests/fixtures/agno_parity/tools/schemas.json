@@ -586,7 +586,7 @@
       },
       {
         "name": "view_file",
-        "description": "View an image in your own model context without posting or invoking another model.\nTo view an attachment ID, use attachment(action=\"get\", attachment_id=..., view=True) instead.\nPNG, JPEG, GIF and WebP images are supported, up to 20 MiB and 40 million pixels.\nLarge images are resized to 2048 pixels; animation uses its first frame, with disclosure.\nThe source path and a reusable attachment handle are retained when available.\nUse read_file for ordinary text/code; use matrix_message only when sharing is requested.",
+        "description": "View an image or video in model context without posting.\nTo view an attachment ID, use attachment(action=\"get\", attachment_id=..., view=True) instead.\nImages (PNG, JPEG, GIF, WebP) are limited to 20 MiB and 40 million pixels.\nLarge images shrink to 2048 pixels; animation shows only its first frame.\nVideo keeps the original bytes and needs a provider that can read it.\nReturns a reusable attachment handle where supported.\nUse read_file for ordinary text/code; use matrix_message only when sharing is requested.",
         "parameters": {
           "type": "object",
           "properties": {

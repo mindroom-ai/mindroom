@@ -1,8 +1,4 @@
-"""Bounded image preparation shared by file viewing and browser captures.
-
-Only image media is supported here today; callers retain source artifacts and
-supply their own authorized resolution of files and attachment handles.
-"""
+"""Bounded media delivery from authorized files and image preparation for browser captures."""
 
 from __future__ import annotations
 
@@ -10,6 +6,8 @@ import io
 import json
 import os
 import warnings
+from dataclasses import replace
+from pathlib import PurePath
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -21,7 +19,7 @@ from mindroom.llm.image_encoding import (
     MAX_INLINE_IMAGE_BYTES,
     encode_png_or_jpeg,
 )
-from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image, Video, image_format, named_mime_type
 from mindroom.tool_system.tool_function import ToolValue
 
 if TYPE_CHECKING:
@@ -34,7 +32,8 @@ __all__ = [
     "SUPPORTED_IMAGE_FORMATS",
     "image_result",
     "media_error",
-    "view_agent_image",
+    "video_result",
+    "view_agent_media",
 ]
 
 # Untrusted images decode only in these formats, so Pillow never hands them to an external renderer such as Ghostscript.
@@ -117,17 +116,41 @@ def image_result(data: bytes, *, metadata: dict[str, object]) -> ToolValue:  # n
     )
 
 
-def _read_authorized_image(authorized: AuthorizedFile) -> bytes:
+def video_result(
+    data: bytes,
+    *,
+    filename: str,
+    metadata: dict[str, object],
+    mime_type: str | None = None,
+    attachment_id: str | None = None,
+) -> ToolValue:
+    """Return the original video bytes without decoding in the file viewer."""
+    if not data or len(data) > MAX_IMAGE_SOURCE_BYTES:
+        return media_error(
+            f"Video is empty or exceeds the {MAX_IMAGE_SOURCE_BYTES}-byte source limit.",
+            metadata=metadata,
+        )
+    mime = mime_type or named_mime_type(filename) or "video/unknown"
+    if not mime.startswith("video/"):
+        mime = "video/unknown"
+    receipt = {**metadata, "view_status": "ready", "view_kind": "video", "mime_type": mime, "size_bytes": len(data)}
+    video = Video(content=data, mime_type=mime, format=PurePath(filename).suffix.lstrip(".").lower() or None)
+    if attachment_id is not None:
+        video = replace(video, id=attachment_id)
+    return ToolValue(content=json.dumps(receipt, sort_keys=True), videos=(video,))
+
+
+def _read_authorized_media(authorized: AuthorizedFile) -> bytes:
     """Read through directory descriptors so path swaps cannot escape the authorizing root."""
     with authorized.open() as file:
         if os.fstat(file.fileno()).st_size > MAX_IMAGE_SOURCE_BYTES:
-            message = f"Image exceeds the {MAX_IMAGE_SOURCE_BYTES}-byte source limit."
+            message = f"Media exceeds the {MAX_IMAGE_SOURCE_BYTES}-byte source limit."
             raise ValueError(message)
         return file.read(MAX_IMAGE_SOURCE_BYTES + 1)
 
 
-def view_agent_image(path: str, *, workspace: Path | None, file_access: FileAccess) -> ToolValue:
-    """Read one regular image under the agent's file access, resolving relative paths from the workspace."""
+def view_agent_media(path: str, *, workspace: Path | None, file_access: FileAccess) -> ToolValue:
+    """Read one regular image or video under the agent's file access, resolving relative paths from the workspace."""
     metadata: dict[str, object] = {"path": path}
     if not isinstance(path, str) or not path.strip():
         return media_error("path must be a non-empty string.", metadata=metadata)
@@ -138,15 +161,19 @@ def view_agent_image(path: str, *, workspace: Path | None, file_access: FileAcce
             path,
             workspace_root=workspace,
             file_access=file_access,
-            field_name="Image path",
+            field_name="Media path",
         )
         metadata["path"] = authorized.relative.as_posix() if file_access == "workspace" else authorized.display_path
-        data = _read_authorized_image(authorized)
+        data = _read_authorized_media(authorized)
     except ValueError as exc:
         return media_error(str(exc), metadata=metadata)
     except OSError:
         return media_error(
-            "Image file is missing, inaccessible, or outside the authorized workspace.",
+            "Media file is missing, inaccessible, or outside the authorized workspace.",
             metadata=metadata,
         )
+    filename = authorized.relative.name
+    mime = named_mime_type(filename)
+    if mime and mime.startswith("video/") and image_format(data) not in {"png", "jpeg", "gif", "webp"}:
+        return video_result(data, filename=filename, metadata=metadata, mime_type=mime)
     return image_result(data, metadata=metadata)

@@ -1,0 +1,37 @@
+"""Small synthetic videos for file and provider tests."""
+
+import io
+from fractions import Fraction
+
+import av
+from PIL import Image
+
+
+def clip_bytes(*, audio: bool = False, rotation: int = 0, start: int = 0) -> bytes:
+    """Make a two-second clip with a red left half and a blue then green right half."""
+    output = io.BytesIO()
+    with av.open(output, "w", format="mp4") as container:
+        video = container.add_stream("mpeg4", rate=4)
+        video.width, video.height = 64, 32
+        video.set_display_rotation(rotation)
+        sound = container.add_stream("aac", rate=24000, layout="mono") if audio else None
+        for index in range(8):
+            image = Image.new("RGB", (64, 32), "red")
+            image.paste("blue" if index < 4 else "lime", (32, 0, 64, 32))
+            frame = av.VideoFrame.from_image(image)
+            frame.pts = start * 4 + index
+            for packet in video.encode(frame):
+                container.mux(packet)
+        for packet in video.encode(None):
+            container.mux(packet)
+        if sound is not None:
+            frame = av.AudioFrame(format="s16", layout="mono", samples=48000)
+            frame.sample_rate = 24000
+            frame.time_base = Fraction(1, 24000)
+            frame.pts = start * 24000
+            frame.planes[0].update(b"\x00\x30" * 48000)
+            for packet in sound.encode(frame):
+                container.mux(packet)
+            for packet in sound.encode(None):
+                container.mux(packet)
+    return output.getvalue()
