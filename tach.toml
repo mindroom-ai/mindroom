@@ -11038,6 +11038,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_api"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.providers.pipeline",
     "mindroom.interactive_models",
     "mindroom.command_registry",
@@ -11095,6 +11096,7 @@ depends_on = [
     "mindroom.judgment.observation",
     "mindroom.run_telemetry",
     "mindroom.turn_origin",
+    "mindroom.workspaces",
 ]
 visibility = []
 

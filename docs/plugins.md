@@ -849,10 +849,12 @@ Each call is one request with no tools and no conversation history.
 
 ### Embedding with a configured model
 
-`build_embedder(config, runtime_paths)` returns an `Embedder` for `memory.embedder` and raises if AI policy blocks it or it cannot be constructed.
+`build_embedder(config, runtime_paths)` returns an `Embedder` for `memory.embedder` in the primary runtime and raises `RuntimeError` in a worker, which does not receive the embedder settings.
+A tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
 A successful build does not prove that the credentials work or the host is reachable; those failures can also surface when embedding.
 Construction can block while loading a provider SDK or a local model.
-AI policy is checked at construction, so build one embedder per operation rather than sharing one across agents or config reloads.
+Construction and each `embed` or `aembed` call check AI policy against live configuration when available and respect both the builder's and caller's scopes.
+An existing embedder never switches destinations after a reload, so build a new one to use a newly configured destination.
 
 ```python
 import asyncio

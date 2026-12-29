@@ -10,7 +10,17 @@ lists, and fails on a change to them until the change is pinned there with `PLUG
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 from mindroom.agent_loop.helper import HelperResult, complete_prompt
+from mindroom.ai_policy import (
+    current_ai_policy_scope,
+    rebind_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+    require_tags_allowed,
+    retained_destination,
+)
 from mindroom.approval.plugin_decisions import (
     ToolApprovalDecisionRefusedError,
     ToolApprovalDecisionResult,
@@ -239,6 +249,7 @@ from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     current_execution_identity,
     emit_custom_event,
+    live_runtime_config,
 )
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_functions
@@ -256,6 +267,12 @@ from mindroom.turns.interactive_answers import (
     InteractiveAnswerStatus,
     answer_interactive_question,
 )
+from mindroom.workspaces import runs_in_sandbox_runner
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from mindroom.embeddings.base import EmbeddingPurpose
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -514,8 +531,49 @@ __all__ = [
 ]
 
 
+@dataclass(frozen=True, slots=True)
+class _PluginEmbedder:
+    """Check plugin policy before delegating to the retained embedder."""
+
+    _inner: Embedder
+    _check_policy: Callable[[], None]
+
+    @property
+    def sends_batches(self) -> bool:
+        """Return whether one provider request can carry several texts."""
+        return self._inner.sends_batches
+
+    def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+        """Return one vector per text if policy still allows it."""
+        self._check_policy()
+        return self._inner.embed(texts, purpose=purpose)
+
+    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+        """Return one vector per text asynchronously if policy still allows it."""
+        self._check_policy()
+        return await self._inner.aembed(texts, purpose=purpose)
+
+
 def build_embedder(config: Config, runtime_paths: RuntimePaths) -> Embedder:
-    """Build the embedder configured under ``memory.embedder``, or raise if it cannot be built."""
+    """Build a primary-only ``memory.embedder`` client that checks AI policy before every call."""
+    if runs_in_sandbox_runner(runtime_paths):
+        msg = "build_embedder only works in the primary runtime; declare the tool with requires_primary_runtime=True."
+        raise RuntimeError(msg)
+
+    bound_scope = current_ai_policy_scope()
+    destination = config.memory.embedder.model_copy(deep=True)
+
+    def check_policy() -> None:
+        live = live_runtime_config() or config
+        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+            require_tags_allowed(
+                live.ai_policy,
+                purpose="embedding",
+                destination="memory.embedder",
+                tags=retained_destination(destination, live.memory.embedder).tags,
+            )
+
+    check_policy()
     from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
 
-    return create_configured_embedder(config, runtime_paths)
+    return _PluginEmbedder(create_configured_embedder(config, runtime_paths), check_policy)
