@@ -1946,6 +1946,61 @@ async def test_unloadable_dedicated_summary_model_uses_active_model(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backup_window", [6_000, 10_000], ids=["smaller", "same-size"])
+async def test_promoted_summary_model_guidance_uses_configured_primary_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backup_window: int,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    config.models["summary"] = ModelConfig(
+        provider="openai",
+        id="summary-model",
+        context_window=10_000,
+        fallbacks=["backup"],
+    )
+    config.models["backup"] = ModelConfig(provider="openai", id="backup-model", context_window=backup_window)
+    inputs = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=config.resolve_scope("test_agent").history_settings,
+        active_model_name="default",
+    )
+    backup = summary_model("Recovered handoff", model_id="backup-model", default=None)
+    destination = summary_model(model_id="test-model")
+    # The configured primary cannot load; the backup is promoted before any request is sent.
+    install_model_providers(monkeypatch, {"backup": backup})
+    summarizer = load_summarizer(
+        inputs.execution_plan,
+        inputs.history_settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=_SCOPE,
+        on_usage=None,
+        focus="Keep milestones",
+        active_model=destination,
+    )
+    assert summarizer.model.name == "backup"
+    wrapper = estimate_summary_text_tokens("", destination, upper_bound=True)
+
+    result = await summarize_runs(
+        summarizer,
+        None,
+        [_completed_run("one")],
+        max_summary_tokens=wrapper + 5_000,
+        model=destination,
+        enforce_xml_budget=True,
+    )
+
+    assert result == ("Recovered handoff", "backup")
+    [request] = backup.requests
+    target = summarizer.model.input_budget_tokens // 4 if backup_window < 10_000 else 5_000
+    assert request.messages[0].content == summarizer.prompt + format_summary_body_budget(target)
+    assert not destination.requests
+
+
+@pytest.mark.asyncio
 async def test_compaction_fallback_serves_later_chunks_state_and_outcome(tmp_path: Path) -> None:
     """After a fallback switch, the fallback serves later chunks and is the reported summary model."""
     config, runtime_paths = _make_config(tmp_path)

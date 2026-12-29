@@ -420,6 +420,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
 
     summarizer = Summarizer(
         model=SummaryModel(fork.sizer.model, plan.active_model_name, fork.input_limit_tokens),
+        primary_input_budget_tokens=fork.input_limit_tokens,
         prompt=config.get_prompt("COMPACTION_SUMMARY_PROMPT"),
         timeout_seconds=timeout,
         history_settings=inputs.history_settings,

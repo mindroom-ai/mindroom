@@ -111,6 +111,8 @@ class Summarizer:
     """Immutable summary model and request settings shared across every chunk of one compaction."""
 
     model: SummaryModel
+    # The configured primary's budget after focus, even if a fallback was promoted.
+    primary_input_budget_tokens: int = field(kw_only=True)
     prompt: str
     timeout_seconds: float
     history_settings: ResolvedHistorySettings
@@ -246,8 +248,8 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     plan = execution_plan
     assert plan.summary_input_budget_tokens is not None
     steer = format_compaction_focus(focus)
-    input_budget = focused_summary_budget(plan.summary_input_budget_tokens, steer)
-    if steer and input_budget < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
+    primary_budget = focused_summary_budget(plan.summary_input_budget_tokens, steer)
+    if steer and primary_budget < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
         raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
     primary = plan.compaction_model_name
     active_config = active_config or config
@@ -322,9 +324,10 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         session_id,
         scope,
         on_usage,
+        primary_input_budget_tokens=primary_budget,
         fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
-        focus_tokens=plan.summary_input_budget_tokens - input_budget,
+        focus_tokens=plan.summary_input_budget_tokens - primary_budget,
         # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
         allow_warm_fork=(
             plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
@@ -564,7 +567,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     last_error: Exception | None = (
         st.warm_failure if isinstance(st.warm_failure, _FORK_ALTERNATE_ROUTE_ERRORS) else None
     )
-    first_directive_tokens = 0
+    # Reserve only for initial guidance, which can get shorter on a smaller route or an intermediate chunk.
+    directive_tokens = utf8_byte_bound(format_summary_body_budget(available_body_tokens))
     for route in st._xml_models():
         if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.
@@ -580,11 +584,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         assert provider is not None
         input_budget = candidate.input_budget_tokens
         safe_share = safe_summary_body_share(input_budget)
-        smaller_route = input_budget < summarizer.model.input_budget_tokens
-        # Reserve only for initial guidance, which can get shorter on a smaller route or an intermediate chunk.
-        directive_tokens = utf8_byte_bound(format_summary_body_budget(available_body_tokens))
-        if route is first:
-            first_directive_tokens = directive_tokens
+        smaller_route = input_budget < summarizer.primary_input_budget_tokens
         budget = input_budget - directive_tokens
         estimate = candidate.estimate
         shrunk_budget = st.shrunk_budget_tokens if candidate is first else None
@@ -710,7 +710,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
 
     if last_error is not None:
         raise last_error
-    unfocused_budget = first.input_budget_tokens - first_directive_tokens + summarizer.focus_tokens
+    unfocused_budget = first.input_budget_tokens - directive_tokens + summarizer.focus_tokens
     if summarizer.focus_tokens and (await build(unfocused_budget, first.estimate)).text:
         raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
     return None

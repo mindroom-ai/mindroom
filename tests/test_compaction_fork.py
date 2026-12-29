@@ -292,6 +292,7 @@ def _summarizer(
         sid,
         TEST_AGENT_SCOPE,
         on_usage,
+        primary_input_budget_tokens=50_000,
         fallbacks=(fb,) if fb is not None else (),
     )
 
