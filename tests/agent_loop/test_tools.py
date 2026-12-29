@@ -167,7 +167,7 @@ def test_unknown_and_undecodable_calls_are_refused_in_call_order_and_bypass_the_
     assert [call.counts for call in batch.calls if isinstance(call, RefusedCall)] == [False, False, False]
 
 
-def test_unknown_and_undecodable_calls_are_logged_without_their_arguments() -> None:
+def test_unknown_and_undecodable_calls_log_only_offered_tool_names_and_no_arguments() -> None:
     functions = spec(ScriptedModel([]), toolkit(add)).functions
 
     with capture_logs() as logs:
@@ -186,11 +186,10 @@ def test_unknown_and_undecodable_calls_are_logged_without_their_arguments() -> N
         )
 
     warning = {"log_level": "warning", "entity": "code"}
-    # Arguments can hold user data, so neither they nor the decode error, which can quote them, are logged; the
-    # model writes an unknown tool's name, so a long one is cut.
+    # The model writes unknown names and arguments, and a decode error can quote the arguments.
     assert logs == [
-        {**warning, "event": "tool_not_offered", "tool_name": "missing"},
-        {**warning, "event": "tool_not_offered", "tool_name": "m" * 100},
+        {**warning, "event": "tool_not_offered"},
+        {**warning, "event": "tool_not_offered"},
         {**warning, "event": "invalid_tool_arguments", "tool_name": "add", "reason": "decode"},
         {**warning, "event": "invalid_tool_arguments", "tool_name": "add", "reason": "not_object"},
     ]

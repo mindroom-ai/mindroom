@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_loop.build import AgentBuild, AgentSurface, prompt_for_turn
 from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_OUTPUT_FORMAT, PromptSpec
@@ -725,16 +726,44 @@ async def test_wrapped_tool_does_not_run_when_the_policy_declines_it() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wrapped_tool_reports_failures_to_the_model() -> None:
-    """Tool exceptions come back as spoken-friendly error strings."""
+async def test_wrapped_tool_reports_failures_to_the_model(tmp_path: Path) -> None:
+    """Even when live config vetoes diagnostic details, the model still receives the actual error."""
 
     def boom() -> None:
         msg = "database on fire"
         raise RuntimeError(msg)
 
-    result = await _wrap(_function(boom, parameters=_EMPTY_SCHEMA))({})
-    assert "failed" in result
-    assert "database on fire" in result
+    config = _config()
+    live_config = config.model_copy(deep=True)
+    context = replace(
+        _runtime_context(config=config, runtime_paths=test_runtime_paths(tmp_path), target=_room_target()),
+        config_provider=lambda: live_config,
+    )
+    wrapped = _wrap_tool_function(
+        _function(boom, parameters=_EMPTY_SCHEMA, name="boom"),
+        middleware=(),
+        call_context=_CALL_CONTEXT,
+        context=context,
+        agent_name=AGENT,
+        authorize_operation=_authorized_call_operation,
+        usage_owner=_USAGE_OWNER,
+        shell_scope=ShellBackgroundScope(),
+        connect=_unconnected,
+    )
+
+    with capture_logs() as inherited_logs:
+        assert await wrapped({}) == "Tool boom failed: database on fire"
+    live_config.agents[AGENT].log_llm_requests = False
+    with capture_logs() as opted_out_logs:
+        assert await wrapped({}) == "Tool boom failed: database on fire"
+
+    warning = {"event": "call_tool_failed", "log_level": "warning", "tool": "boom", "agent": AGENT}
+    assert [entry for entry in inherited_logs if entry["event"] == "call_tool_failed"] == [
+        {**warning, "error": "database on fire"},
+    ]
+    assert [entry for entry in opted_out_logs if entry["event"] == "call_tool_failed"] == [
+        {**warning, "error_type": "RuntimeError"},
+    ]
 
 
 def _add_numbers(a: int, b: int) -> int:
