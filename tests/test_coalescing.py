@@ -3290,11 +3290,7 @@ async def test_an_edit_that_addresses_another_participant_takes_its_queued_messa
 
 @pytest.mark.asyncio
 async def test_media_tailed_follow_up_backlog_flushes_immediately_at_idle() -> None:
-    """A follow-up backlog ending in media flushes at idle without a debounce wait.
-
-    Once the conversation idles, later ingress is admitted under the live key
-    and could never join the held backlog, so holding it would only add latency.
-    """
+    """A follow-up backlog ending in unmarked media flushes at idle without a debounce wait."""
     calls: list[list[str]] = []
     idle = asyncio.Event()
     key = active_follow_up_coalescing_key("!room:localhost", "$thread:localhost")

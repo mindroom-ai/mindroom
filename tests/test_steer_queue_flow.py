@@ -1031,22 +1031,29 @@ async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
 
 
 @pytest.mark.usefixtures("tools")
-@pytest.mark.parametrize("upload_first", [True, False], ids=["upload-first", "text-first"])
-async def test_missing_submission_close_preserves_waiting_turns(
+@pytest.mark.parametrize(
+    "arrival",
+    ["busy-upload-first", "busy-text-first", "idle", "idle-adaptive", "idle-marked", "idle-upload"],
+)
+async def test_missing_submission_close_preserves_waiting_turns(  # noqa: C901, PLR0915 - exercise live and queued expiry paths
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    upload_first: bool,
+    arrival: str,
 ) -> None:
-    """Expiry keeps compatible backlog; a later open send cannot hold or supersede earlier text."""
+    """Expiry batches compatible text, while an open send cannot hold or supersede earlier text."""
+    idle = arrival.startswith("idle")
+    upload_first = arrival != "busy-text-first"
+    second_upload = arrival == "idle-upload"
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
     turn.bot.config.agents["general"].thread_mode = "thread"
     room, thread = _room(), "$thread"
     room.members_synced = True
     turn.bot.client.rooms[_ROOM] = room
     if upload_first:
-        # All events arrive behind the running reply, but the text's receipt is past the opener's bound.
-        monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.0)
+        # For busy backlog, the text arrives after the opener's wait but before idle.
+        monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.4 if idle else 0.0)
+    if arrival == "idle-adaptive":
+        turn.bot.config.agents["general"].participation = ParticipationConfig(debounce_seconds=5, judgment="disabled")
     _serve_photo(turn)
     upload, text = "$upload", "$independent"
     visible = [make_visible_message(sender=_AGENT_ID, body="Earlier reply", thread_id=thread)]
@@ -1059,22 +1066,25 @@ async def test_missing_submission_close_preserves_waiting_turns(
     common = {
         MID_TURN_MODE_KEY: "queue",
         "m.relates_to": {"rel_type": "m.thread", "event_id": thread},
-        "m.mentions": {"user_ids": [_AGENT_ID]},
+        **({} if idle else {"m.mentions": {"user_ids": [_AGENT_ID]}}),
     }
+    photo = {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo", **common}
+    extra = {"msgtype": "m.text", "body": "Focus on color", **common}
+    if arrival == "idle-marked":
+        extra[SUBMISSION_CONTENT_KEY] = {"id": "separate", "more": False}
     events = [
         (
             upload,
-            {
-                "msgtype": "m.image",
-                "body": "photo.png",
-                "url": "mxc://localhost/photo",
-                **common,
-                SUBMISSION_CONTENT_KEY: {"id": "photo-send", "more": True},
-            },
+            photo | {SUBMISSION_CONTENT_KEY: {"id": "photo-send", "more": True}},
             EventKind.MEDIA,
         ),
-        (text, {"msgtype": "m.text", "body": "Focus on color", **common}, EventKind.MESSAGE),
+        (text, extra, EventKind.MESSAGE),
     ]
+    if second_upload:
+        events[1:1] = [
+            ("$describe", extra | {"body": "Describe the first photo"}, EventKind.MESSAGE),
+            ("$other-photo", photo, EventKind.MEDIA),
+        ]
 
     async def arrive() -> None:
         for timestamp, (event_id, content, kind) in enumerate(events if upload_first else reversed(events), start=2):
@@ -1084,11 +1094,16 @@ async def test_missing_submission_close_preserves_waiting_turns(
             )
 
     model = turn.models["default"]
-    model.turns.extend([_first_batch_during(arrive), answer("Finished."), answer("Next.")])
-    if not upload_first:
+    if not idle:
+        model.turns.extend([_first_batch_during(arrive), answer("Finished.")])
+    model.turns.append(answer("Next."))
+    if not upload_first or second_upload:
         model.turns.append(answer("Looked."))
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        await turn.runner.generate_response(_first_request(thread_id=thread))
+        if idle:
+            await arrive()
+        else:
+            await turn.runner.generate_response(_first_request(thread_id=thread))
         await _wait_shown(turn, "Next.")
         if not upload_first:
             assert await turn.bot.journal_principal().is_pending(upload)
@@ -1098,8 +1113,21 @@ async def test_missing_submission_close_preserves_waiting_turns(
         record = await turn.bot._turn_store.get_turn_record(text)
         assert record is not None
         assert record.completed
-        assert record.source_event_ids == (upload, text)
-        assert len(model.requests) == 3
+        expected_sources = ("$other-photo" if second_upload else upload, text)
+        assert record.source_event_ids == expected_sources
+        expected_requests = 2 if second_upload else (1 if idle else 3)
+        assert len(model.requests) == expected_requests
+        if second_upload:
+            assert _current_images(model.requests[0]) == [image_bytes()]
+            first_record = await turn.bot._turn_store.get_turn_record("$describe")
+            assert first_record is not None
+            assert first_record.completed
+            assert first_record.source_event_ids == (upload, "$describe")
+        assert any(
+            "Focus on color" in str(message.content)
+            for message in model.requests[-1].messages
+            if not message.from_history
+        )
     else:
         await _assert_settled(turn, text)
         await _assert_settled(turn, upload)

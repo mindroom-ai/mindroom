@@ -345,11 +345,17 @@ class CoalescingGate:
         gate = self._gates.get(key)
         return tuple(queued.pending_event for queued in gate.queue) if gate is not None else ()
 
-    def queues_other_run(self, key: CoalescingKey, run_identity: RunIdentity) -> bool:
+    def queues_other_run(
+        self,
+        key: CoalescingKey,
+        run_identity: RunIdentity,
+        *,
+        follows_open_send: bool = False,
+    ) -> bool:
         """Protect an earlier turn from supersession across a queued run, address, or unfinished send."""
         if (gate := self._gates.get(key)) is None:
             return False
-        return any(
+        return (follows_open_send and bool(gate.queue)) or any(
             group[0].pending_event.facts.run_identity != run_identity
             or self._submission_for_another(group)
             or ((marker := submission_marker(group[-1].pending_event)) is not None and marker.more)
@@ -748,11 +754,18 @@ class CoalescingGate:
         return window, groups
 
     @staticmethod
-    def _turn_group_count(groups: list[list[_QueuedEvent]], *, backlog: bool, promoting: bool = False) -> int:
+    def _turn_group_count(
+        groups: list[list[_QueuedEvent]],
+        *,
+        backlog: bool,
+        promoting: bool = False,
+        submission_timed_out: bool = False,
+    ) -> int:
         """Apply the existing live and requester/address boundaries to whole sends, not their individual parts."""
         identity = groups[0][0].pending_event.facts.run_identity
         front_marker = submission_marker(groups[0][-1].pending_event)
         open_front = front_marker is not None and front_marker.more
+        expired_open = open_front and submission_timed_out
         addressing: bool | None = None
         captions = CoalescingGate._legacy_captions(groups)
         immediate_count = 0
@@ -761,15 +774,20 @@ class CoalescingGate:
             marker = submission_marker(pending) if index else front_marker
             if pending.facts.run_identity != identity:
                 return index
-            if index and ((marker is not None and marker.more) or (open_front and not (backlog or promoting))):
+            text = pending_event_is_text(pending)
+            if index and (
+                (marker is not None and marker.more)
+                # At expiry take ready text, but don't cut off another upload's own window.
+                or (open_front and not (backlog or promoting or (expired_open and len(group) == 1 and text)))
+            ):
                 return index
             ordinary_address = pending_event_addressing(pending)
             if promoting and index and (marker is not None or (open_front and ordinary_address is not None)):
                 return index
-            if not backlog and pending_event_is_text(pending) and pending.text_debounce_seconds > 0 and marker is None:
+            if not (backlog or expired_open) and text and pending.text_debounce_seconds > 0 and marker is None:
                 if immediate_count:
                     return immediate_count
-            elif marker is not None or pending_event_is_text(pending):
+            elif marker is not None or text:
                 immediate_count = index + 1
             if marker is not None:
                 event_addressing = None if promoting and marker.more else CoalescingGate._submission_for_another(group)
@@ -839,10 +857,18 @@ class CoalescingGate:
         key: CoalescingKey,
         pending_events: list[PendingEvent],
     ) -> _FlushDiagnostics:
+        marker = submission_marker(pending_events[0])
+        if marker is not None and marker.more:
+            front_group = submission_groups(pending_events, pending_event=lambda pending: pending)[0]
+            marker = submission_marker(front_group[-1])
         turn = build_prepared_turn(
             key,
             pending_events,
-            queues_other_run=partial(self.queues_other_run, key),
+            queues_other_run=partial(
+                self.queues_other_run,
+                key,
+                follows_open_send=marker is not None and marker.more,
+            ),
             # Follow-ups held back by a requester split waited on the response that just
             # finished; left pending, their notices would cut this turn short and hand its
             # unfinished work to the next requester's turn.
@@ -1500,7 +1526,11 @@ class CoalescingGate:
         window, groups = self._front_run(key, gate, max_receipt_time=cutoff)
         if not groups:
             return
-        count = self._turn_group_count(groups, backlog=backlog)
+        count = self._turn_group_count(
+            groups,
+            backlog=backlog,
+            submission_timed_out=debounce_result.submission_timed_out,
+        )
         front_tail = groups[0][-1]
         submission = submission_marker(front_tail.pending_event)
         deadline = debounce_result.quiet_deadline

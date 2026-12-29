@@ -11245,6 +11245,35 @@ async def test_hidden_team_mentions_do_not_change_the_live_queue_indicator(
         await harness.runner.settle_inbox_responses()
 
 
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("visible_to_requester", [False, True])
+def test_trusted_relay_uses_the_requesters_off_room_visibility(
+    config: Config,
+    tmp_path: Path,
+    *,
+    visible_to_requester: bool,
+) -> None:
+    """A trusted relay neither borrows the sender's permissions nor loses the original requester's."""
+    config.agents["hidden"] = AgentConfig(display_name="Hidden")
+    persist_entity_accounts(config, runtime_paths_for(config))
+    relay_sender = _entity_user_id(config, "research")
+    with_responder_access(config, "hidden", users=[_SENDER if visible_to_requester else relay_sender])
+    harness = _build_harness(config, tmp_path)
+    room = _joined_room(config, "general", requester=_SENDER)
+    event = _text_event("@hidden look again", sender=relay_sender, thread_id=_THREAD_ROOT)
+    event.source["content"].update(
+        {
+            constants.ORIGINAL_SENDER_KEY: _SENDER,
+            constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+        },
+    )
+    facts = harness.ingress.deps.ingress.classify(event, room_id=room.room_id)
+
+    assert facts.trusted_user_relay
+    assert facts.run_requester_id == _SENDER
+    assert message_addressing(harness.ingress.deps, room, event.source, facts)[1:] == (None, visible_to_requester)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_off_room_team_request_does_not_merge_with_a_follow_up_to_me(config: Config, tmp_path: Path) -> None:

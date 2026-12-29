@@ -83,7 +83,7 @@ def message_addressing(
         and sender_visible_mention_members(
             analysis.unjoined_mentioned_agents,
             (),
-            facts.physical_sender,
+            facts.run_requester_id,
             support.runtime.config,
             support.runtime_paths,
             support.runtime.agent_reply_memberships,
