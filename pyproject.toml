@@ -695,6 +695,8 @@ ignore_decorators = [
   "@app.get",
   "@app.post",
   "@app.put",
+  "@direct_router.api_route",
+  "@direct_router.websocket",
   "@register_tool_with_metadata",
   "@router.api_route",
   "@router.delete",
