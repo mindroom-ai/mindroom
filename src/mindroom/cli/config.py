@@ -1647,6 +1647,8 @@ tool_approval:
     # Ask before acting as the user on Matrix when the optional matrix_user toolkit is enabled.
     - match: matrix_user_write
       action: require_approval
+    - match: matrix_api_write
+      action: require_approval
     # Ask before publishing a workspace report or static site to a public link.
     - match: publish_report
       action: require_approval

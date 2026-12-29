@@ -741,6 +741,7 @@ class TestConfigInit:
             {"match": "manage_agent", "action": "require_approval"},
             {"match": "manage_team", "action": "require_approval"},
             {"match": "matrix_user_write", "action": "require_approval"},
+            {"match": "matrix_api_write", "action": "require_approval"},
             {"match": "publish_report", "action": "require_approval"},
         ]
         # Background tool jobs are on by default, so the starter leaves the setting out.

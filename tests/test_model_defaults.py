@@ -116,6 +116,7 @@ def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> No
     assert "matrix_username" not in generated["personal_agents"]["mind"]
     agent = generated["personal_agents"]["mind"]["agent"]
     assert agent["skill_learning"] == {"enabled": True}
+    assert {"match": "matrix_api_write", "action": "require_approval"} in generated["tool_approval"]["rules"]
     assert {"match": "publish_report", "action": "require_approval"} in generated["tool_approval"]["rules"]
     # An explicit worker_tools list would override the chart's sandbox routing for execution tools.
     assert "worker_tools" not in generated["defaults"]
@@ -135,10 +136,19 @@ def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> No
         },
     )
     config = validate_config_with_runtime(generated, runtime)
+    assert config.tool_approval.default == "auto_approve"
+    assert not any(rule.matches_tool("matrix_api_read") for rule in config.tool_approval.rules)
     mind_tools = config.personal_agents["mind"].agent.tools
-    assert {"triggers", "report_publishing", "thread_snooze", "personal_status"} <= {
-        tool.name for tool in mind_tools if tool.defer
-    }
+    assert {
+        "triggers",
+        "report_publishing",
+        "thread_snooze",
+        "personal_status",
+        "desktop",
+        "matrix_voice_message",
+        "matrix_api",
+        "code_mode",
+    } <= {tool.name for tool in mind_tools if tool.defer}
     excluded_tools = {"update_awareness", "script", "workflow", "mcp_matrix_mcp"}
     assert excluded_tools.isdisjoint(tool.name for tool in [*mind_tools, *config.defaults.tools])
     assert "update_awareness" not in yaml.dump(generated)

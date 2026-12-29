@@ -115,6 +115,8 @@ tool_approval:
     action: require_approval
   - match: matrix_user_write
     action: require_approval
+  - match: matrix_api_write
+    action: require_approval
   - match: publish_report
     action: require_approval
 defaults:
