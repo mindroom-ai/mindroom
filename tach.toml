@@ -12394,7 +12394,7 @@ visibility = ["mindroom.bot"]
 
 [[modules]]
 path = "mindroom.turns.queued_notice"
-depends_on = ["mindroom.background_tasks"]
+depends_on = ["mindroom.background_tasks", "mindroom.coalescing.policy", "mindroom.constants", "mindroom.dispatch_source"]
 visibility = [
     "mindroom.turns.ingress",
     "mindroom.voice.ingress",
@@ -12403,7 +12403,6 @@ visibility = [
 [[modules]]
 path = "mindroom.voice.ingress"
 depends_on = [
-    "mindroom.coalescing.policy",
     "mindroom.ai_policy",
     "mindroom.delivery_gateway",
     "mindroom.matrix.guarded_rooms",
@@ -12459,6 +12458,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.dispatch"
 depends_on = [
+    "mindroom.coalescing.policy",
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.constants",

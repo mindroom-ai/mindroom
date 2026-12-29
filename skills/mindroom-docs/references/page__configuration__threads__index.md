@@ -227,7 +227,6 @@ In Auto, a message that cannot be judged can instead send a wrap-up notice askin
 A message addressing only other joined agents or people neither sends a wrap-up notice nor gets a ⏳ from this agent, unless the agent handles the requested team.
 Outside a thread in a `mentions` room, an unmentioned message gets neither notice nor ⏳ unless the person being answered uses it to Steer (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
-A transcribed voice message for someone else sends no notice and gets no ⏳.
 Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether messages sent as Auto and messages from other people can wait until the task finishes.
 Queue always bypasses the judge, whoever sends it.
 An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
@@ -300,8 +299,9 @@ A client chooses what a message does when it arrives during a reply by adding `i
 If the mode is missing or unknown, a person's message defaults to Steer outside [contact rooms](https://docs.mindroom.chat/agent-contacts/).
 Messages in contact rooms and messages from agents or automations default to Auto.
 When messages are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
-A file, image, or voice message uses its mode exactly as text does, with or without a caption or transcript.
-A message a client [sends as several events](https://docs.mindroom.chat/attachments/#files-sent-with-text) does not interrupt a reply until its last event arrives; that event's mentions and text then decide for the whole message.
+A file, image, or voice message uses the same mode as text, but Auto skips the judge for an upload or voice message without text.
+A client-marked [submission](https://docs.mindroom.chat/attachments/#files-sent-with-text) cannot interrupt until its last event and earlier parts are ready.
+Its latest explicitly addressed part decides who it is for, while Auto reads only the last part's text, if any.
 There is no config setting for this; the mode travels on each message.
 
 ```json

@@ -1190,7 +1190,7 @@ async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("completion_kind", ["text", "voice"])
+@pytest.mark.parametrize("completion_kind", ["text", "voice", "marked"])
 async def test_thread_reply_does_not_promote_a_completed_room_media_turn(completion_kind: str) -> None:
     """A room turn closed by text-like content must keep its conversation scope."""
     gate, batches = _recording_gate(60.0)
@@ -1198,10 +1198,14 @@ async def test_thread_reply_does_not_promote_a_completed_room_media_turn(complet
     room_key = CoalescingKey("!room:localhost", None, owner)
     thread_key = CoalescingKey("!room:localhost", "$image:localhost", owner)
 
-    await _admit_ready(gate, room_key, _image_pending("$image:localhost", 1_000_000))
+    await _admit_ready(
+        gate,
+        room_key,
+        _image_pending("$image:localhost", 1_000_000, submission=_final() if completion_kind == "marked" else None),
+    )
     completion_event = (
         _pending(_text_event("$room-text:localhost", "room caption", 1_000_100))
-        if completion_kind == "text"
+        if completion_kind != "voice"
         else _voice_pending("$voice:localhost", "voice caption", 1_000_100)
     )
     await _admit_ready(gate, room_key, completion_event)
@@ -1876,6 +1880,7 @@ async def test_open_submission_waits_past_the_debounce_for_its_threaded_caption(
     thread_key = CoalescingKey("!room:localhost", "$video:localhost", owner)
 
     await _admit_ready(gate, room_key, _image_pending("$video:localhost", 1_000_000, submission=_open()))
+    await _admit_ready(gate, room_key, _voice_pending("$voice:localhost", "look", 1_000_040, submission=_open()))
     await asyncio.sleep(0.15)
     assert batches == []
 
@@ -1885,10 +1890,14 @@ async def test_open_submission_waits_past_the_debounce_for_its_threaded_caption(
         _pending(_text_event("$caption:localhost", "what happens here?", 1_003_200, submission=_final())),
     )
 
-    await _wait_for(lambda: _dispatched_source_count(batches) == 2)
+    await _wait_for(lambda: _dispatched_source_count(batches) == 3)
     assert len(batches) == 1
     assert batches[0].coalescing_key.thread_id == "$video:localhost"
-    assert list(batches[0].handled_turn.source_event_ids) == ["$video:localhost", "$caption:localhost"]
+    assert list(batches[0].handled_turn.source_event_ids) == [
+        "$video:localhost",
+        "$voice:localhost",
+        "$caption:localhost",
+    ]
     await gate.drain_all()
 
 
@@ -1926,6 +1935,7 @@ async def test_open_submission_dispatches_what_arrived_at_its_bound(monkeypatch:
         await asyncio.sleep(0.25)
         assert batches == []
         assert not [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]
+        await _admit_ready(gate, key, _image_pending("$independent:localhost", 1_000_500))
         await _wait_for(lambda: len(batches) == 1, deadline_seconds=1.0)
 
     assert list(batches[0].handled_turn.source_event_ids) == ["$one:localhost", "$two:localhost"]
@@ -1933,7 +1943,9 @@ async def test_open_submission_dispatches_what_arrived_at_its_bound(monkeypatch:
     assert len(timed_out) == 1
     assert timed_out[0]["submission_id"] == "upload-1"
     assert timed_out[0]["pending_count"] == 2
+    await _admit_ready(gate, key, _pending(_text_event("$caption:localhost", "caption", 1_000_800)))
     await gate.drain_all()
+    assert batches[-1].handled_turn.source_event_ids == ("$independent:localhost", "$caption:localhost")
 
 
 @pytest.mark.asyncio
@@ -2663,10 +2675,19 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
     """Bob cannot split Alice's send or extend its hold; a voice received in time can finish preparing."""
     monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.1)
     gate, batches = _recording_gate(0.0)
+    idle = asyncio.Event()
+    idle.set()
+
+    async def wait_for_idle(_room: str, _thread: str | None) -> None:
+        await idle.wait()
+
+    gate._wait_for_thread_response_idle = wait_for_idle
     key = active_follow_up_coalescing_key("!room:localhost", "$thread:localhost")
     alice_key = requester_coalescing_key(key.room_id, key.thread_id, "@user:localhost")
     upload, caption, bob = "$upload:localhost", "$caption:localhost", "$bob:localhost"
     release = asyncio.Event()
+    bob_key = requester_coalescing_key(key.room_id, key.thread_id, "@bob:localhost")
+    next_bob = "$next-bob:localhost"
 
     with capture_logs() as logs:
         opening = _image_pending(upload, 1_000_000, submission=_open())
@@ -2698,11 +2719,21 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
             if ending == "caption":
                 await _admit_ready(
                     gate,
+                    bob_key,
+                    _pending(_text_event(next_bob, "More from Bob", 1_000_015, sender="@bob:localhost")),
+                )
+                await asyncio.sleep(0)
+                idle.clear()  # Another reply began while Alice's close was missing (it may be held on approval).
+                await _admit_ready(
+                    gate,
                     alice_key,
                     _pending(_text_event(caption, "look", 1_000_020, submission=_final())),
                 )
+                await asyncio.sleep(0.01)
+                assert not batches
         finally:
             release.set()
+            idle.set()
         await _wait_for(lambda: len(batches) >= 2)
 
     expected = (upload,) if ending == "bound" else (upload, caption)
@@ -2710,7 +2741,7 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
         (batch.handled_turn.source_event_ids, batch.facts.run_requester_id, batch.active_follow_up) for batch in batches
     ] == [
         (expected, "@user:localhost", True),
-        ((bob,), "@bob:localhost", True),
+        ((bob, next_bob) if ending == "caption" else (bob,), "@bob:localhost", True),
     ]
     timeouts = [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]
     assert len(timeouts) == (1 if ending == "bound" else 0)

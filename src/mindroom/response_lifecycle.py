@@ -300,15 +300,15 @@ class _Conversation:
         if self.has_pending_human_messages():
             self._notify_changed()
 
-    def _already_answering(self, entry: _WaitingEntry) -> bool:
-        """A handoff is news only if it carries a source this reply does not already answer."""
-        return self.active_source_ids.issuperset(entry.source_ids)
+    def _visible_to_reply(self, entry: _WaitingEntry) -> bool:
+        """A handoff is news only if visible and not already answered by this reply."""
+        return entry.visible and not self.active_source_ids.issuperset(entry.source_ids)
 
     def _signaling_messages(self) -> Iterator[QueuedMessage]:
         return (entry.message for entry in self._waiting_entries.values() if self._signals(entry))
 
     def _signals(self, entry: _WaitingEntry) -> bool:
-        return entry.signaling and entry.visible and not self._already_answering(entry)
+        return entry.signaling and self._visible_to_reply(entry)
 
     def pending_message_snapshot(self) -> tuple[QueuedMessage, ...]:
         """Snapshot queued text in admission order without consuming any event."""
@@ -319,7 +319,7 @@ class _Conversation:
         gate = self.mid_turn_gate
         entries: dict[str, str] = {}
         for entry in self._waiting_entries.values():
-            if not entry.visible or self._already_answering(entry):
+            if not self._visible_to_reply(entry):
                 continue
             message = entry.message
             steering = entry.signaling and (
@@ -607,6 +607,7 @@ class QueuedHumanNoticeReservation:
         """Silence an upload paired with another agent's caption without consuming or rearming its notice."""
         if (entry := self._entry) is not None and entry.captioned_for_other_agent != addressed_elsewhere:
             entry.captioned_for_other_agent = addressed_elsewhere
+            self._state._remember_requester_message(entry)
             self._state._notify_changed()
 
     def hide_for_other_agent(self) -> None:

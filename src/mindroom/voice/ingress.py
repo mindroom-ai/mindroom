@@ -12,15 +12,14 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
-from mindroom.coalescing.policy import submission_is_open
-from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_STT_POLICY_BLOCKED_MESSAGE
+from mindroom.constants import VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.thread_utils import mentions_another_participant
-from mindroom.turns.queued_notice import mark_waiting_for_approval
+from mindroom.turns.queued_notice import prepare_waiting_notice
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -153,52 +152,27 @@ class VoiceIngress:
                     coalescing_thread_id=coalescing_thread_id,
                     dispatch_timing=dispatch_timing,
                 )
-                envelope = self.deps.resolver.build_envelope(event=normalized_event, facts=facts, target=voice_target)
-                conversations = self.deps.response_runner.lifecycle_coordinator
-                mode = facts.mid_turn_mode(normalized_event)
-                send_is_complete = not submission_is_open(normalized_event.source)
-                may_be_for_me = send_is_complete and not self.deps.turn_policy.not_for_this_agent(
-                    room,
-                    normalized_event.source,
-                    voice_target,
-                    envelope,
-                    steering=conversations.is_requester_steer(envelope, mode),
-                )
-                for_another_participant = mentions_another_participant(
-                    normalized_event.source,
-                    self.deps.matrix_id,
-                    self.deps.runtime.config,
-                    self.deps.runtime_paths,
-                    room=room,
-                    requester_user_id=envelope.requester_id,
-                    membership_index=self.deps.runtime.agent_reply_memberships,
-                    trust_skip_mentions=facts.sender_is_managed,
-                )
-                # A running response hears of a voice message only once it is transcribed, so its judge reads the
-                # transcript. Without one, what the message says and whom it mentions stay unknown, and a send that goes
-                # on interrupts with its last event.
-                transcribed = normalized_event.source["content"].get(VOICE_RAW_AUDIO_FALLBACK_KEY) is not True
-                if may_be_for_me:
-                    queued_notice_reservation = conversations.reserve_waiting_human_message(
-                        target=voice_target,
-                        response_envelope=envelope,
-                        mentions_nobody=transcribed and for_another_participant is None,
-                        transcript=normalized_event.body if transcribed else None,
-                        mode=mode,
-                    )
-                ready = ReadyPendingEvent(
-                    pending_event=PendingEvent(
-                        event=replace(
-                            normalized_event,
-                            turn_dispatch_recovery=turn_dispatch_recovery_active(),
-                            for_another_participant=for_another_participant,
+                pending = PendingEvent(
+                    event=replace(
+                        normalized_event,
+                        turn_dispatch_recovery=turn_dispatch_recovery_active(),
+                        for_another_participant=mentions_another_participant(
+                            normalized_event.source,
+                            self.deps.matrix_id,
+                            self.deps.runtime.config,
+                            self.deps.runtime_paths,
+                            room=room,
+                            requester_user_id=facts.run_requester_id,
+                            membership_index=self.deps.runtime.agent_reply_memberships,
+                            trust_skip_mentions=facts.sender_is_managed,
                         ),
-                        room=room,
-                        facts=facts,
-                        notice=queued_notice_reservation,
                     ),
+                    room=room,
+                    facts=facts,
                 )
-                if lease is not None and may_be_for_me:
+                eligible = prepare_waiting_notice(self.deps, pending, voice_target)
+                queued_notice_reservation = pending.notice
+                if lease is not None and eligible:
                     lease.release_delay_seconds = _VOICE_HANDOFF_GRACE_SECONDS
         except AIPolicyError:
             # Unlike the approval-wait reaction, this notice must not go straight to a contact room.
@@ -217,9 +191,7 @@ class VoiceIngress:
         else:
             # The ready event owns its queued notice from here.
             queued_notice_reservation = None
-            if may_be_for_me:
-                mark_waiting_for_approval(self.deps, voice_target, envelope)
-            return ready
+            return ReadyPendingEvent(pending_event=pending)
         finally:
             if queued_notice_reservation is not None:
                 queued_notice_reservation.release()

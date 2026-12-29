@@ -1032,16 +1032,16 @@ class TestAgentBot(AgentBotTestBase):
             patch.object(bot._coalescing_gate, "admit", new=AsyncMock()) as mock_admit,
         ):
             ticket = bot._turn_ingress.reserve_prompt_ingress_order(room, "@user:localhost")
+            prepared = PreparedIngress(
+                sender=event.sender,
+                event_id=event.event_id,
+                body=event.body,
+                source=event.source,
+                server_timestamp=event.server_timestamp,
+            )
+            facts = bot._ingress_validator.classify(event, room_id=room.room_id)
             await bot._turn_ingress._enqueue_for_dispatch(
-                PreparedIngress(
-                    sender=event.sender,
-                    event_id=event.event_id,
-                    body=event.body,
-                    source=event.source,
-                    server_timestamp=event.server_timestamp,
-                ),
-                room,
-                facts=bot._ingress_validator.classify(event, room_id=room.room_id),
+                bot._turn_ingress._pending_event(room, prepared, facts),
                 ticket=ticket,
                 coalescing_key=requester_coalescing_key(room.room_id, None, "@user:localhost"),
             )
@@ -1805,7 +1805,7 @@ class TestAgentBot(AgentBotTestBase):
             ),
             _running_reply(bot, room.room_id, "$thread_root") as running,
             _watched_notice_reservation(bot) as reserve,
-            patch("mindroom.voice.ingress.mark_waiting_for_approval") as shows_waiting,
+            patch("mindroom.turns.queued_notice._mark_waiting_for_approval") as shows_waiting,
             patch.object(bot._coalescing_gate, "admit", new=AsyncMock()) as admit,
         ):
             ticket = bot._turn_ingress.reserve_prompt_ingress_order(room, "@user:localhost")

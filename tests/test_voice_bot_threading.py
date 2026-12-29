@@ -955,9 +955,11 @@ async def test_voice_and_text_followups_during_streaming_coalesce_in_receive_ord
         ):
             ticket = bot._turn_ingress.reserve_prompt_ingress_order(room, "@user:example.com")
             await bot._turn_ingress._enqueue_for_dispatch(
-                streaming_event,
-                room,
-                facts=bot._ingress_validator.classify(streaming_event, room_id=room.room_id),
+                bot._turn_ingress._pending_event(
+                    room,
+                    streaming_event,
+                    bot._ingress_validator.classify(streaming_event, room_id=room.room_id),
+                ),
                 ticket=ticket,
                 coalescing_key=CoalescingKey(
                     room.room_id,

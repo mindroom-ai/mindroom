@@ -409,6 +409,13 @@ def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
 
 
+def _serve_photo(turn: _Turn) -> None:
+    """Serve the synthetic photo without a homeserver."""
+    turn.bot.client.download = AsyncMock(
+        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
+    )
+
+
 def _current_images(request: ModelRequest) -> list[bytes | None]:
     return [
         Path(image.filepath).read_bytes() if image.filepath is not None else image.content
@@ -588,9 +595,7 @@ async def test_steer_requires_the_running_responder(
         room.add_member(other, "Research", None)
     room.members_synced = True
     turn.bot.client.rooms[_ROOM] = room
-    turn.bot.client.download = AsyncMock(
-        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
-    )
+    _serve_photo(turn)
 
     async def arrive() -> None:
         content: dict[str, object] = {"msgtype": "m.text", "body": _STEER_TEXT}
@@ -698,9 +703,11 @@ async def test_bare_zip_uses_its_sent_mode(
         ("m.image", "self", "after reply"),
         ("transcript", "other", "during reply"),
         ("transcript", "self", "during reply"),
+        ("transcript", "inherited", "during reply"),
+        ("transcript", "inherited", "after reply"),
     ],
 )
-async def test_marked_media_waits_for_its_final_part_address(
+async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR0915 - exercise both sides of the same readiness boundary
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     first_kind: str,
@@ -717,12 +724,25 @@ async def test_marked_media_waits_for_its_final_part_address(
     turn.bot.client.rooms[_ROOM] = room
     transcribed = first_kind == "transcript"
     turn.bot.config.voice.enabled = transcribed
+    release_voice = asyncio.Event()
+    premature_notices = []
+    premature_reaction = False
+    reactions = AsyncMock()
+    monkeypatch.setattr(type(turn.runner.lifecycle_coordinator), "approval_holds", lambda *_args: ("$approval",))
+    monkeypatch.setattr(
+        type(unwrap_extracted_collaborator(turn.bot._delivery_gateway)),
+        "send_judgment_reaction",
+        reactions,
+    )
     if transcribed:
         address = "@general" if recipient == "other" else "@research"
-        monkeypatch.setattr("mindroom.voice.handler._handle_voice_message", AsyncMock(return_value=f"{address} listen"))
-    turn.bot.client.download = AsyncMock(
-        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
-    )
+
+        async def transcribe(*_args: object, **_kwargs: object) -> str:
+            await release_voice.wait()
+            return f"{address} listen"
+
+        monkeypatch.setattr("mindroom.voice.handler._handle_voice_message", transcribe)
+    _serve_photo(turn)
     first_id = "$first-part"
     gate = turn.bot._coalescing_gate
 
@@ -734,11 +754,14 @@ async def test_marked_media_waits_for_its_final_part_address(
             MID_TURN_MODE_KEY: "steer",
             SUBMISSION_CONTENT_KEY: {"id": "multipart", "more": False},
         }
+        if recipient == "inherited":
+            last.pop("m.mentions")
         if not transcribed:
             last["url"] = "mxc://localhost/photo"
         await _dispatch_room_message(turn, _STEER, 3, last, kind=EventKind.MESSAGE if transcribed else EventKind.MEDIA)
 
     async def arrive() -> None:
+        nonlocal premature_reaction
         first = {
             "msgtype": "m.audio" if transcribed else first_kind,
             "body": "part.png" if first_kind == "m.image" else "part.ogg",
@@ -747,6 +770,18 @@ async def test_marked_media_waits_for_its_final_part_address(
             SUBMISSION_CONTENT_KEY: {"id": "multipart", "more": True},
         }
         await _dispatch_room_message(turn, first_id, 2, first, kind=EventKind.MEDIA)
+        if transcribed:
+            if last_arrives == "during reply":
+                await send_last()
+                premature_notices.extend(
+                    turn.runner.lifecycle_coordinator._conversation_for(_target()).interrupting_snapshot(),
+                )
+                await asyncio.sleep(0)  # Run any reaction published by premature ingress.
+                premature_reaction = reactions.called
+                release_voice.set()
+                while gate.lanes.has_pending_source_event(_STEER):  # noqa: ASYNC110
+                    await asyncio.sleep(0.001)
+            return
         # Wait for actual gate ownership, not just the voice callback's deferred journal handoff.
         while gate.lanes.has_pending_source_event(first_id):  # noqa: ASYNC110 - wait for voice readiness and lane handoff
             await asyncio.sleep(0.001)
@@ -765,11 +800,17 @@ async def test_marked_media_waits_for_its_final_part_address(
             assert len(model.requests) == 2
             assert gate.has_pending_source_event(first_id)
             await send_last()
+            release_voice.set()
+            while gate.lanes.has_pending_source_event(_STEER):  # noqa: ASYNC110
+                await asyncio.sleep(0.001)
         await drain_coalescing(turn.bot)
+    assert not premature_notices
+    assert not premature_reaction
+    assert reactions.call_count == int(recipient == "self")
     steers = recipient == "self" and last_arrives == "during reply"
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
-    assert len(model.requests) == (2 if steers or recipient == "other" else 3)
+    assert len(model.requests) == (2 if steers or recipient != "self" else 3)
     assert not turn.models["judge"].requests
     for event_id in (first_id, _STEER):
         assert not await turn.bot.journal_principal().is_pending(event_id)
@@ -782,7 +823,7 @@ async def test_marked_media_waits_for_its_final_part_address(
 @pytest.mark.usefixtures("tools")
 @pytest.mark.parametrize(
     "text_position",
-    ["before", "between", "after", "between-other", "between-transcript", "after-late-close"],
+    ["before", "between", "after", "between-other", "between-transcript", "after-late-close", "before-legacy"],
 )
 async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
     tmp_path: Path,
@@ -806,19 +847,17 @@ async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
     turn.bot.config.voice.enabled = transcribed
     if transcribed:
         monkeypatch.setattr("mindroom.voice.handler._handle_voice_message", AsyncMock(return_value="@research listen"))
-    turn.bot.client.download = AsyncMock(
-        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
-    )
+    _serve_photo(turn)
     upload, caption, text = "$upload", "$caption", "$independent"
     ordered = [upload, caption]
-    ordered.insert({"before": 0, "after": 2, "after-late-close": 2}.get(text_position, 1), text)
+    ordered.insert({"before": 0, "before-legacy": 0, "after": 2, "after-late-close": 2}.get(text_position, 1), text)
 
     async def arrive() -> None:
         for timestamp, event_id in enumerate(ordered, start=2):
             content: dict[str, object] = {MID_TURN_MODE_KEY: "queue"}
             if event_id != text:
                 content[SUBMISSION_CONTENT_KEY] = {"id": "photo-send", "more": event_id == upload}
-            if event_id == upload:
+            if event_id == upload or (event_id == text and text_position == "before-legacy"):
                 content.update(
                     msgtype="m.audio" if transcribed else "m.image",
                     body="part.ogg" if transcribed else "photo.png",
@@ -847,7 +886,7 @@ async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
     assert _answered_sources(turn) == [_SOURCE, *transcript_echo, expected[-1]]
     assert len(model.requests) == 3
     if not transcribed:
-        assert _current_images(model.requests[-1]) == [image_bytes()]
+        assert _current_images(model.requests[-1]) == [image_bytes()] * (2 if text_position == "before-legacy" else 1)
     assert not await turn.bot.journal_principal().is_pending(text)
 
 
@@ -868,9 +907,7 @@ async def test_missing_submission_close_preserves_waiting_turns(
     if upload_first:
         # All events arrive behind the running reply, but the text's receipt is past the opener's bound.
         monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.0)
-    turn.bot.client.download = AsyncMock(
-        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
-    )
+    _serve_photo(turn)
     upload, text = "$upload", "$independent"
     visible = [make_visible_message(sender=_AGENT_ID, body="Earlier reply", thread_id=thread)]
 
@@ -941,9 +978,7 @@ async def test_live_debounce_cannot_cut_off_a_ready_submission_close(
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": [answer("Looked."), answer("Extra.")]})
     turn.bot.config.defaults.coalescing.debounce_ms = 200
     turn.bot.client.rooms[_ROOM] = _room()
-    turn.bot.client.download = AsyncMock(
-        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
-    )
+    _serve_photo(turn)
     photo = {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"}
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await _dispatch_room_message(
@@ -987,9 +1022,7 @@ async def test_legacy_caption_uses_the_same_upload_for_attention_and_batching(
     room = _room(other)
     room.members_synced = True
     turn.bot.client.rooms[_ROOM] = room
-    turn.bot.client.download = AsyncMock(
-        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
-    )
+    _serve_photo(turn)
     photo = {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"}
 
     async def arrive() -> None:

@@ -17,7 +17,7 @@ from mindroom.coalescing.batch import (
 )
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.coalescing.ingress_ticket import IngressTicket
-from mindroom.coalescing.policy import submission_is_open, submission_marker_from_source
+from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.commands.parsing import CommandType, command_input
 from mindroom.config.judgment_resolution import participation as agent_participation
 from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY
@@ -74,7 +74,7 @@ from mindroom.timing import (
 )
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 from mindroom.turns.facts import command_for, is_voice_echo
-from mindroom.turns.queued_notice import mark_waiting_for_approval
+from mindroom.turns.queued_notice import prepare_waiting_notice, refresh_waiting_notice
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -274,34 +274,14 @@ class TurnIngress:
             )
             if root.resolved_thread_id == event.event_id:
                 conversations.hold_interrupted_replay(ticket.claim, room.room_id, event.event_id)
-        # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
-        # response short or show that it waits for this agent. Nor may an event whose send goes on: its last event says
-        # whom the send is for, and interrupts for all of it.
-        mode = facts.mid_turn_mode(event)
-        may_be_for_me = not submission_is_open(event.source) and not self.deps.turn_policy.not_for_this_agent(
-            room,
-            event.source,
-            target,
-            envelope,
-            steering=conversations.is_requester_steer(envelope, mode),
-        )
-        if may_be_for_me:
-            ticket.notice = conversations.reserve_waiting_human_message(
-                target=target,
-                response_envelope=envelope,
-                mentions_nobody=self._mentions_another_participant(room, event.source, facts) is None,
-                mode=mode,
-                visible_event_ids=facts.routed_event_ids or None,
-            )
+        pending_event = self._pending_event(room, event, facts)
+        prepare_waiting_notice(self.deps, pending_event, target)
+        ticket.notice = pending_event.notice
         await self._enqueue_for_dispatch(
-            event,
-            room,
-            facts=facts,
+            pending_event,
             ticket=ticket,
             coalescing_key=requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id),
         )
-        if may_be_for_me:
-            mark_waiting_for_approval(self.deps, target, envelope)
 
     async def _dispatch_prepared_text_like_ingress(
         self,
@@ -478,8 +458,8 @@ class TurnIngress:
             mention_names=edited_facts.mention_names,
             aimed_at_owner=edited_facts.aimed_at_owner,
         )
-        self.deps.coalescing_gate.refresh_legacy_upload_notices(key)
         self._renew_queued_notice(room, key, pending_event)
+        self.deps.coalescing_gate.refresh_queued_notices(key, original_event_id)
         # The edit settles here, so after a crash only the message replays: the journal keeps it as edited.
         await self.deps.interactive_questions.revise_pending(original_event_id, pending_event.event.source["content"])
         return True
@@ -495,7 +475,7 @@ class TurnIngress:
             # An answer to an interactive question never waits as a follow-up, and its dispatch releases no notice.
             return
         event = pending_event.event
-        if submission_is_open(event.source):
+        if submission_marker_from_source(event.source) is not None:
             return
         target = self.deps.resolver.build_message_target(
             room_id=room.room_id,
@@ -503,37 +483,7 @@ class TurnIngress:
             reply_to_event_id=event.event_id,
             event_source=event.source,
         )
-        envelope = self.deps.resolver.build_envelope(event=event, facts=pending_event.facts, target=target)
-        mode = pending_event.facts.mid_turn_mode(event)
-        if self.deps.turn_policy.not_for_this_agent(
-            room,
-            event.source,
-            target,
-            envelope,
-            steering=conversations.is_requester_steer(envelope, mode),
-        ):
-            if (notice := pending_event.notice) is not None:
-                if notice.active:
-                    notice.release()
-                    pending_event.notice = None
-                else:
-                    # Keep the held handle so a later edit cannot re-arm it.
-                    notice.hide_for_other_agent()
-            return
-        mentions_nobody = event.for_another_participant is None
-        if pending_event.notice is None:
-            pending_event.notice = conversations.reserve_waiting_human_message(
-                target=target,
-                response_envelope=envelope,
-                mentions_nobody=mentions_nobody,
-                # The gate kept the mode the message was sent with on its edited content.
-                mode=mode,
-                visible_event_ids=pending_event.facts.routed_event_ids or None,
-            )
-        else:
-            pending_event.notice.update(envelope, mentions_nobody=mentions_nobody)
-        # The reaction's transaction ID is stable, so a message that already shows ⏳ gets no second one.
-        mark_waiting_for_approval(self.deps, target, envelope)
+        refresh_waiting_notice(self.deps, pending_event, pending_event, target=target)
 
     def _log_unplaceable_event(self, room: nio.MatrixRoom, event: DispatchEvent | MatrixMediaEvent) -> None:
         """Record an event left unanswered because its relation target cannot be read.
@@ -708,29 +658,8 @@ class TurnIngress:
         )
         return selected.debounce_seconds if selected is not None else 0.0
 
-    async def _enqueue_for_dispatch(
-        self,
-        event: PreparedIngress,
-        room: nio.MatrixRoom,
-        *,
-        facts: IngressFacts,
-        ticket: IngressTicket,
-        coalescing_key: CoalescingKey,
-    ) -> None:
-        """Route one prepared inbound event through the live coalescing gate."""
-        dispatch_timing = get_dispatch_pipeline_timing(event.source)
-        if dispatch_timing is not None:
-            dispatch_timing.mark("gate_enter")
-        enqueue_start = time.monotonic()
-        text_debounce_seconds = await self._adaptive_text_debounce_seconds(
-            event,
-            room,
-            facts=facts,
-            key=coalescing_key,
-        )
-        # Coalescing keys and lanes stay on the sender; the batch runs, and splits, by the effective requester.
-        pending_event = PendingEvent(
-            text_debounce_seconds=text_debounce_seconds,
+    def _pending_event(self, room: nio.MatrixRoom, event: PreparedIngress, facts: IngressFacts) -> PendingEvent:
+        return PendingEvent(
             event=replace(
                 event,
                 turn_dispatch_recovery=turn_dispatch_recovery_active(),
@@ -739,11 +668,31 @@ class TurnIngress:
             room=room,
             facts=facts,
         )
+
+    async def _enqueue_for_dispatch(
+        self,
+        pending_event: PendingEvent,
+        *,
+        ticket: IngressTicket,
+        coalescing_key: CoalescingKey,
+    ) -> None:
+        """Route one prepared inbound event through the live coalescing gate."""
+        event = pending_event.event
+        dispatch_timing = get_dispatch_pipeline_timing(event.source)
+        if dispatch_timing is not None:
+            dispatch_timing.mark("gate_enter")
+        enqueue_start = time.monotonic()
+        pending_event.text_debounce_seconds = await self._adaptive_text_debounce_seconds(
+            event,
+            pending_event.room,
+            facts=pending_event.facts,
+            key=coalescing_key,
+        )
         ticket.admit(coalescing_key, pending_event)
         emit_elapsed_timing(
             "ingress_handoff.enqueue_for_dispatch",
             enqueue_start,
-            source_kind=facts.source_kind,
+            source_kind=pending_event.facts.source_kind,
             timing_scope=event_timing_scope(event.event_id),
         )
 

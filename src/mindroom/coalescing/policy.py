@@ -31,6 +31,7 @@ __all__ = [
     "pending_events_sent_together",
     "queue_kind",
     "source_or_event_allows_room_scope_batching",
+    "submission_address",
     "submission_groups",
     "submission_is_open",
     "submission_marker",
@@ -86,7 +87,7 @@ def submission_marker_from_source(source: Mapping[str, Any]) -> SubmissionMarker
 
 
 def submission_is_open(source: Mapping[str, Any]) -> bool:
-    """Return whether this event says its composer submission sends more, so a later event says whom the send is for."""
+    """Return whether this event says its composer submission sends more parts."""
     marker = submission_marker_from_source(source)
     return marker is not None and marker.more
 
@@ -123,6 +124,11 @@ def submission_groups[T](
         if marker.more:
             open_groups[key] = group
     return groups
+
+
+def submission_address(group: list[PendingEvent]) -> PendingEvent:
+    """Read a send's address from its latest explicit mention, or its last part when none mentions anyone."""
+    return next((part for part in reversed(group) if part.event.for_another_participant is not None), group[-1])
 
 
 def pending_events_sent_together(earlier: PendingEvent, later: PendingEvent, *, window_seconds: float) -> bool:

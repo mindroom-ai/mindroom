@@ -831,6 +831,10 @@ class AgentBot:
                 retry_dispatch_sources=self._journal_dispatcher.retry_turn_sources,
                 selections=self._interactive_selections,
                 visible_voice_echo=self._visible_voice_echo,
+                queued_submission_address=lambda room, source: self._coalescing_gate.queued_submission_address(
+                    room,
+                    source,
+                ),
             ),
         )
         lifecycle = self._response_runner.lifecycle_coordinator

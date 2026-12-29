@@ -170,7 +170,7 @@ from mindroom.turns.interactive_selection import (
     InteractiveSelections,
     InteractiveSelectionsDeps,
 )
-from mindroom.turns.queued_notice import mark_waiting_for_approval
+from mindroom.turns.queued_notice import _mark_waiting_for_approval
 from mindroom.visible_response_reconciliation import VisibleResponseReconciler, VisibleResponseReconcilerDeps
 from mindroom.voice import handler as voice_handler
 from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
@@ -3544,7 +3544,7 @@ def test_a_message_no_human_sent_never_looks_up_the_approvals_holding_its_conver
     conversations = MagicMock()
     support = SimpleNamespace(response_runner=SimpleNamespace(lifecycle_coordinator=conversations))
 
-    mark_waiting_for_approval(support, envelope.target, envelope)
+    _mark_waiting_for_approval(support, envelope.target, envelope)
 
     conversations.approval_holds.assert_not_called()
 

@@ -14,6 +14,7 @@ from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
+from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
@@ -114,7 +115,7 @@ if TYPE_CHECKING:
     import structlog
 
     from mindroom.bot_runtime_view import BotRuntimeView
-    from mindroom.coalescing.batch import PreparedTurn
+    from mindroom.coalescing.batch import PendingEvent, PreparedTurn
     from mindroom.command_turn_executor import CommandTurnExecutor
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
     from mindroom.delivery_gateway import DeliveryGateway
@@ -492,6 +493,7 @@ class TurnDispatchDeps:
     retry_dispatch_sources: Callable[[str, tuple[str, ...]], None]
     selections: InteractiveSelections
     visible_voice_echo: VisibleVoiceEchoLifecycle
+    queued_submission_address: Callable[[str, str], PendingEvent | None] = lambda _room, _source: None
 
 
 @dataclass
@@ -1200,6 +1202,12 @@ class TurnDispatcher:
         takes whom it addresses from the caption coalescing batches it with, so by
         itself it could be for anyone too.
         """
+        marker = submission_marker_from_source(source)
+        if marker is not None:
+            if marker.more:
+                return True  # An open part is not the newer send, even when it mentions this agent.
+            if (address := self.deps.queued_submission_address(room.room_id, event_id)) is not None:
+                return bool(address.event.for_another_participant)
         voice = await self.deps.turn_store.prepared_voice_for_source(event_id)
         content = voice.to_content() if voice is not None else source.get("content")
         mentions = mentions_another_participant(
@@ -1213,8 +1221,9 @@ class TurnDispatcher:
             trust_skip_mentions=facts.sender_is_managed,
         )
         if mentions is None:
-            return isinstance(content, dict) and is_matrix_media_msgtype(
-                cast("dict[str, object]", content).get("msgtype"),
+            # A close without its earlier parts may inherit an address this reader has not seen yet.
+            return marker is not None or (
+                isinstance(content, dict) and is_matrix_media_msgtype(cast("dict[str, object]", content).get("msgtype"))
             )
         return mentions
 

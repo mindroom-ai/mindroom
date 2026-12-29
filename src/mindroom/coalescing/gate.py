@@ -50,13 +50,14 @@ from .policy import (
     pending_events_sent_together,
     queue_kind,
     source_or_event_allows_room_scope_batching,
+    submission_address,
     submission_groups,
     submission_is_open,
     submission_marker,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
 
     from mindroom.turn_store import TurnClaim
     from mindroom.turns.facts import RunIdentity
@@ -346,17 +347,10 @@ class CoalescingGate:
 
     def queues_other_run(self, key: CoalescingKey, run_identity: RunIdentity) -> bool:
         """Return whether a queue still holds a run other than this run identity's own messages for this agent."""
-        if any(
+        return any(
             pending_event.facts.run_identity != run_identity or pending_event.event.for_another_participant
             for pending_event in self._queued_pending_events(key)
-        ):
-            return True
-        gate = self._gates.get(key)
-        if gate is None or self._normal_front(gate) is None:
-            return False
-        # A later send still waiting for its address is not a replacement for the turn we took ahead of it.
-        _, groups = self._front_run(key, gate)
-        return submission_is_open(groups[0][-1].pending_event.event.source)
+        )
 
     def _gate_owns_source_event(self, source_event_id: str) -> bool:
         """Return whether one live coalescing gate owns this exact source."""
@@ -512,11 +506,22 @@ class CoalescingGate:
             end = len(groups) if limit is None else start + limit
             run = groups[start:end]
             candidates = run[: self._turn_group_count(run, backlog=False, promoting=True)]
-            if not any(
-                self._queued_event_is_thread_root_media(item, thread_id) for group in candidates for item in group
-            ):
+            root = next(
+                (
+                    group
+                    for group in candidates
+                    if any(self._queued_event_is_thread_root_media(item, thread_id) for item in group)
+                ),
+                None,
+            )
+            if root is None:
                 start += len(candidates)
                 continue
+            marker = submission_marker(root[-1].pending_event)
+            if marker is not None and not marker.more:
+                return []  # A later reply cannot claim a room upload whose send is already complete.
+            if marker is not None and root is candidates[-1]:
+                return self._events_in_queue_order(window, candidates)
             last = candidates[-1][-1]
             # A voice note ends a room burst, except the one this thread's caption replies to.
             if self._queued_event_is_voice(last) and not self._queued_event_is_thread_root_media(last, thread_id):
@@ -536,10 +541,7 @@ class CoalescingGate:
         room_gate = self._gates.get(room_key)
         if room_gate is None:
             return None
-        for (kind, _), entries in groupby(room_gate.queue, key=lambda item: (self._queued_kind(item), item.yields)):
-            if kind is not QueueKind.NORMAL:
-                continue
-            window = list(entries)
+        for window in self._normal_windows(room_gate):
             if any(self._queued_event_is_thread_root_media(item, key.thread_id) for item in window):
                 burst = self._find_promotable_room_media_burst(room_key, window, key.thread_id)
                 break
@@ -701,6 +703,15 @@ class CoalescingGate:
         )
 
     @staticmethod
+    def _submission_address(group: list[_QueuedEvent]) -> PendingEvent:
+        return submission_address([item.pending_event for item in group])
+
+    def _normal_windows(self, gate: _GateEntry) -> Iterator[list[_QueuedEvent]]:
+        for (kind, _), entries in groupby(gate.queue, key=lambda item: (self._queued_kind(item), item.yields)):
+            if kind is QueueKind.NORMAL:
+                yield list(entries)
+
+    @staticmethod
     def _events_in_queue_order(
         window: list[_QueuedEvent],
         groups: list[list[_QueuedEvent]],
@@ -738,38 +749,42 @@ class CoalescingGate:
         open_front = submission_is_open(groups[0][-1].pending_event.event.source)
         addressing: bool | None = None
         captions = CoalescingGate._legacy_captions(groups)
-        previous_upload = False
         immediate_count = 0
         for index, group in enumerate(groups):
             pending = group[-1].pending_event
             marker = submission_marker(pending)
             event_addressing = pending_event_addressing(pending)
-            if pending.facts.run_identity != identity or (
-                index
-                and (
-                    (marker is not None and (marker.more or previous_upload))
-                    or (promoting and (marker is not None or (open_front and event_addressing is not None)))
-                )
-            ):
+            if pending.facts.run_identity != identity:
                 return index
-            # A later reply cannot claim a room upload whose composer send is already complete.
-            if promoting and marker is not None and not marker.more:
-                return 1
+            if index and ((marker is not None and marker.more) or (open_front and not (backlog or promoting))):
+                return index
+            if promoting and index and (marker is not None or (open_front and event_addressing is not None)):
+                return index
             if not backlog and pending_event_is_text(pending) and pending.text_debounce_seconds > 0 and marker is None:
                 if immediate_count:
                     return immediate_count
             elif marker is not None or pending_event_is_text(pending):
                 immediate_count = index + 1
-            previous_upload = event_addressing is None and marker is None
-            if previous_upload:
-                event_addressing = captions.get(id(group[0]), False)
-            elif marker is not None and marker.more and not promoting:
-                # Without a close, the received parts still supply their own mentions to the payload.
-                event_addressing = any(item.pending_event.event.for_another_participant for item in group)
+            event_addressing = CoalescingGate._group_addressing(group, captions, promoting=promoting)
             if addressing is not None and event_addressing != addressing:
                 return index
             addressing = event_addressing
         return len(groups)
+
+    @staticmethod
+    def _group_addressing(
+        group: list[_QueuedEvent],
+        captions: dict[int, bool],
+        *,
+        promoting: bool,
+    ) -> bool | None:
+        pending = group[-1].pending_event
+        if (marker := submission_marker(pending)) is not None:
+            if promoting and marker.more:
+                return None  # The room's open root can still take its thread's address.
+            return bool(CoalescingGate._submission_address(group).event.for_another_participant)
+        addressing = pending_event_addressing(pending)
+        return captions.get(id(group[0]), False) if addressing is None else addressing
 
     def _enqueue_path(self, kind: QueueKind, pending_event: PendingEvent) -> str:
         if kind is QueueKind.BYPASS:
@@ -976,18 +991,32 @@ class CoalescingGate:
                 caption = None
         return captions
 
-    def refresh_legacy_upload_notices(self, key: CoalescingKey) -> None:
-        """After admission or edit, give waiting uploads the address that batching will use."""
+    def refresh_queued_notices(self, key: CoalescingKey, revised_source_id: str) -> None:
+        """After readiness or edit, signal only the completed send at its projected address."""
         if (gate := self._gates.get(key)) is None:
             return
-        for (kind, _), entries in groupby(gate.queue, key=lambda item: (self._queued_kind(item), item.yields)):
-            if kind is not QueueKind.NORMAL:
-                continue
-            groups = self._group_submissions(entries)
+        for window in self._normal_windows(gate):
+            groups = self._group_submissions(window)
             captions = self._legacy_captions(groups)
             for group in groups:
                 if (notice := group[0].pending_event.notice) is not None:
                     notice.set_other_agent_caption(captions.get(id(group[0]), False))
+                closer = group[-1].pending_event
+                if (refresh := closer.refresh_submission_notice) is not None and any(
+                    item.pending_event.event.event_id == revised_source_id for item in group
+                ):
+                    refresh(closer, self._submission_address(group))
+
+    def queued_submission_address(self, room_id: str, source_event_id: str) -> PendingEvent | None:
+        """Give replay checking the same effective address as a close the gate still owns."""
+        for key, gate in self._gates.items():
+            if key.room_id != room_id:
+                continue
+            for window in self._normal_windows(gate):
+                for group in self._group_submissions(window):
+                    if group[-1].source_event_id == source_event_id:
+                        return self._submission_address(group)
+        return None
 
     def _busy_conversation_key(self, key: CoalescingKey, admission: _QueuedEvent) -> CoalescingKey:
         """Keep queued submissions together; otherwise route busy ingress to the follow-up queue."""
@@ -1007,7 +1036,8 @@ class CoalescingGate:
         )
         follow_up_key = active_follow_up_coalescing_key(key.room_id, key.thread_id)
         # An idle notification wakes the follow-up drain, but it may not have claimed its queue yet.
-        if not (active_response or preparing) and not self._joins_queued_submission(follow_up_key, admission):
+        backlog = self._queued_kind(admission) is QueueKind.NORMAL and bool(self._queued_pending_events(follow_up_key))
+        if not (active_response or preparing or backlog):
             return key
         if (
             pending_event.facts.origin.blocks_unmentioned_managed_sender
@@ -1019,7 +1049,7 @@ class CoalescingGate:
             # wait for the response. An upload still waits, since a caption that mentions this agent may follow, and so
             # does a message from a sender already waiting here, such as the next segment of a split reply.
             return key
-        if active_response and not source_kind_bypasses_coalescing(pending_event.facts.source_kind):
+        if (active_response or backlog) and not source_kind_bypasses_coalescing(pending_event.facts.source_kind):
             pending_event.event = replace(pending_event.event, active_follow_up=True)
         return follow_up_key
 
@@ -1055,7 +1085,7 @@ class CoalescingGate:
         self._insert_queued_event(gate, admission)
         self._schedule_drain(key, gate)
         kind = self._queued_kind(admission)
-        self.refresh_legacy_upload_notices(key)
+        self.refresh_queued_notices(key, pending_event.event.event_id)
         path = self._enqueue_path(kind, pending_event)
         self._record_enqueue(
             key,
@@ -1232,7 +1262,7 @@ class CoalescingGate:
             if any(self._queued_event_allows_room_scope_batching(item) for item in group):
                 last_batchable = end
             end += 1
-            previous = pending
+            previous = group[-1].pending_event
         return end, last_batchable
 
     def _log_dispatch_failure(
@@ -1452,6 +1482,9 @@ class CoalescingGate:
         parallel_root = self._allows_parallel_root_preparation(key)
         if front is None or (parallel_root and not await self._wait_for_root_preparation_capacity(gate, front)):
             return
+        await self._wait_for_follow_up_idle(key, gate)
+        if self._normal_front(gate) is not front:
+            return
         timed_out = debounce_result.timed_out_submission_id
         backlog = is_active_follow_up_coalescing_key(key)
         # The hold bounds waiting for a missing part, not which already-queued follow-ups may batch.
@@ -1499,7 +1532,7 @@ class CoalescingGate:
         if not gate.queue:
             gate.drain_all_requested = False
 
-    async def _drain_gate_iteration(self, key: CoalescingKey, gate: _GateEntry) -> None:
+    async def _wait_for_follow_up_idle(self, key: CoalescingKey, gate: _GateEntry) -> None:
         drain_context = self._current_drain_context(gate)
         if (
             self._wait_for_thread_response_idle is not None
@@ -1508,6 +1541,9 @@ class CoalescingGate:
             and not (self._is_shutting_down() or self._is_bounded_drain(drain_context))
         ):
             await self._wait_for_thread_response_idle(key.room_id, key.thread_id)
+
+    async def _drain_gate_iteration(self, key: CoalescingKey, gate: _GateEntry) -> None:
+        await self._wait_for_follow_up_idle(key, gate)
         if not gate.queue:
             return
 

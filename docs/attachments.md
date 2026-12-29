@@ -50,7 +50,8 @@ MindRoom Chat marks each event of such a submission so MindRoom does not have to
   MindRoom Chat always writes both fields; MindRoom reads a missing `more` as `false`.
   A marker that is not an object with a non-empty string `id`, or whose `more` is present but not a boolean, is ignored, so other clients, bridges, and older app builds keep the `debounce_ms` behavior.
 
-The wait only holds the sender's own submission, and only while no response to its conversation is already running.
+An open submission at the front holds the conversation's queue, including follow-ups after a running reply ends.
+Only matching parts extend that submission's wait.
 
 ## Attachment IDs
 

@@ -34,7 +34,7 @@ from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRec
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.facts import command_for, source_disposition_for
 
-from .policy import submission_groups, submission_is_open, submission_marker
+from .policy import submission_address, submission_groups
 
 if TYPE_CHECKING:
     import nio
@@ -132,6 +132,7 @@ class PendingEvent:
     claim: TurnClaim | None = None
     notice: QueuedHumanNoticeReservation | None = None
     selection: InteractiveSelectionDispatch | None = None
+    refresh_submission_notice: Callable[[PendingEvent, PendingEvent], bool] | None = None
 
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""
@@ -356,8 +357,10 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
     shadowed_mentions = {
         id(part)
         for group in submission_groups(pending_events, pending_event=lambda pending: pending)
-        if not submission_is_open(group[-1].event.source)
-        for part in group[:-1]
+        if len(group) > 1
+        for address in (submission_address(group),)
+        for part in group
+        if part is not address
     }
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
@@ -388,12 +391,10 @@ _SOURCE_KIND_PRIORITY: dict[str, int] = {
 def pending_event_addressing(pending_event: PendingEvent) -> bool | None:
     """Return whether one queued event is for another participant; ``None`` when a later event of its send says that.
 
-    An upload leaves it to its caption, and an event of a composer submission that sends more to its last event.
+    An unmarked upload can leave it to its caption; marked sends instead project their address across their parts.
     A message for another participant must not share a batch with one for this agent: the agent would skip both.
     """
     event = pending_event.event
-    if (marker := submission_marker(pending_event)) is not None:
-        return None if marker.more else bool(event.for_another_participant)
     if event.for_another_participant is None:
         return None if event.raw_event is not None else False
     return event.for_another_participant

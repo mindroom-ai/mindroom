@@ -11,13 +11,13 @@ See [Steer, Queue and Auto](../configuration/threads.md#steer-queue-and-auto) fo
 
 ## 2026-12-28 update
 
-Bas wants one rule for every message: a file, image or voice message steers, queues or goes to the judge exactly as text does, whether or not it has a caption or transcript.
+Bas wants one mode rule for every message, including files, images and voice; Auto only asks the judge when there is text.
 The 2026-12-24 backend had sent an unaddressed upload and untranscribed audio down the Auto path, because a later caption might address another agent; MindRoom Chat showed the Steer the person chose but the reply got a wrap-up notice instead.
-The addressee of a message sent as several events is known only from its last event, so the composer's `io.mindroom.submission` marker carries that protection instead of the media type: an event that says `more` neither interrupts nor is answered until the last event or the 10 second submission bound.
+The composer's `io.mindroom.submission` marker keeps open parts silent until the send closes, and a completed send uses the latest explicitly addressed part.
+See [Files sent with text](../attachments.md#files-sent-with-text) for the hold and expiry rules.
 An unmarked upload can interrupt at once rather than holding a Steer for a caption that may never come; an adjacent unmarked caption for someone else can take the upload with it if the turn still waits.
-A marked send keeps its first part's place in the backlog even if another message comes before its last part.
 A completed send can share a turn with compatible neighboring messages, so the newer text cannot supersede a separate turn for its media.
-Rejected: a timer or a per-send state machine that arms the earlier events later, because the last event's own mode already interrupts for the whole send.
+Rejected: a timer or a per-send state machine that arms the earlier events later, because the receipt lane can signal a completed send using its final event.
 Limitation: an open submission whose last event is lost waits for the running reply to end, and under Auto the judge reads only the last event's text, never the earlier attachments.
 
 ## Goal
@@ -43,7 +43,7 @@ Codex keeps one turn; MindRoom starts a new one at that point (decision 3), beca
 ## Decisions
 
 1. **The mode travels on the message.**
-   MindRoom Chat adds `io.mindroom.mid_turn` to the content of an outgoing text message: `"steer"`, `"queue"` or `"auto"`.
+   MindRoom Chat adds `io.mindroom.mid_turn` to the content of an outgoing message: `"steer"`, `"queue"` or `"auto"`.
    A missing or unknown mode defaults to Steer for a person's message outside contact rooms.
    It defaults to Auto for messages in contact rooms and for messages from agents or automations.
 2. **Queue** lets the message wait without asking the judge, adds the agent's `defer_reaction` if it has one, and runs it as its own turn once the reply ends, as a message the judge let wait does today.
