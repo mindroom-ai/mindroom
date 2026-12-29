@@ -581,11 +581,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         input_budget = candidate.input_budget_tokens
         safe_share = safe_summary_body_share(input_budget)
         smaller_route = input_budget < summarizer.model.input_budget_tokens
-        # The directive only gets shorter for a smaller route, an intermediate chunk, or a fit retry.
-        reserve_for = available_body_tokens
-        if reserve_for is None and validate_final_summary is not None and wrapper_tokens is not None:
-            reserve_for = safe_share
-        directive_tokens = utf8_byte_bound(format_summary_body_budget(reserve_for))
+        # Reserve only for initial guidance, which can get shorter on a smaller route or an intermediate chunk.
+        directive_tokens = utf8_byte_bound(format_summary_body_budget(available_body_tokens))
         if route is first:
             first_directive_tokens = directive_tokens
         budget = input_budget - directive_tokens
@@ -691,6 +688,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 )
                 if decision is not None:
                     if decision.kind == "tighter-guidance":
+                        if input_est + utf8_byte_bound(format_summary_body_budget(decision.body_tokens)) > input_budget:
+                            break
                         tighter_body_tokens = decision.body_tokens
                         continue
                     if decision.kind == "same-budget-transient":

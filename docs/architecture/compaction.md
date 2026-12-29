@@ -81,7 +81,9 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   This is prompt guidance, not a wire output limit: lowering `max_tokens` can truncate the handoff or leave no room for reasoning.
   XML summaries that have to carry forward into another chunk or come from a smaller route leave additional room for new history in the next request.
   The directive is not a fit guarantee: replay and rewrite checks still decide whether the whole summary may be used, and nothing saves a truncated response.
-  Before any provider work has committed, an XML summary rejected for replay fit can use its one existing retry with tighter guidance on the same input, while a provider output-limit stop still requires a smaller input.
+  When the replay wrapper leaves no room for the summary body, run-local XML can still use its full input budget without guidance because the rewritten request has its own fit check.
+  Before any provider work has committed, an XML summary rejected by a fit check can use its one existing retry if tighter guidance fits alongside the same input.
+  A provider output-limit stop still requires a smaller input.
 - The XML request turns off the provider's own retries, because the summary retry policy owns them, and the prompt cache, because a one-off summary never reuses its prefix.
 - On the Claude routes, the XML request leaves out the authored `thinking` setting, and on GitHub Copilot the `reasoning_effort`, because thinking spends the output budget the summary needs.
   A Claude effort level is still sent.
