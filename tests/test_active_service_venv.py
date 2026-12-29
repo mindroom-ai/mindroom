@@ -298,7 +298,7 @@ async def test_worker_shell_falls_back_to_system_path_before_installing_cli(
         in_sandbox_request=True,
     )
 
-    args = ["bash", "-lc", 'printf "%s" "$PATH"']
+    args = ["bash", "--noprofile", "-lc", 'shopt -q login_shell && printf "%s" "$PATH"']
     exports = {"SCRATCH_EXPORT": "explicit"}
     with (
         collected_tool_environment(ToolEnvironment(scratch_exports=exports)),

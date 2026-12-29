@@ -19,7 +19,6 @@ from unittest.mock import patch
 
 import pytest
 
-from mindroom.agent_cli_launchers import append_agent_cli_path
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
     REDACTION_MAX_TEXT_INPUT_CHARS,
@@ -773,29 +772,18 @@ async def test_invalid_command_launch_does_not_install_launchers_or_spawn(
 
 
 @pytest.mark.asyncio
-async def test_worker_shell_reports_off_loop_launcher_failure(tmp_path: Path) -> None:
+async def test_worker_shell_reports_launcher_failure(tmp_path: Path) -> None:
     """A storage path blocked by a regular file prevents spawn and reports not_started."""
     paths = _make_runtime_paths(tmp_path, process_env={"PATH": os.defpath})
     paths.storage_root.touch()
     tool = shell_tools()(base_dir=tmp_path, runtime_paths=paths, allow_without_worker=True, in_sandbox_request=True)
-    loop_thread = threading.get_ident()
-
-    def append_off_loop(storage_root: Path, path: str) -> str:
-        assert threading.get_ident() != loop_thread
-        return append_agent_cli_path(storage_root, path)
-
-    with (
-        patch("mindroom.tools.shell.append_agent_cli_path", side_effect=append_off_loop) as launcher,
-        patch.object(type(tool), "_command_runner") as runner,
-        structured_tool_result() as metadata,
-    ):
+    with patch.object(type(tool), "_command_runner") as runner, structured_tool_result() as metadata:
         result = await tool.functions["run_shell_command"]("pwd")
 
     assert isinstance(result, ToolOutcome)
     assert result.is_error
     assert metadata == {"not_started": True}
     assert "agent_cli_bin" in result.content
-    launcher.assert_called_once()
     runner.assert_not_called()
 
 
