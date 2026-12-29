@@ -2370,7 +2370,7 @@ visibility = ["mindroom.desktop.credentials"]
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
 expose = ["runtime_credentials_manager_key"]
-visibility = ["mindroom.workers.backends.docker_config"]
+visibility = ["mindroom.credentials.legacy_tool_credentials", "mindroom.workers.backends.docker_config"]
 
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
@@ -14456,6 +14456,7 @@ path = "mindroom.workers.backends.docker"
 depends_on = [
     "mindroom.constants",
     "mindroom.path_confinement",
+    "mindroom.storage_format",
     "mindroom.tool_system.dependencies",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
@@ -16833,7 +16834,7 @@ visibility = ["mindroom.detached_run", "mindroom.headless", "mindroom.orchestrat
 [[modules]]
 path = "mindroom.storage_format"
 depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.startup_errors"]
-visibility = ["mindroom.debug_report", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestrator"]
+visibility = ["mindroom.debug_report", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator", "mindroom.workers.backends.docker"]
 
 # Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
 [[interfaces]]
@@ -16894,6 +16895,7 @@ depends_on = [
     "mindroom.session_storage.agent_storage",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.slack.legacy_watch_migration",
+    "mindroom.storage_format",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.legacy_state_root_mounts",
 ]

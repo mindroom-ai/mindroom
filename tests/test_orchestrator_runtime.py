@@ -7452,7 +7452,8 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
         events.append("set_runtime_ready")
         ready.set()
 
-    async def enqueue_chroma(_cfg: Config) -> None:
+    async def enqueue_chroma(_cfg: Config, *, before_watchers: bool) -> None:
+        assert before_watchers
         events.append("schedule_chroma")
 
     async def tracked_cleanup(_cfg: Config) -> None:

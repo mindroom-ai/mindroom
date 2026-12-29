@@ -66,7 +66,7 @@ from mindroom.private_storage.private_instance_identity_store import (
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
 from mindroom.requester_identity import agent_instances, discover_agent_instances, is_private_instance_requester_id
 from mindroom.runtime_resolution import resolve_agent_storage
-from mindroom.session_storage import agent_storage
+from mindroom.session_storage import agent_storage, legacy_agno3_conversion
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import (
     agent_session_database_path,
@@ -74,7 +74,15 @@ from mindroom.session_storage.agent_storage import (
     create_session_storage,
     prepare_configured_conversation_storage,
 )
-from mindroom.session_storage.schema import LOG_VERSION, TableNames, layout_version, quote_identifier
+from mindroom.session_storage.preflight import session_storage_preflight
+from mindroom.session_storage.schema import (
+    LOG_VERSION,
+    TableNames,
+    create_log_schema,
+    index_name,
+    layout_version,
+    quote_identifier,
+)
 from mindroom.session_storage.store import connect_conversation_database, open_prepared_conversation_store
 from mindroom.session_storage.types import ConversationSession
 from mindroom.slack.legacy_watch_migration import migrate_startup_slack_watches
@@ -123,6 +131,43 @@ async def test_fresh_storage_migrations_do_not_initialize_stores(tmp_path: Path)
     await migrate_startup_slack_watches(paths, Config())
     assert not reactive_trigger_db_path(paths.control_state_root).exists()
     assert not root.exists()
+
+
+async def test_sqlite_startup_prepares_an_existing_database_once(tmp_path: Path) -> None:
+    """Both sweeps share only startup successes; the next boot and a normal open still check the DB."""
+    paths = _paths(tmp_path)
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("first", "late")})
+    finalize_storage_format(paths)
+    first = agent_session_database_path("first", config, paths, None)
+    names = TableNames("first")
+    index = index_name(names.log_messages, "run_id", "message_id")
+    first.parent.mkdir(parents=True)
+    with closing(connect_conversation_database(first)) as db:
+        create_log_schema(db, names, HistoryScope(kind="agent", scope_id="first"))
+        db.execute(f"DROP INDEX {quote_identifier(index)}")
+
+    with patch.object(
+        legacy_agno3_conversion,
+        "connect_conversation_database",
+        wraps=connect_conversation_database,
+    ) as opened:
+        completed: set[tuple[Path, bool]] = set()
+        assert not await prepare_runtime_storage(paths, completed_conversations=completed)
+        late = create_session_storage("late", config, paths, None)
+        assert not await prepare_configured_storage(paths, config, completed_conversations=completed)
+        assert [call.args[0] for call in opened.call_args_list] == [first, late.path]
+        assert not await prepare_configured_storage(paths, config, completed_conversations=set())
+        assert [call.args[0] for call in opened.call_args_list][2:] == [first, late.path]
+
+    with patch.object(
+        agent_storage,
+        "session_storage_preflight",
+        wraps=session_storage_preflight,
+    ) as preflight:
+        assert create_session_storage("first", config, paths, None).path == first
+        preflight.assert_called_once()
+    with closing(connect_conversation_database(first)) as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (index,)).fetchone() == (1,)
 
 
 async def test_startup_database_connection_does_not_create_a_missing_file(tmp_path: Path) -> None:
@@ -1175,17 +1220,19 @@ async def test_post_config_sweep_upgrades_an_empty_configured_team_database(
 
         with monkeypatch.context() as denied:
             denied.setattr(Path, "lstat", deny_sessions)
-            pre = await prepare_runtime_storage(paths)
-            post = await prepare_configured_storage(paths, config)
+            completed: set[tuple[Path, bool]] = set()
+            pre = await prepare_runtime_storage(paths, completed_conversations=completed)
+            post = await prepare_configured_storage(paths, config, completed_conversations=completed)
             assert any(blocker.startswith("conversation_storage: skipped") for blocker in pre)
             assert "conversation_storage: skipped team crew: PermissionError" in post
             [status] = finalize_storage_format(paths, blockers=(*pre, *post))
             assert not status.stamp_path.exists()
-    await prepare_runtime_storage(paths)
+    completed: set[tuple[Path, bool]] = set()
+    await prepare_runtime_storage(paths, completed_conversations=completed)
     with closing(sqlite3.connect(database)) as db:
         assert layout_version(db, names) == 3
 
-    blockers = await prepare_configured_storage(paths, config)
+    blockers = await prepare_configured_storage(paths, config, completed_conversations=completed)
     assert not blockers
     assert finalize_storage_format(paths, blockers=blockers)[0].status == "current"
 

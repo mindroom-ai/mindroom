@@ -55,6 +55,7 @@ from mindroom.runtime_env_policy import (
 )
 from mindroom.script_runs.models import script_worker_key_for_run
 from mindroom.shared_directories.store import add_shared_directory_member, create_shared_directory
+from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     agent_scope_root_path,
@@ -3915,6 +3916,23 @@ async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
     assert adopted["status"] == "idle"
     assert sum("Skipping unreadable legacy Docker worker record" in msg for msg in caplog.messages) == 3
     assert sum("Skipping unreadable Docker control record" in msg for msg in caplog.messages) == 1
+
+
+def test_docker_backend_checks_the_stamp_of_its_rebased_storage_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A standalone backend skips a stamped root's scan but still adopts records on an unstamped root."""
+    paths = test_runtime_paths(tmp_path)
+    finalize_storage_format(paths)
+    other_root = tmp_path / "rebased"
+    for root in (paths.storage_root, other_root):
+        mounted = worker_root_path(root, _TEST_UNSCOPED_WORKER_KEY) / "metadata" / "worker.json"
+        mounted.parent.mkdir(parents=True)
+        mounted.write_text(json.dumps({"worker_key": _TEST_UNSCOPED_WORKER_KEY, "container_name": "legacy"}))
+        _backend(monkeypatch, tmp_path, runtime_paths=paths, storage_root=root)
+    assert not _control_metadata_path(paths.storage_root, _TEST_UNSCOPED_WORKER_KEY).exists()
+    assert _control_metadata_path(other_root, _TEST_UNSCOPED_WORKER_KEY).exists()
 
 
 def test_docker_backend_adopts_legacy_mounted_worker_records(

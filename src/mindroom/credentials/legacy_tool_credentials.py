@@ -15,8 +15,8 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import (
-    get_runtime_credentials_manager,
     remove_worker_service_credentials,
+    runtime_credentials_manager_key,
     update_stored_service_credentials,
 )
 from mindroom.durable_write import write_json_file_durable
@@ -50,7 +50,7 @@ async def migrate_tool_credential_defaults(runtime_paths: RuntimePaths, *, block
 # tests/test_legacy_tool_credentials.py::test_a_worker_copy_that_cannot_be_inspected_keeps_the_cleanup_pending,
 # tests/test_legacy_tool_credentials.py::test_startup_cleans_up_before_credentials_are_used.
 def _remove_worker_copies_of_primary_tool_settings(runtime_paths: RuntimePaths, blockers: list[str] | None) -> None:
-    receipt = get_runtime_credentials_manager(runtime_paths).base_path / _WORKER_COPIES_RECEIPT_NAME
+    receipt = runtime_credentials_manager_key(runtime_paths).base_path / _WORKER_COPIES_RECEIPT_NAME
     if receipt.exists():
         return
     services = frozenset(
@@ -76,7 +76,7 @@ def _remove_worker_copies_of_primary_tool_settings(runtime_paths: RuntimePaths, 
 
 
 def _migrate_daytona_verify_ssl(runtime_paths: RuntimePaths, blockers: list[str] | None) -> None:
-    receipt = get_runtime_credentials_manager(runtime_paths).base_path / _RECEIPT_NAME
+    receipt = runtime_credentials_manager_key(runtime_paths).base_path / _RECEIPT_NAME
     if receipt.exists():
         return
     update = update_stored_service_credentials(runtime_paths, "daytona", _without_false_verify_ssl)

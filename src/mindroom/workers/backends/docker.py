@@ -33,6 +33,7 @@ from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES, SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.storage_format import inspect_primary_storage_format
 from mindroom.tls_trust import httpx_ssl_context
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 from mindroom.tool_system.worker_routing import (
@@ -615,7 +616,10 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         )
         self._runtime_namespace = _runtime_namespace_for_workers_root(self._workers_root)
         self._workers_root.mkdir(parents=True, exist_ok=True)
-        _migrate_worker_metadata(self._workers_root, prefix=self.config.name_prefix)
+        # Startup stamps this volume only after its legacy metadata migration succeeds. A standalone
+        # backend (or one rebased to another root) still has to check its own volume.
+        if not inspect_primary_storage_format(self._storage_root).v2_converged:
+            _migrate_worker_metadata(self._workers_root, prefix=self.config.name_prefix)
 
     def begin_shutdown(self) -> None:
         """Wake in-flight readiness waits before draining leases or worker locks."""

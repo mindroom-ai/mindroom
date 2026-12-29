@@ -21,7 +21,7 @@ from mindroom.knowledge.file_listing import (
     is_utf8,
     pinned_canonical_directory,
 )
-from mindroom.knowledge.legacy_chroma_storage import chroma_era_refreshes
+from mindroom.knowledge.legacy_chroma_storage import chroma_era_refreshes, retry_chroma_era_refreshes
 from mindroom.knowledge.registry import (
     KnowledgeRefreshTarget,
     KnowledgeSourceRoot,
@@ -34,6 +34,7 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.knowledge.legacy_chroma_storage import ChromaEraRefresh
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 
 __all__ = ["KnowledgeSourceWatcher"]
@@ -225,6 +226,7 @@ class KnowledgeSourceWatcher:
         self._runtime_paths = runtime_paths
         self._filesystem_tasks: dict[KnowledgeSourceRoot, _WatchTask] = {}
         self._poll_tasks: dict[KnowledgeRefreshTarget, _WatchTask] = {}
+        self._early_chroma_discovery: tuple[Config, list[ChromaEraRefresh]] | None = None
 
     async def sync(self, config: Config) -> None:
         """Replace watcher tasks so they match the current shared knowledge config, and start Chroma-era conversions."""
@@ -255,18 +257,33 @@ class KnowledgeSourceWatcher:
                 git=poll_target.git,
             )
 
-        await self.schedule_chroma_migrations(config)
+        early, self._early_chroma_discovery = self._early_chroma_discovery, None
+        if early is None or early[0] is not config:
+            await self.schedule_chroma_migrations(config)
+        else:
+            # This same config was discovered before Matrix room setup. Keep the retry for any
+            # conversions that finished without publishing, without enumerating every binding again.
+            finished = [refresh for refresh in early[1] if not self._refresh_scheduler.is_refreshing(refresh.target)]
+            if finished:
+                self._schedule_chroma_refreshes(
+                    await run_blocking_until_complete(retry_chroma_era_refreshes, finished, runtime_paths),
+                )
 
-    async def schedule_chroma_migrations(self, config: Config) -> None:
+    async def schedule_chroma_migrations(self, config: Config, *, before_watchers: bool = False) -> None:
         """Enqueue legacy knowledge refreshes without waiting for source watchers or room setup."""
-        runtime_paths = self._runtime_paths
-        for refresh in await run_blocking_until_complete(chroma_era_refreshes, config, runtime_paths):
+        refreshes = await run_blocking_until_complete(chroma_era_refreshes, config, self._runtime_paths)
+        self._schedule_chroma_refreshes(refreshes)
+        if before_watchers:
+            self._early_chroma_discovery = (config, refreshes)
+
+    def _schedule_chroma_refreshes(self, refreshes: list[ChromaEraRefresh]) -> None:
+        for refresh in refreshes:
             # A reload during a conversion must not queue the same conversion again.
             if not self._refresh_scheduler.is_refreshing(refresh.target):
                 self._refresh_scheduler.schedule_refresh(
                     refresh.target.base_id,
                     config=refresh.config,
-                    runtime_paths=runtime_paths,
+                    runtime_paths=self._runtime_paths,
                     execution_identity=refresh.execution_identity,
                     policy_agent=refresh.policy_agent,
                 )

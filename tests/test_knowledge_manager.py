@@ -25,7 +25,7 @@ from pathlib import Path
 from threading import Event, get_ident
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NoReturn, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
@@ -1760,6 +1760,48 @@ async def test_source_watcher_sync_converts_chroma_era_bases_once(
     assert refreshed == ["legacy"]
     assert not scheduler._tasks
     assert cancelled.is_set() == stop_while_refreshing
+
+
+@pytest.mark.asyncio
+async def test_early_chroma_discovery_is_reused_but_failed_refreshes_can_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first watcher sync retries known legacy bases without a new full discovery; reloads discover again."""
+    config = _config(tmp_path, bases={"legacy": tmp_path / "legacy"}, agent_bases=["legacy"])
+    paths = runtime_paths_for(config)
+    manager = KnowledgeManager("legacy", config=config, runtime_paths=paths)
+    save_publication(
+        manager._base_storage_path,
+        new_publication(
+            settings=replace(manager._indexing_settings, vector_store=""),
+            collection=manager._collections._default_collection,
+            indexed_count=1,
+            source_signature="published",
+            published_revision=None,
+        ),
+    )
+    discover = Mock(wraps=chroma_era_refreshes)
+    monkeypatch.setattr("mindroom.knowledge.watch.chroma_era_refreshes", discover)
+    refresh = AsyncMock(side_effect=RuntimeError("transient refresh failure"))
+    monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", refresh)
+    scheduler = KnowledgeRefreshScheduler()
+    watcher = KnowledgeSourceWatcher(scheduler, paths)
+    try:
+        await watcher.schedule_chroma_migrations(config, before_watchers=True)
+        await _wait_until(lambda: not scheduler._tasks, "The early refresh did not settle")
+        await watcher.sync(config)
+        await _wait_until(lambda: not scheduler._tasks, "The retry did not settle")
+        discover.assert_called_once_with(config, paths)
+        assert refresh.await_count == 2
+
+        reloaded = config.model_copy(deep=True)
+        await watcher.sync(reloaded)
+        discover.assert_called_with(reloaded, paths)
+        assert discover.call_count == 2
+    finally:
+        await watcher.stop()
+        await scheduler.shutdown()
 
 
 @pytest.mark.asyncio

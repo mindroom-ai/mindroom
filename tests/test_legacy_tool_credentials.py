@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import base64
 import os
+import stat
 from typing import TYPE_CHECKING
 
 import pytest
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.legacy_tool_credentials import migrate_tool_credential_defaults
-from mindroom.credentials.manager import _reset_credentials_manager_cache, get_runtime_credentials_manager
+from mindroom.credentials.manager import (
+    CredentialsManager,
+    _reset_credentials_manager_cache,
+    get_runtime_credentials_manager,
+)
 from mindroom.orchestration import storage_preparation
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
 
@@ -65,6 +70,28 @@ async def test_startup_drops_saved_daytona_verify_ssl_false_once(tmp_path: Path,
     await migrate_tool_credential_defaults(runtime_paths)
 
     assert primary.load_credentials("daytona") == {**migrated, "verify_ssl": False}
+
+
+@pytest.mark.asyncio
+async def test_existing_tool_cleanup_receipts_do_not_open_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unconverged boots still write private receipts; converged boots check them without store hardening."""
+    paths = _runtime(tmp_path)
+    await migrate_tool_credential_defaults(paths)
+    directory = paths.storage_root / "credentials"
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    receipts = list(directory.glob(".*.json"))
+    assert len(receipts) == 2
+    assert all(stat.S_IMODE(receipt.stat().st_mode) == 0o600 for receipt in receipts)
+    _reset_credentials_manager_cache()
+
+    def unexpected_open(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("receipt check opened the credentials manager")
+
+    monkeypatch.setattr(CredentialsManager, "__init__", unexpected_open)
+    await migrate_tool_credential_defaults(paths)
 
 
 @pytest.mark.asyncio

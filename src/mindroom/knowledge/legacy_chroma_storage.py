@@ -28,7 +28,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -43,6 +43,7 @@ __all__ = [
     "legacy_chroma_rows",
     "legacy_chroma_store_exists",
     "remove_legacy_chroma_storage",
+    "retry_chroma_era_refreshes",
 ]
 
 logger = get_logger(__name__)
@@ -185,6 +186,20 @@ def _chroma_candidates(config: Config, runtime_paths: RuntimePaths) -> Iterator[
 def chroma_era_refreshes(config: Config, runtime_paths: RuntimePaths) -> list[ChromaEraRefresh]:
     """Find every configured binding still published from Chroma, without inspecting orphaned indexes."""
     return _published_chroma_refreshes(_chroma_candidates(config, runtime_paths), runtime_paths)
+
+
+def retry_chroma_era_refreshes(
+    refreshes: Iterable[ChromaEraRefresh],
+    runtime_paths: RuntimePaths,
+) -> list[ChromaEraRefresh]:
+    """Recheck only known legacy bindings, in case an early startup conversion failed to publish."""
+    return _published_chroma_refreshes(
+        (
+            (refresh.target.base_id, refresh.config, refresh.execution_identity, refresh.policy_agent)
+            for refresh in refreshes
+        ),
+        runtime_paths,
+    )
 
 
 # LEGACY_COMPAT: Chroma-era knowledge index files.
