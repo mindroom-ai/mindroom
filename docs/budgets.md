@@ -78,7 +78,7 @@ Reasoning and thinking tokens are charged at the output price.
 Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.
 A fresh agent or team reply's own cost counts at the budget's current prices as soon as the reply finishes if the full amount is known, in Matrix and on the [API](openai-api.md).
-Only usage not already counted by a completed scan is added at finish.
+If a scan already counted the turn, its finished cost replaces what the scan counted for that turn.
 This does not change the prices used for public quotes, which reflect the configuration used to generate the reply.
 Replies with only a subtotal and replies that finish after approval or restart recovery request a recount from recorded usage instead.
 Stopped or failed replies can also request a recount when their spend is unknown.

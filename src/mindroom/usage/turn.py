@@ -187,6 +187,10 @@ def turn_budget_quote(
     """Project only own usage, pinning its identity before the monitor quotes it with live rates."""
     if record is None:
         return None
+    prior = prior_usage_by_run(record.metadata)
+    if LEGACY_COST_ID in prior or record.parent_run_id is not None:
+        # A legacy aggregate has no ledger identity, and a member alone does not own its team's spend.
+        return None
     calls = carry_provider_calls(record)
     provider, model_id = _turn_model_identity(record, generation)
     evidence = live_evidence(
@@ -201,7 +205,8 @@ def turn_budget_quote(
         generation,
         completed=completed,
         session_id=record.session_id,
-        run_ids=frozenset({record.run_id, *predecessor_run_ids(record.metadata)}),
+        # History links can name runs whose spend is not carried into this quote.
+        run_ids=frozenset({record.run_id, *prior}),
     )
 
 

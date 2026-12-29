@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from collections import defaultdict
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -14,6 +16,7 @@ from typing import TYPE_CHECKING
 import pytest
 from anthropic.types import Usage
 
+from mindroom.ai import ai_response
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.budgets.pricing import PricedModel, cost_usd, model_prices
 from mindroom.budgets.spend import SpendSnapshot, _UnpricedModelUsage, collect_monthly_spend, month_bounds
@@ -33,6 +36,8 @@ from mindroom.matrix_rtc.voice_agent import RealtimeCallUsage, _RealtimeResponse
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
 from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import build_model_provider
+from mindroom.response_turn import TurnSinks
+from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.types import ConversationSession
@@ -53,8 +58,12 @@ from mindroom.usage.stats_storage import (
 )
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 from mindroom.usage.turn import turn_budget_quote, with_prior_usage
+from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.identity_helpers import persist_entity_accounts
+from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import persist_runs, persist_session
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.support.usage import usage_paths
 
 if TYPE_CHECKING:
@@ -216,6 +225,156 @@ async def test_finish_debits_only_work_missing_from_the_last_successful_scan(  #
     assert monitor._spend_usd(ALICE) == pytest.approx(0.01 if ordering == "incomplete" else total)
     await monitor._scan(requested=True)
     assert monitor._spend_usd(ALICE) == pytest.approx(0.04)
+
+
+@pytest.mark.asyncio
+async def test_failed_retry_replaces_booked_predecessor_but_not_other_spend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generation, paths = _config(), usage_paths(tmp_path)
+    generation.memory.backend = "none"
+    generation.agents["code"].model = "astra"
+    persist_entity_accounts(generation, paths)
+    live = generation.model_copy(deep=True)
+    live.models["astra"].pricing = ModelPricing(input=50, output=30)
+    clock = datetime.now(UTC)
+    current = generation
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: current, clock=lambda: clock)
+    model = model_identity(generation.models["astra"])
+    store = create_session_storage("code", generation, paths, None)
+    session = ConversationSession(session_id="session", kind="agent", owner_id="code")
+    history = RunRecord(
+        run_id="history-only",
+        session_id=session.session_id,
+        user_id=ALICE,
+        created_at=int(clock.timestamp()),
+        model=model.id,
+        model_provider=model.provider,
+        metrics=RunMetrics(tokens=TokenCounts(input_tokens=4_000).with_totals()),
+    )
+    await persist_to(store, session)(history)
+    ids: list[str] = []
+
+    async def fail_retry(run_id: str, _model_name: str) -> None:
+        nonlocal current
+        ids.append(run_id)
+        if len(ids) == 2:
+            # A helper may be attributed to the requester without belonging to the turn's own quote.
+            await persist_to(store, session, replays=lambda _: False, usage_kind="routing")(
+                replace(history, run_id="routing"),
+            )
+            await monitor._scan(requested=True)
+            assert monitor._spend_usd(ALICE) == pytest.approx(0.05)
+            current = live
+            msg = "Retry could not start"
+            raise RuntimeError(msg)
+
+    install_model_providers(
+        monkeypatch,
+        {"astra": pipeline_provider(ScriptedModel([answer("", usage(2_000, 0))], identity=model))},
+    )
+    # The independent history link is not a carried spend leg.
+    ctx = replace(make_turn_context("code", session_id=session.session_id, requester_id=ALICE), prompt="Retry this")
+    result = await ai_response(ctx, paths, generation, sinks=TurnSinks(on_attempt_start=fail_retry))
+    assert result.failed is not None
+    assert result.failed.record is not None
+    # Add the link on the terminal record only, to exercise ownership without initiating recovery.
+    result.failed.record.metadata = {
+        **(result.failed.record.metadata or {}),
+        CONTINUED_RUNS_METADATA_KEY: [history.run_id],
+    }
+    quote = result.budget_quote(generation)
+    assert quote is not None
+    assert quote(live) == pytest.approx(0.10)
+    monitor.response_finished(ALICE, quote, clock)
+    assert not monitor._wake.is_set()
+    assert monitor._spend_usd(ALICE) == pytest.approx(0.14)
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd(ALICE) == pytest.approx(0.50)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ordering", ["unread", "read", "removed", "failed", "cancelled", "disabled", "rollover"])
+async def test_finish_while_a_scan_is_waiting_to_publish(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ordering: str,
+) -> None:
+    generation, paths = _config(), usage_paths(tmp_path)
+    live = generation
+    now = NOW
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: live, clock=lambda: now)
+    store = create_scope_session_storage(
+        scope=HistoryScope(kind="agent", scope_id="code"),
+        config=generation,
+        runtime_paths=paths,
+        execution_identity=None,
+    )
+    session = ConversationSession(session_id="session", kind="agent", owner_id="code")
+    model = model_identity(generation.models["astra"])
+    record = RunRecord(
+        run_id="new",
+        session_id=session.session_id,
+        user_id=ALICE,
+        created_at=int(NOW.timestamp()),
+        model=model.id,
+        model_provider=model.provider,
+        status=RunStatus.completed,
+        metrics=RunMetrics(tokens=TokenCounts(input_tokens=2_000).with_totals()),
+    )
+    monkeypatch.setattr("mindroom.session_storage.store.time", lambda: NOW.timestamp())
+    await monitor._scan(requested=True)
+    previous = monitor._snapshot
+    persist = persist_to(store, session)
+    if ordering != "unread":
+        await persist(record)
+    read, publish = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def hold_publication(*_args: object) -> SpendSnapshot:
+        snapshot = collect_monthly_spend(generation, paths, NOW, model_prices(generation))
+        loop.call_soon_threadsafe(read.set)
+        assert publish.wait(5)
+        if ordering == "failed":
+            raise OSError
+        return snapshot
+
+    with monkeypatch.context() as scan_patch:
+        scan_patch.setattr("mindroom.budgets.monitor.collect_monthly_spend", hold_publication)
+        task = asyncio.create_task(monitor._scan(requested=True))
+        try:
+            await asyncio.wait_for(read.wait(), 5)
+            if ordering == "unread":
+                await persist(record)
+            if ordering == "removed":
+                live = generation.model_copy(deep=True)
+                live.models["astra"].pricing = None
+            monitor.response_finished(ALICE, turn_budget_quote(record, generation, completed=True), NOW)
+            expected = 0.0 if ordering == "removed" else 0.01
+            assert monitor._spend_usd(ALICE) == pytest.approx(expected)
+            if ordering == "disabled":
+                live = generation.model_copy(update={"budgets": None})
+                await monitor.sync(live)
+                assert monitor._spend_usd(ALICE) == 0.0
+            if ordering == "rollover":
+                now = NOW.replace(month=11)
+                monitor.response_finished(ALICE, turn_budget_quote(record, generation, completed=True), NOW)
+                assert monitor._wake.is_set()
+            if ordering == "cancelled":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            publish.set()
+        if ordering != "cancelled":
+            await task
+    assert monitor._during_scan is None
+    assert (monitor._snapshot is previous) is (ordering in {"failed", "cancelled", "rollover"})
+    assert monitor._spend_usd(ALICE) == pytest.approx(0.0 if ordering in {"disabled", "rollover"} else expected)
+    live = generation if ordering == "disabled" else live
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd(ALICE) == pytest.approx(0.0 if ordering == "rollover" else expected)
 
 
 def _source(scope: str = "shared_agent") -> UsageStorageSource:
@@ -944,7 +1103,7 @@ def test_spend_matches_pricing_the_full_admin_report(tmp_path: Path, monkeypatch
 
     expected = _spend_from_admin_report(config, paths, NOW, prices)
     assert snapshot.spend_usd == pytest.approx(expected.spend_usd)
-    assert replace(snapshot, spend_usd={}, counted_usage={}) == replace(expected, spend_usd={})
+    assert replace(snapshot, spend_usd={}, booked_usd={}) == replace(expected, spend_usd={})
     assert set(snapshot.spend_usd) == {ALICE, BOB}
     assert {(model.provider, model.model) for model in snapshot.unpriced_models} == {local, ("unknown", "unknown")}
     assert (snapshot.scanned_sources, snapshot.unavailable_sources) == (5, 4)

@@ -265,9 +265,14 @@ class _AgentAttempt:
     metadata: dict[str, Any] | None
     prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS
 
-    def preflight_record(self) -> RunRecord:
+    def preflight_record(self, session_id: str) -> RunRecord:
         """Expose carried usage without claiming this attempt sent a request."""
-        return RunRecord(run_id=self.run_id, metadata=self.metadata, prior_provider_calls=self.prior_provider_calls)
+        return RunRecord(
+            run_id=self.run_id,
+            session_id=session_id,
+            metadata=self.metadata,
+            prior_provider_calls=self.prior_provider_calls,
+        )
 
     def partial_snapshot(self) -> TurnPartialSnapshot:
         """Return what an interruption records of this attempt: its partial output, its run id, and its run's input.
@@ -2044,7 +2049,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             sinks.live_ai_run if ctx.delegation_depth == 0 else None,
             config=config,
             prepared=prepared_run,
-            preflight=attempt.preflight_record() if paused is None else None,
+            preflight=attempt.preflight_record(session_id) if paused is None else None,
         )
         attempt_stream = _stream_agent_attempt_chunks(
             run_context=run_context,
@@ -2088,7 +2093,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 )
                 # Below the text this attempt already streamed, the error starts a paragraph of its own.
                 shown = state.assistant_text
-                spent = record if record is not None else attempt.preflight_record()
+                spent = record if record is not None else attempt.preflight_record(session_id)
                 yield AttemptResolved(
                     HandledAttempt(
                         FailedReply(append_stream_text(shown, failure_text, separate=True)[len(shown) :], state.error),

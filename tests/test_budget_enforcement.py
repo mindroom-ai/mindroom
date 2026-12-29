@@ -311,6 +311,63 @@ async def test_matrix_dispatch_after_price_reload_and_scan(
     assert not monitor._wake.is_set()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_rate", [50, 1, None], ids=["increase", "decrease", "removed"])
+async def test_saved_matrix_turn_replaces_its_old_rate_before_recount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    new_rate: int | None,
+) -> None:
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    generation = bot.orchestrator.config
+    _budget(generation, monthly_limit_usd=0.01)
+    generation.models["default"].pricing = ModelPricing(input=5 if new_rate == 50 else 50, output=30)
+    live = generation.model_copy(deep=True)
+    live.models["default"].pricing = None if new_rate is None else ModelPricing(input=new_rate, output=30)
+    monitor = BudgetMonitor(runtime_paths=runner.deps.runtime_paths, config_provider=lambda: bot.orchestrator.config)
+    monkeypatch.setattr(bot.orchestrator, "_budgets", monitor)
+    assert bot.client is not None
+    event_ids = count()
+    bot.client.room_send.side_effect = lambda **_: nio.RoomSendResponse(
+        event_id=f"$response-{next(event_ids)}",
+        room_id="!room:localhost",
+    )
+
+    async def reload_after_save(**_kwargs: object) -> None:
+        if bot.orchestrator.config is generation:
+            await monitor._scan(requested=True)
+            assert monitor._spend_usd("@user:localhost") == pytest.approx(0.008 if new_rate == 50 else 0.053)
+            monkeypatch.setattr(bot.orchestrator, "config", live)
+
+    monkeypatch.setattr(runner.deps.delivery_gateway.deps.response_hooks, "_emit_after_response", reload_after_save)
+    primary = ScriptedModel(
+        [answer("Metered.", usage(1_000, 100)), answer("Primary.", usage(1, 0))],
+        identity=model_identity(generation.models["default"]),
+    )
+    fallback = ScriptedModel([answer("Fallback.", usage(1, 0))], identity=model_identity(generation.models["luna"]))
+    install_model_providers(monkeypatch, {"default": pipeline_provider(primary), "luna": fallback})
+    with patch_response_runner_module(
+        typing_indicator=_noop_typing,
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        await runner.generate_response(_plain_request(_target()))
+        first_spend = monitor._spend_usd("@user:localhost")
+        public = [
+            body[AI_RUN_METADATA_KEY]
+            for call in bot.client.room_send.call_args_list
+            if AI_RUN_METADATA_KEY in (body := call.kwargs["content"].get("m.new_content", call.kwargs["content"]))
+        ]
+        assert public[-1]["cost"]["usd"] == ("0.008" if new_rate == 50 else "0.053")
+        await runner.generate_response(_plain_request(_target(reply_to_event_id="$next"), source_event_id="$next"))
+        assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
+    assert (len(primary.requests), len(fallback.requests)) == ((1, 1) if new_rate == 50 else (2, 0))
+    assert first_spend == pytest.approx({50: 0.053, 1: 0.004, None: 0.0}[new_rate])
+    immediate = monitor._spend_usd("@user:localhost")
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd("@user:localhost") == pytest.approx(immediate)
+
+
 def _budgets_with_spend(
     coordinator: ResponseRunner,
     monkeypatch: pytest.MonkeyPatch,

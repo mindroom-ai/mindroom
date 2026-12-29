@@ -3,7 +3,7 @@
 A full scan of retained usage runs in a worker thread at start, after a config reload that changes what it counts, when
 the UTC month changes, and on a slow reconciliation interval, which also picks up usage no reply reports, such as
 helper calls, voice calls, and summaries.
-Between scans each completed reply adds any cost not yet counted to its requester's running total.
+A finished reply replaces any scanned spend for its own turn with the exact live quote.
 A reply whose cost is unknown, such as a stopped or failed run or one resumed after an approval, requests a scan.
 Spend is checked when a reply starts, so the reply that crosses a cap still finishes on its model, and the requester's
 next reply uses the fallback model.
@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -269,6 +270,27 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+@dataclass(frozen=True, slots=True)
+class _FinishedTurn:
+    user_id: str
+    amount: float
+    session_id: str | None = None
+    run_ids: frozenset[str] = frozenset()
+
+    def adjustment(self, snapshot: SpendSnapshot | None) -> float:
+        """Replace the dollars this scan booked for the turn, not their value at today's rates."""
+        if snapshot is None or self.session_id is None:
+            return self.amount
+        booked = snapshot.booked_usd.get(self.user_id, {})
+        return self.amount - math.fsum(booked.get((self.session_id, run_id), 0.0) for run_id in self.run_ids)
+
+
+@dataclass(slots=True)
+class _ScanFinishes:
+    month: date
+    turns: list[_FinishedTurn] = field(default_factory=list)
+
+
 @dataclass
 class BudgetMonitor:
     """Keep month-to-date spend current off the event loop and decide when a reply uses the fallback model."""
@@ -286,10 +308,10 @@ class BudgetMonitor:
     _snapshot_fingerprint: str | None = field(default=None, init=False)
     # The scan fingerprint of the config the latest sync applied.
     _synced_fingerprint: str | None = field(default=None, init=False)
-    # Costs of finished replies per canonical requester that the snapshot does not cover: those recorded before the
-    # running or latest scan started, which that scan covers once it completes, and those recorded since.
-    _costs_before_scan: dict[str, float] = field(default_factory=dict, init=False)
-    _costs_since_scan: dict[str, float] = field(default_factory=dict, init=False)
+    _adjustment_month: date | None = field(default=None, init=False)
+    _adjustments: dict[str, float] = field(default_factory=dict, init=False)
+    # Only exact turn settlements need replay against a different base when an ongoing scan publishes.
+    _during_scan: _ScanFinishes | None = field(default=None, init=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _loop: SupervisedLoop = field(init=False)
 
@@ -302,6 +324,9 @@ class BudgetMonitor:
         """Refresh when enabled and forget the last scan when budgets are disabled."""
         if config.budgets is None:
             self._snapshot = self._snapshot_fingerprint = self._synced_fingerprint = None
+            self._adjustment_month = None
+            self._adjustments.clear()
+            self._during_scan = None
             self._wake.clear()
             # An in-flight scan predates usage recorded with budgets off and must not publish after re-enable.
             await self._loop.stop()
@@ -337,17 +362,29 @@ class BudgetMonitor:
         user_id = budget_user_id(requester_id, config, self.runtime_paths)
         if user_id is None:
             return
-        if started_at is None or month_bounds(started_at)[0] != month_bounds(self.clock())[0]:
-            cost_usd = None
-        elif isinstance(cost_usd, BudgetQuote):
-            snapshot = self._current_snapshot()
-            cost_usd = cost_usd(config, snapshot.counted_usage.get(user_id) if snapshot is not None else None)
-        elif callable(cost_usd):
-            cost_usd = cost_usd(config)
-        if cost_usd is None:
+        month = month_bounds(self.clock())[0]
+        if started_at is None or month_bounds(started_at)[0] != month:
             self._request_scan()
-        elif cost_usd:
-            self._costs_since_scan[user_id] = self._costs_since_scan.get(user_id, 0.0) + cost_usd
+            return
+        quote = cost_usd if isinstance(cost_usd, BudgetQuote) else None
+        amount = cost_usd(config) if callable(cost_usd) else cost_usd
+        if amount is None or (quote is not None and quote.session_id is None):
+            self._request_scan()
+            return
+        if self._adjustment_month != month:
+            self._adjustment_month = month
+            self._adjustments.clear()
+        # Scalar callers supply no run identity, so their amount passes through unchanged.
+        finished = (
+            _FinishedTurn(user_id, amount, quote.session_id, quote.run_ids) if quote else _FinishedTurn(user_id, amount)
+        )
+        if (scan := self._during_scan) is not None and scan.month == month:
+            scan.turns.append(finished)
+        self._add_adjustment(user_id, finished.adjustment(self._current_snapshot()))
+
+    def _add_adjustment(self, user_id: str, amount: float) -> None:
+        if amount:
+            self._adjustments[user_id] = self._adjustments.get(user_id, 0.0) + amount
 
     async def stop(self) -> None:
         """Stop the refresh loop; the last snapshot stays readable."""
@@ -366,16 +403,9 @@ class BudgetMonitor:
         return 0.0 if snapshot is None else self._spend_with_replies(snapshot, user_id)
 
     def _spend_with_replies(self, snapshot: SpendSnapshot, user_id: str) -> float:
-        """Return ``user_id``'s spend in ``snapshot`` plus the costs replies reported since the scan behind it started.
-
-        That scan dropped every cost recorded before it started, so the costs left fall in its month. A reply that
-        finished while it ran may also be in ``snapshot`` until the next scan.
-        """
-        return (
-            snapshot.spend_usd.get(user_id, 0.0)
-            + self._costs_before_scan.get(user_id, 0.0)
-            + self._costs_since_scan.get(user_id, 0.0)
-        )
+        """Return scanned spend plus the signed adjustments for turns that finished since then."""
+        adjusted = self._adjustments.get(user_id, 0.0) if self._adjustment_month == snapshot.period_start else 0.0
+        return max(0.0, snapshot.spend_usd.get(user_id, 0.0) + adjusted)
 
     def status(self) -> _BudgetStatus:
         """Return budget settings with month-to-date spend for each spender and each user with a cap."""
@@ -385,11 +415,9 @@ class BudgetMonitor:
         budgets = config.budgets
         period_start, period_end = month_bounds(self.clock())
         snapshot = self._current_snapshot()
-        spenders = (
-            set(snapshot.spend_usd) | set(self._costs_before_scan) | set(self._costs_since_scan)
-            if snapshot is not None
-            else set()
-        )
+        spenders = set(snapshot.spend_usd) if snapshot is not None else set()
+        if snapshot is not None and self._adjustment_month == period_start:
+            spenders.update(self._adjustments)
         caps = self.caps.entries()
         users = []
         for user_id in spenders | set(caps):
@@ -465,28 +493,32 @@ class BudgetMonitor:
     async def _scan(self, *, requested: bool) -> tuple[float, float] | None:
         """Refresh spend and return start and duration for spacing, or None if budgets are off."""
         config = self.config_provider()
-        if config is None or config.budgets is None:
+        if config is None or config.budgets is None or self._during_scan is not None:
             return None
-        # The scan covers the replies recorded until now. A reply that finishes while it runs stays counted until the
-        # next scan, though the scan may already have read its usage; that counts it twice for a while, which only
-        # brings the fallback forward by about one reply.
-        for user_id, cost_usd in self._costs_since_scan.items():
-            self._costs_before_scan[user_id] = self._costs_before_scan.get(user_id, 0.0) + cost_usd
-        self._costs_since_scan = {}
+        now = self.clock()
+        pending = self._during_scan = _ScanFinishes(month_bounds(now)[0])
         fallback_started = time.monotonic()
         try:
             fingerprint = _scan_fingerprint(config, self.runtime_paths)
-            snapshot, (scan_started, scan_seconds) = await asyncio.to_thread(self._collect, config, self.clock())
+            snapshot, (scan_started, scan_seconds) = await asyncio.to_thread(self._collect, config, now)
         except Exception:
             logger.warning("budget_scan_failed", exc_info=True)
             # No worker timing: enforce only the minimum interval.
             return fallback_started, 0.0
+        finally:
+            active = self._during_scan is pending
+            if active:
+                self._during_scan = None
         if isinstance(snapshot, Exception):
-            # Usage storage is external state; keep enforcing the last good scan and the replies since it started.
             logger.warning("budget_scan_failed", exc_info=snapshot)
             return scan_started, scan_seconds
+        if not active or snapshot.period_start != month_bounds(self.clock())[0]:
+            return scan_started, scan_seconds
         self._snapshot, self._snapshot_fingerprint = snapshot, fingerprint
-        self._costs_before_scan = {}
+        self._adjustment_month = snapshot.period_start
+        self._adjustments.clear()
+        for finished in pending.turns:
+            self._add_adjustment(finished.user_id, finished.adjustment(snapshot))
         logger.info(
             "budget_scan_completed",
             requested=requested,
