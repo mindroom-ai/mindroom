@@ -47,6 +47,7 @@ from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.errors import part_at, path_tokens
 from mindroom.providers.gemini import adapter as gemini_adapter
 from mindroom.providers.gemini.wire import rejected_media as gemini_rejected_media
+from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.providers.openai import chat as chat_adapter
 from mindroom.providers.openai import codex_auth
 from mindroom.providers.openai import responses as responses_adapter
@@ -820,6 +821,50 @@ async def test_llama_cpp_mmproj_500_omits_only_the_rejected_kind_and_remembers_i
     assert retry["tools"] == wire.body(2)["tools"] == first["tools"]
     assert (request.messages[0].to_dict(), next_request.messages[0].to_dict()) == originals
     assert all(path.read_bytes() == data for path, data in retained)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", ["openai_chat", "openai_responses", "ollama"])
+async def test_authored_gateway_route_cannot_teach_another_route_to_omit_audio(tmp_path: Path, family: str) -> None:
+    """Only the backend selected by authored HTTP options rejects audio, not another backend at the same URL."""
+    spec = FAMILIES[family]
+    backend = "x-backend" if family == "openai_chat" else "shard"
+    wav = pcm_to_wav(b"\x00\x00")
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[replace(_CLIP, content=wav)])
+    request = ModelRequest(messages=[message])
+
+    def provider(label: str, wire: Wire) -> ModelProvider:
+        root = tmp_path / label
+        root.mkdir()
+        if family == "ollama":
+            cfg = ModelConfig(
+                **spec.config,
+                extra_kwargs={"client_params": {"params": {backend: label}, "transport": wire.transport}},
+            )
+            return pipeline_provider(
+                build_ollama_provider(cfg, resolve_runtime_paths(storage_path=root, process_env={})),
+            )
+        field = "extra_headers" if family == "openai_chat" else "extra_query"
+        options = {"base_url": "http://gateway.test/v1", "request_params": {field: {backend: label}}}
+        return pipeline_provider(replace(spec, config={**spec.config, "extra_kwargs": options}).adapter(root, wire))
+
+    detail = "audio input is not supported" + _MMPROJ_HINT
+    if family == "openai_responses":
+        rejection = _rejected(_RESPONSES_AUDIO_UNSUPPORTED)
+    else:
+        rejection = httpx.Response(500, json={"error": detail if family == "ollama" else {"message": detail}})
+    a, b = Wire(rejection, spec.reply()), Wire(spec.reply())
+    assert (await complete(provider("a", a), request)).content == "ok"
+    assert (await complete(provider("b", b), request)).content == "ok"
+
+    assert (len(a.requests), len(b.requests)) == (2, 1)
+    encoded_wav = base64.b64encode(wav).decode()
+    for wire, label in ((a, "a"), (b, "b")):
+        sent = wire.requests[0]
+        assert (sent.headers if family == "openai_chat" else sent.url.params)[backend] == label
+        assert encoded_wav in json.dumps(user_parts(wire.body(0)))
+    assert encoded_wav not in json.dumps(user_parts(a.body(1)))
+    assert all(sends(wire.body(), b"PNG photo") for wire in (a, b))
 
 
 @pytest.mark.parametrize(

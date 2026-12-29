@@ -148,7 +148,7 @@ def _rejected_document_ids(
         re.IGNORECASE,
     )
     if not (detail or corrupted_upload or {"invalid_document", "invalid_pdf"}.intersection(codes)):
-        return frozenset()
+        return (undelivered or frozenset()) if status_code == 400 else frozenset()
     pdf_only = "invalid_pdf" in codes or (detail is not None and detail[1].casefold() == "pdf")
     ids = (mid for mid, mime in documents.values() if not pdf_only or mime == "application/pdf")
     return frozenset(ids).union(undelivered or ())

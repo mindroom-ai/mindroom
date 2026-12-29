@@ -35,7 +35,7 @@ from mindroom.providers.ollama.errors import provider_error
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
-from mindroom.providers.wire_options import non_secret_routing_headers
+from mindroom.providers.wire_options import non_secret_routing_headers, non_secret_routing_query
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
@@ -415,13 +415,19 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ol
     )
     identity = model_identity(model_config, endpoint=host.rstrip("/"))
     sent_model = (settings.request_params or {}).get("model", identity.id.strip())
+    query = (settings.client_params or {}).get("params")
     return OllamaProvider(
         identity=identity,
         capabilities=Capabilities(
             structured_output="native",
             omitted_media=frozenset({"file", "video"}),
             media_model_id=sent_model if isinstance(sent_model, str) else None,
-            media_learning=isinstance(sent_model, str) and bool(sent_model),
+            media_learning=(
+                isinstance(sent_model, str)
+                and bool(sent_model)
+                and not non_secret_routing_headers(settings.effective_headers())
+                and not (non_secret_routing_query(query) if isinstance(query, Mapping) else query)
+            ),
             prompt_cache=configured_prompt_cache_policy(model_config),
         ),
         settings=settings,

@@ -7194,7 +7194,8 @@ The retry adds `[Inline media unavailable for this model]` to the message that c
 When a retry keeps other inline media, the note identifies individually rejected attachments by file name and stored attachment ID when available.
 When a retry leaves out all inline media, the note may be generic.
 If the provider says the model does not support a kind of input at all, later requests on the same fixed model route leave out that kind until MindRoom restarts.
-Rejections of a specific attachment, format, or combination do not teach a media-kind limit, and routes with explicit upstream selection do not remember a route-wide limit.
+Rejections of a specific attachment, format, or combination do not teach a media-kind limit.
+Routes with explicit upstream selection do not remember route-wide limits, including OpenAI-compatible and Ollama connections with routing headers or query parameters.
 The same note replaces only that attachment when an attachment file no longer exists or cannot be read, or when MindRoom cannot download media a tool returned as a URL, including media larger than 20 MiB.
 Once a reply has produced text, tool calls, or reasoning, a later provider error is reported instead of retried without media, and provider safeguard refusals and the billing refusals listed under [Retries](https://docs.mindroom.chat/configuration/models/#retries) are never retried without media.
 

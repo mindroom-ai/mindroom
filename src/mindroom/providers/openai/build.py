@@ -539,7 +539,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         media_protocol="chat",
         media_deployment=settings.effective_azure_deployment if route_key == "azure" and not base_url else None,
         media_model_id=sent_model_id,
-        media_learning=settings.pins_media_model(sent_model_id),
+        media_learning=settings.pins_media_route(sent_model_id),
         # Cerebras takes image_url parts, but their URLs must be inline data.
         url_media=frozenset() if host == _CEREBRAS_HOST else frozenset({"image"}),
         provider_default_sampling=_provider_default_sampling(sent_model_id or identity.id),
@@ -792,7 +792,7 @@ def _build_responses(
         omitted_media=frozenset({"video"}) if media_endpoint in _OFFICIAL_RESPONSES_ENDPOINTS else frozenset(),
         media_protocol="responses",
         media_model_id=sent_model_id,
-        media_learning=settings.pins_media_model(sent_model_id),
+        media_learning=settings.pins_media_route(sent_model_id),
         url_media=frozenset({"file", "image"}),
         live_screen=supports_live_image(identity, settings),
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),

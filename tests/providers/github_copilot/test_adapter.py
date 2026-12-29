@@ -479,6 +479,7 @@ _CORRUPTED_FILE = "The file you uploaded is unreadable or corrupted. Please repl
         "missing-blob",
         "invalid",
         "corrupted",
+        "generic-400",
     ],
 )
 async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to_the_loop(
@@ -509,8 +510,9 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
         "missing-blob": {"supportedNativeDocumentMimeTypes": [_PDF, _DOCX]},
         "invalid": {"supportedNativeDocumentMimeTypes": [_PDF, _DOCX]},
         "corrupted": {"supportedNativeDocumentMimeTypes": [_PDF]},
+        "generic-400": {"supportedNativeDocumentMimeTypes": [_DOCX]},
     }[rejection]
-    keep_good = rejection in {"unsupported", "named-path", "missing-blob", "invalid"}
+    keep_good = rejection in {"unsupported", "named-path", "missing-blob", "invalid", "generic-400"}
     refused = {
         "user_message": user_event,
         "reasoning": ["Must not escape either."],
@@ -534,6 +536,8 @@ async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to
             "providerErrorCode": "invalid_request_error",
             "message": _CORRUPTED_FILE,
         }
+    if rejection == "generic-400":
+        refused["session_error"] = {"errorType": "api_error", "statusCode": 400, "message": "Bad request"}
     recovered = {"text": ["Saw the siblings."], "user_message": {"supportedNativeDocumentMimeTypes": [_DOCX]}}
     accepted_again = {"text": ["Read the original."], "user_message": {"supportedNativeDocumentMimeTypes": [bad_mime]}}
     cli = fake_cli(tmp_path, refused, recovered, recovered, accepted_again, models=[], auto=auto_metadata(enabled=True))
