@@ -6,6 +6,7 @@ import asyncio
 import json
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from sqlite3 import OperationalError
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -17,16 +18,21 @@ from structlog.testing import capture_logs
 
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.matrix import client_delivery
 from mindroom.matrix.large_messages import MatrixEventTooLargeError
+from mindroom.matrix_content_keys import SCHEDULED_TASK_ID_KEY
+from mindroom.requester_identity import INTERNAL_USER_ENTITY_NAME
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import recurring_schedule
 from mindroom.scheduling import runtime as scheduling
-from mindroom.scheduling.recurring_schedule import prepare_recurring_delivery
 from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow, scheduled_cron_timezone
 from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
@@ -37,6 +43,7 @@ from tests.scheduling_helpers import (
     scheduled_task_runtime,
     scheduling_bot,
     serve_task_state_events,
+    task_runner,
 )
 from tests.support.delivery import delivered_matrix_event, delivered_matrix_side_effect
 
@@ -219,6 +226,133 @@ def controlled_clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("skip_if_running", [False, True])
+async def test_cron_overlap_uses_pending_responder_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    controlled_clock: Clock,
+    skip_if_running: bool,
+) -> None:
+    """First wakes can queue behind other work; only the same unfinished wake suppresses later ticks."""
+    task = workflow().model_copy(update={"skip_if_running": skip_if_running})
+    client = client_for(task)
+    paths = runtime_paths(tmp_path)
+    persist_schedule_writer(paths, client.user_id)
+    fires: list[str] = []
+
+    @hook(EVENT_SCHEDULE_FIRED)
+    async def record_fire(ctx: ScheduleFiredContext) -> None:
+        fires.append(ctx.correlation_id)
+
+    assert task.room_id is not None
+    config = Config.model_validate(
+        {
+            "agents": {"worker": {"display_name": "Worker"}},
+            "mindroom_user": {"username": "human"},
+        },
+    )
+    human, retired, worker = "@human:example.org", "@retired:example.org", "@worker:example.org"
+    persist_schedule_writer(paths, human, entity_name=INTERNAL_USER_ENTITY_NAME)
+    persist_schedule_writer(paths, retired, entity_name="retired")
+    persist_schedule_writer(paths, worker, entity_name="worker")
+    runner = task_runner(client, "daily", task.room_id, config, paths, hooks=schedule_hooks(record_fire))
+    sent = AsyncMock(return_value=delivered_matrix_event("$trigger"))
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
+
+    async def run() -> None:
+        with suppress(asyncio.CancelledError):
+            await runner.run_cron(task)
+
+    journal = EventJournalStore.open_sqlite(tmp_path / "overlap.db")
+    runner.runtime.event_journal = lambda: journal
+    principal = journal.principal(journal_principal_id("worker", worker))
+
+    async def admit(event_id: str, sender: str, task_id: str, kind: EventKind = EventKind.MESSAGE) -> None:
+        await principal.admit(
+            InboundEvent(
+                event_id=event_id,
+                room_id=runner.room_id,
+                thread_id=None,
+                kind=kind,
+                event_class=EventClass.ACTIONABLE,
+                sender=sender,
+                origin_server_ts=1,
+                source={
+                    "content": {
+                        SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+                        if kind == EventKind.ROUTE
+                        else SCHEDULED_SOURCE_KIND,
+                        SCHEDULED_TASK_ID_KEY: task_id,
+                    },
+                },
+            ),
+        )
+
+    try:
+        await admit("$human", human, "daily")
+        await admit("$retired", retired, "daily")
+        await admit("$other-schedule", client.user_id, "other")
+        await run()
+        controlled_clock.now = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
+        await run()
+        assert sent.await_count == len(fires) == 1
+
+        await admit("$handoff", client.user_id, "daily", EventKind.ROUTE)
+        controlled_clock.now += timedelta(days=1)
+        await run()
+        assert sent.await_count == len(fires) == (1 if skip_if_running else 2)
+
+        await principal.settle_many(("$handoff",))
+        controlled_clock.now += timedelta(days=1)
+        await run()
+        assert sent.await_count == len(fires) == (2 if skip_if_running else 3)
+    finally:
+        await journal.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_cron_overlap_probe_retries_operational_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    controlled_clock: Clock,
+    backend: str,
+) -> None:
+    """A transient journal outage defers an unprepared tick rather than firing or killing the runner."""
+    task = workflow().model_copy(update={"skip_if_running": True})
+    client = client_for(task)
+    paths = runtime_paths(tmp_path)
+    persist_schedule_writer(paths, client.user_id)
+    assert task.room_id is not None
+    config = Config(scheduler_catch_up_grace_seconds=0)
+    runner = task_runner(client, "daily", task.room_id, config, paths)
+    journal = Mock(spec=EventJournalStore)
+    error_type = OperationalError if backend == "sqlite" else pytest.importorskip("psycopg").OperationalError
+    journal.has_pending_scheduled_task.side_effect = [error_type("busy"), False]
+    runner.runtime.event_journal = lambda: journal
+    sent = AsyncMock(return_value=delivered_matrix_event("$trigger"))
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
+    with suppress(asyncio.CancelledError):
+        await runner.run_cron(task)
+    due = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
+    controlled_clock.now = due
+
+    async def wait_once(delay: float) -> None:
+        if controlled_clock.now == due:
+            assert delay == 30
+            sent.assert_not_awaited()
+            controlled_clock.now += timedelta(seconds=delay)
+        else:
+            await controlled_clock.sleep(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", wait_once)
+    with suppress(asyncio.CancelledError):
+        await runner.run_cron(task)
+    assert journal.has_pending_scheduled_task.await_count == 2
+    sent.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("restart", "grace", "fires"),
     [
@@ -347,12 +481,12 @@ async def test_crash_after_send_before_checkpoint_does_not_duplicate(
 
 
 @pytest.mark.asyncio
-async def test_device_change_holds_ambiguous_delivery(
+async def test_policy_edit_preserves_frozen_transaction_and_device_hold(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     controlled_clock: Clock,
 ) -> None:
-    """A new Matrix device cannot safely reuse the old device's transaction namespace."""
+    """Editing just the overlap policy must not discard a prepared delivery or its device hold."""
     task = workflow()
     client = client_for(task)
     sent = AsyncMock(side_effect=asyncio.CancelledError)
@@ -361,9 +495,18 @@ async def test_device_change_holds_ambiguous_delivery(
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     await run_until_wait(task, client, tmp_path)
     assert sent.await_count == 1
-    client.device_id = "REPLACEMENT_DEVICE"
-    await run_until_wait(task, client, tmp_path)
+    updated_task = task.model_copy(update={"skip_if_running": True})
+    edited = client_for(updated_task)
+    edited.room_get_state_event.return_value.content["revision"] = "edited"
+    edited.device_id = "REPLACEMENT_DEVICE"
+    await run_until_wait(updated_task, edited, tmp_path)
     assert sent.await_count == 1
+    edited.device_id = client.device_id
+    await run_until_wait(updated_task, edited, tmp_path)
+    assert sent.await_count == 2
+    first, retry = sent.await_args_list
+    assert first.kwargs["transaction_id"] == retry.kwargs["transaction_id"]
+    assert first.args[2] == retry.args[2]
 
 
 @pytest.mark.asyncio
@@ -654,7 +797,7 @@ async def test_owner_stopped_after_the_freeze_leaves_the_frozen_trigger_without_
     old_bot = scheduling_bot(old_client)
     runtime = scheduled_task_runtime(runtime_paths(tmp_path), old_bot, config=Config())
     runner = scheduling._TaskRunner(runtime, ROUTER_AGENT_NAME, "!room:example.org", "daily")
-    freeze = prepare_recurring_delivery
+    freeze = recurring_schedule.prepare_recurring_delivery
 
     async def freeze_then_stop(*args: object) -> RecurringOccurrence:
         frozen = await freeze(*args)

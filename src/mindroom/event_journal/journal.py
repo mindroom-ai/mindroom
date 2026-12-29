@@ -20,13 +20,14 @@ from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND, source_kind_from_content
 from mindroom.event_journal.history_recovery import (
     HistoryRecoveryOutcome,
     HistoryRecoveryState,
     RoomHistoryRecovery,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
 from mindroom.matrix_identifiers import storable_matrix_id
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
@@ -82,6 +83,7 @@ __all__ = [
     "admitted_thread_id",
     "claim_semantic_consumer",
     "has_pending_for_conversation",
+    "has_pending_scheduled_task",
     "ingestion_membership_position",
     "install_hydration_chunk",
     "install_room_history_recovery_chunk",
@@ -1392,6 +1394,57 @@ def has_pending_for_conversation(
             (principal_id, room_id, encode_thread_id(thread_id)),
         )
     return row is not None
+
+
+def has_pending_scheduled_task(
+    transaction: Transaction,
+    *,
+    room_id: str,
+    task_id: str,
+    principal_ids: tuple[str, ...],
+    trusted_senders: frozenset[str],
+) -> bool:
+    """Check pending sources directly, including those held by approval continuations."""
+    if not principal_ids or not trusted_senders:
+        return False
+    placeholders = ", ".join("?" for _ in principal_ids)
+    # Use the pending-room index rather than the wider pending-thread index.
+    rows = transaction.fetchall(
+        f"""
+        SELECT {_EVENT_JOURNAL_COLUMNS} FROM journal_events AS events
+        WHERE events.state = 'pending' AND events.room_id = ? AND events.principal_id IN ({placeholders})
+          AND events.kind IN ('message', 'media', 'schedule_trigger', 'route')
+          AND NOT EXISTS (
+              SELECT 1 FROM room_membership AS membership
+              WHERE membership.principal_id = events.principal_id AND membership.room_id = events.room_id
+                AND membership.departure_fenced = 1
+          )
+        ORDER BY events.principal_id, events.receipt_order
+        """,  # noqa: S608 - only fixed column names and bound parameter markers are interpolated
+        (room_id, *principal_ids),
+    )
+    return any(
+        _is_scheduled_task_wake(event, task_id)
+        for event in _decode_rows(tuple(row for row in rows if row["sender"] in trusted_senders))
+    )
+
+
+def _is_scheduled_task_wake(event: JournalEvent, task_id: str) -> bool:
+    content = event.source.get("content")
+    if not isinstance(content, dict):
+        return False
+    origin = source_kind_from_content(content)
+    if origin == SILENT_SCHEDULE_SOURCE_KIND:
+        run = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
+        return (
+            event.kind in (EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE)
+            and isinstance(run, dict)
+            and run.get("task_id") == task_id
+        )
+    return content.get(SCHEDULED_TASK_ID_KEY) == task_id and (
+        event.kind == EventKind.ROUTE
+        or (event.kind in (EventKind.MESSAGE, EventKind.MEDIA) and origin == SCHEDULED_SOURCE_KIND)
+    )
 
 
 def pending_thread_events_after(

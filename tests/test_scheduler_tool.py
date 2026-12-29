@@ -198,6 +198,7 @@ async def test_scheduler_tool_create_uses_shared_backend() -> None:
             cron="*/25 * * * *",
             history_limit=0,
             model="cheap",
+            skip_if_running=True,
         )
 
     assert result == "✅ Scheduled"
@@ -220,6 +221,7 @@ async def test_scheduler_tool_create_uses_shared_backend() -> None:
         "history_limit": None,
         "silent": False,
         "model": None,
+        "skip_if_running": False,
     }
     assert second_call == {
         "message": "check deployment",
@@ -232,6 +234,7 @@ async def test_scheduler_tool_create_uses_shared_backend() -> None:
         "history_limit": None,
         "silent": True,
         "model": None,
+        "skip_if_running": False,
     }
     assert third_call == {
         "message": "poll the queue",
@@ -244,6 +247,7 @@ async def test_scheduler_tool_create_uses_shared_backend() -> None:
         "history_limit": 0,
         "silent": False,
         "model": "cheap",
+        "skip_if_running": True,
     }
 
 
@@ -346,6 +350,7 @@ async def test_scheduler_tool_edit_calls_backend() -> None:
             clear_history_limit=True,
             silent=False,
             model="cheap",
+            skip_if_running=False,
         )
 
     assert "Updated" in result
@@ -369,6 +374,7 @@ async def test_scheduler_tool_edit_calls_backend() -> None:
         "clear_history_limit": False,
         "silent": None,
         "model": None,
+        "skip_if_running": None,
     }
     assert second_call == {
         "task_id": "task123",
@@ -382,6 +388,7 @@ async def test_scheduler_tool_edit_calls_backend() -> None:
         "clear_history_limit": False,
         "silent": True,
         "model": None,
+        "skip_if_running": None,
     }
     assert third_call == {
         "task_id": "task123",
@@ -395,6 +402,7 @@ async def test_scheduler_tool_edit_calls_backend() -> None:
         "clear_history_limit": True,
         "silent": False,
         "model": "cheap",
+        "skip_if_running": False,
     }
 
 
@@ -515,6 +523,7 @@ async def test_scheduler_tool_cancel_calls_backend() -> None:
         ({"action": "list", "task_id": "t1"}, "`task_id`"),
         ({"action": "list", "new_thread": False}, "`new_thread`"),
         ({"action": "list", "silent": False}, "`silent`"),
+        ({"action": "list", "skip_if_running": False}, "`skip_if_running`"),
         ({"action": "list", "clear_history_limit": True}, "`clear_history_limit`"),
         ({"action": "list", "delay_seconds": 60}, "`delay_seconds`"),
         # cancel: missing task_id or any extra param
@@ -522,6 +531,7 @@ async def test_scheduler_tool_cancel_calls_backend() -> None:
         ({"action": "cancel", "task_id": "   "}, "`task_id` is required"),
         ({"action": "cancel", "task_id": "t1", "message": "nope"}, "`message`"),
         ({"action": "cancel", "task_id": "t1", "silent": False}, "`silent`"),
+        ({"action": "cancel", "task_id": "t1", "skip_if_running": True}, "`skip_if_running`"),
         ({"action": "cancel", "task_id": "t1", "clear_history_limit": True}, "`clear_history_limit`"),
     ],
 )

@@ -243,6 +243,25 @@ class EventJournalStore:
             _approval_signals=self.approval_signals,
         )
 
+    async def has_pending_scheduled_task(
+        self,
+        *,
+        room_id: str,
+        task_id: str,
+        principal_ids: tuple[str, ...],
+        trusted_senders: frozenset[str],
+    ) -> bool:
+        """Check whether an active principal still owes work from this task in the room."""
+        return await self.backend.read(
+            partial(
+                journal.has_pending_scheduled_task,
+                room_id=room_id,
+                task_id=task_id,
+                principal_ids=principal_ids,
+                trusted_senders=trusted_senders,
+            ),
+        )
+
     async def has_open_interactive_text_prompt(
         self,
         *,

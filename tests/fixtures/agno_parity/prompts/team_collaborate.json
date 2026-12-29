@@ -383,6 +383,10 @@
                 "type": "string",
                 "description": "Per-run model alias or `name@level` (pass an empty string on `edit` to reset to default; conversation model unchanged)."
               },
+              "skip_if_running": {
+                "type": "boolean",
+                "description": "Cron only; skip a wake while this schedule has unfinished work."
+              },
               "mindroom_output_path": {
                 "anyOf": [
                   {
@@ -517,6 +521,10 @@
               "model": {
                 "type": "string",
                 "description": "Per-run model alias or `name@level` (pass an empty string on `edit` to reset to default; conversation model unchanged)."
+              },
+              "skip_if_running": {
+                "type": "boolean",
+                "description": "Cron only; skip a wake while this schedule has unfinished work."
               },
               "mindroom_output_path": {
                 "anyOf": [

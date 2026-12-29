@@ -34,11 +34,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import pytest
 import pytest_asyncio
 
+from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     ScheduledHistoryBudget,
 )
 from mindroom.event_journal import (
@@ -95,6 +98,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.interactive_models import InteractivePrompt, InteractiveSelection, interactive_prompt_content
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
+from mindroom.matrix_content_keys import SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
@@ -647,6 +651,79 @@ async def admit(store: PrincipalStore, *args: object, **kwargs: object) -> Admis
     """Admit one event built by ``message``."""
     inbound, projected = message(*args, **kwargs)  # type: ignore[arg-type]
     return await store.admit(inbound, projected)
+
+
+@pytest.mark.parametrize(
+    ("kind", "source_kind", "silent", "matches"),
+    [
+        (EventKind.MESSAGE, SCHEDULED_SOURCE_KIND, False, True),
+        (EventKind.MEDIA, SCHEDULED_SOURCE_KIND, False, True),
+        (EventKind.ROUTE, TRUSTED_INTERNAL_RELAY_SOURCE_KIND, False, True),
+        (EventKind.SCHEDULE_TRIGGER, SILENT_SCHEDULE_SOURCE_KIND, True, True),
+        (EventKind.ROUTE, SILENT_SCHEDULE_SOURCE_KIND, True, True),
+        (EventKind.MESSAGE, SILENT_SCHEDULE_SOURCE_KIND, True, False),
+        (EventKind.MESSAGE, MESSAGE_SOURCE_KIND, False, False),
+        (EventKind.SCHEDULE_TRIGGER, REACTIVE_TRIGGER_SOURCE_KIND, True, False),
+        (EventKind.ROUTE, EXTERNAL_TRIGGER_SOURCE_KIND, True, False),
+    ],
+)
+async def test_pending_schedule_identity(
+    journal_store: EventJournalStore,
+    kind: EventKind,
+    source_kind: str,
+    silent: bool,
+    matches: bool,
+) -> None:
+    """Only an unfinished schedule wake from a trusted sender counts across the selected principals and threads."""
+    active, removed = "active@shared", "removed@shared"
+    store = journal_store.principal(active)
+    task_id = "daily"
+    content = {SOURCE_KIND_KEY: source_kind}
+    identity = {SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": task_id}} if silent else {SCHEDULED_TASK_ID_KEY: task_id}
+    await admit(journal_store.principal(removed), "$removed", kind=kind, sender=BOB, content=content | identity)
+    await admit(store, "$wrong-room", kind=kind, room_id=OTHER_ROOM, sender=BOB, content=content | identity)
+    await admit(store, "$spoofed", kind=kind, sender=ALICE, content=content | identity)
+    overlap = partial(
+        journal_store.has_pending_scheduled_task,
+        room_id=ROOM,
+        principal_ids=("steward@shared", active),
+        trusted_senders=frozenset({BOB}),
+    )
+    assert not await overlap(task_id=task_id)
+    await admit(store, "$fresh-thread", kind=kind, sender=BOB, thread_id=None, content=content | identity)
+    assert await overlap(task_id=task_id) is matches
+    assert not await overlap(task_id="unrelated")
+    await store.settle_many(("$fresh-thread",))
+    assert not await overlap(task_id=task_id)
+
+
+async def test_pending_schedule_ignores_fenced_membership(journal_store: EventJournalStore) -> None:
+    """A pending row left by a previous tenure cannot block future schedule runs."""
+    principal_id = "agent@shared"
+    await admit(
+        journal_store.principal(principal_id),
+        "$wake",
+        sender=BOB,
+        content={
+            SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+            SCHEDULED_TASK_ID_KEY: "daily",
+        },
+    )
+    overlap = partial(
+        journal_store.has_pending_scheduled_task,
+        room_id=ROOM,
+        task_id="daily",
+        principal_ids=(principal_id,),
+        trusted_senders=frozenset({BOB}),
+    )
+    assert await overlap()
+    await journal_store.backend.write(
+        lambda tx: tx.execute(
+            "UPDATE room_membership SET departure_fenced = 1 WHERE principal_id = ? AND room_id = ?",
+            (principal_id, ROOM),
+        ),
+    )
+    assert not await overlap()
 
 
 async def bodies(store: PrincipalStore, *, thread_id: str | None = None, limit: int = 50) -> list[str]:
@@ -6542,6 +6619,29 @@ _RUN_DELIVERY = _RUN_SOURCES.delivery_id
 class TestApprovalContinuations:
     """A paused run remains owned by its original journal sources."""
 
+    async def test_approval_held_schedule_is_pending(self, journal_store: EventJournalStore) -> None:
+        """A schedule coalesced into a human turn still counts while the turn is waiting for approval."""
+        principal_id = "agent@shared"
+        store = journal_store.principal(principal_id)
+        await admit(store, "$source-1")
+        await admit(
+            store,
+            "$source-2",
+            sender=BOB,
+            content={
+                SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                SCHEDULED_TASK_ID_KEY: "daily",
+            },
+        )
+        await paused_for_approval(store, replace(self.continuation(state="waiting"), runtime_generation="current"))
+        assert not await store.pending(limit=10, runtime_generation="current")
+        assert await journal_store.has_pending_scheduled_task(
+            room_id=ROOM,
+            task_id="daily",
+            principal_ids=(principal_id,),
+            trusted_senders=frozenset({BOB}),
+        )
+
     async def test_every_continuation_fact_round_trips_with_the_previous_wire_format(
         self,
         alice: PrincipalStore,
@@ -10406,6 +10506,23 @@ class TestHotQueriesAreIndexCovered:
             "SELECT * FROM approval_continuations WHERE approval_id > ? ORDER BY approval_id LIMIT 50"
         ),
     }
+
+    async def test_pending_schedule_reads_by_principal_and_room(self, tmp_path: Path) -> None:
+        """The overlap probe does not scan unrelated rooms or build a temporary sort."""
+        with sqlite_plan_database(tmp_path / "overlap-plan.db") as db:
+            plans = PlanRecorder(db).record(
+                partial(
+                    journal.has_pending_scheduled_task,
+                    room_id=ROOM,
+                    task_id="daily",
+                    principal_ids=("p1", "p2"),
+                    trusted_senders=frozenset({BOB}),
+                ),
+            )
+        assert len(plans) == 1
+        assert "journal_events_pending_room (principal_id=? AND room_id=?)" in plans[0]
+        assert "SCAN " not in plans[0]
+        assert "TEMP B-TREE" not in plans[0]
 
     async def test_no_hot_query_falls_back_to_a_scan_or_a_temporary_sort(self, tmp_path: Path) -> None:
         """No hot query falls back to a table scan or a temporary sort."""
