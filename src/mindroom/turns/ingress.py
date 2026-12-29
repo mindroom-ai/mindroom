@@ -478,6 +478,7 @@ class TurnIngress:
             mention_names=edited_facts.mention_names,
             aimed_at_owner=edited_facts.aimed_at_owner,
         )
+        self.deps.coalescing_gate.refresh_legacy_upload_notices(key)
         self._renew_queued_notice(room, key, pending_event)
         # The edit settles here, so after a crash only the message replays: the journal keeps it as edited.
         await self.deps.interactive_questions.revise_pending(original_event_id, pending_event.event.source["content"])

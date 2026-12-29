@@ -258,6 +258,11 @@ class _WaitingEntry:
     previously_stopped_reply: bool = False  # Direct Steer or a stop carried from an earlier signaling cycle.
     admitted_for_active_requester: bool = False
     hidden: bool = False
+    captioned_for_other_agent: bool = False
+
+    @property
+    def visible(self) -> bool:
+        return not (self.hidden or self.captioned_for_other_agent)
 
     @property
     def has_stopped_reply(self) -> bool:
@@ -303,7 +308,7 @@ class _Conversation:
         return (entry.message for entry in self._waiting_entries.values() if self._signals(entry))
 
     def _signals(self, entry: _WaitingEntry) -> bool:
-        return entry.signaling and not self._already_answering(entry)
+        return entry.signaling and entry.visible and not self._already_answering(entry)
 
     def pending_message_snapshot(self) -> tuple[QueuedMessage, ...]:
         """Snapshot queued text in admission order without consuming any event."""
@@ -314,7 +319,7 @@ class _Conversation:
         gate = self.mid_turn_gate
         entries: dict[str, str] = {}
         for entry in self._waiting_entries.values():
-            if entry.hidden or self._already_answering(entry):
+            if not entry.visible or self._already_answering(entry):
                 continue
             message = entry.message
             steering = entry.signaling and (
@@ -598,6 +603,12 @@ class QueuedHumanNoticeReservation:
             entry.signaling = False
             self._state._notify_changed()
 
+    def set_other_agent_caption(self, addressed_elsewhere: bool) -> None:
+        """Silence an upload paired with another agent's caption without consuming or rearming its notice."""
+        if (entry := self._entry) is not None and entry.captioned_for_other_agent != addressed_elsewhere:
+            entry.captioned_for_other_agent = addressed_elsewhere
+            self._state._notify_changed()
+
     def hide_for_other_agent(self) -> None:
         """Hide a held follow-up's badge after an edit addresses another agent."""
         if (entry := self._entry) is not None:
@@ -715,7 +726,7 @@ class ResponseLifecycleCoordinator:
     def has_waiting_stop(self, room_id: str, sources: set[str]) -> bool:
         """Find a visible waiting stop for any of this turn's sources."""
         return any(
-            (entry := state._waiting_entries.get(source)) is not None and entry.has_stopped_reply and not entry.hidden
+            (entry := state._waiting_entries.get(source)) is not None and entry.has_stopped_reply and entry.visible
             for key, state in self._conversations.items()
             if key.room_id == room_id
             for source in sources
