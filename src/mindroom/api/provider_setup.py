@@ -39,7 +39,7 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/provider-setup", tags=["provider-setup"])
 
-_ConnectableProvider = Literal["openrouter", "anthropic", "openai"]
+_ConnectableProvider = Literal["openrouter", "trustedrouter", "anthropic", "openai"]
 
 _KEY_CHECK_TIMEOUT_SECONDS = 10.0
 

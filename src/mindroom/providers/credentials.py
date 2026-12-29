@@ -56,7 +56,7 @@ _SDK_NATIVE_CREDENTIAL_ENV = {"anthropic": ("ANTHROPIC_AUTH_TOKEN",), "google": 
 _AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
 # The OpenAI SDK routes with model API-key settings, not the Codex CLI credential route.
 _OPENAI_SDK_ROUTES = frozenset(
-    {"openai", "openrouter", "deepseek", "groq", "cerebras", "zai", "llama_cpp", "kimi", "azure"},
+    {"openai", "openrouter", "trustedrouter", "deepseek", "groq", "cerebras", "zai", "llama_cpp", "kimi", "azure"},
 )
 
 

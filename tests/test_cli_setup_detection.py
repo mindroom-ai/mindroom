@@ -441,6 +441,7 @@ class TestProviderDetection:
                 "OPENAI_API_KEY": "sk-real-openai",
                 "ANTHROPIC_API_KEY": "your-anthropic-key-here",
                 "OPENROUTER_API_KEY": "sk-or-real",
+                "TRUSTEDROUTER_API_KEY": "sk-tr-real",
             },
         )
         assert detect_single_provider("kimi", rt) == DetectedProvider("kimi", True, "signed in")
@@ -450,6 +451,11 @@ class TestProviderDetection:
             "openrouter",
             True,
             "OPENROUTER_API_KEY set",
+        )
+        assert detect_single_provider("trustedrouter", rt) == DetectedProvider(
+            "trustedrouter",
+            True,
+            "TRUSTEDROUTER_API_KEY set",
         )
 
         # Refresh token without access_token -> not ready (matches _read_kimi_credentials).

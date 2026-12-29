@@ -17,7 +17,8 @@ import { toast } from "@/components/ui/toaster";
 import { fetchJSON } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-export type ConnectableProvider = "openrouter" | "anthropic" | "openai";
+export type ConnectableProvider =
+  "openrouter" | "trustedrouter" | "anthropic" | "openai";
 
 export interface MissingProviderKey {
   provider: string;
@@ -52,6 +53,14 @@ const PROVIDER_OPTIONS: {
     placeholder: "sk-or-v1-...",
   },
   {
+    id: "trustedrouter",
+    label: "TrustedRouter",
+    description:
+      "Models from every major lab with one key. Your models must use the TrustedRouter provider.",
+    keyUrl: "https://trustedrouter.com/console/api-keys",
+    placeholder: "sk-tr-v1-...",
+  },
+  {
     id: "anthropic",
     label: "Anthropic",
     description:
@@ -78,6 +87,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   groq: "Groq",
   openai: "OpenAI",
   openrouter: "OpenRouter",
+  trustedrouter: "TrustedRouter",
   zai: "Z.ai",
 };
 

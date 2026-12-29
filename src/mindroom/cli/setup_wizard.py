@@ -55,6 +55,7 @@ ProviderPreset = Literal[
     "ollama",
     "openai",
     "openrouter",
+    "trustedrouter",
     "vertexai_claude",
 ]
 _ProviderMenuChoice = ProviderPreset | Literal["claude_code+codex"]
@@ -147,6 +148,7 @@ PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
     "openai": PresetInfo("OpenAI", "API key"),
     "anthropic": PresetInfo("Anthropic", "API key", aliases=("claude",)),
     "openrouter": PresetInfo("OpenRouter", "API key"),
+    "trustedrouter": PresetInfo("TrustedRouter", "API key"),
     "codex": PresetInfo(
         "Codex",
         "ChatGPT sign-in in the Admin Dashboard (optional host fallback: `codex login`)",

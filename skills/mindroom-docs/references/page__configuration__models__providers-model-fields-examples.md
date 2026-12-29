@@ -4,7 +4,7 @@
 
 The `models` section names the AI providers and model IDs that agents, teams, and the router use.
 This page covers model fields, provider credentials, provider-specific setup, request tuning, and switching models from chat.
-The same model can have different IDs on different providers; check the [OpenAI](https://developers.openai.com/api/docs/models), [Claude](https://platform.claude.com/docs/en/models/overview), [Gemini](https://ai.google.dev/gemini-api/docs/models), and [OpenRouter](https://openrouter.ai/api/v1/models) catalogs.
+The same model can have different IDs on different providers; check the [OpenAI](https://developers.openai.com/api/docs/models), [Claude](https://platform.claude.com/docs/en/models/overview), [Gemini](https://ai.google.dev/gemini-api/docs/models), [OpenRouter](https://openrouter.ai/api/v1/models), and [TrustedRouter](https://trustedrouter.com/models) catalogs.
 
 ## Supported Providers
 
@@ -22,6 +22,7 @@ The same model can have different IDs on different providers; check the [OpenAI]
 - `llama_cpp` - Local models through an OpenAI-compatible llama.cpp server
 - `groq` - Groq-hosted models (fast inference)
 - `openrouter` - OpenRouter-hosted models (access to many providers)
+- `trustedrouter` - TrustedRouter-hosted models (access to many providers)
 - `cerebras` - Cerebras-hosted models
 - `deepseek` - DeepSeek models
 - `zai` - Z.ai GLM models
@@ -145,6 +146,11 @@ models:
   # OpenRouter (access to many model providers)
   openrouter:
     provider: openrouter
+    id: anthropic/claude-sonnet-5.6
+
+  # TrustedRouter (access to many model providers)
+  trustedrouter:
+    provider: trustedrouter
     id: anthropic/claude-sonnet-5.6
 
   # Groq (fast inference; Qwen3.8 is a preview model)

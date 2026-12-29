@@ -8,7 +8,7 @@ import Ollama from "@lobehub/icons/es/Ollama/components/Mono";
 import OpenAI from "@lobehub/icons/es/OpenAI/components/Mono";
 import OpenRouter from "@lobehub/icons/es/OpenRouter/components/Mono";
 import ZAI from "@lobehub/icons/es/ZAI/components/Mono";
-import { Brain } from "lucide-react";
+import { Brain, ShieldCheck } from "lucide-react";
 
 export interface ProviderInfo {
   id: string;
@@ -53,6 +53,14 @@ export const PROVIDERS: Record<string, ProviderInfo> = {
     description: "Configure your OpenRouter API key",
     color: "bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20",
     icon: (className = "h-5 w-5") => <OpenRouter className={className} />,
+    requiresApiKey: true,
+  },
+  trustedrouter: {
+    id: "trustedrouter",
+    name: "TrustedRouter",
+    description: "Configure your TrustedRouter API key",
+    color: "bg-teal-500/10 text-teal-600 dark:text-teal-400 border-teal-500/20",
+    icon: (className = "h-5 w-5") => <ShieldCheck className={className} />,
     requiresApiKey: true,
   },
   gemini: {

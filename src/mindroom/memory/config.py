@@ -22,6 +22,8 @@ from mindroom.model_defaults import (
     ANTHROPIC_BASE_URL_DEFAULT,
     MEMORY_OLLAMA_LLM,
     OPENROUTER_BASE_URL_DEFAULT,
+    TRUSTEDROUTER_APP_HEADERS,
+    TRUSTEDROUTER_BASE_URL_DEFAULT,
     openai_rejects_sampling_controls,
 )
 from mindroom.timing import timed
@@ -260,11 +262,16 @@ def _mem0_llm_config(config: Config, runtime_paths: RuntimePaths) -> dict[str, A
         # Mem0's OpenAI LLM reads openrouter_base_url instead when OPENROUTER_API_KEY is exported.
         llm_provider_config.setdefault("openai_base_url", OPENROUTER_BASE_URL_DEFAULT)
         llm_provider_config.setdefault("openrouter_base_url", OPENROUTER_BASE_URL_DEFAULT)
+    if llm_provider == "trustedrouter":
+        base_url = llm_provider_config.get("openai_base_url") or TRUSTEDROUTER_BASE_URL_DEFAULT
+        llm_provider_config["openai_base_url"] = base_url
+        # Without a key, Mem0's OpenAI client would send TrustedRouter an exported OPENAI_API_KEY.
+        llm_provider_config["api_key"] = llm_provider_config.get("api_key") or "not-provided"
 
     logger.info("Configured memory LLM", provider=llm_provider, model=model)
     return {
-        # Mem0 has no OpenRouter provider; its OpenAI LLM speaks the same API.
-        "provider": "openai" if llm_provider == "openrouter" else llm_provider,
+        # Mem0 has no OpenRouter or TrustedRouter provider; its OpenAI LLM speaks the same API.
+        "provider": "openai" if llm_provider in {"openrouter", "trustedrouter"} else llm_provider,
         "config": llm_provider_config,
     }
 
@@ -417,15 +424,25 @@ def _configure_mem0_llm(memory: AsyncMemory, config: Config) -> None:
     provider = memory_llm.provider if memory_llm else "ollama"
     llm_config = memory.llm.config
     if (
-        provider in {"openai", "openrouter"}
+        provider in {"openai", "openrouter", "trustedrouter"}
         and llm_config.is_reasoning_model is None
         and openai_rejects_sampling_controls(str(llm_config.model))
     ):
         # Mem0 knows only a few GPT-5 IDs as reasoning models and sends every other model temperature, top_p, and a
-        # token cap. GPT-5 and GPT-6 models, directly or through OpenRouter, reject max_tokens and most of them those
+        # token cap. GPT-5 and GPT-6 models, directly or through a router, reject max_tokens and most of them those
         # sampling values, and their max_completion_tokens cap would also count reasoning, so they get Mem0's
         # reasoning-model request instead, unless the config sets ``is_reasoning_model`` itself.
         llm_config.is_reasoning_model = True
+    if provider == "trustedrouter":
+        # With OPENROUTER_API_KEY exported, Mem0 builds a client that sends that key and the memories to OpenRouter.
+        base_url = cast("str", llm_config.openai_base_url)
+        own_endpoint = base_url.rstrip("/") == TRUSTEDROUTER_BASE_URL_DEFAULT
+        llm = cast("Any", memory.llm)
+        llm.client = llm.client.with_options(
+            api_key=llm_config.api_key,
+            base_url=base_url,
+            default_headers=TRUSTEDROUTER_APP_HEADERS if own_endpoint else None,
+        )
     if provider == "anthropic":
         # Mem0 builds its own Claude client, whose key SDK 2 would send as a bearer; it goes in X-Api-Key as on the chat route.
         from mindroom.providers.anthropic.messages import send_key_as_x_api_key  # noqa: PLC0415

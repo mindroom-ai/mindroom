@@ -185,6 +185,8 @@ def uses_openai_local_tokenizer(
     chat: bool,
 ) -> bool:
     """Check whether the route serves OpenAI tokenization, resolving its endpoint only if needed."""
-    if route in {"azure", "codex"} or (chat and route == "openrouter" and model_id.startswith("openai/")):
+    if route in {"azure", "codex"} or (
+        chat and route in {"openrouter", "trustedrouter"} and model_id.startswith("openai/")
+    ):
         return True
     return (endpoint() if callable(endpoint) else endpoint) == OPENAI_BASE_URL_DEFAULT

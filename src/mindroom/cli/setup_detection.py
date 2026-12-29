@@ -25,6 +25,7 @@ from mindroom.model_defaults import (
     OLLAMA_HOST_DEFAULT,
     OPENAI_BASE_URL_DEFAULT,
     OPENROUTER_BASE_URL_DEFAULT,
+    TRUSTEDROUTER_BASE_URL_DEFAULT,
 )
 from mindroom.providers.claude_code.launcher import SCRUB_NAMES, SCRUB_PREFIXES
 from mindroom.providers.github_copilot.token import COPILOT_GITHUB_TOKEN_ENV, configured_copilot_token
@@ -53,8 +54,18 @@ KeyCheckStatus = Literal["valid", "rejected", "inconclusive"]
 _CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS = 2.5
 _OLLAMA_PROBE_TIMEOUT_SECONDS = 0.5
 _API_KEY_CHECK_TIMEOUT_SECONDS = 5.0
-_API_KEY_PRESETS = frozenset({"openai", "anthropic", "openrouter"})
-_DETECTION_ORDER = ("claude_code", "codex", "github_copilot", "kimi", "openai", "anthropic", "openrouter", "ollama")
+_API_KEY_PRESETS = frozenset({"openai", "anthropic", "openrouter", "trustedrouter"})
+_DETECTION_ORDER = (
+    "claude_code",
+    "codex",
+    "github_copilot",
+    "kimi",
+    "openai",
+    "anthropic",
+    "openrouter",
+    "trustedrouter",
+    "ollama",
+)
 
 _CLAUDE_SUBSCRIPTIONS = {
     "pro": "Claude Pro",
@@ -82,6 +93,7 @@ _SUMMARY_LABELS = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "openrouter": "OpenRouter",
+    "trustedrouter": "TrustedRouter",
     "ollama": "Ollama",
 }
 _INLINE_LOGIN_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -93,6 +105,7 @@ _STOCK_PROVIDER_BASE_URLS: dict[str, str] = {
     "anthropic": ANTHROPIC_BASE_URL_DEFAULT,
     "openai": OPENAI_BASE_URL_DEFAULT,
     "openrouter": OPENROUTER_BASE_URL_DEFAULT,
+    "trustedrouter": TRUSTEDROUTER_BASE_URL_DEFAULT,
 }
 
 

@@ -42,7 +42,7 @@ When no config exists and MindRoom runs in a terminal, it checks for local login
    Detected logins, keys, and running Ollama models appear at the top; when both Claude Code and Codex are signed in, `Claude + Codex` is offered as the recommended combined preset and lets you pick `Mind`'s default model (`Claude Sonnet 5.6`, `Codex Sol`, or `Claude Opus 5.6`).
    When nothing is detected, the default menu starts with OpenAI.
 3. Finish provider setup when needed:
-   - For Anthropic, OpenAI, or OpenRouter, paste the API key (input is hidden).
+   - For Anthropic, OpenAI, OpenRouter, or TrustedRouter, paste the API key (input is hidden).
      MindRoom verifies it with a cheap, non-billable check (unless a custom endpoint variable such as `OPENAI_BASE_URL` is set) and lets you retry or press Enter to skip, then connect later through the [dashboard](dashboard.md#connect-your-ai-provider) or by editing `~/.mindroom/.env` and restarting `mindroom run`.
      MindRoom does not ask when the key is already set in your environment.
    - For Codex, start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**.
@@ -239,6 +239,7 @@ MATRIX_HOMESERVER=https://matrix.example.com
 OPENAI_API_KEY=your_openai_key
 # ANTHROPIC_API_KEY=your_anthropic_key
 # OPENROUTER_API_KEY=your_openrouter_key
+# TRUSTEDROUTER_API_KEY=your_trustedrouter_key
 
 # Dashboard API key; generate one with `openssl rand -hex 32`.
 # `mindroom run` listens on every network interface by default, so keep this key set;

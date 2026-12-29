@@ -41,6 +41,7 @@ ROUTE_PROVIDERS = {
     "openai": "OpenAI",
     "openrouter": "OpenRouter",
     "synthetic": "Synthetic",
+    "trustedrouter": "TrustedRouter",
     "vertexai_claude": "VertexAI",
     "zai": "ZAI",
 }

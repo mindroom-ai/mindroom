@@ -17,6 +17,7 @@ from mindroom.model_defaults import (
     GROQ_HOST_DEFAULT,
     OPENAI_BASE_URL_DEFAULT,
     OPENROUTER_BASE_URL_DEFAULT,
+    TRUSTEDROUTER_BASE_URL_DEFAULT,
 )
 from mindroom.origins import normalized_origin
 from mindroom.providers.names import provider_route
@@ -82,8 +83,9 @@ PROVIDER_KEY_CHECKS: dict[str, ProviderKeyCheck] = {
         path="/v1beta/models",
         header_name="x-goog-api-key",
     ),
-    # OpenRouter's key endpoint describes the key it is sent, so only a valid key reads it.
+    # These key endpoints describe the key they are sent, so only a valid key reads them.
     "openrouter": _bearer(OPENROUTER_BASE_URL_DEFAULT, "/key"),
+    "trustedrouter": _bearer(TRUSTEDROUTER_BASE_URL_DEFAULT, "/key"),
     "deepseek": _bearer(DEEPSEEK_BASE_URL_DEFAULT, "/v1/models"),
     "cerebras": _bearer(CEREBRAS_HOST_DEFAULT, "/v1/models"),
     "groq": _bearer(GROQ_HOST_DEFAULT, "/openai/v1/models"),

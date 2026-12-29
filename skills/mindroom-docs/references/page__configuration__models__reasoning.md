@@ -25,7 +25,7 @@ MindRoom sends the level in the setting the provider reads, and the block wins o
 
 | Provider | A level `L` | `off` |
 |----------|-------------|-------|
-| `openai`, `codex`, `azure`, `openrouter`, `llama_cpp`, `kimi`, `github_copilot` | `reasoning_effort: L` | `reasoning_effort: none` |
+| `openai`, `codex`, `azure`, `openrouter`, `trustedrouter`, `llama_cpp`, `kimi`, `github_copilot` | `reasoning_effort: L` | `reasoning_effort: none` |
 | `zai` | `reasoning_effort: L` | no `off` level |
 | `deepseek` | `reasoning_effort: L`, `use_thinking: true` | `use_thinking: false` |
 | `anthropic`, `vertexai_claude`, `bedrock_claude` | `output_config.effort: L`, and an authored `thinking: {type: disabled}` is dropped | `thinking: {type: disabled}`, and an authored `output_config.effort` is dropped |

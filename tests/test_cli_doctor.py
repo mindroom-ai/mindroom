@@ -273,6 +273,7 @@ def test_doctor_warns_about_the_environment_a_model_reads_but_nothing_sets(
     [
         # The request the dashboard's provider setup sends for the same key.
         ("openrouter", "https://openrouter.ai/api/v1/key", {"Authorization": "Bearer k"}),
+        ("trustedrouter", "https://api.trustedrouter.com/v1/key", {"Authorization": "Bearer k"}),
         ("anthropic", "https://api.anthropic.com/v1/models", {"x-api-key": "k", "anthropic-version": "2023-06-01"}),
         ("openai", "https://api.openai.com/v1/models", {"Authorization": "Bearer k"}),
         ("gemini", "https://generativelanguage.googleapis.com/v1beta/models", {"x-goog-api-key": "k"}),

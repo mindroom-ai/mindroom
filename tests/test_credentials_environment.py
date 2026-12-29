@@ -127,6 +127,7 @@ _DECLARED_OAUTH_CLIENT = {"client_id": "client-id", "client_secret": "client-sec
         ("AZURE_OPENAI_API_KEY", "azure"),
         ("GOOGLE_API_KEY", "google"),
         ("OPENROUTER_API_KEY", "openrouter"),
+        ("TRUSTEDROUTER_API_KEY", "trustedrouter"),
         ("DEEPSEEK_API_KEY", "deepseek"),
         ("CEREBRAS_API_KEY", "cerebras"),
         ("GROQ_API_KEY", "groq"),

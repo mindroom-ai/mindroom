@@ -18,6 +18,13 @@ describe("providers", () => {
     expect(vertexProvider.requiresApiKey).toBe(false);
   });
 
+  it("lists TrustedRouter with an API key", () => {
+    expect(getProviderList().map((provider) => provider.id)).toContain(
+      "trustedrouter",
+    );
+    expect(getProviderInfo("trustedrouter").requiresApiKey).toBe(true);
+  });
+
   it("does not require an API key for GitHub Copilot models", () => {
     expect(getProviderInfo("github_copilot").requiresApiKey).toBe(false);
     expect(getProviderInfo("copilot").requiresApiKey).toBe(false);

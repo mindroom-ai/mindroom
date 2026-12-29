@@ -18,10 +18,10 @@ See [Authorization](https://docs.mindroom.chat/authorization/#dashboard-configur
 
 When the router, an agent, or a team uses a model whose provider has no API key, every dashboard page shows a **Connect your AI provider** banner.
 Keys in `.env`, keys saved per model on the **Models** tab, and provider keys saved under their environment variable name (for example `OPENROUTER_API_KEY`) all count as set.
-Select **Connect provider**, choose OpenRouter, Anthropic, or OpenAI, and paste a key.
-MindRoom checks the key with the provider without using credits and saves it as the `openrouter`, `anthropic`, or `openai` credential only if the provider accepts it.
+Select **Connect provider**, choose OpenRouter, TrustedRouter, Anthropic, or OpenAI, and paste a key.
+MindRoom checks the key with the provider without using credits and saves it as the `openrouter`, `trustedrouter`, `anthropic`, or `openai` credential only if the provider accepts it.
 OpenRouter is recommended for the hosted default setup, where one key covers chat, memory, and voice.
-If you connect Anthropic or OpenAI while your models still use OpenRouter, the dialog lists the affected models so you can switch them on the **Models** tab.
+If you connect TrustedRouter, Anthropic, or OpenAI while your models still use OpenRouter, the dialog lists the affected models so you can switch them on the **Models** tab.
 When an agent cannot reply because no provider key is set, it answers in chat with a pointer to this setup step, including the dashboard address when `MINDROOM_PUBLIC_URL` is set.
 
 ## Dashboard Tabs

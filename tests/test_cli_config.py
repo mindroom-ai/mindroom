@@ -2013,15 +2013,18 @@ class TestConfigInit:
         assert "ANTHROPIC_API_KEY=your-anthropic-key-here" in env_content
         assert "# OPENAI_API_KEY=your-openai-key-here" in env_content
 
-    def test_init_openrouter_preset_uses_openrouter_models(self, tmp_path: Path) -> None:
-        """Config init --provider openrouter uses OpenRouter with Claude model."""
+    @pytest.mark.parametrize("provider", ["openrouter", "trustedrouter"])
+    def test_init_router_presets_use_their_claude_model(self, tmp_path: Path, provider: str) -> None:
+        """Config init --provider openrouter or trustedrouter uses that router with a Claude model."""
         target = tmp_path / "config.yaml"
-        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "openrouter"])
+        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", provider])
         assert result.exit_code == 0
         config = yaml.safe_load(target.read_text())
-        assert config["models"]["default"]["provider"] == "openrouter"
+        assert config["models"]["default"]["provider"] == provider
         assert config["models"]["default"]["id"] == "anthropic/claude-sonnet-5.6"
         assert config["models"]["default"]["context_window"] == 1_000_000
+        env_key = f"{provider.upper()}_API_KEY"
+        assert f"\n{env_key}=your-{provider}-key-here\n" in f"\n{(tmp_path / '.env').read_text()}\n"
 
     def test_init_azure_preset_uses_azure_openai_models(self, tmp_path: Path) -> None:
         """Config init --provider azure uses Azure OpenAI deployment defaults."""
@@ -3897,7 +3900,7 @@ class TestRunErrorHandling:
         provider_guidance = (
             "mindroom config init --provider "
             "{anthropic,azure,bedrock_claude,claude_code,codex,github_copilot,kimi,llama.cpp,ollama,openai,openrouter,"
-            "vertexai_claude}"
+            "trustedrouter,vertexai_claude}"
         )
         assert provider_guidance in result.output
         assert "mindroom run --provider" in result.output

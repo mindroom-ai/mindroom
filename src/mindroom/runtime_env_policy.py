@@ -116,6 +116,7 @@ ENV_TEMPLATE_PLACEHOLDERS: Mapping[str, str] = MappingProxyType(
         "ANTHROPIC_API_KEY": "your-anthropic-key-here",
         "OPENAI_API_KEY": "your-openai-key-here",
         "OPENROUTER_API_KEY": "your-openrouter-key-here",
+        "TRUSTEDROUTER_API_KEY": "your-trustedrouter-key-here",
         AZURE_OPENAI_ENV_BY_KEY["api_key"]: "your-azure-openai-key-here",
         AZURE_OPENAI_ENV_BY_KEY["endpoint"]: "https://your-resource.openai.azure.com",
         VERTEXAI_CLAUDE_ENV_BY_KEY["project_id"]: "your-gcp-project-id",

@@ -175,7 +175,10 @@ class _MemoryLLMConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tags: AITags = Field(default_factory=list, description="AI policy tags for this memory extraction model")
-    provider: str = Field(default="ollama", description="LLM provider (ollama, openai, openrouter, anthropic)")
+    provider: str = Field(
+        default="ollama",
+        description="LLM provider (ollama, openai, openrouter, trustedrouter, anthropic)",
+    )
     config: dict[str, Any] = Field(
         default_factory=dict,
         description="Provider-specific LLM config; may include credentials",
@@ -185,7 +188,7 @@ class _MemoryLLMConfig(BaseModel):
     @property
     def uses_shared_provider_key(self) -> bool:
         """Whether MindRoom supplies the provider's shared credential to Mem0."""
-        return self.provider in {"openai", "openrouter", "anthropic"}
+        return self.provider in {"openai", "openrouter", "trustedrouter", "anthropic"}
 
     @field_validator("provider")
     @classmethod

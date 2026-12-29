@@ -36,7 +36,13 @@ from mindroom.config.main import Config, iter_config_validation_messages
 from mindroom.config.models import DebugConfig, ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
-from mindroom.llm.errors import MALFORMED_TOOL_CALL, MISSING_API_KEY, ModelSafeguardRefusal, ProviderError
+from mindroom.llm.errors import (
+    MALFORMED_TOOL_CALL,
+    MISSING_API_KEY,
+    AuthenticationFailed,
+    ModelSafeguardRefusal,
+    ProviderError,
+)
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -321,6 +327,7 @@ _ROUTES: dict[str, tuple[dict[str, Any], type, str]] = {
     "llama_cpp-spelled-loosely": ({"provider": " Llama-CPP ", "id": "qwen"}, ChatAdapter, "LlamaCpp"),
     "groq": ({"provider": "groq", "id": "openai/gpt-oss-120b"}, ChatAdapter, "Groq"),
     "openrouter": ({"provider": "openrouter", "id": "z-ai/glm-5.3"}, ChatAdapter, "OpenRouter"),
+    "trustedrouter": ({"provider": "trustedrouter", "id": "z-ai/glm-5.3"}, ChatAdapter, "TrustedRouter"),
     "cerebras": ({"provider": "cerebras", "id": "gpt-oss-120b"}, ChatAdapter, "Cerebras"),
     "deepseek": ({"provider": "deepseek", "id": "deepseek-flash"}, ChatAdapter, "DeepSeek"),
     "zai": ({"provider": "zai", "id": "glm-5.3"}, ChatAdapter, "ZAI"),
@@ -509,7 +516,7 @@ def test_config_load_rejects_an_unknown_provider_at_its_model() -> None:
             "models → default → provider",
             "Unknown provider 'opneai': use one of anthropic, azure, bedrock_claude, cerebras, claude_code, codex, "
             "deepseek, github_copilot, google, groq, kimi, llama_cpp, ollama, openai, openrouter, synthetic, "
-            "vertexai_claude, zai",
+            "trustedrouter, vertexai_claude, zai",
         ),
     ]
 
@@ -783,6 +790,7 @@ _KEY_HEADERS: dict[str, tuple[dict[str, Any], str, str]] = {
         "Bearer {key}",
     ),
     "openrouter": ({"provider": "openrouter", "id": "z-ai/glm-5.3"}, "authorization", "Bearer {key}"),
+    "trustedrouter": ({"provider": "trustedrouter", "id": "z-ai/glm-5.3"}, "authorization", "Bearer {key}"),
 }
 
 
@@ -820,6 +828,7 @@ async def test_the_dashboard_key_reaches_every_keyed_family(
     "fields",
     [
         {"provider": "openrouter", "id": "z-ai/glm-5.3"},
+        {"provider": "trustedrouter", "id": "z-ai/glm-5.3"},
         {"provider": "zai", "id": "glm-5.3"},
         {"provider": "llama_cpp", "id": "qwen"},
         {"provider": "ollama", "id": "qwen3.8:27b", "host": "http://ollama.test:11434"},
@@ -840,6 +849,59 @@ async def test_a_configured_key_beats_the_shared_key_on_routes_with_their_own_ke
         await complete(build_model_provider(config, runtime_paths, "target"), ModelRequest(messages=[_user()]))
 
     assert wire.requests[0].headers["authorization"] == "Bearer sk-config"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "extra_kwargs", "url", "title"),
+    [
+        ("trustedrouter", {}, "https://api.trustedrouter.com/v1/chat/completions", "MindRoom"),
+        (
+            "trustedrouter",
+            {"default_headers": {"x-title": "My rooms"}},
+            "https://api.trustedrouter.com/v1/chat/completions",
+            "My rooms",
+        ),
+        ("trustedrouter", {"base_url": "https://proxy.test/v1"}, "https://proxy.test/v1/chat/completions", None),
+        ("openrouter", {}, "https://openrouter.ai/api/v1/chat/completions", None),
+    ],
+    ids=["own-endpoint", "configured-title", "other-endpoint", "openrouter"],
+)
+async def test_only_trustedrouters_own_endpoint_gets_the_app_title(
+    provider: str,
+    extra_kwargs: dict[str, Any],
+    url: str,
+    title: str | None,
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+) -> None:
+    model = ModelConfig(provider=provider, id="z-ai/glm-5.3", api_key="sk-config", extra_kwargs=extra_kwargs)
+    wire.replies.append(httpx.Response(400, json=_BAD_REQUEST))
+
+    with pytest.raises(ProviderError):
+        await complete(
+            build_model_provider(Config(models={"target": model}), runtime_paths, "target"),
+            ModelRequest(messages=[_user()]),
+        )
+
+    assert str(wire.requests[0].url) == url
+    assert wire.requests[0].headers.get("x-title") == title
+
+
+@pytest.mark.asyncio
+async def test_a_trustedrouter_model_without_a_key_sends_no_other_providers_key(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-openrouter")
+    config = Config(models={"target": ModelConfig(provider="trustedrouter", id="z-ai/glm-5.3")})
+
+    with pytest.raises(AuthenticationFailed, match="TRUSTEDROUTER_API_KEY"):
+        await complete(build_model_provider(config, runtime_paths, "target"), ModelRequest(messages=[_user()]))
+
+    assert wire.requests == []
 
 
 @pytest.mark.asyncio
@@ -1127,10 +1189,11 @@ def _sends(body: Any, expected: Any) -> bool:  # noqa: ANN401 - JSON values
     [
         ("codex", lambda level: {"reasoning": {"effort": level, "summary": "auto"}}),
         ("openrouter", lambda level: {"reasoning_effort": level}),
+        ("trustedrouter", lambda level: {"reasoning_effort": level}),
         ("anthropic", lambda level: {"output_config": {"effort": level}}),
         ("google", lambda level: {"generationConfig": {"thinkingConfig": {"thinking_level": level.upper()}}}),
     ],
-    ids=["codex", "openrouter", "anthropic", "google"],
+    ids=["codex", "openrouter", "trustedrouter", "anthropic", "google"],
 )
 async def test_a_model_reference_at_a_level_sends_that_level(
     provider: str,

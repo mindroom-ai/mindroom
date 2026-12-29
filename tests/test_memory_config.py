@@ -62,6 +62,7 @@ from mindroom.model_defaults import (
     OLLAMA_HOST_DEFAULT,
     OPENAI_BASE_URL_DEFAULT,
     OPENROUTER_BASE_URL_DEFAULT,
+    TRUSTEDROUTER_BASE_URL_DEFAULT,
 )
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.path_globs import matches_root_glob
@@ -1103,10 +1104,47 @@ class TestMemoryConfig:
         assert str(embedder._sdk_client().base_url) == f"{OPENROUTER_BASE_URL_DEFAULT}/"
         assert embedder._request_parameters(["hi"], purpose="query")["dimensions"] == 1536
 
+    @pytest.mark.parametrize("saved_key", ["trustedrouter-key", None])
+    @pytest.mark.asyncio
+    async def test_trustedrouter_memory_goes_only_to_trustedrouter_with_its_own_key(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        saved_key: str | None,
+    ) -> None:
+        """Mem0 prefers an exported OpenRouter or OpenAI key, which must not redirect memories or reach TrustedRouter."""
+        monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
+        monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+        runtime_paths = _runtime_paths(
+            tmp_path,
+            process_env={"OPENROUTER_API_KEY": "openrouter-key", "OPENAI_API_KEY": "openai-key"},
+        )
+        if saved_key:
+            get_runtime_shared_credentials_manager(runtime_paths).save_credentials(
+                "trustedrouter",
+                {"api_key": saved_key},
+            )
+        config = Config(
+            memory={"llm": {"provider": "trustedrouter", "config": {"model": _OPENROUTER_OPENAI_LUNA}}},
+            router=RouterConfig(model="default"),
+        )
+        llm_config = _get_memory_config(tmp_path / "memory", config, runtime_paths)["llm"]
+        mem0_llm = LlmFactory.create(llm_config["provider"], llm_config["config"])
+        mem0_memory = SimpleNamespace(llm=mem0_llm, embedding_model=MagicMock(), vector_store=MagicMock())
+        with patch.object(AsyncMemory, "from_config", return_value=mem0_memory):
+            memory = await create_memory_instance(tmp_path / "memory", config, runtime_paths)
+
+        client = memory.llm.client
+        assert str(client.base_url) == f"{TRUSTEDROUTER_BASE_URL_DEFAULT}/"
+        assert client.api_key == (saved_key or "not-provided")
+        assert client.default_headers["X-Title"] == "MindRoom"
+        assert memory.llm.config.is_reasoning_model is True
+
     @pytest.mark.parametrize(
         ("provider", "canonical", "mem0_provider"),
         [
             (" OpenRouter ", "openrouter", "openai"),
+            ("TrustedRouter", "trustedrouter", "openai"),
             ("Ollama", "ollama", "ollama"),
             ("ANTHROPIC", "anthropic", "anthropic"),
         ],
