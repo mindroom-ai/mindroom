@@ -61,6 +61,12 @@ class _SqliteTransaction:
         """Run one query and return every row."""
         return tuple(self.connection.execute(render(sql, SQLITE_DIALECT), tuple(params)).fetchall())
 
+    def fetchset(self, sql: str, params: Sequence[Any] = ()) -> frozenset[tuple[Any, ...]]:
+        """Build the set directly from SQLite's tuples without also holding a list of named rows."""
+        cursor = self.connection.cursor()
+        cursor.row_factory = None
+        return frozenset(cursor.execute(render(sql, SQLITE_DIALECT), tuple(params)))
+
     def signal(self, value: object) -> None:
         """Record what this operation's commit tells in-process listeners."""
         self.signals.append(value)

@@ -102,6 +102,29 @@ def test_anchor_only_sizing_never_tokenizes_a_full_request(tmp_path: Path, monke
     assert request_tokens.call_args_list == [call(later, start=index)] * 2
 
 
+def test_sizing_reads_live_messages_without_storing_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = ScriptedModel([])
+    sizer = request_sizer(model, _config(tmp_path), "default")
+    block = {"type": "text", "text": "Hi"}
+    first = _first(Message(role="user", content=[block]))
+    answer = _answered(model, first, "Hello")
+    replayed = Message.from_dict(answer.to_dict())
+    later = _first(first.messages[1], replayed, Message(role="user", content="More"))
+    serialize_usage = Mock(return_value={})
+    monkeypatch.setattr(MessageMetrics, "to_dict", serialize_usage)
+
+    sized = sizer.size(later, now=answer.created_at)
+    assert sized.anchor_context == ContextTokens(_REPORTED)
+    assert sized.cache.is_warm
+    serialize_usage.assert_not_called()
+
+    block["text"] = "Changed"
+    assert sizer.size_from_anchor(later) is None
+    changed = sizer.size(later, now=answer.created_at)
+    assert not changed.reported
+    assert changed.cache.reason == "prefix_mismatch"
+
+
 def test_reported_usage_from_a_different_dispatch_route_is_not_an_anchor(tmp_path: Path) -> None:
     model = ScriptedModel([])
     first = _first(Message(role="user", content="Hi"))

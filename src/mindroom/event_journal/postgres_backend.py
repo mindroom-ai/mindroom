@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 
 from mindroom.postgres_utils import default_keepalive_kwargs
 
@@ -75,6 +75,12 @@ class _PostgresTransaction:
         """Run one query and return every row."""
         self.cursor.execute(_statement(sql), tuple(params))
         return tuple(self.cursor.fetchall())
+
+    def fetchset(self, sql: str, params: Sequence[Any] = ()) -> frozenset[tuple[Any, ...]]:
+        """Use the same transaction with a tuple cursor for the duration of this query."""
+        with self.cursor.connection.cursor(row_factory=tuple_row) as cursor:
+            cursor.execute(_statement(sql), tuple(params))
+            return frozenset(cursor)
 
     def signal(self, value: object) -> None:
         """Record what this operation's commit tells in-process listeners."""

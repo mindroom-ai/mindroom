@@ -97,6 +97,11 @@ class PlanRecorder:
         self.plans.append(" | ".join(row[-1] for row in rows))
         return ()
 
+    def fetchset(self, sql: str, params: Sequence[object] = ()) -> frozenset[tuple[object, ...]]:
+        """Record the query plan for *sql* and return an empty set."""
+        self.fetchall(sql, params)
+        return frozenset()
+
     def fetchone(self, sql: str, params: Sequence[object] = ()) -> Mapping[str, object] | None:
         """Record the query plan for *sql* and return *fetchone_result*."""
         self.fetchall(sql, params)
