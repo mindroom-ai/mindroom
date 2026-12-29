@@ -532,24 +532,17 @@ Each call is one request with no tools and no conversation history.
 
 ### Embedding with a configured model
 
-`build_embedder(config, runtime_paths)` returns an `Embedder` for `memory.embedder` in the primary runtime and raises `RuntimeError` in a worker, which does not receive the embedder settings.
-A tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
-A successful build does not prove that the credentials work or the host is reachable; those failures can also surface when embedding.
-Construction can block while loading a provider SDK or a local model.
-Construction and each `embed` or `aembed` call check AI policy against live configuration when available and respect both the builder's and caller's scopes.
-An existing embedder never switches destinations after a reload, so build a new one to use a newly configured destination.
+`await embed_texts(config, runtime_paths, texts, purpose=...)` returns one vector per input text in order using `memory.embedder`, which supports `openai`, `ollama`, `vertex_ai`, and `sentence_transformers`.
+Each call uses live configuration when available, falling back to the supplied `config`, and raises if the embedding destination is blocked by AI policy for the caller.
+The helper works only in the primary runtime and raises `RuntimeError` in a worker, so a tool that uses it sets [`requires_primary_runtime=True`](#decorator-fields).
+Use `purpose="query"` for search text and `purpose="document"` for content to index.
+The helper does not read or update indexes, so use its vectors with an existing index only if the embedding model and settings match those used to build the index.
 
 ```python
-import asyncio
+from mindroom.plugin_api import embed_texts
 
-from mindroom.plugin_api import Config, Embedder, RuntimePaths, build_embedder
-
-
-async def embed_texts(config: Config, runtime_paths: RuntimePaths) -> tuple[list[float], list[list[float]]]:
-    embedder: Embedder = await asyncio.to_thread(build_embedder, config, runtime_paths)
-    (query,) = await embedder.aembed(["When does the library open?"], purpose="query")
-    documents = await embedder.aembed(["The library opens at 9.", "The park opens at dawn."], purpose="document")
-    return query, documents
+(query,) = await embed_texts(config, runtime_paths, ["When does the library open?"], purpose="query")
+documents = await embed_texts(config, runtime_paths, ["The library opens at 9."], purpose="document")
 ```
 
 ### Fetching public URLs

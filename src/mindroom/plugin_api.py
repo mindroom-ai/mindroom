@@ -10,17 +10,11 @@ lists, and fails on a change to them until the change is pinned there with `PLUG
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.helper import HelperResult, complete_prompt
-from mindroom.ai_policy import (
-    current_ai_policy_scope,
-    rebind_ai_policy_scope,
-    refresh_active_ai_policy_scope,
-    require_tags_allowed,
-    retained_destination,
-)
+from mindroom.ai_policy import refresh_active_ai_policy_scope
 from mindroom.approval.plugin_decisions import (
     ToolApprovalDecisionRefusedError,
     ToolApprovalDecisionResult,
@@ -35,7 +29,6 @@ from mindroom.command_registry import CommandContext, command
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME, VOICE_PREFIX, RuntimePaths, resolve_config_relative_path
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-from mindroom.embeddings.base import Embedder
 from mindroom.entity_directory import ManagedEntity, entity_directory
 from mindroom.event_sources import (
     EventSource,
@@ -270,7 +263,7 @@ from mindroom.turns.interactive_answers import (
 from mindroom.workspaces import runs_in_sandbox_runner
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     from mindroom.embeddings.base import EmbeddingPurpose
 
@@ -340,7 +333,6 @@ __all__ = [
     "CurrentCall",
     "CustomEventContext",
     "Done",
-    "Embedder",
     "EnrichmentItem",
     "EventSource",
     "EventSourceAccessDenial",
@@ -478,7 +470,6 @@ __all__ = [
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
-    "build_embedder",
     "build_model_provider",
     "build_oauth_connect_instruction",
     "canonical_human_requester_id",
@@ -490,6 +481,7 @@ __all__ = [
     "current_plugin_context",
     "decide_tool_approval",
     "dump_worker_target",
+    "embed_texts",
     "emit_custom_event",
     "ensure_worker_service",
     "entity_directory",
@@ -531,49 +523,21 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True, slots=True)
-class _PluginEmbedder:
-    """Check plugin policy before delegating to the retained embedder."""
-
-    _inner: Embedder
-    _check_policy: Callable[[], None]
-
-    @property
-    def sends_batches(self) -> bool:
-        """Return whether one provider request can carry several texts."""
-        return self._inner.sends_batches
-
-    def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        """Return one vector per text if policy still allows it."""
-        self._check_policy()
-        return self._inner.embed(texts, purpose=purpose)
-
-    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        """Return one vector per text asynchronously if policy still allows it."""
-        self._check_policy()
-        return await self._inner.aembed(texts, purpose=purpose)
-
-
-def build_embedder(config: Config, runtime_paths: RuntimePaths) -> Embedder:
-    """Build a primary-only ``memory.embedder`` client that checks AI policy before every call."""
+async def embed_texts(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    texts: Sequence[str],
+    *,
+    purpose: EmbeddingPurpose,
+) -> list[list[float]]:
+    """Embed texts using the current ``memory.embedder`` in the primary runtime."""
     if runs_in_sandbox_runner(runtime_paths):
-        msg = "build_embedder only works in the primary runtime; declare the tool with requires_primary_runtime=True."
+        msg = "embed_texts only works in the primary runtime; declare the tool with requires_primary_runtime=True."
         raise RuntimeError(msg)
 
-    bound_scope = current_ai_policy_scope()
-    destination = config.memory.embedder.model_copy(deep=True)
-
-    def check_policy() -> None:
-        live = live_runtime_config() or config
-        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-            require_tags_allowed(
-                live.ai_policy,
-                purpose="embedding",
-                destination="memory.embedder",
-                tags=retained_destination(destination, live.memory.embedder).tags,
-            )
-
-    check_policy()
     from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
 
-    return _PluginEmbedder(create_configured_embedder(config, runtime_paths), check_policy)
+    active = live_runtime_config() or config
+    with refresh_active_ai_policy_scope(active):
+        embedder = await asyncio.to_thread(create_configured_embedder, active, runtime_paths)
+        return await embedder.aembed(texts, purpose=purpose)

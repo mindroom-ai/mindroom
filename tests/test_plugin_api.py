@@ -33,6 +33,7 @@ from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
 from mindroom.api import room_reads
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.worker_projection import worker_config_data
+from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.embeddings import factory, ollama_embedder
 from mindroom.history.types import HistoryScope
 from mindroom.message_target import MessageTarget
@@ -120,7 +121,6 @@ _EXPORTS = [
     "CurrentCall",
     "CustomEventContext",
     "Done",
-    "Embedder",
     "EnrichmentItem",
     "EventSource",
     "EventSourceAccessDenial",
@@ -258,7 +258,6 @@ _EXPORTS = [
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
-    "build_embedder",
     "build_model_provider",
     "build_oauth_connect_instruction",
     "canonical_human_requester_id",
@@ -270,6 +269,7 @@ _EXPORTS = [
     "current_plugin_context",
     "decide_tool_approval",
     "dump_worker_target",
+    "embed_texts",
     "emit_custom_event",
     "ensure_worker_service",
     "entity_directory",
@@ -564,7 +564,6 @@ _SIGNATURES = {
     "atlassian_connection_oauth_provider": "(connection)",
     "automation": "(name, *, requires_file_memory)",
     "automation_threads": "(runtime_paths)",
-    "build_embedder": "(config, runtime_paths)",
     "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose)",
     "build_oauth_connect_instruction": "(provider, connect_url)",
     "canonical_human_requester_id": "(user_id, config, runtime_paths)",
@@ -577,6 +576,7 @@ _SIGNATURES = {
     "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
     "answer_interactive_question": "(question_event_id, *, revision_event_id, option, acting_user_id)",
     "dump_worker_target": "(target)",
+    "embed_texts": "(config, runtime_paths, texts, *, purpose)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
     "ensure_worker_service": "(context, service, target)",
     "entity_directory": "(config, runtime_paths)",
@@ -709,11 +709,6 @@ _SEND_MESSAGE = (
     "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned, requester_id)"
 )
 _MEMBERS = {
-    "mindroom.plugin_api.Embedder": {
-        "sends_batches": "property",
-        "embed": "(self, texts, *, purpose)",
-        "aembed": "(self, texts, *, purpose)",
-    },
     "mindroom.plugin_api.MemoryProvider": {
         "context_label": "property",
         "capabilities": "property",
@@ -1021,7 +1016,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 76), "68af0651002bfa9f13aaa4a86bcc0554ff7944fb67e55a872b1f562a05a2c140")
+_PINNED_VERSION = ((1, 76), "25fcce329cd1cf2ff413312f0178cf443679a83f5ef655a6e9ca44df554640ba")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1048,148 +1043,96 @@ def test_plugin_api_exports_exactly_the_supported_names() -> None:
     assert all(hasattr(plugin_api, name) for name in plugin_api.__all__)
 
 
-@pytest.mark.asyncio
-async def test_build_embedder_uses_the_configured_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The public builder embeds queries and documents through the configured provider."""
-    config = plugin_api.Config.model_validate(
-        {"memory": {"embedder": {"provider": "ollama", "config": {"model": "nomic-embed-text"}}}},
-    )
-    vectors = {"query": [0.1], "first": [0.2], "second": [0.3]}
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        data = json.loads(request.content)
-        assert data["model"] == "nomic-embed-text"
-        return httpx.Response(200, json={"model": data["model"], "embeddings": [vectors[data["input"]]]})
-
-    transport = httpx.MockTransport(handle)
-    monkeypatch.setattr(ollama_embedder, "AsyncClient", partial(ollama.AsyncClient, transport=transport))
-    embedder: plugin_api.Embedder = plugin_api.build_embedder(config, test_runtime_paths(tmp_path))
-
-    live = config.model_copy(deep=True)
-    live.memory.embedder.config.model = "replacement"
-    assert not embedder.sends_batches
-    with live_config_context(lambda: live):
-        assert await embedder.aembed(["query"], purpose="query") == [[0.1]]
-        assert await embedder.aembed(["first", "second"], purpose="document") == [[0.2], [0.3]]
-
-
-def test_build_embedder_raises_when_blocked_by_policy(tmp_path: Path) -> None:
-    """A blocked embedder is not replaced by another provider."""
-    config = plugin_api.Config.model_validate({"ai_policy": {"default": []}})
-
-    with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
-        plugin_api.build_embedder(config, test_runtime_paths(tmp_path))
-
-
 @pytest.fixture
 def plugin_embedder_config() -> plugin_api.Config:
-    """Configure one tagged embedder and two agents with initially unrestricted scopes."""
+    """Configure one tagged Ollama endpoint and a caller with no additional cap."""
     return plugin_api.Config.model_validate(
         {
             "memory": {"embedder": {"provider": "ollama", "config": {"model": "fixture-model"}, "tags": ["local"]}},
-            "agents": {"builder": {"display_name": "Builder"}, "caller": {"display_name": "Caller"}},
+            "agents": {"caller": {"display_name": "Caller"}},
         },
     )
 
 
 @pytest.fixture
-def create_plugin_embedder(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    """Record construction and embedding calls without contacting a provider."""
-    create = Mock(spec=factory.create_configured_embedder, return_value=Mock(spec=plugin_api.Embedder))
-    monkeypatch.setattr(factory, "create_configured_embedder", create)
-    return create
+def plugin_embedding_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    """Run the real factory and Ollama client against an in-memory transport."""
+    requests: list[httpx.Request] = []
 
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        data = json.loads(request.content)
+        return httpx.Response(200, json={"model": data["model"], "embeddings": [[float(len(data["input"]))]]})
 
-def test_build_embedder_refuses_a_projected_worker_config_before_factory(
-    plugin_embedder_config: plugin_api.Config,
-    tmp_path: Path,
-    create_plugin_embedder: Mock,
-) -> None:
-    """A runner must not construct a default embedder from a config without primary embedder settings."""
-    config = plugin_api.Config.model_validate(worker_config_data(plugin_embedder_config.runtime_model_dump()))
-    assert config.memory.embedder != plugin_embedder_config.memory.embedder
-    runner = replace(test_runtime_paths(tmp_path), process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"})
-    with pytest.raises(RuntimeError, match="requires_primary_runtime=True"):
-        plugin_api.build_embedder(config, runner)
-    create_plugin_embedder.assert_not_called()
-
-
-def test_build_embedder_checks_live_policy_before_factory(
-    plugin_embedder_config: plugin_api.Config,
-    tmp_path: Path,
-    create_plugin_embedder: Mock,
-) -> None:
-    """A stale config passed by the plugin cannot authorize construction after a reload."""
-    live = plugin_embedder_config.model_copy(
-        update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})},
-    )
-
-    with live_config_context(lambda: live), pytest.raises(AIPolicyError, match=r"memory\.embedder"):
-        plugin_api.build_embedder(plugin_embedder_config, test_runtime_paths(tmp_path))
-    create_plugin_embedder.assert_not_called()
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(ollama_embedder, "AsyncClient", partial(ollama.AsyncClient, transport=transport))
+    return requests
 
 
 @pytest.mark.asyncio
-async def test_built_embedder_checks_live_policy_before_sync_and_async_calls(
+async def test_embed_texts_refuses_a_projected_worker_config_before_factory(
     plugin_embedder_config: plugin_api.Config,
     tmp_path: Path,
-    create_plugin_embedder: Mock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both call styles refuse before a retained client can send anything."""
-    embedder = plugin_api.build_embedder(plugin_embedder_config, test_runtime_paths(tmp_path))
-    live = plugin_embedder_config.model_copy(
-        update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})},
-    )
+    """A runner never falls back to a default embedder from its projected configuration."""
+    config = plugin_api.Config.model_validate(worker_config_data(plugin_embedder_config.runtime_model_dump()))
+    assert config.memory.embedder != plugin_embedder_config.memory.embedder
+    runner = replace(test_runtime_paths(tmp_path), process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"})
+    create = Mock(spec=factory.create_configured_embedder)
+    monkeypatch.setattr(factory, "create_configured_embedder", create)
 
-    with live_config_context(lambda: live):
-        with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
-            embedder.embed(["query"], purpose="query")
-        with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
-            await embedder.aembed(["document"], purpose="document")
-    create_plugin_embedder.return_value.embed.assert_not_called()
-    create_plugin_embedder.return_value.aembed.assert_not_called()
+    with pytest.raises(RuntimeError, match="requires_primary_runtime=True"):
+        await plugin_api.embed_texts(config, runner, ["query"], purpose="query")
+    create.assert_not_called()
 
 
-@pytest.mark.parametrize("revoked", ["builder", "caller"])
-@pytest.mark.usefixtures("create_plugin_embedder")
-def test_built_embedder_checks_both_builder_and_caller_live_scopes(
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["allows", "denies", "narrows-caller"])
+async def test_embed_texts_authorizes_the_live_embedder_under_the_live_caller_scope(
     plugin_embedder_config: plugin_api.Config,
+    plugin_embedding_requests: list[httpx.Request],
     tmp_path: Path,
-    revoked: str,
+    reload: str,
 ) -> None:
-    """Even originally unrestricted principals must not lose their live allowlists when a client is reused."""
-    with agent_ai_policy_scope(plugin_embedder_config, "builder"):
-        embedder = plugin_api.build_embedder(plugin_embedder_config, test_runtime_paths(tmp_path))
-    live = plugin_embedder_config.model_copy(deep=True)
-    live.agents[revoked].allow_ai_tags = []
+    """Reloads override stale global policy in both directions and refresh the caller's cap."""
+    config = plugin_embedder_config
+    config.ai_policy = AIPolicyConfig(default=[] if reload == "allows" else ["local"])
+    live = config.model_copy(deep=True)
+    live.ai_policy = AIPolicyConfig(default=[] if reload == "denies" else ["local"])
+    live.memory.embedder.config.model = "live-model"
+    if reload == "narrows-caller":
+        live.agents["caller"].allow_ai_tags = []
+    paths = test_runtime_paths(tmp_path)
 
-    with (
-        live_config_context(lambda: live),
-        agent_ai_policy_scope(plugin_embedder_config, "caller"),
-        pytest.raises(AIPolicyError, match=r"memory\.embedder"),
-    ):
-        embedder.embed(["query"], purpose="query")
+    with live_config_context(lambda: live), agent_ai_policy_scope(config, "caller"):
+        if reload == "allows":
+            assert await plugin_api.embed_texts(config, paths, ["first", "a longer document"], purpose="document") == [
+                [5.0],
+                [17.0],
+            ]
+        else:
+            with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+                await plugin_api.embed_texts(config, paths, ["query"], purpose="query")
+
+    models = [json.loads(request.content)["model"] for request in plugin_embedding_requests]
+    assert models == (["live-model", "live-model"] if reload == "allows" else [])
 
 
-@pytest.mark.parametrize("change", ["retag", "replace"])
-@pytest.mark.usefixtures("create_plugin_embedder")
-def test_built_embedder_does_not_borrow_live_destination_tags(
+@pytest.mark.asyncio
+async def test_embed_texts_uses_the_saved_ollama_host_on_each_call(
     plugin_embedder_config: plugin_api.Config,
+    plugin_embedding_requests: list[httpx.Request],
     tmp_path: Path,
-    change: str,
 ) -> None:
-    """New tags and replacement routes do not authorize a client for the old destination."""
-    embedder = plugin_api.build_embedder(plugin_embedder_config, test_runtime_paths(tmp_path))
-    live = plugin_embedder_config.model_copy(deep=True)
-    if change == "retag":
-        live.memory.embedder.tags = ["new-tag"]
-    else:
-        live.memory.embedder.config.model = "replacement"
-    live.ai_policy = AIPolicyConfig(default=live.memory.embedder.tags)
+    """Changing the saved host without reloading YAML affects the next embedding."""
+    paths = test_runtime_paths(tmp_path)
+    credentials = get_runtime_shared_credentials_manager(paths)
+    for host in ("old.example", "rotated.example"):
+        credentials.save_credentials("ollama", {"host": f"http://{host}:11434"})
+        assert await plugin_api.embed_texts(plugin_embedder_config, paths, ["query"], purpose="query") == [[5.0]]
 
-    with live_config_context(lambda: live), pytest.raises(AIPolicyError, match=r"memory\.embedder") as denied:
-        embedder.embed(["query"], purpose="query")
-    assert denied.value.destination_tags == ()
+    assert [request.url.host for request in plugin_embedding_requests] == ["old.example", "rotated.example"]
 
 
 def test_plugin_requester_identities_follow_live_aliases_and_account_kinds(tmp_path: Path) -> None:

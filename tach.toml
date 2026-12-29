@@ -11045,7 +11045,6 @@ depends_on = [
     "mindroom.agent_loop.helper",
     "mindroom.config.main",
     "mindroom.constants",
-    "mindroom.embeddings.base",
     "mindroom.embeddings.factory",
     "mindroom.entity_directory",
     "mindroom.file_access",
@@ -11102,7 +11101,7 @@ visibility = []
 
 [[interfaces]]
 from = ["mindroom.plugin_api"]
-expose = ["build_embedder"]
+expose = ["embed_texts"]
 
 [[modules]]
 path = "mindroom.plugin_testing"
