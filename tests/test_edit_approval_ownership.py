@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 import pytest_asyncio
+from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.card_actions import shutdown_approval_runtime
@@ -606,11 +607,15 @@ async def test_failed_pause_handoff_keeps_the_regenerated_answer(
         ),
     )
 
-    async def fail_handoff(_pause: ResponsePausedForApproval) -> None:
-        message = "Approval handoff failed"
-        raise RuntimeError(message)
+    detail = "Approval handoff failed"
 
-    with patch.object(type(runner.locked), "_run_cancellable_response", AsyncMock(side_effect=pause)):
+    async def fail_handoff(_pause: ResponsePausedForApproval) -> None:
+        raise RuntimeError(detail)
+
+    with (
+        capture_logs() as logs,
+        patch.object(type(runner.locked), "_run_cancellable_response", AsyncMock(side_effect=pause)),
+    ):
         async with reply_span(
             principal,
             runtime=runner.deps.replies,
@@ -630,6 +635,11 @@ async def test_failed_pause_handoff_keeps_the_regenerated_answer(
                 approval_suspension_handler=fail_handoff,
             )
     assert progress.ending == Failed(FailureCause.APPROVAL_NOT_STARTED)
+    [failure] = [event for event in logs if event["event"] == "approval_suspension_failed"]
+    assert failure["error_type"] == "RuntimeError"
+    assert failure["error_frames"]
+    assert "exc_info" not in failure
+    assert detail not in repr(failure)
     # The regeneration wrote nothing, so its reply shows the answer it regenerated.
     assert await principal.load_matrix_delivery(delivery_id="$edit", stage=DeliveryStage.FINAL) is None
     bot.client.room_send.assert_not_awaited()

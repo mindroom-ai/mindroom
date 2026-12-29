@@ -708,7 +708,11 @@ class ResponseRunner:
                                 and (request.disposition is None or request.disposition.fixed_reply is None)
                                 else None
                             ),
-                            locked_operation=lambda: self._run_locked_ending_span(request, locked_operation),
+                            locked_operation=lambda: self._run_locked_ending_span(
+                                request,
+                                locked_operation,
+                                response_kind=response_kind,
+                            ),
                             signal_queued_message=signal_queued_message and not request.allows_no_report,
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
@@ -751,6 +755,8 @@ class ResponseRunner:
         self,
         request: ResponseRequest,
         locked_operation: Callable[[], Awaitable[SourceFate]],
+        *,
+        response_kind: str,
     ) -> SourceFate:
         """Run the locked response, ending a span it left running before the conversation lock is released.
 
@@ -765,7 +771,13 @@ class ResponseRunner:
             # A process stop leaves the span live for the next bot to take over.
             if handle is not None and not handle.exited and not current_task_is_process_shutdown():
                 await run_coroutine_until_complete(
-                    self._exit_span_on_error(handle, error, target=target, contact_turn=request.contact is not None),
+                    self._exit_span_on_error(
+                        handle,
+                        error,
+                        target=target,
+                        contact_turn=request.contact is not None,
+                        response_kind=response_kind,
+                    ),
                 )
             if isinstance(error, _PostLockRequestPreparationError) and handle is not None and handle.exited:
                 return Owned()
@@ -809,6 +821,7 @@ class ResponseRunner:
         *,
         target: MessageTarget,
         contact_turn: bool,
+        response_kind: str,
     ) -> None:
         """End a span whose locked response raised before ending it."""
         gateway = self.deps.delivery_gateway
@@ -840,6 +853,7 @@ class ResponseRunner:
                 runtime_paths=self.deps.runtime_paths,
                 model_label=model_label,
                 provider=provider,
+                shape_only=response_kind == "team",
             )
             error_text = info.plain_text
             error_info = info.to_wire()

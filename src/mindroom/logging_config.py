@@ -36,6 +36,7 @@ __all__ = [
     "configure_default_logging",
     "current_log_file",
     "exception_frames",
+    "exception_log_fields",
     "get_logger",
     "setup_logging",
     "setup_subprocess_logging",
@@ -694,6 +695,15 @@ def exception_frames(error: BaseException) -> list[str]:
         f"{Path(frame.filename).name}:{frame.lineno} ({frame.name})"
         for frame in traceback.extract_tb(error.__traceback__)
     ]
+
+
+def exception_log_fields(error: BaseException) -> dict[str, object]:
+    """Describe an exception for ordinary logs without retaining its text or traceback object."""
+    return {
+        "error_type": type(error).__name__,
+        "error_shape": text_shape(str(error)),
+        "error_frames": exception_frames(error),
+    }
 
 
 class _Logger:

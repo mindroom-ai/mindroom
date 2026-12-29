@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.recovery import ApprovalRecovery
@@ -688,16 +689,22 @@ async def test_resumed_completed_finishes_without_finalizing_again(tmp_path: Pat
 async def test_resumed_raised_fences_with_error_and_settles_its_text(tmp_path: Path) -> None:
     """A resume that raised before its answer fences the observed claim with its error and settles it."""
     bot = _new_bot(tmp_path)
-    with _observed(bot) as observer:
+    detail = "context refresh failed"
+    with _observed(bot) as observer, capture_logs() as logs:
         assert (
             await _resume(
                 bot,
                 _completed_resume(bot),
-                refresh_mid_turn_context_for_approval=AsyncMock(side_effect=RuntimeError("context refresh failed")),
+                refresh_mid_turn_context_for_approval=AsyncMock(side_effect=RuntimeError(detail)),
             )
             is False
         )
-    assert await _outcome(bot, observer) == _settled(NoteKind.ERROR, "context refresh failed", ReplyState.FAILED)
+    assert await _outcome(bot, observer) == _settled(NoteKind.ERROR, detail, ReplyState.FAILED)
+    [failure] = [event for event in logs if event["event"] == "approval_continuation_failed"]
+    assert failure["approval_id"] == "approval"
+    assert failure["failure_kind"] == ApprovalFailureKind.ERROR
+    assert "exc_info" not in failure
+    assert detail not in repr(failure)
 
 
 async def test_resumed_raised_after_its_answer_finalizes_it_again(tmp_path: Path) -> None:

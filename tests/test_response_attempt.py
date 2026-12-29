@@ -455,29 +455,36 @@ async def test_process_shutdown_during_stop_button_setup_still_owns_child(
 @pytest.mark.asyncio
 async def test_attempt_task_error_during_forwarded_cancellation_is_logged() -> None:
     """An attempt task that errors while unwinding the forced cancel must be reported."""
-    runner, _span = _runner()
+    runner, span = _runner()
     inner_started = asyncio.Event()
+    detail = "cleanup failed during cancellation"
 
-    async def misbehaving_attempt() -> None:
+    async def misbehaving_attempt(_message_id: str | None) -> None:
         inner_started.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            msg = "cleanup failed during cancellation"
-            raise RuntimeError(msg) from None
+            raise RuntimeError(detail) from None
 
-    task = asyncio.create_task(misbehaving_attempt())
-    await inner_started.wait()
-    await _forward_cancel_to_attempt_task(
-        task,
-        asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG),
-        logger=runner.deps.logger,
+    owner = asyncio.create_task(
+        runner.run(
+            ResponseAttemptRequest(
+                target=MessageTarget.resolve("!room:localhost", "$thread", "$reply"),
+                response_function=misbehaving_attempt,
+                span=span.attempt(),
+            ),
+        ),
     )
+    await inner_started.wait()
+    owner.cancel(_SYNC_RESTART_CANCEL_MSG)
+    assert await owner == Cancelled("sync_restart")
 
-    error_calls = runner.deps.logger.error.call_args_list
-    assert len(error_calls) == 1
-    assert error_calls[0].args == ("Response attempt task failed while unwinding forwarded cancellation",)
-    assert error_calls[0].kwargs["error"] == "cleanup failed during cancellation"
+    [logged] = runner.deps.logger.error.call_args_list
+    assert logged.args == ("Response attempt task failed while unwinding forwarded cancellation",)
+    assert logged.kwargs["error_type"] == "RuntimeError"
+    assert logged.kwargs["error_frames"]
+    assert detail not in repr(logged)
+    assert "exc_info" not in logged.kwargs
 
 
 @pytest.mark.asyncio
@@ -521,10 +528,7 @@ async def test_a_straggling_attempt_is_waited_out_after_a_forwarded_cancel(
 
     assert task.done()
     runner.deps.logger.warning.assert_called_once()
-    error_calls = runner.deps.logger.error.call_args_list
-    assert len(error_calls) == 1
-    assert error_calls[0].args == ("Response attempt task failed while unwinding forwarded cancellation",)
-    assert error_calls[0].kwargs["error"] == "late cleanup failure"
+    runner.deps.logger.error.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -673,9 +677,7 @@ async def test_response_attempt_ordinary_error_reraises_without_unwind_failure_l
             ),
         )
 
-    runner.deps.logger.exception.assert_called_once_with("Error during response generation", error="model failed")
-    assert all(
-        call.args != ("Response attempt task failed while unwinding forwarded cancellation",)
-        for call in runner.deps.logger.error.call_args_list
-    )
-    runner.deps.logger.error.assert_not_called()
+    runner.deps.logger.exception.assert_not_called()
+    [logged] = runner.deps.logger.error.call_args_list
+    assert logged.args == ("Error during response generation",)
+    assert logged.kwargs["error_type"] == "RuntimeError"

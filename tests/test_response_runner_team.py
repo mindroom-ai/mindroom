@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -344,6 +345,7 @@ class TestAgentBot(AgentBotTestBase):
         team_stream = scripted_team_stream("Team reply")
 
         with (
+            capture_logs() as logs,
             patch(
                 "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
@@ -375,10 +377,14 @@ class TestAgentBot(AgentBotTestBase):
         reply = await bot._reply_runtime.store.replies.for_sources(("$team-root",))
         assert reply is not None
         assert reply.terminal
-        assert (
+        detail = (
             "Team request includes agent 'general' which reaches private agent 'mind' via delegation; "
             "private delegation is not supported for teams"
-        ) in str(send_message.await_args_list[-1])
+        )
+        assert detail in str(send_message.await_args_list[-1])
+        [error] = [event for event in logs if event["event"] == "agent_error"]
+        assert error["error_shape"]["chars"] == len(detail)
+        assert detail not in repr(logs)
         team_stream.assert_not_called()
 
     @pytest.mark.asyncio

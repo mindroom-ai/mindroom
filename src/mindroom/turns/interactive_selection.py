@@ -441,6 +441,7 @@ class InteractiveSelections:
             error,
             self.deps.agent_name,
             runtime_paths=self.deps.runtime_paths,
+            shape_only=handled_turn.history_scope is not None and handled_turn.history_scope.kind == "team",
         )
         error_info = info.to_wire()
         error_text = info.plain_text

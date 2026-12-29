@@ -1700,13 +1700,19 @@ def test_streaming_unexpected_error_yields_its_shaped_error_text() -> None:
         yield "chunk"
         raise error
 
-    chunks = _run_turn(
-        _attempt,
-        sinks=TurnSinks(on_failed=failures.append),
-        unexpected_error_text=lambda e: f"shaped: {e}",
-    )
+    with capture_logs() as logs:
+        chunks = _run_turn(
+            _attempt,
+            sinks=TurnSinks(on_failed=failures.append),
+            unexpected_error_text=lambda e: f"shaped: {e}",
+        )
 
     assert chunks == ["chunk", FailedReply("shaped: boom", error)]
+    [failure] = [event for event in logs if event["event"] == "Response turn failed"]
+    assert failure["error_type"] == "RuntimeError"
+    assert failure["error_frames"]
+    assert "exc_info" not in failure
+    assert str(error) not in repr(failure)
     assert failures == [
         HandledAttempt(
             FailedReply("shaped: boom", error),
