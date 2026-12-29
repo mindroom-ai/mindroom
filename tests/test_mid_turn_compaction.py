@@ -2416,6 +2416,40 @@ async def test_failed_mid_turn_fold_leaves_excerpted_history_replayable(
     assert session.runs[0].messages[0].content == "FIRST-HISTORY " + "note " * 250
 
 
+def _apply_prefix_rebase_race(storage: ConversationStore, race: str) -> None:
+    """Change the stored session after the first historical checkpoint, before the suffix is rebased."""
+    session = storage.load_session("session-1")
+    assert session is not None
+    assert session.summary is not None
+    if race == "tail":
+        storage.save_run(session, _completed_run("TAIL-HISTORY"), record_usage=False)
+    elif race == "rewrite":
+        [run] = session.runs
+        run.messages[0].content = "Rewritten history"
+        assert storage.save_interrupted_record(session, run) == "written"
+    elif race == "redaction":
+        assert cut_at_event(
+            storage,
+            session_id=session.session_id,
+            scope_key=TEST_AGENT_SCOPE.key,
+            event_id="$FIRST-HISTORY",
+            match="any",
+        )
+    else:
+        proof = read_chunk_basis(storage, session, (), previous_summary=session.summary.text)
+        assert proof is not None
+        assert (
+            append_compaction_chunk(
+                storage,
+                session=session,
+                basis=proof,
+                included_run_ids=(),
+                summary=session.summary.text,
+            )
+            is not None
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["tail", "same-text summary", "rewrite", "redaction"])
 async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
@@ -2438,37 +2472,7 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
         raced = True
         # End on the next model request so a transient conflict cannot start another compaction in this test.
         model.tool_rounds = len(model.requests)
-        session = storage.load_session("session-1")
-        assert session is not None
-        assert session.summary is not None
-        if race == "tail":
-            storage.save_run(session, _completed_run("TAIL-HISTORY"), record_usage=False)
-        elif race == "rewrite":
-            [run] = session.runs
-            run.messages[0].content = "Rewritten history"
-            assert storage.save_interrupted_record(session, run) == "written"
-        elif race == "redaction":
-            assert cut_at_event(
-                storage,
-                session_id=session.session_id,
-                scope_key=TEST_AGENT_SCOPE.key,
-                event_id="$FIRST-HISTORY",
-                match="any",
-            )
-        else:
-            proof = read_chunk_basis(storage, session, (), previous_summary=session.summary.text)
-            assert proof is not None
-            assert (
-                append_compaction_chunk(
-                    storage,
-                    session=session,
-                    basis=proof,
-                    included_run_ids=(),
-                    summary=session.summary.text,
-                )
-                is not None
-            )
-
+        _apply_prefix_rebase_race(storage, race)
         return row_id
 
     monkeypatch.setattr(compaction, "append_compaction_chunk", race_after_commit)
