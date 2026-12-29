@@ -16,7 +16,7 @@ from mindroom.api import run_approvals, run_service
 from mindroom.api.app_state import app_state
 from mindroom.api.openai_compat import api_execution_identity
 from mindroom.api.run_service import RunService
-from mindroom.budgets.monitor import BudgetMonitor
+from mindroom.budgets.monitor import BudgetMonitor, budget_model
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -41,8 +41,9 @@ from mindroom.llm.runs import (
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.prompts import SUBAGENT_RESTART_CONTINUATION_PROMPT
 from mindroom.response_turn import PausedAttempt
-from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.shell import policy as shell_policy
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -134,11 +135,20 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
     config = run_config()
     if not priced:
         config.models["default"].pricing = None
-    async with api_run_runtime(tmp_path, paths, config=config) as (_, store, service):
+    config.budgets = BudgetsConfig(fallback_model="default")
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    set_month_spend(monitor, {})
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, store, service):
         with registered_probe_tools():
             await service.start()
-            row, created = await service.submit("caller", None, "key", "general", "Read the note")
+            row, created = await service.submit(PERSON, PERSON, "key", "general", "Read the note")
             assert created
+            live = service.live(row.id)
+            assert live is not None
+            await asyncio.wait_for(live.task, 8)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.0004 if priced else 0.0)
+            assert not monitor._wake.is_set()
             ended = await wait_ended(store.api_runs, row)
             assert ended.state == "completed", ended.error
             assert ended.output == "I will read it.\n\nAll done."
@@ -219,14 +229,19 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
         await resumed.close()
 
 
+def _unreadable_predecessors(*_args: object, **_kwargs: object) -> None:
+    msg = "Predecessor usage ledger unavailable"
+    raise OSError(msg)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["finished", "continued", "cancelled"])
-async def test_recovered_partial_cost_requests_a_recount(
+@pytest.mark.parametrize("mode", ["finished", "continued", "cancelled", "unreadable", "exact"])
+async def test_recovered_cost_requests_a_recount(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    """Retained spend can be priced in part without knowing the cost of the API turn."""
+    """A saved turn stays recoverable, and a scan may already have counted its retained spend."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     config = run_config()
     config.budgets = BudgetsConfig(fallback_model="default")
@@ -253,14 +268,16 @@ async def test_recovered_partial_cost_requests_a_recount(
         if mode == "continued":
             interrupted = replace(priced, provider_attempt_id="interrupted", outcome="interrupted", tokens=None)
             provider_calls.append(interrupted)
-        else:
+        elif mode == "unreadable":
+            metadata[PRIOR_USAGE_BY_RUN_METADATA_KEY] = {"empty-attempt": RunMetrics().to_dict()}
+        elif mode != "exact":
             metadata[PROVIDER_CALLS_INCOMPLETE] = True
         record = RunRecord(
             run_id="checkpoint",
             agent_id="general",
             session_id=row.session_id,
             user_id=PERSON,
-            status=RunStatus.completed if mode == "finished" else RunStatus.cancelled,
+            status=RunStatus.cancelled if mode in {"continued", "cancelled"} else RunStatus.completed,
             content="A result.",
             metrics=metrics,
             provider_calls=provider_calls,
@@ -270,17 +287,26 @@ async def test_recovered_partial_cost_requests_a_recount(
         session = ConversationSession(kind="agent", session_id=row.session_id, owner_id="general", runs=[record])
         persist_session(storage, session)
         set_month_spend(monitor, {})
+        already_scanned = 0.25 if mode == "exact" else 0.0
         if mode == "cancelled":
             await store.api_runs.cancel(row.id, row.owner, row.caller)
+        elif mode == "unreadable":
+            monkeypatch.setattr(ConversationStore, "run_provider_calls", _unreadable_predecessors)
+        elif mode == "exact":
+            await monitor._scan(requested=True)
+        assert monitor._spend_usd(PERSON) == pytest.approx(already_scanned)
         await service.start()
         live = service.live(row.id)
         assert live is not None
         await asyncio.wait_for(live.task, 8)
         ended = await wait_ended(store.api_runs, row)
         assert ended.state == ("cancelled" if mode == "cancelled" else "completed"), ended.error
-        assert monitor._spend_usd(PERSON) == 0.0
+        if mode in {"finished", "unreadable", "exact"}:
+            assert ended.output == "A result."
+            assert not model.requests
+        assert monitor._spend_usd(PERSON) == pytest.approx(already_scanned)
         assert monitor._wake.is_set()
-        assert ended.cost_usd is None
+        assert ended.cost_usd == (pytest.approx(0.25) if mode == "exact" else None)
         await monitor._scan(requested=True)
         assert monitor._spend_usd(PERSON) == pytest.approx(0.25)
 
@@ -920,19 +946,23 @@ async def test_completion_only_text_appears_at_each_pause(tmp_path: Path, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("metered", [False, True], ids=["missing-usage", "metered"])
+@pytest.mark.parametrize("mode", ["missing-usage", "metered", "unreadable"])
 async def test_approval_retains_empty_retry_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    metered: bool,
+    mode: str,
 ) -> None:
-    """A real approval resume retains the empty attempt's ledger-only evidence exactly once."""
+    """Approval keeps ledger-only spend, without adding it again when a scan already counted it."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     config = gated_run_config()
-    config.budgets = BudgetsConfig(fallback_model="default")
+    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
+    config.budgets = BudgetsConfig(monthly_limit_usd=0.75, fallback_model="fallback")
     monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
     set_month_spend(monitor, {})
     app = openai_compat_app(paths, budget_monitor=monitor)
+    metered = mode != "missing-usage"
+    if mode == "unreadable":
+        monkeypatch.setattr(ConversationStore, "run_provider_calls", _unreadable_predecessors)
     empty = (
         answer("", usage(125_000, 0))
         if metered
@@ -958,8 +988,12 @@ async def test_approval_retains_empty_retry_cost(
             (paused,) = storage.list_runs(row.session_id)
             assert paused.status is RunStatus.paused
             (empty_id,) = predecessor_run_ids(paused.metadata)
-            (empty_call,) = storage.run_provider_calls(row.session_id, (empty_id,), include_members=False).value
-            assert (empty_call.tokens is not None) is metered
+            if mode != "unreadable":
+                (empty_call,) = storage.run_provider_calls(row.session_id, (empty_id,), include_members=False).value
+                assert (empty_call.tokens is not None) is metered
+            paused_spend = 0.375 if metered else 0.25
+            await monitor._scan(requested=True)
+            assert monitor._spend_usd(PERSON) == pytest.approx(paused_spend)
             live = service.live(row.id)
             assert live is not None
             assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
@@ -969,9 +1003,10 @@ async def test_approval_retains_empty_retry_cost(
             assert len(model.requests) == 3
             events = await service.store.events(row.id, 0)
             assert sum(event.kind == "tool_finished" for event in events) == 1
-            assert ended.cost_usd == (pytest.approx(0.5) if metered else None)
-            assert monitor._wake.is_set() is not metered
-            assert monitor._spend_usd(PERSON) == (pytest.approx(0.5) if metered else 0.0)
+            assert ended.cost_usd == (pytest.approx(0.5) if mode == "metered" else None)
+            assert monitor._spend_usd(PERSON) == pytest.approx(paused_spend)
+            assert monitor._wake.is_set()
+            assert budget_model(config, paths, monitor, PERSON, "default") == "default"
             await monitor._scan(requested=True)
             assert monitor._spend_usd(PERSON) == pytest.approx(0.5 if metered else 0.375)
 

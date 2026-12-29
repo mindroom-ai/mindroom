@@ -19,6 +19,7 @@ from mindroom.ai_run_metadata import model_payload
 from mindroom.ai_runtime import bind_mid_turn_conversation_context, follow_up_sources
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
+from mindroom.budgets.pricing import model_prices
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import mid_turn
 from mindroom.contacts.turns import contact_room
@@ -222,6 +223,7 @@ class LockedTurns:
         self,
         request: ResponseRequest,
         *,
+        priced_with: Config | None = None,
         queue_memory_persistence: Callable[[], None] | None = None,
         queue_skill_review: Callable[[str], Awaitable[None]] | None = None,
         persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None,
@@ -237,6 +239,7 @@ class LockedTurns:
                 request.sources.logical_source_event_ids,
                 request.user_id,
                 None if CONTINUED_RUNS_METADATA_KEY in (request.matrix_run_metadata or {}) else request.requested_at,
+                priced_with=priced_with,
             ),
             persist_response_event_id=persist_response_event_id,
         )
@@ -246,11 +249,14 @@ class LockedTurns:
         source_event_ids: Sequence[str],
         requester_id: str | None,
         started_at: datetime | None,
+        *,
+        priced_with: Config | None = None,
     ) -> Callable[[float | None, bool], None]:
         """Return the callback that lets automations verify their runs and budgets add the reply's cost.
 
         ``requester_id`` is the requester the turn ran for, which its stored run names and whose spend the cost adds to.
         ``started_at`` is when the turn was requested, None when its cost cannot be dated.
+        ``priced_with`` is the generation's config; a quote from superseded prices must be recounted.
         """
         orchestrator = self.deps.runtime.orchestrator
 
@@ -258,6 +264,13 @@ class LockedTurns:
             try:
                 orchestrator.automations.response_finished(source_event_ids, succeeded=succeeded)
             finally:
+                # A pricing reload may already have scanned before this turn stored its usage.
+                if (
+                    cost_usd is not None
+                    and priced_with is not None
+                    and model_prices(priced_with) != model_prices(self.deps.runtime.config)
+                ):
+                    cost_usd = None
                 orchestrator.budgets.response_finished(requester_id, cost_usd, started_at)
 
         return notify

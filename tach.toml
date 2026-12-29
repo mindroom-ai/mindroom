@@ -3458,6 +3458,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.delegation.state",
     "mindroom.usage.turn",
+    "mindroom.usage.turn_storage",
 ]
 
 [[modules]]
@@ -7087,6 +7088,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.cancellation",
     "mindroom.memory.functions",
+    "mindroom.budgets.pricing",
 ]
 visibility = [
     "mindroom.bot",

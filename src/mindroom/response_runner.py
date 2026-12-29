@@ -470,7 +470,7 @@ class _LockedTurn:
         [PreparedResponseRuntime, set[str], CompactionLifecycle | None, TurnSinks],
         AsyncIterator[StreamInputChunk],
     ]
-    post_response_deps: Callable[[], PostResponseEffectsDeps]
+    post_response_deps: Callable[[Config | None], PostResponseEffectsDeps]
     replaces_text: bool = False
     team_member_names: tuple[str, ...] = ()
     team_mode: str | None = None
@@ -2421,6 +2421,7 @@ class ResponseRunner:
             compaction_lifecycle: CompactionLifecycle | None,
             sinks: TurnSinks,
         ) -> AsyncIterator[StreamInputChunk]:
+            self._generation_config(sinks)
             return team_response_stream(
                 team_spec,
                 replace(
@@ -2466,8 +2467,9 @@ class ResponseRunner:
             run_id=run_id,
             replaces_text=True,
             stream=stream,
-            post_response_deps=lambda: self.locked.post_response_deps(
+            post_response_deps=lambda priced_with: self.locked.post_response_deps(
                 request,
+                priced_with=priced_with,
                 queue_memory_persistence=queue_memory_persistence,
                 persist_response_event_id=persist_response_event_id,
             ),
@@ -2597,7 +2599,9 @@ class ResponseRunner:
                 progress=progress,
                 response_function=generate,
                 build_post_response_outcome=build_post_response_outcome,
-                post_response_deps=dispatched.post_response_deps,
+                post_response_deps=lambda: dispatched.post_response_deps(
+                    None if dispatched.workflow_reply else telemetry.config,
+                ),
                 approval_suspension_handler=lambda pause: self.approvals.suspend_for_approval(
                     _paused_with_committed_presentation(
                         pause,
@@ -2639,6 +2643,13 @@ class ResponseRunner:
             history_scope=turn.history_scope,
         ) as runtime:
             yield replace(turn, runtime=runtime)
+
+    def _generation_config(self, sinks: TurnSinks) -> Config:
+        """Use the same config for generation, telemetry, and the reply's budget quote."""
+        config = self.deps.runtime.config
+        if (recorder := sinks.turn_recorder) and recorder.telemetry is not None:
+            recorder.telemetry.config = config
+        return config
 
     async def _deliver_turn(  # noqa: C901
         self,
@@ -2761,7 +2772,7 @@ class ResponseRunner:
             outcome,
             response_cost_usd=turn_budget_cost_usd(
                 attempt.record,
-                turn.runtime.tool_context.config,
+                recorder.telemetry.config if recorder.telemetry is not None else self.deps.runtime.config,
                 completed=outcome.completed,
             ),
             login_fallback=(attempt.login_fallback if isinstance(attempt, CompletedAttempt) else None)
@@ -3238,7 +3249,8 @@ class ResponseRunner:
                 transient_enrichment_items=await with_room_tree(ctx.transient_enrichment_items, runtime.tool_context),
             )
             ctx = await self._with_room_activity(ctx)
-            response_stream = stream_agent_response(ctx, self.deps.runtime_paths, self.deps.runtime.config, sinks=sinks)
+            config = self._generation_config(sinks)
+            response_stream = stream_agent_response(ctx, self.deps.runtime_paths, config, sinks=sinks)
             async with closing_async_stream(response_stream):
                 async for chunk in response_stream:
                     yield chunk
@@ -3263,8 +3275,9 @@ class ResponseRunner:
                 storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
             ),
             workflow_reply=selection is not None,
-            post_response_deps=lambda: self.locked.post_response_deps(
+            post_response_deps=lambda priced_with: self.locked.post_response_deps(
                 request,
+                priced_with=priced_with,
                 queue_memory_persistence=queue_memory_persistence,
                 queue_skill_review=queue_skill_review,
                 persist_response_event_id=persist_response_event_id,

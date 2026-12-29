@@ -63,6 +63,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.response_runner import ResponseRunner
+    from mindroom.response_turn import ResponseTurnContext
     from mindroom.teams.members import BuiltTeam
 
 _ALICE = "@alice:localhost"
@@ -136,7 +137,10 @@ def _with_interrupted_call(model: ScriptedModel) -> ScriptedModel:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("usage_kind", ["priced", "partial", "unpriced", "unknown-child"])
+@pytest.mark.parametrize(
+    "usage_kind",
+    ["priced", "partial", "unpriced", "unknown-child", "priced-before-generation", "repriced-after-delivery"],
+)
 async def test_a_completed_reply_adds_its_cost_for_its_requester(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -151,8 +155,29 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
     bot.client.room_send.return_value = nio.RoomSendResponse(event_id="$response", room_id="!room:localhost")
     response_finished = MagicMock()
     monkeypatch.setattr(bot.orchestrator.budgets, "response_finished", response_finished)
-    if usage_kind == "unpriced":
+    if usage_kind in {"unpriced", "priced-before-generation"}:
         config.models["default"].pricing = None
+    if usage_kind == "priced-before-generation":
+        published_config = config.model_copy(deep=True)
+        _budget(published_config, monthly_limit_usd=None)
+
+        async def publish_before_generation(ctx: ResponseTurnContext) -> ResponseTurnContext:
+            monkeypatch.setattr(bot.orchestrator, "config", published_config)
+            return ctx
+
+        monkeypatch.setattr(coordinator, "_with_room_activity", publish_before_generation)
+    elif usage_kind == "repriced-after-delivery":
+        repriced_config = config.model_copy(deep=True)
+        repriced_config.models["default"].pricing = ModelPricing(input=50, output=30)
+
+        async def publish_after_delivery(**_kwargs: object) -> None:
+            monkeypatch.setattr(bot.orchestrator, "config", repriced_config)
+
+        monkeypatch.setattr(
+            coordinator.deps.delivery_gateway.deps.response_hooks,
+            "_emit_after_response",
+            publish_after_delivery,
+        )
     steps = answer("Done.", usage(1_000, 100))
     if usage_kind == "unknown-child":
 
@@ -182,7 +207,10 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
         ]
         assert published[-1]["cost"] == {"usd": "0.008"}
         assert published[-1]["cost_unknown"] is True
-    expected = {"partial": None, "unpriced": 0.0}.get(usage_kind, pytest.approx(0.008))
+    expected = {"partial": None, "unpriced": 0.0, "repriced-after-delivery": None}.get(
+        usage_kind,
+        pytest.approx(0.008),
+    )
     response_finished.assert_called_once_with("@user:localhost", expected, request.requested_at)
 
 

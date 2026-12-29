@@ -8,15 +8,15 @@ from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, TeamRunRecord
 from mindroom.llm.usage import Decoded
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.usage.turn import predecessor_run_ids
+from mindroom.usage.turn import dispatch_order, predecessor_run_ids
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls
     from mindroom.session_storage.store import ConversationStore
 
-__all__ = ["prior_approval_provider_calls", "prior_provider_calls"]
+__all__ = ["prior_approval_provider_calls", "prior_provider_calls", "read_prior_provider_calls"]
 
 logger = get_logger(__name__)
 
@@ -33,6 +33,22 @@ async def prior_approval_provider_calls(record: AnyRunRecord, store: Conversatio
     )
 
 
+def read_prior_provider_calls(
+    store: ConversationStore,
+    session_id: str,
+    run_ids: Collection[str],
+    *,
+    include_members: bool,
+) -> Decoded[ProviderCalls]:
+    """Best-effort read of named predecessor attempts inside an already open storage lane."""
+    try:
+        evidence = store.run_provider_calls(session_id, tuple(run_ids), include_members=include_members)
+        return Decoded(tuple(sorted(evidence.value, key=dispatch_order)), evidence.complete)
+    except Exception:
+        logger.exception("prior_provider_calls_unavailable", session_id=session_id)
+        return Decoded((), False)
+
+
 async def prior_provider_calls(
     store: Callable[[], ConversationStore],
     session_id: str,
@@ -46,11 +62,7 @@ async def prior_provider_calls(
             return EMPTY_PROVIDER_CALLS
         return await run_session_storage_operation(
             store,
-            lambda opened: opened.run_provider_calls(
-                session_id,
-                tuple(spent),
-                include_members=include_members,
-            ),
+            lambda opened: read_prior_provider_calls(opened, session_id, spent, include_members=include_members),
             session_id=session_id,
         )
     except Exception:
