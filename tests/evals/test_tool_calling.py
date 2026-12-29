@@ -269,7 +269,6 @@ async def test_all_cases_pass_first_try(case: EvalCase) -> None:
     [
         pytest.param(_open_tab(targetUrl=f"{_OPEN_URL}-other"), False, id="url-lookalike"),
         pytest.param(_open_tab(target="desktop"), False, id="desktop"),
-        pytest.param(_open_tab(targetId="tab_1"), False, id="tab"),
         pytest.param(_open_tab(profile="alternate"), False, id="profile"),
         pytest.param(_open_tab(mindroom_output_path="opened.json"), False, id="redirected-open"),
         pytest.param(_ct("browser_control", action="navigate", targetUrl=_OPEN_URL), False, id="navigate"),
@@ -323,13 +322,14 @@ async def test_browser_inspect_allows_reads_and_retries() -> None:
             control(action="open", paths=["page.html", "other.html"]),
             control(action="open", paths=["page.html"], target="desktop"),
             control(action="navigate", paths=["page.html"]),
+            control(action="navigate", target="desktop", targetUrl=_OPEN_URL, focus=False),
         ],
         [_open_tab(target="host", profile="mindroom"), _ct("browser_read", action="snapshot")],
     )
     assert (res.calls[2].resolved_name, res.calls[2].is_error) == ("call_tool", True)
     assert (res.passed, res.first_try_passed) == (True, False)
     assert res.failure_counts == {
-        "invalid_param_value": 5,
+        "invalid_param_value": 6,
         "missing_required_param": 1,
         "nested_call_tool_name": 1,
         "unexpected_param": 1,
@@ -339,11 +339,11 @@ async def test_browser_inspect_allows_reads_and_retries() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("read_action", ["tabs", "status"])
 async def test_browser_inspect_lists_new_tab_without_changing_existing_tab(read_action: str) -> None:
-    """Blank selectors use the worker defaults, and the opened tab appears in the next listing."""
+    """Host open ignores the supplied tab ID and adds a new tab to the next listing."""
     res = await _run(
         "browser_inspect",
         [_ct("browser_read", action="tabs")],
-        [_open_tab(profile=" ", targetId="")],
+        [_open_tab(profile=" ", targetId="tab_1")],
         [_ct("browser_read", action=read_action)],
     )
     before, opened, after = (json.loads(call.result_preview) for call in res.calls)

@@ -164,8 +164,8 @@ def _check_workflow_or_tags(name: str, action: str, kw: Mapping[str, Any]) -> No
 
 
 def _check_browser_destination(action: str, kw: Mapping[str, Any]) -> None:
-    if action == "open" and kw.get("target") != "desktop":
-        _need(kw.get("focus") is None, "Invalid value for parameter 'focus': requires target=desktop.")
+    if action != "open" or kw.get("target") != "desktop":
+        _need(kw.get("focus") is None, "Invalid value for parameter 'focus': requires action=open and target=desktop.")
     has_url, paths = _str(kw.get("targetUrl")), kw.get("paths")
     if action == "open" and paths:
         _need(kw.get("target") != "desktop", "Invalid value for parameter 'target': opening a file requires host.")

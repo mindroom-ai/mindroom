@@ -269,7 +269,6 @@ def _v_browser(_ws: Path, c: Sequence[CallTrace]) -> bool:
             and call.failure_kind is None
             and action == "open"
             and args.get("targetUrl") == _BROWSER_INSPECT_URL
-            and not _str(args.get("targetId"))
         ):
             return False
         opened = True
