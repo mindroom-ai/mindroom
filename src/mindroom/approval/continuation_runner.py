@@ -1920,6 +1920,7 @@ class ApprovalContinuationRunner:
             pipeline_timing=None,
             locked_operation=recover,
             signal_queued_message=False,
+            notify_response_finished=not continuation.history_replay_disabled,
         )
 
     async def _cli_exit(self, source_event_id: str, trigger: CliExit) -> None:

@@ -31,7 +31,7 @@ from mindroom.loop_hooks import HookTurn, leader_loop_hooks
 from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
 from mindroom.owner_run_options import restore_owner_run, resume_owner_run
 from mindroom.response_turn import CompletedApprovalRun, paused_attempt_from_response
-from mindroom.run_storage import scope_run_storage
+from mindroom.run_storage import resumed_prepared_history_model, scope_run_storage
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.leader import LeaderRun, seed_team_resume_ai_run
 from mindroom.teams.members import (
@@ -406,7 +406,10 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
             tool_trace=prior_tool_trace,
             preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )
-        storage = scope_run_storage(scope, telemetry=telemetry)
+        storage = replace(
+            scope_run_storage(scope, telemetry=telemetry),
+            prepared_history_model=resumed_prepared_history_model(persisted),
+        )
         attempt = TeamAttempt(
             run_id=run_id,
             members=members,

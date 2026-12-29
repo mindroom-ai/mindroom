@@ -19,6 +19,7 @@ from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
+from mindroom.turn_record import canonical_optional_string
 from mindroom.turn_restrictions import (
     UNATTENDED_TURN_RESTRICTIONS,
     TurnRestrictions,
@@ -409,7 +410,11 @@ def _tuples(value: object) -> object:
 def _scheduled_history_budget(value: object) -> ScheduledHistoryBudget | None:
     match value:
         case {"limit": int() as limit, "source_event_id": str() as event_id} if type(limit) is int and limit >= 0:
-            return ScheduledHistoryBudget(limit=limit, source_event_id=event_id)
+            return ScheduledHistoryBudget(
+                limit=limit,
+                source_event_id=event_id,
+                task_id=canonical_optional_string(value.get("task_id")),
+            )
         case _:
             return None
 

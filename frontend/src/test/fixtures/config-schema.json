@@ -1677,6 +1677,8 @@
           ],
           "default": {
             "enabled": true,
+            "allow_cold": false,
+            "timeout_seconds": 60.0,
             "idle_seconds": null,
             "threshold_tokens": null,
             "threshold_percent": null
@@ -2097,10 +2099,12 @@
             "model": null,
             "timeout_seconds": 600.0,
             "idle": {
+              "allow_cold": false,
               "enabled": true,
               "idle_seconds": null,
               "threshold_percent": null,
-              "threshold_tokens": null
+              "threshold_tokens": null,
+              "timeout_seconds": 60.0
             }
           },
           "description": "Default text compaction policy; null or enabled=false disables automatic compaction"
@@ -3344,13 +3348,26 @@
     },
     "IdleCompactionConfig": {
       "additionalProperties": false,
-      "description": "Warm-cache idle compaction settings.",
+      "description": "Background history compaction settings.",
       "properties": {
         "enabled": {
           "default": true,
-          "description": "Whether to compact large idle conversations while their prompt cache is still warm",
+          "description": "Whether to compact large idle conversations",
           "title": "Enabled",
           "type": "boolean"
+        },
+        "allow_cold": {
+          "default": false,
+          "description": "Allow a fresh summary at the ordinary compaction threshold",
+          "title": "Allow Cold",
+          "type": "boolean"
+        },
+        "timeout_seconds": {
+          "default": 60.0,
+          "description": "Maximum seconds per idle summary request",
+          "exclusiveMinimum": 0,
+          "title": "Timeout Seconds",
+          "type": "number"
         },
         "idle_seconds": {
           "anyOf": [
@@ -3363,7 +3380,7 @@
             }
           ],
           "default": null,
-          "description": "Quiet time in seconds; null schedules before expiry only on routes with a fixed prompt-cache TTL",
+          "description": "Quiet time in seconds; null uses the warm cache deadline or 60s when cold compaction is allowed",
           "title": "Idle Seconds"
         },
         "threshold_tokens": {
@@ -3416,6 +3433,33 @@
           "description": "Override for idle compaction; explicit null disables it",
           "title": "Enabled"
         },
+        "allow_cold": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Allow a fresh idle summary; null restores false",
+          "title": "Allow Cold"
+        },
+        "timeout_seconds": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle summary deadline; null restores 60s",
+          "title": "Timeout Seconds"
+        },
         "idle_seconds": {
           "anyOf": [
             {
@@ -3427,7 +3471,7 @@
             }
           ],
           "default": null,
-          "description": "Quiet time override in seconds; explicit null schedules before expiry only on routes with a fixed prompt-cache TTL",
+          "description": "Quiet time override in seconds; null uses the warm cache deadline or 60s when cold compaction is allowed",
           "title": "Idle Seconds"
         },
         "threshold_tokens": {
@@ -7850,10 +7894,12 @@
         "compaction": {
           "enabled": true,
           "idle": {
+            "allow_cold": false,
             "enabled": true,
             "idle_seconds": null,
             "threshold_percent": null,
-            "threshold_tokens": null
+            "threshold_tokens": null,
+            "timeout_seconds": 60.0
           },
           "model": null,
           "replay_window_tokens": null,

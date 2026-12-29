@@ -408,8 +408,9 @@ async def emit(
     continue_on_cancelled: bool = False,
     service: bool = False,
     should_continue: Callable[[], bool] | None = None,
+    before_observer: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """Run observer hooks serially for one event; ``service`` marks the runtime's own once-per-process ``bot:ready``."""
+    """Run observers serially, optionally rechecking the payload immediately before each callback."""
     if _emit_too_deep(event_name, context):
         return
 
@@ -418,6 +419,8 @@ async def emit(
             if should_continue is not None and not should_continue():
                 break
             hook_context = _bind_hook_context(registry, hook, context)
+            if before_observer is not None:
+                await before_observer()
             try:
                 await _invoke_hook(hook, hook_context)
             except asyncio.CancelledError:

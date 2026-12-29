@@ -58,6 +58,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+    PREPARED_HISTORY_MODEL_RUN_METADATA_KEY,
 )
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
@@ -208,6 +209,7 @@ def build_matrix_run_metadata(
 ) -> dict[str, Any]:
     """Build metadata dict for a run, tracking consumed Matrix event ids."""
     metadata = owner_run_metadata(extra_metadata, owner_run)
+    metadata.pop(PREPARED_HISTORY_MODEL_RUN_METADATA_KEY, None)  # A resumed run measures the newly prepared route.
     if room_id is not None:
         metadata["room_id"] = room_id
     if thread_id is not None:

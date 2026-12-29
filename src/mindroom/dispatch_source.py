@@ -129,6 +129,7 @@ class ScheduledHistoryBudget:
 
     limit: int
     source_event_id: str
+    task_id: str | None = None
 
 
 def is_automation_source_kind(source_kind: str | None) -> bool:

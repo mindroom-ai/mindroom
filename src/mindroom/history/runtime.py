@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.history.compaction import (
-    ConversationChangedError,
     compact_scope_history,
     scope_usage_recorder,
 )
@@ -71,6 +70,7 @@ from mindroom.history.types import (
     CompactionLifecycleStatus,
     CompactionMode,
     CompactionReplyOutcome,
+    ConversationChangedError,
     HistoryPreparationInputs,
     HistoryScope,
     HistoryScopeState,
@@ -87,7 +87,7 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.timing import timed
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -110,6 +110,7 @@ __all__ = [
     "history_budget_for_runs",
     "note_prepared_history_timing",
     "prepare_scope_history",
+    "prepared_replay_measurement",
     "run_scope_compaction_with_lifecycle",
     "scope_fork_from_warm_frame",
     "suppress_missing_window_compaction_warning",
@@ -855,7 +856,7 @@ async def scope_fork_from_warm_frame(
     plan = inputs.execution_plan
     native_basis = None
     if fork_only:
-        # Idle compaction never uses the separately configured XML compaction model.
+        # Warm idle forks always keep the active connection.
         window = config.get_model_context_window(plan.active_model_name) or plan.replay_window_tokens
         plan = replace(plan, compaction_context_window=window)
         if template.native_compaction is not None:
@@ -885,17 +886,30 @@ def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: Mode
     return min(limit // 2, history_budget_for_runs(runs, limit, identity))
 
 
-def history_budget_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
-    """Return the replay limit less the last known static prompt size for this model."""
+def prepared_replay_measurement(metadata: Mapping[str, object]) -> tuple[int, int, Mapping[str, object]] | None:
+    """Read a measured static prompt, replay size, and compaction decision from run metadata."""
+    match metadata.get(AI_RUN_METADATA_KEY):
+        case {
+            "prepared_context": {"tokens": int(total)},
+            "compaction": dict() as decision,
+        } if type(total) is int:
+            match decision.get("replay_plan"):
+                case {"estimated_tokens": int(history)} if type(history) is int and 0 <= history <= total:
+                    return total - history, history, decision
+    return None
+
+
+def history_budget_for_runs(
+    runs: Sequence[AnyRunRecord],
+    limit: int,
+    identity: ModelIdentity | None = None,
+) -> int:
+    """Subtract the last measured static prompt size, optionally for a specific answering identity."""
     for run in reversed(runs):
-        if (run.model, run.model_provider) != (identity.id, identity.provider):
+        if identity is not None and (run.model, run.model_provider) != (identity.id, identity.provider):
             continue
-        match (run.metadata or {}).get(AI_RUN_METADATA_KEY):
-            case {
-                "prepared_context": {"tokens": int(total)},
-                "compaction": {"replay_plan": {"estimated_tokens": int(history)}},
-            } if type(total) is int and type(history) is int and 0 <= history <= total:
-                return max(0, limit - (total - history))
+        if (measurement := prepared_replay_measurement(run.metadata or {})) is not None:
+            return max(0, limit - measurement[0])
     return max(0, limit)
 
 

@@ -103,7 +103,12 @@ def configured_entity(config: Config, name: str) -> AgentConfig | TeamConfig:
     raise ValueError(msg)
 
 
-def _clear_inherited_compaction_threshold(merged: dict[str, Any], authored: dict[str, Any]) -> None:
+def _apply_compaction_override(merged: dict[str, Any], authored: dict[str, Any]) -> None:
+    for name, value in authored.items():
+        if value is None:
+            merged.pop(name, None)
+        else:
+            merged[name] = value
     if authored.get("threshold_tokens") is not None:
         merged.pop("threshold_percent", None)
     if authored.get("threshold_percent") is not None:
@@ -121,14 +126,12 @@ def _merge_idle_compaction(
 
     merged = defaults_idle.model_dump() if defaults_idle is not None else {}
     authored = idle.model_dump(exclude_unset=True)
-    merged.update(authored)
-    _clear_inherited_compaction_threshold(merged, authored)
+    _apply_compaction_override(merged, authored)
     if "enabled" in idle.model_fields_set:
         merged["enabled"] = idle.enabled is True
     else:
-        merged["enabled"] = any(value is not None for value in authored.values()) or (
-            defaults_idle is not None and defaults_idle.enabled
-        )
+        # Only positive tuning values opt in, not null clears or allow_cold: false.
+        merged["enabled"] = (defaults_idle is not None and defaults_idle.enabled) or any(authored.values())
     return merged
 
 
@@ -141,12 +144,7 @@ def _compaction_config(
     merged["idle"] = _merge_idle_compaction((defaults or CompactionConfig()).idle, override)
     if override is not None:
         authored = override.model_dump(exclude={"idle"}, exclude_unset=True)
-        for field_name, value in authored.items():
-            if value is None:
-                merged.pop(field_name, None)
-            else:
-                merged[field_name] = value
-        _clear_inherited_compaction_threshold(merged, authored)
+        _apply_compaction_override(merged, authored)
         merged["enabled"] = _compaction_enabled(override, defaults_enabled=defaults is not None and defaults.enabled)
     return CompactionConfig.model_validate(merged)
 

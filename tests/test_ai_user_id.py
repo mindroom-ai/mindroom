@@ -51,7 +51,7 @@ from mindroom.llm.events import ToolStarted
 from mindroom.llm.media import File
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, render_transient_context
-from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
+from mindroom.llm.provider import ModelSelected, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
@@ -79,6 +79,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+    PREPARED_HISTORY_MODEL_RUN_METADATA_KEY,
 )
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -521,6 +522,28 @@ def test_ai_run_metadata_records_reply_cost_as_a_decimal_string() -> None:
     )
 
     assert metadata[AI_RUN_METADATA_KEY]["cost"] == {"usd": "0.00208"}
+
+
+@pytest.mark.asyncio
+async def test_request_sizing_route_is_persisted_but_not_published(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run sizing belongs to the prepared alias even when the same upstream answers under another alias."""
+    config, paths = _bound(tmp_path)
+    config.models["backup"] = config.models["default"].model_copy()
+    model = _scripted_like(config, paths, [])
+    model.turns[:] = [[ModelSelected(model.identity, "backup", model.capabilities), *answer("Done")]]
+    install_model_providers(monkeypatch, {"default": model})
+    turn = await _respond(make_turn_context("general", session_id="session1"), config, paths)
+
+    [stored] = stored_runs(config, paths, "session1")
+    assert stored.model_name == "backup"
+    assert stored.metadata is not None
+    assert stored.metadata[PREPARED_HISTORY_MODEL_RUN_METADATA_KEY] == "default"
+    metadata = turn.run_metadata
+    assert PREPARED_HISTORY_MODEL_RUN_METADATA_KEY not in metadata
+    assert "prepared_model" not in metadata[AI_RUN_METADATA_KEY]["compaction"]
 
 
 def test_an_agent_reply_on_a_priced_model_publishes_its_cost(tmp_path: Path) -> None:

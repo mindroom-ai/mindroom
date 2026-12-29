@@ -8,21 +8,21 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.history.compaction import (
-    ConversationChangedError,
     commit_compaction,
     compaction_hooks_registered,
     iso_utc_now,
+    reload_session_log,
     scope_usage_recorder,
 )
 from mindroom.history.native_compaction_hook import native_transcript
 from mindroom.history.replay import current_summary_text, scope_visible_runs
 from mindroom.history.storage import latest_summary_row_id, persist_native_after_checkpoint, read_chunk_basis
-from mindroom.history.summary_call import CompactionSummaryIncompleteError, request_native_compaction
+from mindroom.history.summary_call import request_native_compaction
 from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, pin_warm_dispatch
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.tool_pruning import tier1_min_headroom
-from mindroom.history.types import CompactionOutcome, NativeCompactionAnchor, owner_scope
-from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
+from mindroom.history.types import CompactionOutcome, ConversationChangedError, NativeCompactionAnchor, owner_scope
+from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import (
@@ -33,7 +33,6 @@ from mindroom.native_compaction import (
     native_replay,
     request_replay_basis,
 )
-from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -224,6 +223,7 @@ async def compact_native_scope(
     on_usage: SummaryUsageRecorder | None = None,
     complete: _Complete | None = None,
     max_after_tokens: int | None = None,
+    on_commit: Callable[[], None] | None = None,
 ) -> CompactionOutcome | None:
     """Compact only the persisted prefix, never an incoming prompt; an idle call must stay pinned and warm."""
     session, storage = context.session, context.storage
@@ -243,11 +243,7 @@ async def compact_native_scope(
         require_unmodified_tail=True,
     )
     if basis is None:
-        await run_session_storage_operation(
-            lambda: storage,
-            lambda opened: opened.reload_log(session),
-            session_id=session.session_id,
-        )
+        await reload_session_log(storage, session)
         raise ConversationChangedError
     idle = warm_clock is not None
     request = compaction_fork_request(replace(fork.request, compact_on_demand=True), warm_only=idle)
@@ -264,7 +260,7 @@ async def compact_native_scope(
             timeout_seconds=plan.compaction_timeout_seconds,
             on_usage=on_usage if on_usage is not None else scope_usage_recorder(storage, session.session_id),
         )
-    except (ProviderError, TimeoutError, WarmCacheUnavailableError, CompactionSummaryIncompleteError) as error:
+    except WarmCacheUnavailableError as error:
         if not idle:
             raise
         logger.debug("Idle native checkpoint unavailable", error_type=type(error).__name__)
@@ -294,7 +290,8 @@ async def compact_native_scope(
         compacted_run_count=len(runs),
         compacted_at=iso_utc_now(),
         history_budget_tokens=plan.limit_tokens if plan.limit_tokens is not None and plan.limit_tokens > 0 else None,
-        native_checkpoint_anchor=NativeCompactionAnchor(answer.id, native.route, basis.based_on),
+        native_checkpoint_anchor=NativeCompactionAnchor(answer.id, native.route),
+        summary_row_id=basis.based_on,
     )
     transcript = (
         native_transcript(
@@ -322,9 +319,9 @@ async def compact_native_scope(
             runs=runs,
             checkpoint=checkpoint,
         ),
+        on_commit=on_commit,
         reload_session=session,
         before_commit=before_request,
-        hook_run_count=None,
         complete=complete,
     )
     if not idle:

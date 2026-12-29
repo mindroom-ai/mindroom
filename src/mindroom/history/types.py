@@ -33,6 +33,7 @@ __all__ = [
     "CompactionMode",
     "CompactionOutcome",
     "CompactionReplyOutcome",
+    "ConversationChangedError",
     "HistoryPolicy",
     "HistoryPreparationInputs",
     "HistoryScope",
@@ -570,11 +571,17 @@ class CompactionLifecycle(Protocol):
 
 @dataclass(frozen=True)
 class NativeCompactionAnchor:
-    """Store identity of a committed after-answer checkpoint and the summary it built on."""
+    """Store identity of a committed after-answer checkpoint."""
 
     message_id: str
     route: str
-    summary_row_id: int | None
+
+
+class ConversationChangedError(RuntimeError):
+    """The conversation no longer permits committing the compaction that read it."""
+
+    def __init__(self) -> None:
+        super().__init__("The conversation changed during compaction.")
 
 
 @dataclass(frozen=True)
@@ -603,6 +610,8 @@ class CompactionOutcome:
     lifecycle_notice_event_id: str | None = None
     duration_ms: int | None = None
     native_checkpoint_anchor: NativeCompactionAnchor | None = None
+    # The text row written, or the row (if any) the native checkpoint was built on.
+    summary_row_id: int | None = None
 
     def to_notice_metadata(self) -> dict[str, object]:
         """Return serialized notice metadata for Matrix compaction messages."""

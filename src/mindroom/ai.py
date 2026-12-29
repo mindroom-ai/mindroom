@@ -131,6 +131,7 @@ from mindroom.run_storage import (
     TerminalRecord,
     bind_turn_session,
     persist_into,
+    resumed_prepared_history_model,
     without_terminal_record,
 )
 from mindroom.timing import DispatchPipelineTiming, emit_timing_event, timed, timed_block, timing_scope
@@ -536,6 +537,12 @@ def _begin_attempt(
         ),
         usage_kind=run_context.turn.usage_kind,
     )
+    if (inputs := prepared.prepared_history.resolved_inputs) is not None:
+        prepared_model = inputs.execution_plan.active_model_name
+    else:
+        prepared_model = resumed_prepared_history_model(run.paused.record) if run.paused is not None else None
+    if prepared_model is not None:
+        storage = replace(storage, prepared_history_model=prepared_model)
     budget = run.model_call_budget
     settles_limits = run_context.loop_control is not None or (budget is not None and budget.limit is not None)
     if prepared.before_persist is not None or settles_limits:

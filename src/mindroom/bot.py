@@ -1157,9 +1157,20 @@ class AgentBot:
 
         return sync_blocked, async_journal_blocked
 
-    async def try_run_locked[T](self, target: MessageTarget, op: Callable[[], Awaitable[T]]) -> tuple[bool, T | None]:
+    async def try_run_locked[T](
+        self,
+        target: MessageTarget,
+        op: Callable[[], Awaitable[T]],
+        *,
+        preempt: Callable[[], None] | None = None,
+    ) -> tuple[bool, T | None]:
         """Run non-reply work under one conversation's lock only if idle and admitting now."""
-        return await self._response_runner.lifecycle_coordinator.try_run_locked(target, self._runtime_view, op)
+        return await self._response_runner.lifecycle_coordinator.try_run_locked(
+            target,
+            self._runtime_view,
+            op,
+            preempt=preempt,
+        )
 
     async def admit_job_follow_up(
         self,
@@ -2406,6 +2417,7 @@ class AgentBot:
         self.begin_call_shutdown()
         self.invalidate_agent_reply_memberships(reason="observer_stopping")
         self._runtime_view.begin_process_shutdown()
+        self._response_runner.lifecycle_coordinator.preempt_idle_work()
         self._delivery_recovery_wake.set()
         self._journal_dispatcher.begin_shutdown(shutdown_intent=ORDERLY_SHUTDOWN)
         self._response_runner.inbox.begin_process_shutdown()
@@ -2424,6 +2436,7 @@ class AgentBot:
                 resulting_action="drain_then_cancel_response_runtime",
             )
         self._runtime_view.begin_draining(retiring=shutdown_intent.stop_reason == "entity_removed")
+        self._response_runner.lifecycle_coordinator.preempt_idle_work()
         self.invalidate_agent_reply_memberships(reason="observer_stopping")
         self._delivery_recovery_wake.set()
         if shutdown_intent.stop_reason == "shutdown":

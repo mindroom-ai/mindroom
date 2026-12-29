@@ -481,12 +481,13 @@ class IdleCompactionOverrideConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool | None = Field(default=None, description="Override for idle compaction; explicit null disables it")
+    allow_cold: bool | None = Field(default=None, description="Allow a fresh idle summary; null restores false")
+    timeout_seconds: float | None = Field(default=None, gt=0, description="Idle summary deadline; null restores 60s")
     idle_seconds: int | None = Field(
         default=None,
         ge=1,
         description=(
-            "Quiet time override in seconds; explicit null schedules before expiry only on routes "
-            "with a fixed prompt-cache TTL"
+            "Quiet time override in seconds; null uses the warm cache deadline or 60s when cold compaction is allowed"
         ),
     )
     threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
@@ -503,18 +504,20 @@ class IdleCompactionOverrideConfig(BaseModel):
 
 
 class IdleCompactionConfig(BaseModel):
-    """Warm-cache idle compaction settings."""
+    """Background history compaction settings."""
 
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = Field(
         default=True,
-        description="Whether to compact large idle conversations while their prompt cache is still warm",
+        description="Whether to compact large idle conversations",
     )
+    allow_cold: bool = Field(default=False, description="Allow a fresh summary at the ordinary compaction threshold")
+    timeout_seconds: float = Field(default=60.0, gt=0, description="Maximum seconds per idle summary request")
     idle_seconds: int | None = Field(
         default=None,
         ge=1,
-        description="Quiet time in seconds; null schedules before expiry only on routes with a fixed prompt-cache TTL",
+        description="Quiet time in seconds; null uses the warm cache deadline or 60s when cold compaction is allowed",
     )
     threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
     threshold_percent: float | None = Field(default=None, gt=0, lt=1, description="Idle threshold as a replay fraction")

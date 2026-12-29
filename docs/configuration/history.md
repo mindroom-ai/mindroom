@@ -77,21 +77,22 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 | `replay_window_tokens` | int, >= 1 | `null` | Cap replayed history and compaction planning below the model's real `context_window` without lowering the provider request limit. The smaller of the two applies; when the model window is unknown, this value alone sets the replay window |
 | `reserve_tokens` | int, >= 0 | `16384` | Headroom kept free for the current prompt, tool definitions, and output; set it at least to the model's maximum output tokens, including any thinking budget |
 | `model` | string | `null` | Model config name used to write summaries; `null` uses the active model. Must define its own `context_window` |
-| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; shorter provider timeouts and the 60-second idle ceiling still apply |
+| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; shorter provider and idle timeouts still apply |
 
 An agent or team `compaction` block overrides `defaults.compaction` field by field, and setting a field to `null` clears the inherited value.
 Setting either threshold in an override replaces an inherited value of the other.
-A `compaction` block that sets any field enables compaction for that scope, even when `defaults.compaction` disables it, unless it sets `enabled` to `false` or `null`.
-A block that only clears `model` with `null` keeps the inherited enabled state.
+A `compaction` block can enable foreground compaction for a scope even when `defaults.compaction` disables it.
+An explicit `enabled` takes precedence (`false` or `null` disables it); otherwise an override enables it unless it only changes `idle`, clears `model` with `null`, or does both.
 Set `defaults.compaction: null` or `enabled: false` to turn compaction off everywhere that does not override it.
 
 A dedicated `model` must name an entry under `models:` that defines `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
-After a failed or refused summary, compaction tries the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
+For compaction before or during a reply or requested manually, a failed or refused text summary can try the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
 With a dedicated summary model, MindRoom tries the active model as an implicit last resort only if it has enough context, is not already in the chain, and would not switch [named Codex connections](models.md#separate-work-and-personal-codex-sign-ins) or enter or leave one.
 If either model explicitly selects a [Claude Code profile](models.md#use-more-than-one-claude-subscription), this implicit fallback also requires both models to resolve to the same Claude Code executable and profile.
 To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model's `fallbacks`.
-Each fallback sizes the XML history for its own window. A successful fallback handles the remaining chunks.
-A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
+Each fallback sizes the XML history for its own window.
+A successful fallback handles the remaining chunks.
+A warm-cache fork stays on its original route, so any eligible fallback uses a fresh XML summary request rather than the warm prompt.
 
 Text compaction needs more than 2,000 tokens of summary input after `reserve_tokens` and prompt overhead are subtracted from the summary model's `context_window`.
 With the default `reserve_tokens`, a summary model with a context window of roughly 10,000 tokens or less cannot compact; lower `reserve_tokens` to make it work.
@@ -174,20 +175,38 @@ The `Compaction summary chunk` events and the `compaction_*` fields of `Dispatch
 ### Idle compaction
 
 After a reply, MindRoom can summarize a large Matrix conversation in the background by reusing the reply's warm prompt cache on the same model.
-By default (`idle_seconds: null`), MindRoom schedules idle compaction just before expiry only on routes with a fixed cache TTL, such as Anthropic's 5-minute or 1-hour caches or Ollama with its default or a positive `keep_alive`.
-If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
-Routes with elastic or implicit cache lifetimes, such as Gemini, OpenAI, and Codex, are skipped unless you set `idle_seconds` explicitly, even with `prompt_cache_retention: "24h"` on OpenAI or Codex.
-Idle compaction skips cold or uncached conversations, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
-Idle compaction skips a scope if its explicit summary model does not match the active model under the [same connection rules](#agent-compaction-settings) for named Codex connections and explicitly selected Claude Code profiles.
-It has no cold-summary fallback.
-On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, it attaches a native checkpoint after the last answer instead of replacing stored runs with a text summary.
-Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.
-It also appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
+With `idle_seconds: null`, it schedules warm compaction just before expiry on routes with a fixed cache TTL, such as Anthropic or Ollama with its default or a positive `keep_alive`.
+That is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
+Routes with elastic caches, such as Gemini, OpenAI, and Codex, need an explicit `idle_seconds` to try warm compaction, even with `prompt_cache_retention: "24h"`.
+On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, warm compaction saves a native checkpoint instead of writing a text summary.
+Warm compaction skips a scope if its explicit summary model does not match the active model under the [same connection rules](#agent-compaction-settings) for named Codex connections and explicitly selected Claude Code profiles.
+
+Set `defaults.compaction.idle.allow_cold: true` to pay for a fresh text summary when no usable warm prefix is available (boolean, default `false`).
+Cold compaction uses the scope's authorized summary model, including an explicitly configured route on a different connection, only when its accumulated stored replay passes the ordinary compaction trigger, and keeps the newest raw messages.
+Idle compaction does not try alternate summary routes after a failed request or run a cold summary after a failed warm request.
+Cold and long-running warm compaction are best-effort and yield to new replies, authorized manual compaction, and runtime replacement.
+A schedule with a positive `history_limit` can trigger this maintenance, but its runs still get only their capped recent raw history plus any saved summary.
+A tight observed budget can prevent cold compaction if the new summary and capped tail cannot be shown to fit.
+Missing measurements and older, smaller measured windows can still constrain the fold, even after a larger window is seen or the earlier runs are summarized.
+An older schedule that recorded a first-use prompt size but no cap can bound the summary using its current configured replay window, without assuming how much raw history it needs.
+One task's spare budget does not make room for another task's replay.
+A prompt-only schedule (`history_limit: 0`), a resolved thread, or an authored scope replay limit does not qualify.
+A fresh summary does not warm the conversation's cache, but it can spare the next ordinary reply from having to summarize the backlog.
+
+Set `idle_seconds` to a positive integer to choose the quiet interval; `null` uses the warm deadline when available, or 60 seconds when cold compaction is allowed.
+With `idle_seconds: null` and cold compaction enabled, a schedule with a positive `history_limit` tries eligible warm compaction by the earlier of the usual warm deadline and 60 seconds of quiet.
+The warm threshold defaults to half the ordinary trigger; set either `threshold_tokens` or `threshold_percent` (of the replay window), not both.
+`idle.timeout_seconds` is a positive float (default `60`) that limits each idle request, while shorter `compaction.timeout_seconds` and provider timeouts still apply.
+For example, to give a slow Ollama or OpenAI-compatible summary route up to 1,800 seconds, set both compaction timeouts to `1800` and set `extra_kwargs.timeout: 1800` on that model if its transport would time out sooner.
+Direct Anthropic native compaction uses a 600-second transport timeout by default, which you can also override with `extra_kwargs.timeout` on that model.
 
 Set `defaults.compaction.idle.enabled: false` or `defaults.compaction.idle: null` to turn it off without changing foreground compaction.
-An agent or team can override `compaction.idle` with `enabled`, `idle_seconds`, `threshold_tokens`, or `threshold_percent`, or set it to `null` to opt out.
-Set `idle_seconds` to a positive whole number, such as `120` for an earlier attempt on an extended cache. An override that leaves too little time before expiry skips idle compaction.
-The default idle threshold is half the foreground trigger. Set either `threshold_tokens` or `threshold_percent` (of the replay window), not both.
+Agents and teams inherit these settings and can override individual fields or set `compaction.idle: null` to opt out.
+With foreground compaction already enabled, setting `allow_cold: true` or a non-null idle interval, threshold, or timeout also opts in when inherited idle compaction is disabled or null.
+An explicit `compaction.idle.enabled` takes precedence; `allow_cold: false` or null clears alone do not opt in.
+An agent or team can clear an inherited `allow_cold` or `timeout_seconds` with `null`, restoring `false` or `60` respectively.
+Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.
+It also appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
 
 ### Manual compaction
 

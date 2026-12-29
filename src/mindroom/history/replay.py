@@ -66,6 +66,7 @@ def estimate_prompt_visible_history_tokens(
     history_settings: ResolvedHistorySettings,
     model: ModelProvider,
     max_messages: int | None = None,
+    template: ModelRequest | None = None,
 ) -> int:
     """Estimate the durable summary plus visible persisted history of the scope owning ``session`` for one run.
 
@@ -73,16 +74,16 @@ def estimate_prompt_visible_history_tokens(
     it, optionally capped to the newest ``max_messages`` conversation messages.
     """
     history = prompt_visible_history(session, history_settings, max_messages=max_messages)
-    return _added_tokens(model, request_layout(summary=session.summary, history=history))
+    return _added_tokens(model, request_layout(summary=session.summary, history=history), template)
 
 
-def _added_tokens(model: ModelProvider, messages: Sequence[Message]) -> int:
+def _added_tokens(model: ModelProvider, messages: Sequence[Message], template: ModelRequest | None = None) -> int:
     """Return what ``messages`` add to a request ``model`` receives, without what its route sends beside any messages.
 
     A route can send instructions of its own with every request, which the request without its history already counts.
     """
-    with_messages = model.request_tokens(ModelRequest(messages=tuple(messages)))
-    return with_messages - model.request_tokens(ModelRequest(messages=()))
+    template = template if template is not None else ModelRequest(messages=())
+    return model.request_tokens(replace(template, messages=tuple(messages))) - model.request_tokens(template)
 
 
 def prompt_visible_history(

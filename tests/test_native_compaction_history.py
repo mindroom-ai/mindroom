@@ -22,7 +22,6 @@ from mindroom.config.agent import TeamConfig
 from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, ModelConfig
 from mindroom.config.resolution import entity_model_name
 from mindroom.history import native_checkpoint
-from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import compact_idle_scope
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native import (
@@ -49,6 +48,7 @@ from mindroom.history.types import (
     CompactionLifecycleFailure,
     CompactionLifecycleStart,
     CompactionOutcome,
+    ConversationChangedError,
     HistoryScope,
     ScopeSummary,
     with_force_compaction,
@@ -1243,7 +1243,7 @@ async def _idle(
     age: float = 10,
     threshold: int = 8_000,
 ) -> CompactionOutcome | None:
-    return await compact_idle_scope(
+    result = await compact_idle_scope(
         context,
         _inputs(config),
         model,
@@ -1251,6 +1251,7 @@ async def _idle(
         idle_threshold=threshold,
         clock=lambda: _WARM_AT + age,
     )
+    return None if result == "warm_miss" else result
 
 
 @contextmanager

@@ -21,7 +21,6 @@ from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_ti
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
-    ConversationChangedError,
     compact_running_turn,
     compaction_hooks_registered,
     emit_compaction_hook,
@@ -53,7 +52,7 @@ from mindroom.history.tool_pruning import (
     is_prunable_tool_output,
     select_mid_turn_tier1_prune_ids,
 )
-from mindroom.history.types import owner_scope
+from mindroom.history.types import ConversationChangedError, owner_scope
 from mindroom.history.unread_tool_results import sized_unread_results
 from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE

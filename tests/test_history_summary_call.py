@@ -44,7 +44,10 @@ from mindroom.run_metadata_keys import (
     GOAL_START_INVOCATION_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     OWNER_RUN_METADATA_KEY,
+    PREPARED_HISTORY_MODEL_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
+    SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
+    SCHEDULED_TASK_ID_RUN_METADATA_KEY,
 )
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import TableNames
@@ -514,6 +517,16 @@ def test_build_summary_input_oversized_run_preserves_messages_before_omitted_met
     assert MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY not in summary_input
 
 
+def _filtered_run_metadata(prompt_size: int) -> dict[str, object]:
+    return {
+        MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY: {"$request": "x" * prompt_size},
+        PREPARED_HISTORY_MODEL_RUN_METADATA_KEY: "alternate-model",
+        SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY: 3,
+        SCHEDULED_TASK_ID_RUN_METADATA_KEY: "scheduled-review",
+        "model_params": {"temperature": 0.2},
+    }
+
+
 def test_build_summary_input_oversized_run_omits_empty_filtered_metadata() -> None:
     run = _completed_run(
         "run-big-bulky-metadata",
@@ -522,10 +535,7 @@ def test_build_summary_input_oversized_run_omits_empty_filtered_metadata() -> No
             Message(role="assistant", content="a" * 800),
         ],
     )
-    run.metadata = {
-        MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY: {"$request": "x" * 2_000},
-        "model_params": {"temperature": 0.2},
-    }
+    run.metadata = _filtered_run_metadata(2_000)
 
     summary_input, included_runs = build_summary_input(
         previous_summary=None,
@@ -542,10 +552,7 @@ def test_build_summary_input_oversized_run_omits_empty_filtered_metadata() -> No
 
 def test_build_summary_input_normal_run_omits_empty_filtered_metadata() -> None:
     run = _completed_run("run-bulky-metadata")
-    run.metadata = {
-        MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY: {"$request": "x" * 1_000},
-        "model_params": {"temperature": 0.2},
-    }
+    run.metadata = _filtered_run_metadata(1_000)
 
     summary_input, included_runs = build_summary_input(
         previous_summary=None,

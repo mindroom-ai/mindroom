@@ -104,6 +104,7 @@ from mindroom.turn_record import (
     RevisionSnapshotChangedError,
     SourceDisposition,
     TurnRecord,
+    canonical_optional_string,
     canonicalize_turn_record,
 )
 
@@ -324,38 +325,31 @@ def _inherit_fork_thread_models(
         deps.logger.exception("Fork thread model inheritance failed", parent_thread_id=parent_thread_id)
 
 
-def _scheduled_model_for_dispatch(event: DispatchEvent, origin_intent: TurnIntent) -> str | None:
+def _scheduled_model_for_dispatch(content: dict[str, Any] | None, origin_intent: TurnIntent) -> str | None:
     """Accept a per-run model only from trusted scheduled fires, hook dispatches, or the router's relays of them."""
-    if origin_intent not in _PER_RUN_MODEL_INTENTS:
+    if origin_intent not in _PER_RUN_MODEL_INTENTS or content is None:
         return None
-    content = event.source.get("content") if isinstance(event.source, dict) else None
-    if not isinstance(content, dict):
-        return None
-    model = content.get(SCHEDULED_MODEL_KEY)
-    return model if isinstance(model, str) and model else None
+    return canonical_optional_string(content.get(SCHEDULED_MODEL_KEY))
 
 
 def _scheduled_history_budget_for_dispatch(
-    event: DispatchEvent,
+    content: dict[str, Any] | None,
     origin_intent: TurnIntent,
+    source_event_id: str | None,
 ) -> ScheduledHistoryBudget | None:
     """Return the trusted history budget and prompt source for one scheduled dispatch."""
-    if origin_intent not in _SCHEDULED_RUN_INTENTS:
-        return None
-    content = event.source.get("content") if isinstance(event.source, dict) else None
-    if not isinstance(content, dict):
+    if origin_intent not in _SCHEDULED_RUN_INTENTS or content is None or source_event_id is None:
         return None
     history_limit = scheduled_history_limit_from_content(content)
     if history_limit is None:
         return None
-    source_event_id = (
-        event.event_id
-        if origin_intent is TurnIntent.SCHEDULED_FIRE
-        else EventInfo.from_event(event.source).reply_to_event_id
+    silent = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
+    task_id = silent.get("task_id") if isinstance(silent, dict) else content.get(SCHEDULED_TASK_ID_KEY)
+    return ScheduledHistoryBudget(
+        limit=history_limit,
+        source_event_id=source_event_id,
+        task_id=canonical_optional_string(task_id),
     )
-    if source_event_id is None:
-        return None
-    return ScheduledHistoryBudget(limit=history_limit, source_event_id=source_event_id)
 
 
 def _silent_run_source(
@@ -436,8 +430,10 @@ def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[
         extra_content[VOICE_TRANSCRIPT_KEY] = True
     if turn.media_events and ORIGINAL_SENDER_KEY not in extra_content:
         extra_content[ORIGINAL_SENDER_KEY] = turn.facts.run_requester_id
-    if prepared.dispatch.scheduled_history_budget is not None:
-        extra_content[SCHEDULED_HISTORY_LIMIT_KEY] = prepared.dispatch.scheduled_history_budget.limit
+    if (budget := prepared.dispatch.scheduled_history_budget) is not None:
+        extra_content[SCHEDULED_HISTORY_LIMIT_KEY] = budget.limit
+        if budget.task_id is not None:
+            extra_content[SCHEDULED_TASK_ID_KEY] = budget.task_id
     if prepared.dispatch.scheduled_model is not None:
         extra_content[SCHEDULED_MODEL_KEY] = prepared.dispatch.scheduled_model
     return message_attachment_ids, trusted_attachment_ids, extra_content
@@ -1442,6 +1438,10 @@ class TurnDispatcher:
             await self.deps.visible_responses.settle_source_events_ignored(handled_turn)
             return None
 
+        event_info = EventInfo.from_event(event.source)
+        content = event.source.get("content")
+        content = content if isinstance(content, dict) else None
+        source_event_id = event.event_id if origin.intent is TurnIntent.SCHEDULED_FIRE else event_info.reply_to_event_id
         return PreparedDispatch(
             requester_user_id=requester_user_id,
             context=context,
@@ -1452,9 +1452,9 @@ class TurnDispatcher:
             stopped_reply=turn.stopped_reply,
             mid_turn_mode=turn.mid_turn_mode,
             routed_team=bool(facts.routed_event_ids) and ROUTE_TEAM_OWNER_KEY in event.source,
-            source_thread_id=EventInfo.from_event(event.source).thread_id,
-            scheduled_history_budget=_scheduled_history_budget_for_dispatch(event, origin.intent),
-            scheduled_model=_scheduled_model_for_dispatch(event, origin.intent),
+            source_thread_id=event_info.thread_id,
+            scheduled_history_budget=_scheduled_history_budget_for_dispatch(content, origin.intent, source_event_id),
+            scheduled_model=_scheduled_model_for_dispatch(content, origin.intent),
             source_disposition=handled_turn.disposition_for(),
         )
 

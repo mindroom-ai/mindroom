@@ -32,7 +32,7 @@ from mindroom.history.summary_call import (
 from mindroom.history.summary_focus import focused_summary_budget, format_compaction_focus
 from mindroom.history.summary_fork import prepare_fork_request
 from mindroom.history.summary_input import build_summary_input, minimum_summary_input_tokens, whole_run_input_tokens
-from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
+from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS, ConversationChangedError
 from mindroom.llm.errors import (
     NOT_REROUTABLE_CODES,
     AuthenticationFailed,
@@ -49,7 +49,7 @@ from mindroom.timing import timed
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
@@ -115,6 +115,7 @@ class Summarizer:
     fallbacks: tuple[SummaryModel, ...] = ()
     on_model_attempt: Callable[[str], None] | None = None
     before_request: Callable[[], None] | None = None
+    on_send: Callable[[Mapping[str, object]], Awaitable[None]] | None = None
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
     allow_warm_fork: bool = True
@@ -613,6 +614,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     keep_thinking_setting=candidate.keeps_thinking_setting,
                     on_usage=summarizer.on_usage,
                     committed_work=committed_work,
+                    on_send=summarizer.on_send,
                 )
                 await _validate_summary(
                     summary,
@@ -620,6 +622,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     model,
                     validate_final_summary if folded_count == len(runs) else None,
                 )
+            except ConversationChangedError:
+                raise
             except Exception as exc:
                 if committed_work.is_set():
                     raise

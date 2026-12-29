@@ -26,10 +26,11 @@ from mindroom.history.session_context import load_bound_scope_session
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
+from mindroom.llm.provider import ModelSelected, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import RunMetrics
+from mindroom.run_metadata_keys import PREPARED_HISTORY_MODEL_RUN_METADATA_KEY
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.teams import envelope as team_envelope
 from mindroom.teams.delegate_tools import _MEMBER_PAUSED_RESULT, _NO_MEMBER_RESPONSE
@@ -68,10 +69,12 @@ if TYPE_CHECKING:
 
     import httpx
 
+    from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.llm.usage import MessageMetrics
     from mindroom.shell.background_scope import ShellBackgroundScope
     from mindroom.teams.runtime import TeamRunEvent
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 pytestmark = pytest.mark.asyncio
 
@@ -1085,6 +1088,19 @@ async def test_the_leader_reads_an_ollama_member_s_answer_without_its_thinking(
     assert [body["stream"] for body in sent] == [True]
 
 
+def _detached_team_identity(runtime_paths: RuntimePaths) -> ToolExecutionIdentity:
+    return build_tool_execution_identity(
+        channel="openai_compat",
+        agent_name="team/squad",
+        requester_id=REQUESTER,
+        session_id="detached-session",
+        runtime_paths=runtime_paths,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+    )
+
+
 @pytest.mark.parametrize("ending", ["exhausted", "closed", "failed"])
 async def test_detached_team_events_load_off_loop_and_close_under_run_context(
     tmp_path: Path,
@@ -1098,16 +1114,7 @@ async def test_detached_team_events_load_off_loop_and_close_under_run_context(
     )
     config.memory.backend = "none"
     runtime_paths = test_runtime_paths(tmp_path)
-    identity = build_tool_execution_identity(
-        channel="openai_compat",
-        agent_name="team/squad",
-        requester_id=REQUESTER,
-        session_id="detached-session",
-        runtime_paths=runtime_paths,
-        room_id=None,
-        thread_id=None,
-        resolved_thread_id=None,
-    )
+    identity = _detached_team_identity(runtime_paths)
     load_threads: list[int] = []
     load: Callable[..., ScopeSessionContext] = load_bound_scope_session
 
@@ -1165,3 +1172,46 @@ async def test_detached_team_events_load_off_loop_and_close_under_run_context(
         assert await asyncio.create_task(anext(events, None), context=Context()) is None
     assert len(scopes) == (2 if ending == "closed" else 3)
     assert all(scope is scopes[0] and scope.closed for scope in scopes)
+
+
+async def test_detached_team_does_not_stamp_the_leaders_prepared_alias_on_members(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = Config(
+        agents={"writer": AgentConfig(display_name="Writer", model="writer")},
+        models={
+            "default": ModelConfig(provider="synthetic", id="leader"),
+            "writer": ModelConfig(provider="synthetic", id="writer"),
+        },
+        teams={"squad": TeamConfig(display_name="Squad", role="Write together", agents=["writer"])},
+    )
+    config.memory.backend = "none"
+    paths = test_runtime_paths(tmp_path)
+    identity = _detached_team_identity(paths)
+    writer = scripted("writer", answer("Written."))
+    writer.turns[0] = [ModelSelected(writer.identity, "writer", writer.capabilities), *writer.turns[0]]
+    install_model_providers(
+        monkeypatch,
+        {
+            "default": scripted(
+                "leader",
+                _delegate("call-w", "writer", "Write it", metrics=usage(10, 2)),
+                answer("Done."),
+            ),
+            "writer": writer,
+        },
+    )
+    _, leader = await collect(
+        team_envelope.detached_team_events(
+            "squad",
+            "Write this",
+            "detached-session",
+            config,
+            paths,
+            execution_identity=identity,
+        ),
+    )
+    [member] = leader.ended_member_runs
+    assert (member.parent_run_id, member.model_name) == (leader.run_id, "writer")
+    assert PREPARED_HISTORY_MODEL_RUN_METADATA_KEY not in (member.metadata or {})

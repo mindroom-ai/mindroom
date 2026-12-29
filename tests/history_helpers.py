@@ -89,7 +89,7 @@ from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_
 from tests.support.sessions import persist_session, seed_session, seed_session_row
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     import pytest
 
@@ -829,7 +829,10 @@ class SummaryCalls:
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
         committed_work: asyncio.Event | None = None,  # noqa: ARG002
+        on_send: Callable[[Mapping[str, object]], Awaitable[None]] | None = None,
     ) -> str:
+        if on_send is not None:
+            await on_send({})
         self.inputs.append(summary_input)
         self.prompts.append(summary_prompt)
         if on_usage is not None:

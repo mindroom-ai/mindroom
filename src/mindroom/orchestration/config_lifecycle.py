@@ -152,6 +152,7 @@ class ConfigReloadLifecycle:
     finish_reload: Callable[[], Awaitable[None]]
     # Presentation writes run after reply admission reopens.
     after_reload: Callable[[], Awaitable[None]]
+    preempt_idle_work: Callable[[], None]
     # Shared with manual plugin reloads and MCP catalog-change handling so no
     # two publication flows can interleave their read-plan-apply sequences.
     config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -467,31 +468,6 @@ class ConfigReloadLifecycle:
         await asyncio.sleep(_REPLACEMENT_DRAIN_IDLE_POLL_SECONDS)
         return True
 
-    async def _apply_with_closed_admission(
-        self,
-        operation: Callable[[], Awaitable[None]],
-        *,
-        replaces_runtime: bool,
-    ) -> None:
-        """Apply one replacement with admission already closed, then always reopen it.
-
-        Callers must close the gate immediately before calling, with no await in
-        between, so nothing can be admitted into the window. Only an operation
-        that replaces runtime runs the replacement hook, which cancels exports.
-
-        The gate is closed but not held for the duration: applying the plan stops
-        bots, and stopping a bot drains its detached responses, so holding the
-        gate here would stall that drain until it cancelled the very responses
-        this flow exists to protect.
-        """
-        assert self.response_admission_gate.closed, "admission must be closed before applying"
-        try:
-            if replaces_runtime:
-                await self.before_runtime_replacement()
-            await operation()
-        finally:
-            self.response_admission_gate.reopen()
-
     @asynccontextmanager
     async def startup_publication_admission(self) -> AsyncIterator[asyncio.Lock]:
         """Hold response admission closed until startup publishes, and reopen it between runtime replacements.
@@ -544,33 +520,38 @@ class ConfigReloadLifecycle:
     ) -> bool:
         """Drain responses, and report whether the serialized operation was applied.
 
-        ``wait_for_idle=False`` is only for an operation that replaces no runtime,
-        so it neither waits for responses nor runs the replacement hook.
+        A fast apply preempts idle maintenance without draining active responses or invoking the replacement hook.
         """
         loop = asyncio.get_running_loop()
         drain_state = _ReplacementDrainState()
-        while request_is_current():
-            if self.response_admission_gate.close_if_idle():
-                if drain_state.waiting_for_idle:
-                    logger.info(
-                        "Active responses finished; applying replacement",
-                        operation=operation_name,
-                    )
-                break
-            if wait_for_idle and await self._should_defer_replacement_for_active_responses(
-                drain_state=drain_state,
-                active_response_count=self.response_admission_gate.in_flight_response_count,
-                loop=loop,
-                operation_name=operation_name,
-            ):
-                continue
-            self.response_admission_gate.close()
-            break
-        else:
-            return False
-
-        await self._apply_with_closed_admission(operation, replaces_runtime=wait_for_idle)
-        return True
+        gate = self.response_admission_gate
+        with gate.defer_idle_work():
+            while request_is_current():
+                self.preempt_idle_work()
+                if gate.close_if_idle():
+                    if drain_state.waiting_for_idle:
+                        logger.info(
+                            "Active responses finished; applying replacement",
+                            operation=operation_name,
+                        )
+                elif wait_for_idle and await self._should_defer_replacement_for_active_responses(
+                    drain_state=drain_state,
+                    active_response_count=gate.in_flight_response_count,
+                    loop=loop,
+                    operation_name=operation_name,
+                ):
+                    continue
+                else:
+                    gate.close()
+                # Close admission without holding the gate while stopped bots drain their detached responses.
+                try:
+                    if wait_for_idle:
+                        await self.before_runtime_replacement()
+                    await operation()
+                finally:
+                    gate.reopen()
+                return True
+        return False
 
     async def _apply_queued_config_reload(self) -> None:
         """Apply one queued config reload attempt and log the result."""

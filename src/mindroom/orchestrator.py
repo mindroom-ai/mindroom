@@ -579,8 +579,10 @@ class _MultiAgentOrchestrator:
         self._idle_compaction = IdleCompactionService(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
-            bot_provider=lambda entity_name: self.agent_bots.get(entity_name),
+            bot_provider=lambda entity: None if self.fleet.is_disabled(entity) else self.agent_bots.get(entity),
             budget_monitor=self._budgets,
+            admission=self.response_admission_gate,
+            plugin_generation=lambda: self._plugin_generation,
         )
         self._listening = ListeningService(
             self.runtime_paths,
@@ -660,6 +662,7 @@ class _MultiAgentOrchestrator:
             apply_update_plan=self._apply_api_only_update_plan if self.no_matrix else self._apply_config_update_plan,
             response_admission_gate=self.response_admission_gate,
             before_runtime_replacement=self._thread_export_runner.prepare_runtime_replacement,
+            preempt_idle_work=self._idle_compaction.preempt_for_replacement,
             rebind_published_config_consumers=lambda: self._bind_trigger_runtimes(),
             finish_reload=self._script_runtime.finish_reload,
             after_reload=self._after_config_reload,
@@ -1040,6 +1043,8 @@ class _MultiAgentOrchestrator:
     async def _entities_started(self, results: EntityStartResults) -> None:
         """Publish one batch of start outcomes to the runtime services that depend on live bots."""
         self._bind_started_runtime_support_services()
+        if results.permanently_failed_entities:
+            self._idle_compaction.bot_state_changed()
         await self._approval_recovery.reconcile_unavailable_entities(results.permanently_failed_entities)
         self.turn_recovery.schedule()
 
@@ -1108,6 +1113,7 @@ class _MultiAgentOrchestrator:
         self._plugin_generation = staged.generation
         self.config = config
         self.hook_registry_state.registry = config_plugins(config, self.runtime_paths).hooks
+        self._idle_compaction.preempt_for_replacement()
         if staged.watch is not None:
             self.plugin_watch.replace_snapshots(*staged.watch)
         reset_worker_launch_config()
@@ -1432,6 +1438,7 @@ class _MultiAgentOrchestrator:
     async def handle_bot_ready(self, bot: AgentBot) -> None:
         """Handle bot-ready notifications through the public runtime protocol."""
         self._desktop_shares_changed.set()
+        self._idle_compaction.bot_state_changed()
         if self.config.personal_room_settings_for(bot.agent_name) is not None:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
@@ -2093,6 +2100,7 @@ class _MultiAgentOrchestrator:
     def begin_shutdown(self) -> None:
         """Fence reloads and wake API waiters before waiting for listeners to drain."""
         self._stopping = True
+        self._idle_compaction.begin_shutdown()
         for bot in self.agent_bots.values():
             bot.begin_call_shutdown()
         self.reactive_triggers.begin_shutdown()
