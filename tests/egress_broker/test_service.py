@@ -2538,7 +2538,7 @@ except urllib.error.URLError as error:
 
     async def get(url: str, toolkit: LocalSubagentShell = shell, *, trust_ca: bool = False) -> str:
         result = await toolkit.run_shell_command(
-            [sys.executable, "-I", "-c", script, url, *([upstream_ca.pem] if trust_ca else [])],
+            [str(Path(sys.executable).resolve()), "-I", "-c", script, url, *([upstream_ca.pem] if trust_ca else [])],
         )
         assert isinstance(result, str), result.content if isinstance(result, ToolOutcome) else result
         return result

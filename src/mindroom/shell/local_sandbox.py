@@ -68,6 +68,7 @@ class LocalSandboxPolicy:
     deny_paths: tuple[Path, ...] = ()
     broker_env: Mapping[str, str] | None = None
     directory_sandbox: Path | None = None  # Caller's workspace, for the hidden-tree exception and private HOME.
+    uv_python_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -200,12 +201,21 @@ def local_sandbox_launch_settings(
     deny = (paths.config_path, paths.env_path, *_runtime_secret_files(paths))
     if paths.control_state_root is not None:
         deny = (*deny, paths.control_state_root)
+    host_home = Path(paths.process_env.get("HOME") or Path.home())
+    uv_python_dir = Path(paths.process_env.get("UV_PYTHON_INSTALL_DIR", ""))
+    if uv_python_dir.is_relative_to("~"):
+        uv_python_dir = host_home / uv_python_dir.relative_to("~")
+    if not uv_python_dir.is_absolute():
+        xdg_data_home = Path(paths.process_env.get("XDG_DATA_HOME", ""))
+        uv_python_dir = (
+            xdg_data_home / "uv/python" if xdg_data_home.is_absolute() else host_home / ".local/share/uv/python"
+        )
     policy = LocalSandboxPolicy(
         mode=mode,
         network=network,
         workspace=workspace,
         workdir_root=workdir_root,
-        host_home=Path(paths.process_env.get("HOME") or Path.home()),
+        host_home=host_home,
         storage_root=paths.storage_root,
         config_dir=paths.config_dir,
         shared_roots=tuple(shares),
@@ -213,6 +223,7 @@ def local_sandbox_launch_settings(
         deny_paths=deny,
         broker_env=broker_env if network != "off" else None,
         directory_sandbox=directory_sandbox,
+        uv_python_dir=uv_python_dir,
     )
     hidden = _canonical_paths(_reopenable_roots(policy))
     session_root = runtime_env_path(paths, SESSION_STORAGE_PATH_ENV)
@@ -255,7 +266,7 @@ def _python_roots(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
         return prefixes
     # A system Python's prefix can be /usr or /usr/local, not a dedicated runtime directory.
     leaves = (root / leaf for root in prefixes for leaf in ("bin", "lib", "lib64"))
-    return (*leaves, policy.host_home / ".local/share/uv/python")
+    return (*leaves, policy.uv_python_dir or (policy.host_home / ".local/share/uv/python"))
 
 
 def _granted_mounts(
