@@ -177,6 +177,10 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         ("How do I see who has read my message?", "message-read-receipts"),
         ("How do I see who reacted with an emoji?", "message-reactions"),
         ("Can I add a room I already have to a space?", "space-contents"),
+        ("How do I answer one specific message instead of the whole thread?", "reply-to-message"),
+        ("How do I look at two threads next to each other?", "thread-beside"),
+        ("How do I unpin a thread?", "pin-and-tag-thread"),
+        ("How do I join a call?", "voice-call"),
     ],
 )
 def test_published_guides_answer_common_questions(query: str, guide_id: str) -> None:

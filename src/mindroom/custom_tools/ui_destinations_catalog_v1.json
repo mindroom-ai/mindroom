@@ -7481,7 +7481,8 @@
       "id": "message-reactions",
       "keywords": [
         "emoji reaction",
-        "reacted"
+        "reacted",
+        "thumbs up"
       ],
       "links": [],
       "question": "How do I react to a message or see who reacted?"
@@ -7551,7 +7552,8 @@
       "keywords": [
         "label",
         "categorize",
-        "prioritize"
+        "prioritize",
+        "unpin"
       ],
       "links": [
         {
@@ -7571,7 +7573,8 @@
       "keywords": [
         "stick",
         "bookmark",
-        "highlight"
+        "highlight",
+        "unpin"
       ],
       "links": [
         {
@@ -7637,7 +7640,7 @@
       "question": "Where can I see what a reply cost, its model, and its tokens?"
     },
     {
-      "answer": "Open the thread and send your reply from its composer, not from the room composer. In Compact view, use a thread card to open it. To reply to a specific sent message, open its “More Options” (⋮) menu and choose “Reply”; the composer shows the message you’re replying to. On a room message that offers “Reply in Thread”, choose that instead to continue in a thread.",
+      "answer": "Open the thread and send your reply from its composer, not from the room composer. In Compact view, use a thread card to open it.",
       "id": "reply-in-thread",
       "keywords": [
         "respond",
@@ -7654,6 +7657,16 @@
         }
       ],
       "question": "How do I reply in a thread?"
+    },
+    {
+      "answer": "Open the sent message’s “More Options” (⋮) menu and choose “Reply”; the composer shows the message you’re replying to. On a room message that offers “Reply in Thread”, choose that instead to continue in a thread.",
+      "id": "reply-to-message",
+      "keywords": [
+        "answer",
+        "quote"
+      ],
+      "links": [],
+      "question": "How do I reply to one specific message?"
     },
     {
       "answer": "In the message’s “More Options” (⋮), choose “Report a bug” if your server accepts bug reports. Otherwise, when developer tools are on, “Download bug report” saves a local report instead.",
@@ -7939,7 +7952,8 @@
       "id": "space-contents",
       "keywords": [
         "space hierarchy",
-        "nest subspace"
+        "nest subspace",
+        "remove"
       ],
       "links": [],
       "question": "How do I add an existing room or create a subspace inside a space?"
@@ -7986,11 +8000,13 @@
       "question": "How do I stop a reply, and what happens if I send while the agent is replying?"
     },
     {
-      "answer": "On a wide screen, open a thread card’s “Thread options” (⋯ or ⋮) menu and choose “Open in second column” when offered, or use Ctrl+Enter or ⌘↵ on the focused card. If a thread is filling the room, use “Show the thread beside the messages” in the open thread’s menu when there’s room for a column, or “Show the thread in full” to fill the room again.",
+      "answer": "On a wide screen, open a thread card’s “Thread options” (⋯ or ⋮) menu and choose “Open in second column” when offered, or use Ctrl+Enter or ⌘↵ on the focused card. If a thread is filling the room, use “Show the thread beside the messages” in the open thread’s menu when there’s room for a column, or “Show the thread in full” to fill the room again. To keep an open thread in the side column while you open another, choose “Keep on the side” in its menu when offered; “Swap sides” trades the two columns and “Expand” gives the side thread the main view.",
       "id": "thread-beside",
       "keywords": [
         "second column",
-        "split view"
+        "split view",
+        "side by side",
+        "two threads"
       ],
       "links": [],
       "question": "How do I open a thread beside another thread?"
@@ -8095,6 +8111,7 @@
       "keywords": [
         "talk",
         "ring",
+        "join",
         "meeting",
         "phone",
         "agent"
