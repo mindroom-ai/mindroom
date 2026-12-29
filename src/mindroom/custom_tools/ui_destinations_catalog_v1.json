@@ -775,7 +775,7 @@
         ],
         "requires": []
       },
-      "description": "Search message text across rooms or in one room; encrypted rooms are not searchable.",
+      "description": "Search message text on the server, across rooms or in one room; it cannot search encrypted rooms.",
       "id": "page/search",
       "keywords": [
         "messages",
@@ -7040,7 +7040,7 @@
       "question": "How much have I spent on AI this week or month, and what is left of my plan?"
     },
     {
-      "answer": "Open the room menu (“More Options”, ⋯) and choose Room Settings → MindRoom. Set “Agents answer” to “Only when mentioned”, or to “Any message” to turn automatic answers back on, if you can edit room settings. Agents can still answer follow-ups in a thread they already replied in.",
+      "answer": "Open the room menu (“More Options”, ⋮) and choose Room Settings → MindRoom. Set “Agents answer” to “Only when mentioned”, or to “Any message” to turn automatic answers back on, if you can edit room settings. Agents can still answer follow-ups in a thread they already replied in.",
       "id": "answer-when-mentioned",
       "keywords": [
         "auto",
@@ -7079,7 +7079,7 @@
       "question": "How do I change the app language? Does that translate messages?"
     },
     {
-      "answer": "Choose “Archive Room” in the room menu (“More Options”, ⋯). Go to Settings → Archived Rooms and choose “Restore Room” beside the room to bring it back.",
+      "answer": "Choose “Archive Room” in the room menu (“More Options”, ⋮). Go to Settings → Archived Rooms and choose “Restore Room” beside the room to bring it back.",
       "id": "archive-room",
       "keywords": [
         "unarchive",
@@ -7135,7 +7135,7 @@
       "question": "How do I back up my encryption keys?"
     },
     {
-      "answer": "Use “Show sub-agents” in the header or room menu (“More Options”, ⋯) when sub-agent runs are present. If you can stop a running job, use its square stop button in the job bar or list (“Stop task”), or “Stop all” in the bar when offered; stopping a reply does not stop its separate jobs.",
+      "answer": "Use “Show sub-agents” in the header or room menu (“More Options”, ⋮) when sub-agent runs are present. If you can stop a running job, use its square stop button in the job bar or list (“Stop task”), or “Stop all” in the bar when offered; stopping a reply does not stop its separate jobs.",
       "id": "background-jobs",
       "keywords": [
         "worker",
@@ -7169,7 +7169,7 @@
       "question": "How do I open the command palette and what can it find?"
     },
     {
-      "answer": "Use “Compact view” in the room header or the room menu (“More Options”, ⋯) when offered; it isn’t shown inside an open thread. Compact displays cards you can open, while the other view shows the room’s messages.",
+      "answer": "Use “Compact view” in the room header or the room menu (“More Options”, ⋮) when offered; it isn’t shown inside an open thread. Compact displays cards you can open, while the other view shows the room’s messages.",
       "id": "compact-view",
       "keywords": [
         "layout",
@@ -7189,7 +7189,7 @@
       "question": "What does the Compact view switch do?"
     },
     {
-      "answer": "In a room with a computer-enabled agent, choose “Show Computer” in the room menu (“More Options”, ⋯), or use the monitor button in the header if it is already there.",
+      "answer": "In a room with a computer-enabled agent, choose “Show Computer” in the room menu (“More Options”, ⋮), or use the monitor button in the header if it is already there.",
       "id": "computer-panel",
       "keywords": [
         "screen",
@@ -7224,7 +7224,7 @@
       "question": "How do I connect a model account, an API key, or an external app?"
     },
     {
-      "answer": "If you have invite permission, use “Invite” in the room menu (“More Options”, ⋯) to add an existing agent. If you can edit room settings, use that same menu’s “Room Settings” → “MindRoom” to change room-wide agent instructions, the default model, and reply behavior. Create agents and change their underlying configuration in MindRoom itself, not in those room settings.",
+      "answer": "If you have invite permission, use “Invite” in the room menu (“More Options”, ⋮) to add an existing agent. If you can edit room settings, use that same menu’s “Room Settings” → “MindRoom” to change room-wide agent instructions, the default model, and reply behavior. Create agents and change their underlying configuration in MindRoom itself, not in those room settings.",
       "id": "create-or-configure-agent",
       "keywords": [
         "bot",
@@ -7241,7 +7241,7 @@
       "question": "Can I create or configure an agent in Chat?"
     },
     {
-      "answer": "Open the command palette with Ctrl+K or ⌘K or “Find anything”, then choose “Create Room” or “Create Space” if offered. In a room that supports sub-rooms, open its menu (⋯) and choose “New Sub-room” if you have permission.",
+      "answer": "Open the command palette with Ctrl+K or ⌘K or “Find anything”, then choose “Create Room” or “Create Space” if offered. In a room that supports sub-rooms, open the room menu (“More Options”, ⋮) and choose “New Sub-room” if you have permission.",
       "id": "create-room-or-space",
       "keywords": [
         "new chat",
@@ -7286,7 +7286,7 @@
       "question": "How do I start a direct message with a person or an agent?"
     },
     {
-      "answer": "Open the message’s “More Options” (⋯) and choose “Edit Message” on your own editable message. Choose “Delete” when you are allowed to remove the message, and confirm.",
+      "answer": "Open the message’s “More Options” (⋮) and choose “Edit Message” on your own editable message. Choose “Delete” when you are allowed to remove the message, and confirm.",
       "id": "edit-delete-message",
       "keywords": [
         "correct",
@@ -7297,7 +7297,7 @@
       "question": "How do I edit or delete a message?"
     },
     {
-      "answer": "If the filter bar is hidden in Compact view, use the filter icon in the room header or look for “Thread filters” or “Thread filters (active)” in the room menu (“More Options”, ⋯). Use “Time” to narrow by recent activity or “Filters” to choose what to show. In the list layout, click the sort button (“Natural” or “Last Reply”) to change the order.",
+      "answer": "If the filter bar is hidden in Compact view, use the filter icon in the room header or look for “Thread filters” or “Thread filters (active)” in the room menu (“More Options”, ⋮). Use “Time” to narrow by recent activity or “Filters” to choose what to show. In the list layout, click the sort button (“Natural” or “Last Reply”) to change the order.",
       "id": "filter-threads",
       "keywords": [
         "narrow",
@@ -7317,7 +7317,7 @@
       "question": "How do I filter or sort threads in a room?"
     },
     {
-      "answer": "When offered in an open thread, “Fork thread” under “Thread options” (⋯) branches from the latest message. To branch from an earlier sent message, look for “Fork from here” in its “More Options” (⋯) menu. Send the draft’s first message to create a separate thread without changing the original.",
+      "answer": "When offered in an open thread, “Fork thread” under “Thread options” (⋯ or ⋮) branches from the latest message. To branch from an earlier sent message, look for “Fork from here” in its “More Options” (⋮) menu. Send the draft’s first message to create a separate thread without changing the original.",
       "id": "fork-thread",
       "keywords": [
         "split",
@@ -7329,7 +7329,7 @@
       "question": "How do I branch a thread from an earlier message?"
     },
     {
-      "answer": "With a supported Mac and an eligible agent, use “Give Mac Access” in the room header or room menu (“More Options”, ⋯), or “Mac Access” if access is already active. In the Mac app, choose the agent, then “Choose limits...” to set limits or “Allow Full Access” to allow full access.",
+      "answer": "With a supported Mac and an eligible agent, use “Give Mac Access” in the room header or room menu (“More Options”, ⋮), or “Mac Access” if access is already active. In the Mac app, choose the agent, then “Choose limits...” to set limits or “Allow Full Access” to allow full access.",
       "id": "give-mac-access",
       "keywords": [
         "pair",
@@ -7347,7 +7347,7 @@
       "question": "How do I give an agent access to my Mac?"
     },
     {
-      "answer": "Choose “Not for me” in “Thread options” (⋯) to hide the thread from your lists until you are mentioned or reply to it. To bring it back manually, open the thread and choose “Stop ignoring”.",
+      "answer": "Choose “Not for me” in “Thread options” (⋯ or ⋮) to hide the thread from your lists until you are mentioned or reply to it. To bring it back manually, open the thread and choose “Stop ignoring”.",
       "id": "ignore-thread",
       "keywords": [
         "silence",
@@ -7360,7 +7360,7 @@
       "question": "How do I stop following a thread or make it show up again?"
     },
     {
-      "answer": "If you have permission to invite, choose “Invite” in the room menu (“More Options”, ⋯). Search by name or Matrix ID, use People or Agents to narrow the list, and choose “Invite” beside the result.",
+      "answer": "If you have permission to invite, choose “Invite” in the room menu (“More Options”, ⋮). Search by name or Matrix ID, use People or Agents to narrow the list, and choose “Invite” beside the result.",
       "id": "invite-to-room",
       "keywords": [
         "add",
@@ -7378,7 +7378,7 @@
       "question": "How do I invite a person or an agent to a room?"
     },
     {
-      "answer": "Open the room menu (“More Options”, ⋯), select “Jump to Time”, choose the date and time, and press “Open Timeline”.",
+      "answer": "Open the room menu (“More Options”, ⋮), select “Jump to Time”, choose the date and time, and press “Open Timeline”.",
       "id": "jump-to-date",
       "keywords": [
         "calendar",
@@ -7395,7 +7395,7 @@
       "question": "How do I jump to messages on a certain date?"
     },
     {
-      "answer": "Choose “Leave Room” in the room menu (“More Options”, ⋯) and confirm with “Leave” (or “Leave and forget” if you turned on forgetting). If you just want to hide the room without leaving it, use “Archive Room” instead.",
+      "answer": "Choose “Leave Room” in the room menu (“More Options”, ⋮) and confirm with “Leave” (or “Leave and forget” if you turned on forgetting). If you just want to hide the room without leaving it, use “Archive Room” instead.",
       "id": "leave-room",
       "keywords": [
         "quit",
@@ -7417,7 +7417,7 @@
       "question": "How do I log out of Chat?"
     },
     {
-      "answer": "For one room and its threads, choose “Mark as Read” in the room menu (“More Options”, ⋯). To mark the rooms listed across Home as read, choose “Mark as Read” in “Home Options” (⋯). Chat also marks an open conversation as read when you are at its latest messages and the app is in focus.",
+      "answer": "For one room and its threads, choose “Mark as Read” in the room menu (“More Options”, ⋮). To mark the rooms listed across Home as read, choose “Mark as Read” in “Home Options” (⋮). Chat also marks an open conversation as read when you are at its latest messages and the app is in focus.",
       "id": "mark-as-read",
       "keywords": [
         "unread",
@@ -7428,7 +7428,7 @@
       "question": "How do I mark one room or all rooms as read?"
     },
     {
-      "answer": "Choose “Message Search” in the room menu (“More Options”, ⋯), or press Ctrl+Shift+F or ⌘⇧F to search across rooms. Message search skips encrypted rooms.",
+      "answer": "Press Ctrl+Shift+F or ⌘⇧F to search messages in all your rooms, or choose “Message Search” in the room menu (“More Options”, ⋮) for one room. The server cannot search encrypted rooms, so “Message Search” is not available there. The shortcut and “Find anything” still find encrypted messages that are saved and readable on this device, unless “Search downloaded history” is turned off in Settings → Storage & offline.",
       "id": "message-search",
       "keywords": [
         "find",
@@ -7438,15 +7438,29 @@
       ],
       "links": [
         {
+          "destination": "dialog/command-palette",
+          "params": {
+            "mode": "messages"
+          },
+          "title": "Find anything"
+        },
+        {
           "destination": "page/search",
           "params": {},
           "title": "Message Search"
+        },
+        {
+          "destination": "settings/storage",
+          "params": {
+            "setting": "recall"
+          },
+          "title": "Search downloaded history"
         }
       ],
       "question": "How do I search messages? Does it work in encrypted rooms?"
     },
     {
-      "answer": "When canvases are enabled and you have one to view, look for Canvases in the sidebar. In a conversation with a canvas, use “Show Canvas” or the Canvases chooser in the header or the room menu (“More Options”, ⋯).",
+      "answer": "When canvases are enabled and you have one to view, look for Canvases in the sidebar. In a conversation with a canvas, use “Show Canvas” or the Canvases chooser in the header or the room menu (“More Options”, ⋮).",
       "id": "open-canvas",
       "keywords": [
         "artifact",
@@ -7463,7 +7477,7 @@
       "question": "Where can I find the canvases an agent made?"
     },
     {
-      "answer": "When you can pin a thread, choose “Pin thread” in “Thread options” (⋯) to keep it at the top of its list or section. To label a thread you can edit, use “Edit tags” or the tag controls in that menu, then use the tag filter to find labeled threads.",
+      "answer": "When you can pin a thread, choose “Pin thread” in “Thread options” (⋯ or ⋮) to keep it at the top of its list or section. To label a thread you can edit, use “Edit tags” or the tag controls in that menu, then use the tag filter to find labeled threads.",
       "id": "pin-and-tag-thread",
       "keywords": [
         "label",
@@ -7483,7 +7497,7 @@
       "question": "How do I pin or tag a thread?"
     },
     {
-      "answer": "If you have permission, choose “Pin Message” in the message’s “More Options” (⋯) to add it to “Pinned Messages” in the room header or room menu (“More Options”, ⋯). “Pin thread” in “Thread options” (⋯) instead keeps the whole thread at the top of its list or section.",
+      "answer": "If you have permission, choose “Pin Message” in the message’s “More Options” (⋮) to add it to “Pinned Messages” in the room header or room menu (“More Options”, ⋮). “Pin thread” in “Thread options” (⋯ or ⋮) instead keeps the whole thread at the top of its list or section, and adds its first message to the pinned messages.",
       "id": "pin-message",
       "keywords": [
         "stick",
@@ -7500,7 +7514,7 @@
       "question": "What is the difference between pinning a message and pinning a thread?"
     },
     {
-      "answer": "Open the room menu (“More Options”, ⋯) and choose Room Settings → General. Press “Edit” to change the name or topic, then “Save”; use “Upload” for the picture. These buttons only appear if you are allowed to change them.",
+      "answer": "Open the room menu (“More Options”, ⋮) and choose Room Settings → General. Press “Edit” to change the name or topic, then “Save”; use “Upload” for the picture. These buttons only appear if you are allowed to change them.",
       "id": "rename-room",
       "keywords": [
         "name",
@@ -7520,9 +7534,10 @@
       "question": "How do I rename a room or change its topic or picture?"
     },
     {
-      "answer": "Click “Undo” while the notice is still up. Otherwise, in Compact view, use the filter icon in the room header or room menu (“More Options”, ⋯) if the filter bar is hidden. Go to “Filters” → “Visibility” and set “Status” to “Done” or “All”. On the thread’s card, choose “Thread options” (⋯) → “Reopen thread”.",
+      "answer": "Click “Undo” while the notice is still up. Otherwise, in Compact view, use the filter icon in the room header or room menu (“More Options”, ⋮) if the filter bar is hidden. Go to “Filters” → “Visibility” and set “Status” to “Done” or “All”. On the thread’s card, choose “Thread options” (⋯) → “Reopen thread”.",
       "id": "reopen-thread",
       "keywords": [
+        "undo",
         "restore",
         "disappeared",
         "bring back"
@@ -7540,7 +7555,7 @@
       "question": "I resolved a thread by accident. How do I get it back?"
     },
     {
-      "answer": "Open “Reply stats” in the reply’s toolbar or its “More Options” (⋯) menu. This appears when the reply has run details; costs and token counts are only shown when available.",
+      "answer": "Open “Reply stats” in the reply’s toolbar or its “More Options” (⋮) menu. This appears when the reply has run details; costs and token counts are only shown when available.",
       "id": "reply-cost",
       "keywords": [
         "price",
@@ -7572,7 +7587,7 @@
       "question": "How do I reply in a thread?"
     },
     {
-      "answer": "In the message’s “More Options” (⋯), choose “Report a bug” if your server accepts bug reports. Otherwise, when developer tools are on, “Download bug report” saves a local report instead.",
+      "answer": "In the message’s “More Options” (⋮), choose “Report a bug” if your server accepts bug reports. Otherwise, when developer tools are on, “Download bug report” saves a local report instead.",
       "id": "report-a-bug",
       "keywords": [
         "broken",
@@ -7584,7 +7599,7 @@
       "question": "How do I report a problem with a message or a reply?"
     },
     {
-      "answer": "For a thread you can change that isn’t pinned, choose “Resolve” in “Thread options” (⋯). With nothing typed in the composer, use Ctrl+Shift+Enter or ⌘⇧↵ in the open thread when resolving is available. To get it back immediately, use “Undo” on the notice.",
+      "answer": "For a thread you can change that isn’t pinned, choose “Resolve” in “Thread options” (⋯ or ⋮). With nothing typed in the composer, use Ctrl+Shift+Enter or ⌘⇧↵ in the open thread when resolving is available. To get it back immediately, use “Undo” on the notice.",
       "id": "resolve-thread",
       "keywords": [
         "finish",
@@ -7605,7 +7620,7 @@
       "question": "How do I resolve a thread, and what is the shortcut?"
     },
     {
-      "answer": "Open the room menu (“More Options”, ⋯) and choose Room Settings → General. Beside “Room Encryption”, press “Enable” and confirm with “Enable E2E Encryption”; this needs permission in the room. Encryption can never be turned off again in that room.",
+      "answer": "Open the room menu (“More Options”, ⋮) and choose Room Settings → General. Beside “Room Encryption”, press “Enable” and confirm with “Enable E2E Encryption”; this needs permission in the room. Encryption can never be turned off again in that room.",
       "id": "room-encryption",
       "keywords": [
         "encrypted",
@@ -7624,7 +7639,7 @@
       "question": "How do I turn on encryption in a room, and can I turn it off again?"
     },
     {
-      "answer": "Open the room menu (“More Options”, ⋯), choose Notifications, and pick “Mute” or another mode. To get notifications for specific words, go to Settings → Notifications → “Keyword Messages” to add words that should notify you.",
+      "answer": "Open the room menu (“More Options”, ⋮), choose Notifications, and pick “Mute” or another mode. To get notifications for specific words, go to Settings → Notifications → “Keyword Messages” to add words that should notify you.",
       "id": "room-notifications",
       "keywords": [
         "silence",
@@ -7645,7 +7660,7 @@
       "question": "How do I mute a room or change notifications and keywords?"
     },
     {
-      "answer": "In a room that has triggers, look for “Triggers” and its count in the room header or room menu (“More Options”, ⋯). Expand a trigger to see what it runs; if you can manage it, use “Disable” or “Enable” when offered.",
+      "answer": "In a room that has triggers, look for “Triggers” and its count in the room header or room menu (“More Options”, ⋮). Expand a trigger to see what it runs; if you can manage it, use “Disable” or “Enable” when offered.",
       "id": "room-triggers",
       "keywords": [
         "automation",
@@ -7662,7 +7677,7 @@
       "question": "How do I see or switch off triggers for an agent?"
     },
     {
-      "answer": "On a sent message, open “More Options” (⋯) and choose “Save for later” or, if reminders are available, “Remind me” and pick a time. Find them in Activity under Saved or Reminders.",
+      "answer": "On a sent message, open “More Options” (⋮) and choose “Save for later” or, if reminders are available, “Remind me” and pick a time. Find them in Activity under Saved or Reminders.",
       "id": "save-or-remind-message",
       "keywords": [
         "bookmark",
@@ -7688,7 +7703,7 @@
       "question": "How do I save a message for later or set a reminder?"
     },
     {
-      "answer": "Chat cannot send your own draft later. Ask an agent to schedule a task for that time instead; an agent runs it, not your Chat composer. In a room with a MindRoom agent, look for “Scheduled tasks” and its count in the room header or room menu (“More Options”, ⋯) to see scheduled tasks.",
+      "answer": "Chat cannot send your own draft later. Ask an agent to schedule a task for that time instead; an agent runs it, not your Chat composer. In a room with a MindRoom agent, look for “Scheduled tasks” and its count in the room header or room menu (“More Options”, ⋮) to see scheduled tasks.",
       "id": "scheduled-tasks",
       "keywords": [
         "send later",
@@ -7706,7 +7721,7 @@
       "question": "Can I schedule a message to send automatically tomorrow at 9?"
     },
     {
-      "answer": "For a room, choose “Copy Link” in the room menu (“More Options”, ⋯). For a thread, use “Copy thread link” in “Thread options” (⋯); for a sent message, choose “Copy Link” in its “More Options” (⋯) menu. Paste the copied link where you want to share it.",
+      "answer": "For a room, choose “Copy Link” in the room menu (“More Options”, ⋮). For a thread, use “Copy thread link” in “Thread options” (⋯ or ⋮); for a sent message, choose “Copy Link” in its “More Options” (⋮) menu. Paste the copied link where you want to share it.",
       "id": "share-link",
       "keywords": [
         "permalink",
@@ -7785,7 +7800,7 @@
       "question": "What are the keyboard shortcuts for Settings?"
     },
     {
-      "answer": "In a room with a MindRoom agent, toggle “Show Tool Calls” in the room menu (“More Options”, ⋯) for that room or in the open thread’s “Thread options” (⋯) for just that thread. Set the app-wide default in Settings → Agents & servers → “Show Tool Calls”; a thread choice overrides the room, and a room choice overrides that default.",
+      "answer": "In a room with a MindRoom agent, toggle “Show Tool Calls” in the room menu (“More Options”, ⋮) for that room or in the open thread’s “Thread options” (⋮) for just that thread. Set the app-wide default in Settings → Agents & servers → “Show Tool Calls”; a thread choice overrides the room, and a room choice overrides that default.",
       "id": "show-tool-calls",
       "keywords": [
         "logs",
@@ -7822,7 +7837,7 @@
       "question": "How do I choose which buttons show in the sidebar?"
     },
     {
-      "answer": "For tomorrow morning, choose “Tomorrow 09:00” under “Thread options” (⋯) → “Snooze”. Pinned or resolved threads cannot be snoozed.",
+      "answer": "For tomorrow morning, choose “Tomorrow 09:00” under “Thread options” (⋯ or ⋮) → “Snooze”. Pinned or resolved threads cannot be snoozed.",
       "id": "snooze-thread",
       "keywords": [
         "later",
@@ -7940,7 +7955,7 @@
       "question": "What do the marks on a thread card mean?"
     },
     {
-      "answer": "A thread uses the start of its first message as the title until it has a summary. To name it yourself, choose “Edit summary” in “Thread options” (⋯) when offered.",
+      "answer": "A thread uses the start of its first message as the title until it has a summary. To name it yourself, choose “Edit summary” in “Thread options” (⋯ or ⋮) when offered.",
       "id": "thread-titles",
       "keywords": [
         "rename",

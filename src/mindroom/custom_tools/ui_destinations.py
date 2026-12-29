@@ -502,7 +502,7 @@ def search_ui_destinations(
     words = _words(query)
     terms = _terms(words)
     candidates = catalog.guides if kind is None and words else ()
-    exact = next((guide for guide in candidates if words in {_words(guide.question), _words(guide.id)}), None)
+    exact = next((guide for guide in candidates if words == _words(guide.question)), None)
     matches = [exact] if exact is not None else _rank_guides(candidates, terms)
     bases = {entry.id: entry for entry in catalog.destinations if not entry.fixed_params}
     guides: list[dict[str, object]] = []

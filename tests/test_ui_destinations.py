@@ -206,10 +206,11 @@ def test_discovery_topics_can_be_reused_verbatim() -> None:
     assert found["guides"] == []
     assert found["topics"] == list(dict.fromkeys([*questions, *(entry.title for entry in catalog.destinations)]))
     for guide in catalog.guides:
-        for query in (guide.question, guide.id):
-            result = search_ui_destinations(query)
-            assert [match["question"] for match in result["guides"]] == [guide.question]
-            assert "topics" not in result
+        result = search_ui_destinations(guide.question)
+        assert [match["question"] for match in result["guides"]] == [guide.question]
+        assert "topics" not in result
+    # A guide's ID is ordinary keywords, not its question.
+    assert search_ui_destinations("snooze thread")["topics"]
     assert "Message Spacing" in found["topics"]
     assert search_ui_destinations("Message Spacing")["results"][0]["title"] == "Message Spacing"
 
