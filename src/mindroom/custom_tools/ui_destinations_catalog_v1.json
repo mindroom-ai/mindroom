@@ -7016,7 +7016,7 @@
       "question": "What does Activity show?"
     },
     {
-      "answer": "Open “Usage” in the sidebar; if you hid that button, use “Home Options” (⋮) in “Home”. The page shows the last 7 days for everyone using that MindRoom, not a monthly total or only your share: “7-day est. spend”, “Subscription quotas”, and “Where usage goes”. The button appears only when a connected MindRoom reports usage, and spending only when it has cost estimates.",
+      "answer": "Open “Usage” in the sidebar; if you hid that button, use “Home Options” (⋮) in “Home”. Activity and spending there cover the last 7 days, so there is no monthly total. “My Codex accounts” shows the activity and quota of your own Codex connections; the rest is for everyone using that MindRoom, with “7-day est. spend” and, for plans with limits, “Subscription quotas”. Each part appears only when a connected MindRoom reports it, and amounts are estimates, not bills.",
       "id": "ai-spending",
       "keywords": [
         "cost",
@@ -7026,7 +7026,9 @@
         "usage",
         "limits",
         "quota",
-        "tokens"
+        "tokens",
+        "codex",
+        "subscription"
       ],
       "links": [
         {
