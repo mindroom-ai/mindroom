@@ -278,14 +278,14 @@ class TurnIngress:
         # response short or show that it waits for this agent. Nor may an event whose send goes on: its last event says
         # whom the send is for, and interrupts for all of it.
         mode = facts.mid_turn_mode(event)
-        may_be_for_me = not self.deps.turn_policy.not_for_this_agent(
+        may_be_for_me = not submission_is_open(event.source) and not self.deps.turn_policy.not_for_this_agent(
             room,
             event.source,
             target,
             envelope,
             steering=conversations.is_requester_steer(envelope, mode),
         )
-        if may_be_for_me and not submission_is_open(event.source):
+        if may_be_for_me:
             ticket.notice = conversations.reserve_waiting_human_message(
                 target=target,
                 response_envelope=envelope,
@@ -494,6 +494,8 @@ class TurnIngress:
             # An answer to an interactive question never waits as a follow-up, and its dispatch releases no notice.
             return
         event = pending_event.event
+        if submission_is_open(event.source):
+            return
         target = self.deps.resolver.build_message_target(
             room_id=room.room_id,
             thread_id=key.thread_id,

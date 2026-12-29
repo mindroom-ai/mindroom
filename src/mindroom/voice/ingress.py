@@ -156,7 +156,8 @@ class VoiceIngress:
                 envelope = self.deps.resolver.build_envelope(event=normalized_event, facts=facts, target=voice_target)
                 conversations = self.deps.response_runner.lifecycle_coordinator
                 mode = facts.mid_turn_mode(normalized_event)
-                may_be_for_me = not self.deps.turn_policy.not_for_this_agent(
+                send_is_complete = not submission_is_open(normalized_event.source)
+                may_be_for_me = send_is_complete and not self.deps.turn_policy.not_for_this_agent(
                     room,
                     normalized_event.source,
                     voice_target,
@@ -177,7 +178,7 @@ class VoiceIngress:
                 # transcript. Without one, what the message says and whom it mentions stay unknown, and a send that goes
                 # on interrupts with its last event.
                 transcribed = normalized_event.source["content"].get(VOICE_RAW_AUDIO_FALLBACK_KEY) is not True
-                if may_be_for_me and not submission_is_open(normalized_event.source):
+                if may_be_for_me:
                     queued_notice_reservation = conversations.reserve_waiting_human_message(
                         target=voice_target,
                         response_envelope=envelope,

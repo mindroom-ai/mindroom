@@ -553,6 +553,8 @@ async def test_duplicate_route_or_original_does_not_stop_its_own_reply(
         ("self-mention", True),
         ("image", False),
         ("captioned-image", True),
+        ("closed-image", True),
+        ("closed-captioned-image", True),
         ("edit", False),
     ],
 )
@@ -575,6 +577,9 @@ async def test_steer_requires_the_running_responder(
         room.add_member(other, "Research", None)
     room.members_synced = True
     turn.bot.client.rooms[_ROOM] = room
+    turn.bot.client.download = AsyncMock(
+        return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
+    )
 
     async def arrive() -> None:
         content: dict[str, object] = {"msgtype": "m.text", "body": _STEER_TEXT}
@@ -582,15 +587,23 @@ async def test_steer_requires_the_running_responder(
             content["m.mentions"] = {"user_ids": [_AGENT_ID]}
         if case == "team-owned-by-other":
             content["m.mentions"] = {"user_ids": [_AGENT_ID, other]}
-        if case == "image":
+        if case in {"image", "closed-image", "closed-captioned-image"}:
+            image: dict[str, object] = {
+                "msgtype": "m.image",
+                "body": "Check the picture" if case == "closed-captioned-image" else "photo.png",
+                "filename": "photo.png",
+                "url": "mxc://localhost/photo",
+            }
+            if case != "image":
+                image[SUBMISSION_CONTENT_KEY] = {"id": "completed", "more": False}
             await _dispatch_room_message(
                 turn,
                 "$image",
                 2,
-                {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"},
+                image,
                 kind=EventKind.MEDIA,
             )
-            # A caption to someone else may arrive while the upload is still waiting.
+            # Only the unmarked upload can be the legacy companion of this text.
             room.add_member(other, "Research", None)
             content["m.mentions"] = {"user_ids": [other]}
         if case == "captioned-image":
@@ -620,6 +633,8 @@ async def test_steer_requires_the_running_responder(
         await drain_coalescing(turn.bot)
 
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
+    if case in {"closed-image", "closed-captioned-image"}:
+        assert not await turn.bot.journal_principal().is_pending("$image")
 
 
 @pytest.mark.usefixtures("tools")
@@ -664,10 +679,17 @@ async def test_bare_zip_uses_its_sent_mode(
 
 
 @pytest.mark.usefixtures("tools")
-@pytest.mark.parametrize("first_kind", ["m.image", "m.audio"])
-@pytest.mark.parametrize("recipient", ["other", "self"])
-@pytest.mark.parametrize("last_arrives", ["during reply", "after reply"])
-async def test_marked_media_waits_for_its_final_attachment_address(
+@pytest.mark.parametrize(
+    ("first_kind", "recipient", "last_arrives"),
+    [
+        ("m.image", "other", "during reply"),
+        ("m.audio", "self", "during reply"),
+        ("m.image", "self", "after reply"),
+        ("transcript", "other", "during reply"),
+        ("transcript", "self", "during reply"),
+    ],
+)
+async def test_marked_media_waits_for_its_final_part_address(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     first_kind: str,
@@ -682,30 +704,33 @@ async def test_marked_media_waits_for_its_final_attachment_address(
     room = _room(other)
     room.members_synced = True
     turn.bot.client.rooms[_ROOM] = room
-    turn.bot.config.voice.enabled = False
+    transcribed = first_kind == "transcript"
+    turn.bot.config.voice.enabled = transcribed
+    if transcribed:
+        address = "@general" if recipient == "other" else "@research"
+        monkeypatch.setattr("mindroom.voice.handler._handle_voice_message", AsyncMock(return_value=f"{address} listen"))
     turn.bot.client.download = AsyncMock(
         return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
     )
     first_id = "$first-part"
-    queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
     gate = turn.bot._coalescing_gate
-    early_interrupts: list[str] = []
 
     async def send_last() -> None:
         last = {
-            "msgtype": "m.image",
-            "body": "photo.png",
-            "url": "mxc://localhost/photo",
+            "msgtype": "m.text" if transcribed else "m.image",
+            "body": "Use the recording" if transcribed else "photo.png",
             "m.mentions": {"user_ids": [_AGENT_ID if recipient == "self" else other]},
             MID_TURN_MODE_KEY: "steer",
             SUBMISSION_CONTENT_KEY: {"id": "multipart", "more": False},
         }
-        await _dispatch_room_message(turn, _STEER, 3, last, kind=EventKind.MEDIA)
+        if not transcribed:
+            last["url"] = "mxc://localhost/photo"
+        await _dispatch_room_message(turn, _STEER, 3, last, kind=EventKind.MESSAGE if transcribed else EventKind.MEDIA)
 
     async def arrive() -> None:
         first = {
-            "msgtype": first_kind,
-            "body": "part.ogg" if first_kind == "m.audio" else "part.png",
+            "msgtype": "m.audio" if transcribed else first_kind,
+            "body": "part.png" if first_kind == "m.image" else "part.ogg",
             "url": "mxc://localhost/part",
             MID_TURN_MODE_KEY: "steer",
             SUBMISSION_CONTENT_KEY: {"id": "multipart", "more": True},
@@ -715,7 +740,7 @@ async def test_marked_media_waits_for_its_final_attachment_address(
         while gate.lanes.has_pending_source_event(first_id):  # noqa: ASYNC110 - wait for voice readiness and lane handoff
             await asyncio.sleep(0.001)
         assert gate.has_pending_source_event(first_id)
-        early_interrupts.extend(message.event_id for message in queue.interrupting_snapshot())
+        assert not turn.runner.lifecycle_coordinator._conversation_for(_target()).interrupting_snapshot()
         if last_arrives == "during reply":
             await send_last()
 
@@ -733,7 +758,6 @@ async def test_marked_media_waits_for_its_final_attachment_address(
     steers = recipient == "self" and last_arrives == "during reply"
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
-    assert not early_interrupts
     assert len(model.requests) == (2 if steers or recipient == "other" else 3)
     assert not turn.models["judge"].requests
     for event_id in (first_id, _STEER):

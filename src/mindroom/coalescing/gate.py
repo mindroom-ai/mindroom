@@ -46,17 +46,17 @@ from .cleanup import (
 from .ingress_lanes import IngressLanes, LaneSlot, ReceiptLaneKey
 from .policy import (
     QueueKind,
-    SubmissionMarker,
     pending_event_is_text,
     pending_events_sent_together,
     queue_kind,
     source_or_event_allows_room_scope_batching,
+    submission_continues,
     submission_is_open,
     submission_marker,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
     from mindroom.turn_store import TurnClaim
     from mindroom.turns.facts import RunIdentity
@@ -228,11 +228,10 @@ class CoalescingGate:
     caption (a continuous attachment stream extends the window without
     bound). A composer submission marks its events instead: one that says
     more is coming holds the batch up to a bound in place of the debounce
-    window, and the submission's last event completes it. Follow-up backlogs queued behind an active response are exempt:
-    they flush as soon as the conversation idles, since later ingress is
-    admitted under the conversation's live key and could never join the held
-    backlog. Each consecutive same-requester run flushes as its own turn, so
-    no sender's messages execute under another sender's identity. At the top
+    window, and the submission's last event completes it. Follow-up backlogs queued behind an active response otherwise
+    flush as soon as the conversation idles. Each consecutive same-requester run flushes as its own turn, but another
+    requester's message need not split a composer submission: the whole send takes its first part's place in the backlog.
+    No sender's messages execute under another sender's identity. At the top
     level of a thread-mode room, where each message starts its own
     conversation, only a burst whose messages were each sent within the
     debounce window of the previous one and that holds voice or media shares
@@ -661,18 +660,29 @@ class CoalescingGate:
         return gate.claimed_admissions
 
     @staticmethod
+    def _claim_turn(gate: _GateEntry, turn: list[_QueuedEvent]) -> list[_QueuedEvent]:
+        if all(queued is item for queued, item in zip(gate.queue, turn, strict=False)):
+            return CoalescingGate._claim_front_events(gate, len(turn))
+        # The parts of a marked send may surround another requester; leave everything else in receipt order.
+        claimed = {id(item) for item in turn}
+        gate.queue = deque(item for item in gate.queue if id(item) not in claimed)
+        gate.claimed_admissions = turn
+        return turn
+
+    @staticmethod
     def _clear_claimed_admissions(gate: _GateEntry, admissions: list[_QueuedEvent]) -> None:
         if gate.claimed_admissions is admissions:
             gate.claimed_admissions = []
 
     @staticmethod
-    def _insert_queued_event(gate: _GateEntry, admission: _QueuedEvent) -> None:
+    def _insert_queued_event(gate: _GateEntry, admission: _QueuedEvent) -> int:
         order = (admission.yields, admission.receipt_time)
         for index, queued in enumerate(gate.queue):
             if order < (queued.yields, queued.receipt_time):
                 gate.queue.insert(index, admission)
-                return
+                return index
         gate.queue.append(admission)
+        return len(gate.queue) - 1
 
     @staticmethod
     def _normal_run_length(
@@ -720,15 +730,6 @@ class CoalescingGate:
                 immediate_count = count
         return normal_count
 
-    @staticmethod
-    def _has_barrier_after_front_normal_run(
-        gate: _GateEntry,
-        *,
-        run_limit: int | None,
-    ) -> bool:
-        normal_count = CoalescingGate._live_run_length(gate.queue, run_limit=run_limit)
-        return normal_count < len(gate.queue) and not gate.queue[normal_count].yields
-
     def _turn_length(
         self,
         queued: Sequence[_QueuedEvent],
@@ -741,31 +742,60 @@ class CoalescingGate:
         count = self._live_run_length(queued, start, run_limit=run_limit, max_receipt_time=max_receipt_time)
         return self._same_run_identity_length(queued, start, count=count)
 
-    def _front_submission(self, gate: _GateEntry, *, run_limit: int | None) -> SubmissionMarker | None:
-        """Return the composer submission marker on the front turn's last event, if it carries one."""
-        count = self._turn_length(gate.queue, run_limit=run_limit)
-        return submission_marker(gate.queue[count - 1].pending_event) if count else None
-
-    def _front_turn_complete(self, gate: _GateEntry, *, run_limit: int | None) -> bool:
-        """Return whether the front turn is complete: another turn's event follows it, or it ends a submission or text."""
-        count = self._live_run_length(gate.queue, run_limit=run_limit)
-        if self._turn_length(gate.queue, run_limit=run_limit) < count:
-            return True
-        if (submission := self._front_submission(gate, run_limit=run_limit)) is not None:
-            return not submission.more
-        return (
-            count > 0
-            and pending_event_is_text(gate.queue[count - 1].pending_event)
-            and gate.queue[count - 1].pending_event.text_debounce_seconds <= 0
+    def _front_turn(
+        self,
+        key: CoalescingKey,
+        gate: _GateEntry,
+        *,
+        max_receipt_time: float | None = None,
+    ) -> list[_QueuedEvent]:
+        """Select the next turn without changing the remaining queue's receipt order."""
+        front = self._normal_front(gate)
+        if front is None or (max_receipt_time is not None and front.receipt_time > max_receipt_time):
+            return []
+        backlog = is_active_follow_up_coalescing_key(key)
+        if backlog and submission_is_open(front.pending_event.event.source):
+            return list(
+                self._submission_parts(
+                    front,
+                    islice(gate.queue, 1, None),
+                    interleaved=True,
+                    max_receipt_time=max_receipt_time,
+                ),
+            )
+        run_limit = None if backlog else self._run_limit(key, gate.queue)
+        run_length = self._normal_run_length if backlog else self._live_run_length
+        count = self._same_run_identity_length(
+            gate.queue,
+            count=run_length(gate.queue, run_limit=run_limit, max_receipt_time=max_receipt_time),
         )
+        return list(islice(gate.queue, count))
 
-    def _front_debounce_seconds(self, gate: _GateEntry, *, run_limit: int | None) -> float:
-        if (submission := self._front_submission(gate, run_limit=run_limit)) is not None and submission.more:
-            return _SUBMISSION_WAIT_SECONDS
-        count = self._live_run_length(gate.queue, run_limit=run_limit)
-        if count and pending_event_is_text(gate.queue[count - 1].pending_event):
-            return max(gate.queue[count - 1].pending_event.text_debounce_seconds, 0.0)
-        return max(self._debounce_seconds(), 0.0)
+    @staticmethod
+    def _submission_parts(
+        front: _QueuedEvent,
+        following: Iterable[_QueuedEvent],
+        *,
+        interleaved: bool = False,
+        max_receipt_time: float | None = None,
+    ) -> Iterator[_QueuedEvent]:
+        """Collect one open send through its final part, allowing other requesters in a shared backlog."""
+        yield front
+        for item in following:
+            if (
+                item.yields != front.yields
+                or CoalescingGate._queued_kind(item) is not QueueKind.NORMAL
+                or (max_receipt_time is not None and item.receipt_time > max_receipt_time)
+            ):
+                break
+            pending = item.pending_event
+            if interleaved and pending.event.sender != front.pending_event.event.sender:
+                continue
+            if not submission_continues(front.pending_event, pending):
+                break
+            yield item
+            if not submission_is_open(pending.event.source):
+                break
 
     @staticmethod
     def _front_normal_run_latest_receipt_time(
@@ -943,31 +973,34 @@ class CoalescingGate:
             timing_scope=event_timing_scope(pending_event.event.event_id),
         )
 
-    def _has_queued_submission(self, key: CoalescingKey, sender: str, submission_id: str) -> bool:
-        return any(
-            queued.event.sender == sender
-            and (marker := submission_marker(queued)) is not None
-            and marker.submission_id == submission_id
-            for queued in self._queued_pending_events(key)
-        )
+    def _has_open_submission(self, key: CoalescingKey, pending_event: PendingEvent) -> bool:
+        marker = submission_marker(pending_event)
+        if marker is None:
+            return False
+        for queued in reversed(self._queued_pending_events(key)):
+            if (
+                queued.event.sender == pending_event.event.sender
+                and queued.facts.run_identity == pending_event.facts.run_identity
+                and (previous := submission_marker(queued)) is not None
+                and previous.submission_id == marker.submission_id
+            ):
+                return previous.more
+        return False
 
     @staticmethod
-    def _release_captioned_notices(gate: _GateEntry, caption: _QueuedEvent) -> None:
-        """Stop the unaddressed events a message for someone else captions from interrupting this agent's reply.
-
-        They share that message's turn, which this agent skips.
-        """
-        captioned: list[PendingEvent] = []
-        run_identity = caption.pending_event.facts.run_identity
-        for queued in gate.queue:
-            if queued is caption:
-                break
+    def _release_legacy_upload_notices(gate: _GateEntry, index: int) -> None:
+        """Apply a legacy caption's address to only the adjacent unmarked uploads it can batch with."""
+        caption = gate.queue[index]
+        for queued in islice(reversed(gate.queue), len(gate.queue) - index, None):
             pending = queued.pending_event
-            if pending_event_addressing(pending) is None and pending.facts.run_identity == run_identity:
-                captioned.append(pending)
-            else:
-                captioned.clear()
-        for pending in captioned:
+            if (
+                queued.yields != caption.yields
+                or CoalescingGate._queued_kind(queued) is not QueueKind.NORMAL
+                or pending.facts.run_identity != caption.pending_event.facts.run_identity
+                or submission_marker(pending) is not None
+                or pending_event_addressing(pending) is not None
+            ):
+                break
             if pending.notice is not None:
                 pending.notice.release()
 
@@ -977,8 +1010,7 @@ class CoalescingGate:
             return key
         pending_event = ready_result.pending_event
         event = pending_event.event
-        marker = submission_marker(pending_event)
-        if marker is not None and self._has_queued_submission(key, event.sender, marker.submission_id):
+        if self._has_open_submission(key, pending_event):
             return key
         if pending_event.claim is not None and pending_event.claim.prepares_replay(key.room_id, key.thread_id):
             return key
@@ -990,9 +1022,7 @@ class CoalescingGate:
         )
         follow_up_key = active_follow_up_coalescing_key(key.room_id, key.thread_id)
         # An idle notification wakes the follow-up drain, but it may not have claimed its queue yet.
-        if not (active_response or preparing) and (
-            marker is None or not self._has_queued_submission(follow_up_key, event.sender, marker.submission_id)
-        ):
+        if not (active_response or preparing) and not self._has_open_submission(follow_up_key, pending_event):
             return key
         if (
             pending_event.facts.origin.blocks_unmentioned_managed_sender
@@ -1037,11 +1067,15 @@ class CoalescingGate:
             yields=pending_event.facts.origin.automation_origin is not None
             and (claim is None or not claim.prepares_replay(key.room_id, key.thread_id)),
         )
-        self._insert_queued_event(gate, admission)
-        if pending_event_addressing(pending_event):
-            self._release_captioned_notices(gate, admission)
+        index = self._insert_queued_event(gate, admission)
         self._schedule_drain(key, gate)
         kind = self._queued_kind(admission)
+        if (
+            kind is QueueKind.NORMAL
+            and submission_marker(pending_event) is None
+            and pending_event_addressing(pending_event)
+        ):
+            self._release_legacy_upload_notices(gate, index)
         path = self._enqueue_path(kind, pending_event)
         self._record_enqueue(
             key,
@@ -1094,98 +1128,49 @@ class CoalescingGate:
             return gate.queue[0]
         return None
 
-    async def _wait_for_debounce(
-        self,
-        gate: _GateEntry,
-        *,
-        run_limit: Callable[[], int | None],
-    ) -> _DebounceWaitResult:
-        """Wait for the live quiet window, returning early when the batch completes.
-
-        Ordinary text and the last event of a composer submission complete an
-        utterance and skip the wait. Adaptive text and media keep their
-        configured quiet windows, and an event that says its submission has more
-        to come waits the submission bound, until an immediate text message or
-        a submission's last event completes the utterance or a barrier appears.
-        """
+    async def _wait_for_debounce(self, key: CoalescingKey, gate: _GateEntry) -> _DebounceWaitResult:
+        """Use one submission hold in both live and follow-up queues; other busy follow-ups are ready at idle."""
         gate.phase = _GatePhase.DEBOUNCE
         front = self._normal_front(gate)
-        split_reply_led = front is not None and await self._wait_for_front_split_reply(gate)
-        if front is None or self._normal_front(gate) is not front:
-            gate.deadline = time.monotonic()
-            return _DebounceWaitResult(quiet_deadline=gate.deadline)
-        limit = run_limit()
-        debounce_seconds = self._front_debounce_seconds(gate, run_limit=limit)
-        if (
-            split_reply_led
-            or debounce_seconds <= 0
-            or self._is_shutting_down()
-            or gate.drain_all_requested
-            or self._front_turn_complete(gate, run_limit=limit)
-        ):
-            gate.deadline = time.monotonic()
-            return _DebounceWaitResult(quiet_deadline=gate.deadline)
-        quiet_deadline = (
-            self._front_normal_run_latest_receipt_time(
-                gate,
-                run_limit=limit,
-                debounce_seconds=debounce_seconds,
-            )
-            + debounce_seconds
-        )
-        if self._has_barrier_after_front_normal_run(gate, run_limit=limit):
-            gate.deadline = time.monotonic()
-            return _DebounceWaitResult(quiet_deadline=quiet_deadline)
-        gate.deadline = quiet_deadline
-        while True:
-            deadline = gate.deadline or time.monotonic()
-            woke = await self._wait_for_deadline(gate, deadline)
-            if self._normal_front(gate) is not front:
+        backlog = is_active_follow_up_coalescing_key(key)
+        split_reply_led = not backlog and front is not None and await self._wait_for_front_split_reply(gate)
+        while front is not None and self._normal_front(gate) is front:
+            if split_reply_led or self._is_shutting_down() or gate.drain_all_requested:
                 break
-            if not woke:
-                submission = self._front_submission(gate, run_limit=run_limit())
+            turn = self._front_turn(key, gate)
+            tail = turn[-1]
+            submission = submission_marker(tail.pending_event)
+            if submission is not None and submission.more:
+                quiet_deadline = tail.receipt_time + _SUBMISSION_WAIT_SECONDS
+                normal_count = self._normal_run_length(gate.queue, run_limit=None)
+            else:
+                if backlog or submission is not None:
+                    break
+                limit = self._run_limit(key, gate.queue)
+                normal_count = self._live_run_length(gate.queue, run_limit=limit)
+                if len(turn) < normal_count:
+                    break
+                debounce_seconds = (
+                    tail.pending_event.text_debounce_seconds
+                    if pending_event_is_text(tail.pending_event)
+                    else self._debounce_seconds()
+                )
+                if debounce_seconds <= 0:
+                    break
+                quiet_deadline = (
+                    self._front_normal_run_latest_receipt_time(gate, run_limit=limit, debounce_seconds=debounce_seconds)
+                    + debounce_seconds
+                )
+            if normal_count < len(gate.queue) and not gate.queue[normal_count].yields:
+                return _DebounceWaitResult(quiet_deadline=quiet_deadline)
+            gate.deadline = quiet_deadline
+            if not await self._wait_for_deadline(gate, quiet_deadline):
                 return _DebounceWaitResult(
                     quiet_deadline=quiet_deadline,
-                    timed_out_submission_id=(
-                        submission.submission_id if submission is not None and submission.more else None
-                    ),
+                    timed_out_submission_id=submission.submission_id if submission is not None else None,
                 )
-            limit = run_limit()
-            debounce_seconds = self._front_debounce_seconds(gate, run_limit=limit)
-            if self._front_turn_complete(gate, run_limit=limit):
-                break
-            if (
-                self._is_shutting_down()
-                or gate.drain_all_requested
-                or self._has_barrier_after_front_normal_run(gate, run_limit=limit)
-            ):
-                return _DebounceWaitResult(quiet_deadline=quiet_deadline)
-            quiet_deadline = (
-                self._front_normal_run_latest_receipt_time(
-                    gate,
-                    run_limit=limit,
-                    debounce_seconds=debounce_seconds,
-                )
-                + debounce_seconds
-            )
-            gate.deadline = quiet_deadline
         gate.deadline = time.monotonic()
         return _DebounceWaitResult(quiet_deadline=gate.deadline)
-
-    def _report_submission_timeout(self, key: CoalescingKey, gate: _GateEntry, *, run_limit: int | None) -> None:
-        """Report that a hold reached its bound with the front turn still saying more is coming."""
-        submission = self._front_submission(gate, run_limit=run_limit)
-        if submission is None or not submission.more:
-            return
-        logger.warning(
-            "coalescing_gate_submission_timed_out",
-            room_id=key.room_id,
-            thread_id=key.thread_id,
-            requester_user_id=coalescing_owner_log_label(key.owner),
-            submission_id=submission.submission_id,
-            pending_count=self._turn_length(gate.queue, run_limit=run_limit),
-            wait_seconds=_SUBMISSION_WAIT_SECONDS,
-        )
 
     async def _wait_for_front_split_reply(self, gate: _GateEntry) -> bool:
         """Wait while the split reply leading the queue misses segments, and return whether one leads it."""
@@ -1483,44 +1468,43 @@ class CoalescingGate:
         debounce_result: _DebounceWaitResult,
     ) -> None:
         front = self._normal_front(gate)
-        if front is None:
+        parallel_root = self._allows_parallel_root_preparation(key)
+        if front is None or (parallel_root and not await self._wait_for_root_preparation_capacity(gate, front)):
             return
-        # Follow-up owners have no receipt lane; only requester-owned bursts
-        # wait for same-sender lane work still resolving inside the window.
-        # A completed marked submission already received its final event in lane
-        # FIFO order, so any remaining lane work belongs to a later turn.
-        # An open submission that reached its bound still waits for matching
-        # in-flight lane work from the same submission, not unrelated later work.
-        run_limit = self._run_limit(key, gate.queue)
-        front_submission = self._front_submission(gate, run_limit=run_limit)
+        turn = self._front_turn(key, gate, max_receipt_time=debounce_result.quiet_deadline)
+        if not turn:
+            return
+        tail = turn[-1].pending_event
+        submission = submission_marker(tail)
+        # A final part already arrived in lane order. An open submission waits only for its own in-flight parts,
+        # using the sender's receipt lane even if the conversation's shared follow-up queue owns the ready events.
+        timed_out = debounce_result.timed_out_submission_id
         lane_key = ReceiptLaneKey.for_coalescing_owner(key.room_id, key.owner)
-        if lane_key is not None and not (front_submission is not None and not front_submission.more):
+        if timed_out is not None:
+            lane_key = ReceiptLaneKey(key.room_id, tail.facts.lane_requester_id)
+        if lane_key is not None and (submission is None or submission.more):
             admitted_lane_slot_ids = {id(queued.lane_slot) for queued in gate.queue if queued.lane_slot is not None}
             window_slots = self._lanes.undelivered_in_window(
                 lane_key,
                 before_or_at_receipt_time=debounce_result.quiet_deadline,
                 exclude_slot_ids=admitted_lane_slot_ids,
-                submission_id=debounce_result.timed_out_submission_id,
+                submission_id=timed_out,
             )
             if window_slots:
                 await self._wait_for_lane_slots(gate, window_slots)
                 return
 
-        if debounce_result.timed_out_submission_id is not None:
-            self._report_submission_timeout(key, gate, run_limit=run_limit)
-
-        parallel_root = self._allows_parallel_root_preparation(key)
-        if parallel_root and not await self._wait_for_root_preparation_capacity(gate, front):
-            return
-
-        candidate_count = self._turn_length(
-            gate.queue,
-            run_limit=self._run_limit(key, gate.queue),
-            max_receipt_time=debounce_result.quiet_deadline,
-        )
-        if candidate_count == 0:
-            return
-        claimed_admissions = self._claim_front_events(gate, candidate_count)
+        if timed_out is not None and submission is not None and submission.more:
+            logger.warning(
+                "coalescing_gate_submission_timed_out",
+                room_id=key.room_id,
+                thread_id=key.thread_id,
+                requester_user_id=tail.facts.lane_requester_id,
+                submission_id=submission.submission_id,
+                pending_count=len(turn),
+                wait_seconds=_SUBMISSION_WAIT_SECONDS,
+            )
+        claimed_admissions = self._claim_turn(gate, turn)
         if parallel_root:
             self._start_root_dispatch(key, gate, claimed_admissions)
         else:
@@ -1530,19 +1514,27 @@ class CoalescingGate:
 
     @staticmethod
     def _same_run_identity_length(queued: Sequence[_QueuedEvent], start: int = 0, *, count: int) -> int:
-        """Cap a run at its first change of run identity or addressing, so each turn runs as its own sender.
+        """Keep a marked multipart send together; otherwise cap a run at its first identity or addressing change.
 
         Uploads that mention nobody just before an addressing change stay with the message after them, their caption.
         """
         if count == 0:
             return 0
-        front_identity = queued[start].pending_event.facts.run_identity
+        front = queued[start]
+        if submission_is_open(front.pending_event.event.source):
+            following = islice(_iter_queued_from(queued, start), 1, count)
+            return sum(1 for _ in CoalescingGate._submission_parts(front, following))
+        front_identity = front.pending_event.facts.run_identity
         addressing: bool | None = None
         uploads_start: int | None = None
         for index, item in enumerate(islice(_iter_queued_from(queued, start), count)):
-            if item.pending_event.facts.run_identity != front_identity:
+            pending = item.pending_event
+            if pending.facts.run_identity != front_identity:
                 return index
-            event_addressing = pending_event_addressing(item.pending_event)
+            marker = submission_marker(pending)
+            if marker is not None and (marker.more or uploads_start is not None):
+                return index
+            event_addressing = pending_event_addressing(pending)
             if event_addressing is None:
                 uploads_start = index if uploads_start is None else uploads_start
                 continue
@@ -1551,26 +1543,6 @@ class CoalescingGate:
             addressing = event_addressing
             uploads_start = None
         return count
-
-    async def _dispatch_active_follow_up_backlog(self, key: CoalescingKey, gate: _GateEntry) -> bool:
-        """Dispatch the post-idle active-response backlog as receive-ordered per-run-identity batches."""
-        if not is_active_follow_up_coalescing_key(key):
-            return False
-        front = gate.queue[0]
-        if self._queued_kind(front) is not QueueKind.NORMAL:
-            return False
-
-        candidate_count = self._same_run_identity_length(
-            gate.queue,
-            count=self._normal_run_length(gate.queue, run_limit=None),
-        )
-        # A send still missing its last event keeps the hold it has in any queue, so it is not answered in pieces.
-        if candidate_count == 0 or submission_is_open(gate.queue[candidate_count - 1].pending_event.event.source):
-            return False
-
-        claimed_admissions = self._claim_front_events(gate, candidate_count)
-        await self._dispatch_claim(key, gate, claimed_admissions)
-        return True
 
     async def _drain_gate_iteration(self, key: CoalescingKey, gate: _GateEntry) -> None:
         drain_context = self._current_drain_context(gate)
@@ -1588,13 +1560,7 @@ class CoalescingGate:
         if await self._dispatch_front_barrier(key, gate, front):
             return
 
-        if await self._dispatch_active_follow_up_backlog(key, gate):
-            return
-
-        debounce_result = await self._wait_for_debounce(
-            gate,
-            run_limit=lambda key=key, entry=gate: self._run_limit(key, entry.queue),
-        )
+        debounce_result = await self._wait_for_debounce(key, gate)
         # A promotion can replace the front while either debounce wait is suspended.
         if not gate.queue or gate.queue[0] is not front:
             return

@@ -14,7 +14,8 @@ See [Steer, Queue and Auto](../configuration/threads.md#steer-queue-and-auto) fo
 Bas wants one rule for every message: a file, image or voice message steers, queues or goes to the judge exactly as text does, whether or not it has a caption or transcript.
 The 2026-12-24 backend had sent an unaddressed upload and untranscribed audio down the Auto path, because a later caption might address another agent; MindRoom Chat showed the Steer the person chose but the reply got a wrap-up notice instead.
 The addressee of a message sent as several events is known only from its last event, so the composer's `io.mindroom.submission` marker carries that protection instead of the media type: an event that says `more` neither interrupts nor is answered until the last event or the 10 second submission bound.
-An unmarked upload is a separate send and interrupts at once, because waiting for a caption that may never come would hold a Steer indefinitely; a caption for someone else that arrives while that upload still waits takes the upload with it.
+An unmarked upload can interrupt at once rather than holding a Steer for a caption that may never come; an adjacent unmarked caption for someone else can take the upload with it if the turn still waits.
+A marked send keeps its first part's place in the backlog even if another requester sends a message before its last part.
 Rejected: a timer or a per-send state machine that arms the earlier events later, because the last event's own mode already interrupts for the whole send.
 Limitation: an open submission whose last event is lost waits for the running reply to end, and under Auto the judge reads only the last event's text, never the earlier attachments.
 

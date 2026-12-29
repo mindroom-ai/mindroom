@@ -27,6 +27,7 @@ __all__ = [
     "pending_events_sent_together",
     "queue_kind",
     "source_or_event_allows_room_scope_batching",
+    "submission_continues",
     "submission_is_open",
     "submission_marker",
     "submission_marker_from_source",
@@ -91,6 +92,19 @@ def submission_marker(pending_event: PendingEvent) -> SubmissionMarker | None:
     return submission_marker_from_source(pending_event.event.source)
 
 
+def submission_continues(earlier: PendingEvent, later: PendingEvent) -> bool:
+    """Only the same sender and run identity can add to a still-open submission."""
+    opened, following = submission_marker(earlier), submission_marker(later)
+    return (
+        opened is not None
+        and opened.more
+        and following is not None
+        and opened.submission_id == following.submission_id
+        and earlier.event.sender == later.event.sender
+        and earlier.facts.run_identity == later.facts.run_identity
+    )
+
+
 def pending_events_sent_together(earlier: PendingEvent, later: PendingEvent, *, window_seconds: float) -> bool:
     """Return whether two events were sent within one burst window of each other, or by one composer submission.
 
@@ -98,13 +112,7 @@ def pending_events_sent_together(earlier: PendingEvent, later: PendingEvent, *, 
     delivers a backlog at once, so a send burst compares the homeserver's
     origin timestamps. An event without one is never proven to share a burst.
     """
-    earlier_submission = submission_marker(earlier)
-    later_submission = submission_marker(later)
-    if (
-        earlier_submission is not None
-        and later_submission is not None
-        and earlier_submission.submission_id == later_submission.submission_id
-    ):
+    if submission_continues(earlier, later):
         return True
     earlier_ms = normalize_timestamp_ms(earlier.event.server_timestamp)
     later_ms = normalize_timestamp_ms(later.event.server_timestamp)

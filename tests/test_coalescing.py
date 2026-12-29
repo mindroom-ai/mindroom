@@ -140,6 +140,7 @@ def _text_event(
     origin_server_ts: int,
     *,
     submission: object = None,
+    sender: str = "@user:localhost",
 ) -> nio.RoomMessageText:
     """Build one plain Matrix text event, carrying a composer submission marker when one is given."""
     content: dict[str, object] = {"body": body, "msgtype": "m.text"}
@@ -149,7 +150,7 @@ def _text_event(
         {
             "content": content,
             "event_id": event_id,
-            "sender": "@user:localhost",
+            "sender": sender,
             "origin_server_ts": origin_server_ts,
             "room_id": "!room:localhost",
             "type": "m.room.message",
@@ -1053,7 +1054,7 @@ async def test_thread_caption_promotes_only_the_upload_burst_it_started() -> Non
     await _admit_ready(gate, room_key, _image_pending("$earlier-extra:localhost", 910_100))
     await _admit_ready(gate, room_key, _pending(_text_event("$immediate:localhost", "room text", 999_900)))
     await _admit_ready(gate, room_key, _image_pending("$first:localhost", 1_000_000, submission=_open()))
-    await _admit_ready(gate, room_key, _image_pending("$second:localhost", 1_000_100))
+    await _admit_ready(gate, room_key, _image_pending("$second:localhost", 1_000_100, submission=_open()))
     await _admit_ready(gate, room_key, _image_pending("$third:localhost", 1_040_000))
     await _admit_ready(gate, room_key, _image_pending("$fourth:localhost", 1_040_100))
     room_queue = gate._gates[room_key].queue
@@ -2643,30 +2644,66 @@ async def test_active_follow_up_backlog_ignores_debounce_gaps_after_idle() -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("last_arrives", [True, False], ids=["last event", "bound"])
+@pytest.mark.parametrize("ending", ["caption", "bound", "in-flight-voice"])
 async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    last_arrives: bool,
+    ending: str,
 ) -> None:
-    """A send queued behind a reply without its last event is not answered in pieces once that reply has ended."""
-    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.15)
+    """Bob cannot split Alice's send or extend its hold; a voice received in time can finish preparing."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.1)
     gate, batches = _recording_gate(0.0)
     key = active_follow_up_coalescing_key("!room:localhost", "$thread:localhost")
-    expected = ["$upload:localhost"]
+    alice_key = requester_coalescing_key(key.room_id, key.thread_id, "@user:localhost")
+    upload, caption, bob = "$upload:localhost", "$caption:localhost", "$bob:localhost"
+    release = asyncio.Event()
 
     with capture_logs() as logs:
-        await _admit_ready(gate, key, _image_pending(expected[0], 1_000_000, submission=_open()))
-        await asyncio.sleep(0.05)
-        assert batches == []
-        if last_arrives:
-            expected.append("$caption:localhost")
-            await _admit_ready(gate, key, _pending(_text_event(expected[1], "look", 1_000_010, submission=_final())))
-        await _wait_for(lambda: bool(batches))
+        opening = _image_pending(upload, 1_000_000, submission=_open())
+        opening.event = replace(opening.event, active_follow_up=True)
+        await _admit_ready(gate, key, opening)
+        await _admit_ready(
+            gate,
+            key,
+            make_pending_event(
+                _text_event(bob, "Bob's request", 1_000_010, sender="@bob:localhost", submission=_final()),
+                opening.room,
+                source_kind=MESSAGE_SOURCE_KIND,
+                active_follow_up=True,
+            ),
+        )
+        if ending == "in-flight-voice":
+            lane = ReceiptLaneKey(key.room_id, "@user:localhost")
+            slot = gate.enter_lane(lane, submission_id="upload-1")
+            voice = _voice_pending(caption, "look", 1_000_020, submission=_final())
+            gate.submit_lane_slot(
+                slot,
+                key=alice_key,
+                source_event_id=caption,
+                ready_task=asyncio.create_task(_ready_after(release, voice)),
+            )
+        try:
+            await asyncio.sleep(0.15 if ending == "in-flight-voice" else 0.03)
+            assert batches == []
+            if ending == "caption":
+                await _admit_ready(
+                    gate,
+                    alice_key,
+                    _pending(_text_event(caption, "look", 1_000_020, submission=_final())),
+                )
+        finally:
+            release.set()
+        await _wait_for(lambda: len(batches) >= 2)
 
-    assert [list(batch.handled_turn.source_event_ids) for batch in batches] == [expected]
+    expected = (upload,) if ending == "bound" else (upload, caption)
+    assert [
+        (batch.handled_turn.source_event_ids, batch.facts.run_requester_id, batch.active_follow_up) for batch in batches
+    ] == [
+        (expected, "@user:localhost", True),
+        ((bob,), "@bob:localhost", True),
+    ]
     timeouts = [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]
-    assert len(timeouts) == (0 if last_arrives else 1)
+    assert len(timeouts) == (1 if ending == "bound" else 0)
     await gate.drain_all()
 
 
