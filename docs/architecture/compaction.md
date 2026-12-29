@@ -77,6 +77,17 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   After a failed fork, backup summary models go before the original one, because its route just failed.
   A failure ends the compaction instead when policy forbids another request, when no route is left that could succeed, or when a retry would repeat work a hosted tool already started.
   Idle compaction never falls back, because it exists to use the cache while it is warm.
+- The destination history budget guides the generated summary body after reserving space for the replay wrapper.
+  This is prompt guidance, not a wire output limit: lowering `max_tokens` can truncate the handoff or leave no room for reasoning.
+  Guidance is omitted if it would prevent the same XML input or warm fork from fitting.
+  A cold tokenizer's byte bound still protects replay validation, but it can overstate the wrapper enough to make a positive replay budget look unusable.
+  A prompt target, including for a tighter retry, requires a measured wrapper.
+  When replay guidance applies, XML summaries carried into another chunk or produced by a smaller route are asked to leave extra room for new history.
+  Replay and rewrite checks still decide whether the whole summary may be used, and nothing saves a truncated response.
+  Run-local XML omits replay-budget guidance because the rewritten request has its own fit check.
+  A measured replay overrun gives a body budget after the wrapper, so the same XML input can use its one retry if tighter guidance fits and no provider work has committed.
+  A final rewrite must also fit beside the kept live content, which may already fill the window, so a rewrite rejection does not trigger a tighter retry even though an eligible fallback can still produce a fitting rewrite.
+  A provider output-limit stop calls for smaller input rather than tighter guidance because the draft was truncated, not measured as an oversized replay summary.
 - The XML request turns off the provider's own retries, because the summary retry policy owns them, and the prompt cache, because a one-off summary never reuses its prefix.
 - On the Claude routes, the XML request leaves out the authored `thinking` setting, and on GitHub Copilot the `reasoning_effort`, because thinking spends the output budget the summary needs.
   A Claude effort level is still sent.
