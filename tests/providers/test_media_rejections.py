@@ -25,6 +25,7 @@ import openai
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from structlog.testing import capture_logs
 
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
@@ -56,7 +57,7 @@ from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
-from mindroom.providers.pipeline.media import _FALLBACK_MARKER
+from mindroom.providers.pipeline.media import _FALLBACK_MARKER, media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.tool_function import ToolValue
 from tests.agent_loop.helpers import run_loop, toolkit
@@ -79,7 +80,7 @@ from tests.providers.golden_support import (
 from tests.providers.openai_family_support import openai_family_adapter, provider_runtime, unsigned_jwt
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -641,19 +642,47 @@ async def test_chat_http_415_webp_rejection_transcodes_preserves_pdf_and_learns(
 
 
 @pytest.mark.asyncio
-async def test_chat_attributed_http_415_on_webp_transcodes_and_preserves_pdf(tmp_path: Path) -> None:
-    """An attributed HTTP 415 naming an image part transcodes the WebP to PNG and preserves the PDF."""
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_chat_attributed_http_415_on_webp_transcodes_and_preserves_pdf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    opt_out: bool,
+) -> None:
+    """An image-only rejection preserves PDF, and a live opt-out during transcode protects the retry log."""
     spec = FAMILIES["openai_chat"]
     webp = _webp_photo()
+    detail = "Unsupported Media Type: synthetic image detail"
     rejection = httpx.Response(
         415,
-        json={"error": {"message": "Unsupported Media Type", "param": "messages[0].content[1].image_url"}},
+        json={"error": {"message": detail, "param": "messages[0].content[1].image_url"}},
     )
     wire = Wire(rejection, spec.reply())
-    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    vetoed = False
+    transcode = webp_stage.transcode_webp_if
+
+    async def transcode_and_reload(check: bool, messages: Sequence[Message]) -> tuple[Sequence[Message], bool]:
+        nonlocal vetoed
+        result = await transcode(check, messages)
+        if check:
+            vetoed = opt_out
+        return result
+
+    monkeypatch.setattr(webp_stage, "transcode_webp_if", transcode_and_reload)
+    provider = WrappedProvider(
+        spec.adapter(tmp_path, wire),
+        partial(media_fallback_stream, fallback_prompt=INLINE_MEDIA_FALLBACK_PROMPT, payload_vetoed=lambda: vetoed),
+    )
     message = Message(role="user", content=_PROMPT, images=[webp], files=[_REPORT])
 
-    turn = await complete(provider, ModelRequest(messages=[message]))
+    with capture_logs() as logs:
+        turn = await complete(provider, ModelRequest(messages=[message]))
+
+    [warning] = [entry for entry in logs if entry["event"] == "Retrying model request after transcoding WebP images"]
+    if opt_out:
+        assert warning["error"] is None
+    else:
+        assert detail in warning["error"]
 
     assert (turn.content, len(wire.requests)) == ("ok", 2)
     assert user_parts(wire.body(0))[1]["image_url"]["url"].startswith("data:image/webp;base64,")

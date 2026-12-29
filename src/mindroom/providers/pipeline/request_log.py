@@ -11,7 +11,7 @@ import json
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from time import monotonic, time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
@@ -33,9 +33,9 @@ from mindroom.logging_config import get_logger
 from mindroom.model_usage import metrics_context_tokens
 from mindroom.providers.extra_kwargs import strip_sensitive_tool_maps
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
+from mindroom.providers.pipeline.wrapped import no_payload_veto
 from mindroom.redaction import redact_sensitive_data
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -67,11 +67,12 @@ class RequestLog:
     storage_root: Path
     codex_usage_scope: str | None = None
     claude_explicit_profile: bool = False
-    payload_vetoed: Callable[[], bool] = payload_logging_vetoed
+    payload_vetoed: Callable[[], bool] = no_payload_veto
 
     def _enabled_debug(self) -> DebugConfig | None:
         """Return the current logging settings unless either the global switch or an agent veto forbids writes."""
-        debug = self.debug() if callable(self.debug) else self.debug
+        source = self.debug
+        debug = cast("Callable[[], DebugConfig]", source)() if callable(source) else source
         return debug if debug.log_llm_requests and not self.payload_vetoed() else None
 
 

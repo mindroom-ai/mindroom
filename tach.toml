@@ -12626,7 +12626,6 @@ depends_on = ["mindroom.origins", "mindroom.providers.key_checks", "mindroom.pro
 [[modules]]
 path = "mindroom.providers.pipeline"
 depends_on = [
-    "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.constants",

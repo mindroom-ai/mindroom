@@ -36,6 +36,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.usage import add_usage
+from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
@@ -58,6 +59,8 @@ __all__ = [
     "Retry",
     "WrappedProvider",
     "attempts",
+    "no_payload_veto",
+    "provider_error_log_text",
     "with_carried_usage",
 ]
 
@@ -151,6 +154,16 @@ class WrappedProvider:
 
     def _projected(self, request: ModelRequest) -> ModelRequest:
         return request if self.projection is None else self.projection.rewrite(self.inner, request)
+
+
+def no_payload_veto() -> bool:
+    """Default for standalone stages with no owning runtime; the provider registry always supplies its own callback."""
+    return False
+
+
+def provider_error_log_text(error: Exception, *, omit: bool) -> str | None:
+    """Return bounded, credential-redacted provider diagnostics unless the caller vetoed payloads."""
+    return None if omit else redact_sensitive_text(str(error), max_length=500)
 
 
 @dataclass(frozen=True, slots=True)

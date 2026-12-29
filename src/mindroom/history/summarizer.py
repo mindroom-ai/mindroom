@@ -481,12 +481,10 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
         ):
             raise
-        error_fields = {
-            "error_type": type(exc).__name__,
-            "error": None if summarizer.payload_vetoed() else failure_text(exc),
-        }
+        error_type = type(exc).__name__
+        error = None if summarizer.payload_vetoed() else failure_text(exc)
         if state.fork_only:
-            log_outcome("Compaction fork failed", compaction_strategy="fork", **error_fields)
+            log_outcome("Compaction fork failed", compaction_strategy="fork", error_type=error_type, error=error)
             raise
         state.warm_failure = exc
         fork_fallback_reason = _fork_fallback_reason(exc)
@@ -494,7 +492,8 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             "Compaction fork failed; falling back to XML summary",
             compaction_strategy="xml",
             fork_fallback_reason=fork_fallback_reason,
-            **error_fields,
+            error_type=error_type,
+            error=error,
         )
         return None
 

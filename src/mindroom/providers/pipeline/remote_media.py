@@ -22,7 +22,6 @@ from mindroom.logging_config import get_logger
 from mindroom.public_fetch import PublicFetchError, fetch_public_url_with_tls_context
 from mindroom.redaction import redact_url_credentials
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -44,7 +43,7 @@ async def remote_media_stream(
     inner: ModelProvider,
     request: ModelRequest,
     *,
-    payload_vetoed: Callable[[], bool] = payload_logging_vetoed,
+    payload_vetoed: Callable[[], bool],
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` with every media URL ``inner`` does not send replaced by the bytes behind it.
 

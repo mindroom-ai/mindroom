@@ -831,6 +831,7 @@ class ResponseRunner:
                 vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
                 self.deps.logger.warning(
                     "contact_turn_preparation_failed",
+                    error_type=type(cause).__name__,
                     error=None if vetoed else str(cause),
                     **target.log_context,
                 )
@@ -3030,7 +3031,13 @@ class ResponseRunner:
         participation: ParticipationGate,
     ) -> SourceFate:
         """Quietly end a turn whose preparation failed before its participation decision, as its failed check."""
-        self.deps.logger.error("Response preparation skipped before participation", error=str(error), exc_info=error)
+        vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
+        self.deps.logger.error(
+            "Response preparation skipped before participation",
+            error_type=type(error).__name__,
+            error=None if vetoed else str(error),
+            exc_info=False if vetoed else error,
+        )
         claimed = await self._end_unanswered(
             request,
             participation_silence(participation),

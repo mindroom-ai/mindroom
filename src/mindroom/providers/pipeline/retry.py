@@ -26,10 +26,14 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.provider import TurnCompleted
 from mindroom.logging_config import get_logger
-from mindroom.providers.pipeline.wrapped import Retry, WrappedProvider, attempts
-from mindroom.redaction import redact_sensitive_text
+from mindroom.providers.pipeline.wrapped import (
+    Retry,
+    WrappedProvider,
+    attempts,
+    no_payload_veto,
+    provider_error_log_text,
+)
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -79,57 +83,30 @@ def _reissue(
         if budget.stalls >= _MAX_STALL_RETRIES:
             return None
         budget.stalls += 1
-        _log_retry(
-            error,
-            model_id=model_id,
-            reason=error.code,
-            payload_vetoed=payload_vetoed,
-            attempt=budget.stalls,
-            max_retries=_MAX_STALL_RETRIES,
-            delay_seconds=0.0,
+        reason, attempt, max_retries, delay = error.code, budget.stalls, _MAX_STALL_RETRIES, 0.0
+    else:
+        if budget.transient >= _MAX_TRANSIENT_RETRIES:
+            return None
+        hint = error.retry_after_seconds
+        delay = (
+            hint
+            if hint is not None and 0 < hint <= _MAX_RETRY_AFTER_SECONDS
+            else _retry_delay_seconds(budget.transient)
         )
-        return Retry(request)
-    if budget.transient >= _MAX_TRANSIENT_RETRIES:
-        return None
-    hint = error.retry_after_seconds
-    delay = (
-        hint if hint is not None and 0 < hint <= _MAX_RETRY_AFTER_SECONDS else _retry_delay_seconds(budget.transient)
-    )
-    budget.transient += 1
-    _log_retry(
-        error,
-        model_id=model_id,
-        reason="transient_error",
-        payload_vetoed=payload_vetoed,
-        attempt=budget.transient,
-        max_retries=_MAX_TRANSIENT_RETRIES,
-        delay_seconds=delay,
-    )
-    return Retry(request, delay)
-
-
-def _log_retry(
-    error: ProviderError,
-    *,
-    model_id: str,
-    reason: str,
-    attempt: int,
-    max_retries: int,
-    delay_seconds: float,
-    payload_vetoed: Callable[[], bool],
-) -> None:
-    """Log one reissued request as the documented operator event, the same fields for either reason."""
+        budget.transient += 1
+        reason, attempt, max_retries = "transient_error", budget.transient, _MAX_TRANSIENT_RETRIES
     logger.warning(
         "provider_request_retried",
         model_id=model_id,
         reason=reason,
         error_type=type(error).__name__,
         status_code=error.status_code,
-        error=None if payload_vetoed() else redact_sensitive_text(str(error), max_length=500),
+        error=provider_error_log_text(error, omit=payload_vetoed()),
         attempt=attempt,
         max_retries=max_retries,
-        delay_seconds=delay_seconds,
+        delay_seconds=delay,
     )
+    return Retry(request, delay)
 
 
 async def _fail_empty_incomplete(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
@@ -154,7 +131,7 @@ def retrying_stream(
     inner: ModelProvider,
     request: ModelRequest,
     *,
-    payload_vetoed: Callable[[], bool] = payload_logging_vetoed,
+    payload_vetoed: Callable[[], bool] = no_payload_veto,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request``, reissuing it after a retryable failure that came before the attempt committed.
 
@@ -186,7 +163,7 @@ def retrying_stream(
             model_id=identity.id,
             error_type=type(error).__name__,
             status_code=error.status_code,
-            error=None if payload_vetoed() else redact_sensitive_text(str(error), max_length=500),
+            error=provider_error_log_text(error, omit=payload_vetoed()),
         )
         return Retry(recovered)
 

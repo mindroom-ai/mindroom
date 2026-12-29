@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.coalescing.batch import (
@@ -2605,10 +2606,13 @@ class TestAgentBot(AgentBotTestBase):
         assert edit["m.new_content"]["body"] == "Selection answered"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("opt_out", [False, True])
     async def test_finalize_dispatch_failure_sends_terminal_error_message(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        *,
+        opt_out: bool,
     ) -> None:
         """Without a reply to show it, a setup failure is sent directly and recorded as the turn's answer before return."""
         config = self._config_for_storage(tmp_path)
@@ -2619,12 +2623,22 @@ class TestAgentBot(AgentBotTestBase):
         bot._delivery_gateway.send_text = AsyncMock(return_value="$error")
         _replace_turn_policy_deps(bot, delivery_gateway=bot._delivery_gateway)
 
-        resolution = await bot._interactive_selections._finalize_dispatch_failure(
-            target=MessageTarget.resolve("!test:localhost", "$thread_root", "$event"),
-            error=RuntimeError("boom"),
-            handled_turn=TurnRecord.create(["$event"], completed=False),
-            existing_event_id="$placeholder",
-        )
+        if opt_out:
+            live = config.model_copy(deep=True)
+            live.agents[bot.agent_name].log_llm_requests = False
+            bot.orchestrator.config = live
+        error = RuntimeError("boom")
+        with capture_logs() as logs:
+            resolution = await bot._interactive_selections._finalize_dispatch_failure(
+                target=MessageTarget.resolve("!test:localhost", "$thread_root", "$event"),
+                error=error,
+                handled_turn=TurnRecord.create(["$event"], completed=False),
+                existing_event_id="$placeholder",
+            )
+
+        [entry] = [log for log in logs if log["event"] == "agent_error"]
+        assert entry["error_type"] == "RuntimeError"
+        assert entry["error"] == (None if opt_out else repr(error))
 
         assert resolution == "$error"
         bot._delivery_gateway.send_text.assert_awaited_once_with(

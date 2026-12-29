@@ -46,10 +46,14 @@ from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_context import has_bound_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.providers.pipeline import webp
-from mindroom.providers.pipeline.wrapped import RequestProjection, Retry, attempts
-from mindroom.redaction import redact_sensitive_text
+from mindroom.providers.pipeline.wrapped import (
+    RequestProjection,
+    Retry,
+    attempts,
+    no_payload_veto,
+    provider_error_log_text,
+)
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
@@ -57,7 +61,7 @@ if TYPE_CHECKING:
     from mindroom.llm.errors import InlineFileRejection
     from mindroom.llm.media import Audio, Image, Video
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import MediaKind, ModelProvider, ModelRequest, StreamEvent
+    from mindroom.llm.provider import MediaKind, ModelIdentity, ModelProvider, ModelRequest, StreamEvent
 
     type _Media = Image | Audio | Video | File
 
@@ -351,7 +355,7 @@ def _narrowed_removal(
     sent: dict[str, MediaKind],
     known: frozenset[MediaKind],
     remaining: frozenset[MediaKind],
-    log: Callable[..., Any],
+    log: Callable[..., None],
     *,
     transcoded_webp: bool,
 ) -> tuple[frozenset[MediaKind], frozenset[str]] | None:
@@ -428,12 +432,30 @@ def _remember_successful_omissions(
         _LEARNED_UNSUPPORTED.setdefault(route, set()).update(learned)
 
 
+def _log_media_retry(
+    event: str,
+    *,
+    identity: ModelIdentity,
+    error: ProviderError,
+    payload_vetoed: Callable[[], bool],
+    **fields: object,
+) -> None:
+    logger.warning(
+        event,
+        provider=identity.provider,
+        model_id=identity.id,
+        status_code=error.status_code,
+        error=provider_error_log_text(error, omit=payload_vetoed()),
+        **fields,
+    )
+
+
 async def media_fallback_stream(
     inner: ModelProvider,
     request: ModelRequest,
     *,
     fallback_prompt: str,
-    payload_vetoed: Callable[[], bool] = payload_logging_vetoed,
+    payload_vetoed: Callable[[], bool] = no_payload_veto,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` with unsupported media replaced, transcoding WebP on format rejection, then stripping."""
     identity = inner.identity
@@ -463,13 +485,8 @@ async def media_fallback_stream(
             or error.code in _NOT_MEDIA_RELATED_CODES
         ):
             return None
-        log = partial(
-            logger.warning,
-            provider=identity.provider,
-            model_id=identity.id,
-            status_code=error.status_code,
-            error=None if payload_vetoed() else redact_sensitive_text(str(error), max_length=500),
-        )
+
+        log = partial(_log_media_retry, identity=identity, error=error, payload_vetoed=payload_vetoed)
         if (
             not state.checked_webp
             and state.failure is None

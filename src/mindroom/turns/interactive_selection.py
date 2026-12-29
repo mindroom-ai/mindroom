@@ -440,6 +440,7 @@ class InteractiveSelections:
         info = log_reply_error(
             error,
             self.deps.agent_name,
+            config=self.deps.response_runner.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,
         )
         error_info = info.to_wire()

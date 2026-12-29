@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 import structlog
+from structlog.testing import capture_logs
 
 from mindroom import logging_config
 from mindroom.constants import tracking_dir
@@ -1140,36 +1141,48 @@ def test_tool_call_records_omit_unmeasured_phases(tmp_path: Path) -> None:
 
 
 def test_record_tool_failure_logs_secondary_write_errors(tmp_path: Path) -> None:
-    """JSONL write failures should be logged without replacing the original record."""
+    """A synchronous append error leaves the original record intact but logs neither exception's text or chain."""
     runtime_paths = test_runtime_paths(tmp_path)
+    detail = "synthetic tool failure"
 
     with (
-        patch("mindroom.tool_system.tool_calls._append_tool_call_record", side_effect=OSError("disk full")),
-        patch("mindroom.tool_system.tool_calls.logger.exception") as mock_logger_exception,
+        patch(
+            "mindroom.tool_system.tool_calls._append_tool_call_record",
+            side_effect=OSError("synthetic write failure"),
+        ) as append,
+        capture_logs() as logs,
     ):
-        record = record_tool_failure(
-            tool_name="explode",
-            arguments={"api_key": "secret"},
-            error=RuntimeError("boom"),
-            timing=ToolCallTiming(result_ready_ms=10.0),
-            agent_name="code",
-            room_id="!room:localhost",
-            thread_id="$resolved-thread",
-            reply_to_event_id="$reply",
-            requester_id="@user:localhost",
-            session_id="session-1",
-            correlation_id="corr-write-fail",
-            channel="matrix",
-            runtime_paths=runtime_paths,
-        )
+        # The tool hook records raised failures from inside its exception handler.
+        try:
+            raise RuntimeError(detail)  # noqa: TRY301 - the append must run with an active tool exception
+        except RuntimeError as error:
+            record = record_tool_failure(
+                tool_name="explode",
+                arguments={},
+                error=error,
+                timing=ToolCallTiming(result_ready_ms=10.0),
+                agent_name="code",
+                room_id="!room:localhost",
+                thread_id="$resolved-thread",
+                reply_to_event_id="$reply",
+                requester_id="@user:localhost",
+                session_id="session-1",
+                correlation_id="corr-write-fail",
+                channel="matrix",
+                runtime_paths=runtime_paths,
+            )
 
+    append.assert_called_once_with(record, runtime_paths)
     assert record.tool_name == "explode"
     assert record.error_type == "RuntimeError"
-    mock_logger_exception.assert_called_once_with(
-        "Failed to persist tool failure record",
-        tool_name="explode",
-        correlation_id="corr-write-fail",
-    )
+    assert record.error_message == detail
+    [entry] = [log for log in logs if log["event"] == "Failed to persist tool failure record"]
+    assert entry["log_level"] == "error"
+    assert entry["tool_name"] == "explode"
+    assert entry["correlation_id"] == "corr-write-fail"
+    assert not entry.get("exc_info")
+    assert entry["error_type"] == "OSError"
+    assert "synthetic" not in str(entry)
 
 
 def test_record_tool_failure_skips_persistence_without_runtime_paths() -> None:

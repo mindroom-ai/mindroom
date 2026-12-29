@@ -1509,11 +1509,12 @@ async def test_generate_response_passes_resolved_correlation_id_to_ai_response(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("settlement_began", [False, True])
+@pytest.mark.parametrize(("settlement_began", "opt_out"), [(False, False), (False, True), (True, False)])
 async def test_a_judged_turn_that_fails_ends_quietly_only_until_its_settlement_begins(
     tmp_path: Path,
     *,
     settlement_began: bool,
+    opt_out: bool,
 ) -> None:
     """A judged turn that fails before its settlement began ends quietly as a failed check; after that, it raises."""
     runtime_paths = _runtime_paths(tmp_path)
@@ -1527,6 +1528,7 @@ async def test_a_judged_turn_that_fails_ends_quietly_only_until_its_settlement_b
     )
 
     async def fail(*_args: object, **_kwargs: object) -> None:
+        coordinator.deps.runtime.config.agents[bot.agent_name].log_llm_requests = False if opt_out else None
         msg = "delivery failed"
         raise RuntimeError(msg)
 
@@ -1558,3 +1560,15 @@ async def test_a_judged_turn_that_fails_ends_quietly_only_until_its_settlement_b
             # The check never decided, so the turn ends as a failed check, not a decline.
             ending = effects.await_args.args[0].ending
             assert ending == Suppressed(Suppression.PARTICIPATION_FAILED)
+            [log] = [
+                call
+                for call in bot.logger.error.call_args_list
+                if call.args == ("Response preparation skipped before participation",)
+            ]
+            if opt_out:
+                assert log.kwargs["error"] is None
+                assert not log.kwargs.get("exc_info")
+                assert log.kwargs["error_type"] == "RuntimeError"
+            else:
+                assert log.kwargs["error"] == "delivery failed"
+                assert isinstance(log.kwargs["exc_info"], RuntimeError)

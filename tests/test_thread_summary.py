@@ -66,9 +66,10 @@ from mindroom.post_response_effects import (
     apply_post_response_effects,
 )
 from mindroom.prompts import THREAD_SUMMARY_INSTRUCTIONS, THREAD_SUMMARY_KEEP_INSTRUCTIONS
+from mindroom.providers import registry as provider_registry
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.openai.schema import strict_response_schema
-from mindroom.thread_summary import automatic, generation, schedule
+from mindroom.thread_summary import automatic, schedule
 from mindroom.thread_summary.automatic import maybe_generate_thread_summary
 from mindroom.thread_summary.generation import (
     _CLIP_SEPARATOR,
@@ -1031,9 +1032,33 @@ class TestMaybeGenerateThreadSummary:
         self.room_state = _RoomState(user_id=self.client.user_id)
         self.room_state.serve(self.client)
         self.models: dict[str, ModelProvider] = {}
-        self.build_model_provider = generation.provider_registry.build_model_provider
+        self.build_model_provider = provider_registry.build_model_provider
         install_model_providers(monkeypatch, self.models)
         self.monkeypatch = monkeypatch
+
+    def _dispatch_deps(
+        self,
+        config: Config,
+        *,
+        agent_name: str,
+        agent_bots: dict[str, MagicMock] | None = None,
+        turn_policy: MagicMock | None = None,
+    ) -> MagicMock:
+        return MagicMock(
+            spec=TurnDispatchDeps,
+            runtime_paths=self.rp,
+            agent_name=agent_name,
+            runtime=MagicMock(
+                config=config,
+                client=self.client,
+                agent_reply_memberships=AgentReplyMembershipIndex(),
+                orchestrator=MagicMock(agent_bots=agent_bots or {}),
+            ),
+            resolver=MagicMock(deps=MagicMock(conversation_reader=self.conversation_reader)),
+            turn_policy=turn_policy or MagicMock(responder_candidates_for_room=AsyncMock(return_value=[])),
+            turn_store=MagicMock(),
+            visible_responses=MagicMock(settle_source_events_ignored=AsyncMock()),
+        )
 
     def _history(self, messages: Sequence[ResolvedVisibleMessage], *, thread_id: str = _THREAD) -> None:
         serve_conversation_reader(self.conversation_reader, messages, room_id=_ROOM, thread_id=thread_id)
@@ -1077,7 +1102,7 @@ class TestMaybeGenerateThreadSummary:
         persist_entity_accounts(config, self.rp)
         model = ModelConfig(provider="openai", api="chat_completions", id="test-model", api_key="test-key")
         config.models["default"] = model
-        self.monkeypatch.setattr(generation.provider_registry, "build_model_provider", self.build_model_provider)
+        self.monkeypatch.setattr(provider_registry, "build_model_provider", self.build_model_provider)
         wire = Wire(
             lambda _: streamed_reply(
                 {
@@ -1100,22 +1125,9 @@ class TestMaybeGenerateThreadSummary:
         if kind != "prompt":
             history.append(_make_thread_history(2)[1])
         self._history(history)
-        runtime = MagicMock(
-            config=config,
-            client=self.client,
-            agent_reply_memberships=AgentReplyMembershipIndex(),
-            orchestrator=MagicMock(agent_bots={}),
-        )
-        dispatcher = TurnDispatcher(
-            MagicMock(
-                spec=TurnDispatchDeps,
-                runtime=runtime,
-                runtime_paths=self.rp,
-                agent_name="helper",
-                resolver=MagicMock(deps=MagicMock(conversation_reader=self.conversation_reader)),
-                turn_policy=MagicMock(responder_candidates_for_room=AsyncMock(return_value=[])),
-            ),
-        )
+        deps = self._dispatch_deps(config, agent_name="helper")
+        runtime = deps.runtime
+        dispatcher = TurnDispatcher(deps)
         prompt = history[0] if kind == "prompt" else history[1]
         event = PreparedIngress(
             prompt.sender,
@@ -1180,10 +1192,8 @@ class TestMaybeGenerateThreadSummary:
                     "helper",
                     DeliveredResponse(event_id=_THREAD, body="Message 0"),
                 )
-            live = config.model_copy(deep=True)
-            if veto:
-                live.agents["helper"].log_llm_requests = False
-            runtime.config = live
+            runtime.config = config.model_copy(deep=True)
+            runtime.config.agents["helper"].log_llm_requests = False if veto else None
         assert await wait_for_background_tasks(owner=runtime)
 
         assert len(wire.requests) == 1
@@ -1378,23 +1388,14 @@ class TestMaybeGenerateThreadSummary:
         )
         active_threads = frozenset({_THREAD} if case in {"agent-active", "agent-active-no-candidates"} else ())
         responder_bot = MagicMock(active_thread_ids_for_room=MagicMock(return_value=active_threads))
-        deps = MagicMock(
-            spec=TurnDispatchDeps,
-            runtime_paths=self.rp,
+        deps = self._dispatch_deps(
+            config,
             agent_name="router",
-            runtime=MagicMock(
-                config=config,
-                client=self.client,
-                agent_reply_memberships=AgentReplyMembershipIndex(),
-                orchestrator=MagicMock(agent_bots={"helper": responder_bot} if responders or active_threads else {}),
-            ),
-            resolver=MagicMock(deps=MagicMock(conversation_reader=self.conversation_reader)),
+            agent_bots={"helper": responder_bot} if responders or active_threads else None,
             turn_policy=MagicMock(
                 is_room_steward=MagicMock(return_value=case != "not-steward"),
                 responder_candidates_for_room=AsyncMock(return_value=responders),
             ),
-            turn_store=MagicMock(),
-            visible_responses=MagicMock(settle_source_events_ignored=AsyncMock()),
         )
         deps.turn_store.handled_among = AsyncMock(return_value={event.event_id} if case == "handed-off" else set())
         dispatcher = TurnDispatcher(deps)

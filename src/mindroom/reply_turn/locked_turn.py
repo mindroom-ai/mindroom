@@ -263,6 +263,16 @@ class LockedTurns:
 
         return notify
 
+    def _log_attempt_exception(self, event: str, error: Exception) -> None:
+        """Keep an attempt's exception class even when the agent vetoes payloads and tracebacks."""
+        vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
+        self.deps.logger.error(
+            event,
+            error_type=type(error).__name__,
+            error=None if vetoed else str(error),
+            exc_info=False if vetoed else error,
+        )
+
     def _log_delivery_failure(self, *, response_kind: str, error: Exception) -> None:
         """Log one response delivery failure, omitting raw details for opted-out agents."""
         vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
@@ -582,13 +592,7 @@ class LockedTurns:
             try:
                 return await approval_suspension_handler(error)
             except Exception as suspension_error:
-                vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
-                self.deps.logger.exception(
-                    "approval_suspension_failed",
-                    error_type=type(suspension_error).__name__,
-                    error=None if vetoed else str(suspension_error),
-                    exc_info=not vetoed,
-                )
+                self._log_attempt_exception("approval_suspension_failed", suspension_error)
                 # The span's exit shows the failure unless the pause already committed, which hands the reply to its
                 # approval's failure settlement.
                 return FinalDeliveryOutcome(
@@ -600,13 +604,7 @@ class LockedTurns:
                 raise
             if participation is not None and participation.decline("run_failed_before_decision"):
                 # A failure before the participation decision stays quiet.
-                vetoed = payload_logging_vetoed(self.deps.runtime.config, self.deps.agent_name)
-                self.deps.logger.exception(
-                    "Response skipped before participation",
-                    error_type=type(error).__name__,
-                    error=None if vetoed else str(error),
-                    exc_info=not vetoed,
-                )
+                self._log_attempt_exception("Response skipped before participation", error)
                 return participation_silence(participation)
             self._log_delivery_failure(response_kind=response_kind, error=error)
             if isinstance(error, PausePresentationError):

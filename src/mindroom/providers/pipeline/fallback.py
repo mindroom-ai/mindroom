@@ -49,9 +49,9 @@ from mindroom.llm.provider import (
     json_output_prompt,
 )
 from mindroom.logging_config import get_logger
+from mindroom.providers.pipeline.wrapped import no_payload_veto, provider_error_log_text
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.runtime_context import payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
@@ -197,7 +197,7 @@ def _log_fallback(
         else None,
         status_code=error.status_code,
         provider=error.provider,
-        error=None if vetoed else redact_sensitive_text(str(error), max_length=500),
+        error=provider_error_log_text(error, omit=vetoed),
     )
 
 
@@ -243,7 +243,7 @@ async def _sendable(
             model=member.name,
             reason="unavailable",
             error_type=type(error).__name__,
-            error=None if payload_vetoed() else redact_sensitive_text(str(error), max_length=500),
+            error=provider_error_log_text(error, omit=payload_vetoed()),
         )
         return None
     if not fits:
@@ -302,7 +302,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     cooldown_key: str,
     connection: str | None = None,
     allow_fallback: FallbackEligibility | None = None,
-    payload_vetoed: Callable[[], bool] = payload_logging_vetoed,
+    payload_vetoed: Callable[[], bool] = no_payload_veto,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` on ``inner`` for ``model_name``, then on eligible ``chain`` members while models fail over.
 

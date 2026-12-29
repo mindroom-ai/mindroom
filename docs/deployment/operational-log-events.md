@@ -254,7 +254,7 @@ A call stopped together with its turn logs `error_type` `CancelledError`.
 | `tool_name` | Name of the tool function |
 | `agent_name` | Agent that made the call, or `null` |
 | `error_type` | Class name of the error the tool raised |
-| `error_message` | The error's message, with credentials redacted |
+| `error_message` | The error's message with credentials redacted, or a content-free failure summary when payload logging is vetoed |
 | `duration_ms` | Milliseconds from the call's start until it failed |
 | `correlation_id` | ID shared by the tool calls that answer one message |
 | `channel` | `matrix`, `openai_compat`, `headless`, `mcp`, or `null` |
@@ -363,7 +363,7 @@ A reply whose request fails every retry logs [`agent_error`](#agent_error).
 | `reason` | `transient_error` for a failure the provider or the network reported, `stream_stalled` for a [stream that went silent past its idle limit](../configuration/models.md#stalled-streams), or `stream_degenerate` for a stream that repeated the same output |
 | `error_type` | `RateLimited` for a throttled request, otherwise `ProviderUnavailable` |
 | `status_code` | HTTP status of the failure, `504` for a stalled stream, or `null` when there is none, as for a dropped connection |
-| `error` | The failure's message, redacted and truncated |
+| `error` | The failure's message, redacted and truncated, or `null` when payload logging is vetoed |
 | `attempt` | Number of this retry within its retry budget, starting at `1` |
 | `max_retries` | Retries allowed within that budget |
 | `delay_seconds` | Seconds waited before this retry: `0` for a stalled or repeating stream; for transient errors, the provider's `Retry-After` or Azure's `retry-after-ms` when it asked for at most a minute, otherwise a backoff that doubles with each retry |
@@ -380,7 +380,7 @@ Logged each time an agent's or team's reply fails and the user gets an error mes
 |-------|---------|
 | `agent` | Agent or team name |
 | `error_type` | Class name of the error that ended the reply |
-| `error` | The error's repr, with credentials redacted |
+| `error` | The error's repr with credentials redacted, or `null` when payload logging is vetoed |
 | `error_code` | MindRoom's code for a provider error that its type alone does not tell apart, such as `quota_exhausted` or `missing_api_key`, otherwise `null` |
 | `status_code` | HTTP status of a provider error, `401` for a credential failure MindRoom found before sending a request, or `null` when there is none or the error is not a provider error |
 | `provider` | Provider name of the model route for a provider error, otherwise `null` |
@@ -442,7 +442,8 @@ Credentials such as tokens, cookies, passwords, API keys, authorization headers,
 Set `agents.<name>.log_llm_requests: false` to omit that agent's provider request and response JSONL records and full-prompt diagnostics and to omit arguments, results, and error text from its tool-call diagnostics.
 The field is a nullable boolean: absent, `null`, and `true` follow the global setting and do not enable JSONL logging when it is off.
 When the global setting is on, opted-out tool calls still record timing and outcome without payloads; failure summaries are recorded even when it is off.
-The opt-out takes effect on config reload without restarting the agent or deleting any existing logs.
+Changing this field takes effect on config reload and does not delete existing logs.
+The change does not normally restart an agent, but an authored config change while a voice call is active can restart the bot handling that call.
 It covers calls made for the agent, including helper and fallback model calls and teams in which it participates, but data handed off to another named agent follows that agent's setting.
 It does not change model inputs, tool results, conversation history, user-visible tool traces, or usage and cost accounting, and does not redact all logs or control external providers or plugins.
 
