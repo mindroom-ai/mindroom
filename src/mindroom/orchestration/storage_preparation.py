@@ -1,4 +1,9 @@
-"""Bring a storage root to the current layout before anything in the process reads it."""
+"""Bring a storage root to the current layout before anything in the process reads it.
+
+Keep startup migration checks O(1) on converged volumes: use a format gate, receipt, or fixed-path probe.
+Retire pre-v2 convergence steps when MIN_SUPPORTED_STORAGE_FORMAT_VERSION reaches 2.
+Ongoing invariants do not depend on the storage stamp.
+"""
 
 from __future__ import annotations
 
@@ -62,29 +67,44 @@ async def prepare_runtime_storage(  # noqa: C901, PLR0912 - one ordered startup 
     primary_v2_converged = statuses[0].v2_converged
     # The session stores share the primary unless inspection found a distinct volume.
     session_v2_converged = statuses[-1].v2_converged
+
+    # Always-run invariant: validate workspace namespaces before deciding whether to relocate.
     relocate_agents = await run_blocking_until_complete(
         partial(needs_agent_state_migration, runtime_paths, initial_statuses=statuses),
     )
     relocation_blockers: list[str] = []
     blockers: list[str] = []
+
+    # Pre-v2 convergence: relocation prerequisites.
     if relocate_agents:
         await migrate_private_storage(runtime_paths)
         await migrate_state_root_records(runtime_paths, blockers=relocation_blockers)
+
+    # O(1) restart checks: receipts cover legacy snapshots and credential cleanups.
     await migrate_subagent_sessions(runtime_paths, blockers=blockers)
     await migrate_tool_credential_defaults(runtime_paths, blockers=blockers)
+
+    # Pre-v2 convergence: sweep the primary volume's knowledge index state.
     if not primary_v2_converged:
         await migrate_knowledge_index_state(runtime_paths, blockers=blockers)
+
+    # Always-run invariant: external worker mounts can outlive the storage format that created them.
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
     if relocation_blockers:
         return tuple(relocation_blockers)
     if start_probes is not None:
         start_probes()
+
+    # Pre-v2 convergence: relocate agent state after retiring worker mounts.
     if relocate_agents:
         await run_blocking_until_complete(migrate_agent_state, runtime_paths.storage_root)
-    # Receipts skip the old cleanups, not credential-store hardening. A failure to open the store is fatal.
+
+    # Always-run invariant: harden the credential directory. A failure to open the store is fatal.
     credentials = await run_blocking_until_complete(get_runtime_credentials_manager, runtime_paths)
     if credentials.unreadable_env_copy_count:
         blockers.append("legacy_env_credentials: unreadable stored credential documents")
+
+    # O(1) restart checks: probe fixed legacy file paths.
     if runtime_paths.control_state_root is not None:
         replay = external_trigger_replay_store(runtime_paths.control_state_root)
         try:
@@ -102,8 +122,11 @@ async def prepare_runtime_storage(  # noqa: C901, PLR0912 - one ordered startup 
     except (OSError, sqlite3.Error) as exc:
         blockers.append(f"reminders: {type(exc).__name__}")
         logger.warning("Reminders database migration skipped", error_type=type(exc).__name__)
+
     if before_conversion is not None:
         await before_conversion()
+
+    # Pre-v2 convergence: check retained SQLite on PostgreSQL. Live SQLite still prepares its stores on every boot.
     backend = session_database_settings(runtime_paths).backend
     if should_sweep_startup_sqlite(backend, session_v2_converged=session_v2_converged):
         await migrate_conversation_storage(
@@ -112,9 +135,13 @@ async def prepare_runtime_storage(  # noqa: C901, PLR0912 - one ordered startup 
             defer=backend == "postgres",
             completed=completed_conversations,
         )
+
+    # Path-sensitive migration: the receipt skips the record sweep unless the root moved or the work is pending.
     await run_blocking_until_complete(
         partial(migrate_legacy_attachments, runtime_paths.storage_root, blockers=blockers),
     )
+
+    # Pre-v2 convergence: sweep Docker worker metadata on the primary volume.
     if not primary_v2_converged:
         await run_blocking_until_complete(
             partial(migrate_docker_worker_metadata, runtime_paths, blockers=blockers),
@@ -132,8 +159,12 @@ async def prepare_configured_storage(
     """Convert configured stores before the runtime or its services use them."""
     statuses = initial_statuses or await run_blocking_until_complete(check_storage_format, runtime_paths)
     blockers: list[str] = []
+
+    # Team memory checks a receipt; Spotify probes credential paths for configured scopes.
     await migrate_team_memory(runtime_paths, config, blockers=blockers)
     await migrate_legacy_spotify_credentials(runtime_paths, config, blockers=blockers)
+
+    # Always-run invariant: PostgreSQL preflight, with the same session-volume gate for retained SQLite as above.
     await prepare_configured_conversation_storage(
         runtime_paths,
         config,
@@ -141,10 +172,13 @@ async def prepare_configured_storage(
         session_v2_converged=statuses[-1].v2_converged,
         completed=completed_conversations,
     )
+
     # PostgreSQL does not import SQLite history. Check the retained ledger's progress before certifying the volume.
     defer = session_database_settings(runtime_paths, config).backend == "postgres"
     await migrate_legacy_auto_flush_state(runtime_paths, config, blockers=blockers, defer=defer)
     await migrate_legacy_knowledge_graph_ingestion_state(runtime_paths, config, blockers=blockers, defer=defer)
+
+    # Probe a fixed path for Slack and the configured paths for Git before attempting adoption.
     await migrate_startup_slack_watches(runtime_paths, config, blockers=blockers)
     await migrate_legacy_knowledge_git_checkouts(runtime_paths, config, blockers=blockers)
     return tuple(blockers)

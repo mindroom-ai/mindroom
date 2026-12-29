@@ -88,20 +88,21 @@ MindRoom - AI agents that live in Matrix and work everywhere via bridges. The pr
 
 ### Migration Policy
 
-Assume there are no active responses when migrations run.
-Design migrations around that assumption rather than adding machinery to coordinate with active responses.
+Assume no active responses; don't coordinate migrations with them.
+Startup migrations must be O(1) on converged v2+ boots: no directory walks, per-record reads, or unindexed full-table scans.
+Gate pre-floor sweeps on `storage_format.json`, check one fixed path or index/PRAGMA, or use a path-keyed receipt only if moves matter; see `src/mindroom/orchestration/storage_preparation.py` and `tests/test_startup_convergence.py`.
 
 ### Legacy Compatibility Policy
 
-- All storage migrations run eagerly at startup, not on first use; no manual CLI commands or clicks. Readers that fill defaults during regular use (such as `exploration`) are not separate storage migrations. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
-- Ship a Convergence Bridge release that eagerly converts the target formats. Once active deployments have booted it, raise the declared upgrade floor to that tag, replace retired converters with compact, non-destructive `PermanentStartupError` refusals naming the bridge, and delete their `legacy_*.py` modules.
-- Isolate historical schemas (migrations, readers, and retired-field diagnostics) in `legacy_<subject>.py` beside their owner. Keep current-format validation, transactions, locking, authorization, and retries in the owner; small defaults can stay in their model.
-- Mark every substantive legacy rule, including small defaults and notes beside their owner, with one nearby comment starting `# LEGACY_COMPAT: <short description>`. Include:
-  - `Legacy format`: the old representation and when it applies.
-  - `Last legacy release`: the last stable native writer or typed model and its replacement release/format. Verify tags and history, not the last reader. Note unreleased, unversioned external input, no tagged model, or schema-based recovery explicitly.
-  - `Handling`: conversion, read, or refusal and its guarantees.
-  - `Coverage`: repo-relative regression tests, preferably node IDs.
-- Source comments own rule provenance; [migration architecture](docs/architecture/migrations.md) owns cross-cutting and dependency rules. Find rules with `rg -n -F 'LEGACY_COMPAT:' --glob '*.{py,yaml}'`.
+- Migrate at startup, not on first use or via CLI/UI. Runtime defaults (e.g. `exploration`) aren't migrations. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
+- Ship a Convergence Bridge to eagerly convert formats. After active deployments boot it, set the floor to its tag, replace retired converters with compact, non-destructive `PermanentStartupError` refusals naming it, and delete their `legacy_*.py`.
+- Isolate historical schemas (migrations, readers, retired-field diagnostics) in `legacy_<subject>.py` beside owners. Owners keep validation of current formats, transactions, locks, authorization, and retries; models may keep small defaults.
+- Tag every substantive legacy rule (even small defaults and owner notes) once nearby: `# LEGACY_COMPAT: <short description>` plus:
+  - `Legacy format`: old shape and applicability.
+  - `Last legacy release`: last stable native writer or typed model and replacement release/format. Verify against tags/history, not the last reader. Flag unreleased, unversioned external input, no tagged model, or schema-based recovery.
+  - `Handling`: conversion/read/refusal and guarantees.
+  - `Coverage`: repo-relative regression tests (prefer node IDs).
+- Source comments own provenance; [migration architecture](docs/architecture/migrations.md) owns cross-cutting and dependency rules, plus rule discovery.
 
 ### Security Trust Model
 
