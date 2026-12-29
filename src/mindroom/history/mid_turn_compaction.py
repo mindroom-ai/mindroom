@@ -1086,6 +1086,7 @@ async def _compact_scope(
         or replay_plan.num_history_runs is not None
         or replay_plan.num_history_messages is not None
         or live_request.native_compaction is not None
+        or (compaction.model.native_history_route is not None and not live_request.portable_replay)
         or _may_bind_prefix(compaction.model.capabilities)
         or has_in_turn_fallback(messages)
         or bool(active_model and active_model.fallbacks)

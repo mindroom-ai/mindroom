@@ -30,7 +30,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session, update_pruned_tool_outputs
-from mindroom.history.summary_message import is_compaction_summary
+from mindroom.history.summary_message import compaction_summary_text, is_compaction_summary
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOutcome
 from mindroom.llm.errors import ModelSafeguardRefusal
@@ -70,6 +70,7 @@ from tests.history_helpers import (
     seeded_storage,
     summary_rows_of,
 )
+from tests.providers.openai_family_support import responses_adapter
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.sessions import seed_session
@@ -656,7 +657,15 @@ def _pad_checkpoint_history(agent: _Resumable, *, start: int = 0) -> None:
 @pytest.mark.usefixtures("resume_probe")
 @pytest.mark.parametrize(
     "binding",
-    ["primary", "fallback", "possible primary", "configured fallback", "strict tool continuation"],
+    [
+        "primary",
+        "fallback",
+        "possible primary",
+        "configured fallback",
+        "strict tool continuation",
+        "provider-managed history",
+        "portable provider history",
+    ],
 )
 async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_resume(
     tmp_path: Path,
@@ -672,8 +681,14 @@ async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_res
         "claude_blocks": [{"type": "thinking", "thinking": "Check the measurement.", "signature": "synthetic"}],
     }
     strict_tool_continuation = binding == "strict tool continuation"
-    if not strict_tool_continuation:
+    nonportable_history = binding == "provider-managed history"
+    portable_replay = binding == "portable provider history"
+    provider_history = nonportable_history or portable_replay
+    signed_thinking = not (strict_tool_continuation or provider_history)
+    if signed_thinking:
         gate[-1].message.provider_data = thinking
+    if provider_history:
+        gate[-1].message.meta = replace(gate[-1].message.meta, portable_replay=portable_replay)
     if binding == "fallback":
         for turn in (fold[-1], gate[-1]):
             turn.message.meta = replace(turn.message.meta, fallback_model="strict-backup")
@@ -685,17 +700,20 @@ async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_res
                 (lambda _: binding == "primary") if binding in {"primary", "possible primary"} else None
             ),
         ),
+        native_history_route=responses_adapter(tmp_path, store=True).native_history_route if provider_history else None,
     )
     agent = _resumable(
         tmp_path,
         monkeypatch,
         model,
-        context_window=100_000,
+        context_window=None if nonportable_history else 100_000,
         summary_context_window=7_500,
         replays_history=True,
         with_compaction_tool=True,
         with_fallback=binding == "configured fallback",
     )
+    if portable_replay:
+        agent.build = replace(agent.build, request_template=replace(agent.build.request_template, portable_replay=True))
     _pad_checkpoint_history(agent)
     # Each historical run fits whole, but two runs do not fit the same summary request.
     counter = TokenCounter(estimate=lambda text: len(text) + 2_000 * text.count("<run "))
@@ -717,10 +735,18 @@ async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_res
     original = [m.content for m in model.requests[0].messages if m.from_history]
     assert len(original) == 4
     assert [m.content for m in paused_request.messages if m.from_history] == original
-    assert [m.content for m in resumed.messages if m.from_history] == original
-    if not strict_tool_continuation:
+    if signed_thinking:
         assert any(m.provider_data == thinking for m in resumed.messages)
-    assert summary_rows_of(agent.store, TEST_AGENT_SCOPE.key) == []
+    if provider_history:
+        assert paused_request.portable_replay is portable_replay
+        assert resumed.portable_replay is portable_replay
+        assert paused_request.native_compaction is None
+        assert resumed.native_compaction is None
+    expected_summaries = ["SUMMARY-1"] if portable_replay else []
+    assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == expected_summaries
+    assert [compaction_summary_text(m) for m in _summaries(resumed.messages) if m.from_history] == expected_summaries
+    resumed_history = [m.content for m in resumed.messages if m.from_history and not is_compaction_summary(m)]
+    assert resumed_history == (original[2:] if portable_replay else original)
 
 
 @pytest.mark.asyncio
