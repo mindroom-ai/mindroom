@@ -840,7 +840,8 @@ async def test_failed_mid_turn_compaction_keeps_pruned_output_recallable_on_appr
     assert "read_tool_output" in placeholder.get_content_string()
     [recall] = [m for m in after_lookup.messages if m.role == "tool" and m.tool_call_id == "recall"]
     assert raw in recall.get_content_string()
-    assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == ["SUMMARY-1", "SUMMARY-2"]
+    expected = ["SUMMARY-1", "SUMMARY-2"] if fold_before_approval else []
+    assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == expected
 
 
 @pytest.mark.asyncio

@@ -28,6 +28,7 @@ summary covered to replay (see ``tests/test_compaction_fuzz.py`` for the invaria
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
@@ -408,15 +409,17 @@ def append_compaction_chunk(
     summary: str,
     require_unmodified_tail: bool = False,
     fence_run: tuple[str, str | None] | None = None,
+    reject_paused: bool = False,
 ) -> int | None:
     """Return the id of a chunk appended against ``basis`` if it is still valid and the fenced run was not removed."""
     if require_unmodified_tail and basis.tail is None:
         return None
+    proof = basis.subset(included_run_ids, keep_tail_guard=require_unmodified_tail)
     return summary_rows.append_summary(
         storage,
         session_id=session.session_id,
         scope_key=owner_scope(session).key,
-        proof=basis.subset(included_run_ids, keep_tail_guard=require_unmodified_tail),
+        proof=replace(proof, reject_paused=True) if reject_paused else proof,
         summary=summary,
         fence_run=fence_run,
         session=session,

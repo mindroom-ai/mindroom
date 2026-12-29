@@ -771,6 +771,7 @@ async def compact_running_turn(
                 included_run_ids=tuple(run.run_id for run in chunk.included_runs),
                 summary=chunk.summary,
                 fence_run=(fold.run.run_id, fold.run.parent_run_id),
+                reject_paused=True,
             ),
             session_id=session.session_id,
         )

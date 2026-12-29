@@ -2416,6 +2416,10 @@ async def test_failed_mid_turn_fold_leaves_excerpted_history_replayable(
     assert session.runs[0].messages[0].content == "FIRST-HISTORY " + "note " * 250
 
 
+def _paused_checkpoint_neighbor() -> RunRecord:
+    return replace(_completed_run("PAUSED-HISTORY"), status=RunStatus.paused)
+
+
 def _apply_prefix_rebase_race(storage: ConversationStore, race: str) -> None:
     """Change the stored session after the first historical checkpoint, before the suffix is rebased."""
     session = storage.load_session("session-1")
@@ -2423,6 +2427,8 @@ def _apply_prefix_rebase_race(storage: ConversationStore, race: str) -> None:
     assert session.summary is not None
     if race == "tail":
         storage.save_run(session, _completed_run("TAIL-HISTORY"), record_usage=False)
+    elif race == "paused":
+        storage.save_run(session, _paused_checkpoint_neighbor(), record_usage=False)
     elif race == "rewrite":
         [run] = session.runs
         run.messages[0].content = "Rewritten history"
@@ -2451,7 +2457,7 @@ def _apply_prefix_rebase_race(storage: ConversationStore, race: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["tail", "same-text summary", "rewrite", "redaction"])
+@pytest.mark.parametrize("race", ["tail", "same-text summary", "rewrite", "redaction", "paused"])
 async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
     summary_calls: SummaryCalls,
@@ -2509,8 +2515,8 @@ async def test_mid_turn_prefix_rebase_keeps_only_the_original_basis(
         assert lifecycle.events[-1].failure_reason == "The conversation changed during compaction."
         if race == "redaction":
             assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
-        if race == "rewrite":
-            # The run kept its sequence and status. The next write rejects its changed messages against the frozen proof.
+        if race in {"rewrite", "paused"}:
+            # The next write checks both the frozen messages and whether an approval is pending.
             assert len(summary_calls.inputs) == 2
             assert "SECOND-HISTORY" in summary_calls.inputs[1]
             assert folded_run_ids(storage) == ["FIRST-HISTORY"]
@@ -2555,7 +2561,10 @@ async def test_cancelling_during_the_historical_write_keeps_the_prefix_without_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ineligible", ["limited replay", "focus", "oversize", "native replay"])
+@pytest.mark.parametrize(
+    "ineligible",
+    ["limited replay", "run limit", "message limit", "tool limit", "paused", "focus", "oversize", "native replay"],
+)
 async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
     summary_calls: SummaryCalls,
@@ -2565,6 +2574,16 @@ async def test_ineligible_historical_chunks_stay_in_memory_until_the_final_fold(
     config, paths, storage = chunked_scope
     if ineligible == "limited replay":
         config.agents["test_agent"].num_history_runs = 1
+    elif ineligible == "run limit":
+        config.agents["test_agent"].num_history_runs = 2
+    elif ineligible == "message limit":
+        config.agents["test_agent"].num_history_messages = 2
+    elif ineligible == "tool limit":
+        config.agents["test_agent"].max_tool_calls_from_history = 1
+    elif ineligible == "paused":
+        session = storage.load_session("session-1")
+        assert session is not None
+        storage.save_run(session, _paused_checkpoint_neighbor(), record_usage=False)
     model = ToolLoopModel(tool_rounds=5)
     if ineligible == "oversize":
         counter = model.token_counter

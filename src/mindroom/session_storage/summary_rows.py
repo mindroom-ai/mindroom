@@ -133,6 +133,7 @@ class FoldBasis:
     summary: str | None
     runs: tuple[AnyRunRecord, ...]
     pruned_tool_outputs: dict[str, int]
+    has_paused_run: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,11 +283,13 @@ def read_fold_basis(storage: ConversationStore, *, session: ConversationSession)
             if loaded is not None
             else {}
         )
+        has_paused_run = _has_paused_run(connection, names, session_id)
     return FoldBasis(
         proof=StoredPrefixProof(based_on=based_on, covered=tuple(covered)),
         summary=latest_summary,
         runs=runs,
         pruned_tool_outputs=pruned_tool_outputs,
+        has_paused_run=has_paused_run,
     )
 
 

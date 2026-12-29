@@ -100,6 +100,8 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - A scoped mid-turn fold can save an intermediate XML summary only when it covers whole runs from the start of the stored history and fits the reply's history budget on its own.
   The summary and the uncovered suffix together must also replay within the original stored history's estimated size, so a checkpoint does not consume more of the paused turn's resume budget.
   Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
+  Finite run, message, or tool-call limits also disable intermediate rows because a later replay can drop older messages but keep their summary.
+  A turn paused in the same session blocks intermediate rows, including when it pauses before the write starts.
   Intermediate rows are also disabled when native replay is enabled, the primary can bind signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
   An approval resume rebuilds history from storage, so saving an intermediate row could invalidate a native checkpoint or signed thinking that still depends on the old prefix.
   Saving stops at the first chunk that cannot be saved independently, including a chunk with a budget-truncated run or a replayed pruned inline result that an approval resume might no longer be able to look up.
