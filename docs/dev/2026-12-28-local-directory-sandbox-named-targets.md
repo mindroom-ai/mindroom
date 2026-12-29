@@ -9,5 +9,9 @@ Only the caller's workspace qualifies for the workspace exception to the hidden-
 The child uses the named target's configured model and AI trust zone, as in #5461, and gets only the confined shell.
 An explicit `mount_dir` intentionally shares the selected directory, including files it contains, without changing #5461's rules for inheriting attachments registered by the caller's turn.
 
+Confinement limits what the specialist can do, not who it is: a named child keeps the configured subagent identity template and the target's role and instructions, while a self-copy keeps its existing prompt and caller-authored persona behavior.
+Sandbox limits take precedence over any assumptions in the role or instructions about tools, workspace context, skills, or memory.
+Text resolved by the operator's configuration, including `!include_text`, is prompt input rather than a runtime file read, and does not grant access to other files or ambient context.
+
 This applies only to the non-Kubernetes Linux primary's Bubblewrap subagent mode.
 Kubernetes dedicated workers, off-cluster scratch workers, other worker backends, and macOS Seatbelt do not gain named directory mounts.

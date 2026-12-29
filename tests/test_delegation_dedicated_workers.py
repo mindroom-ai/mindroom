@@ -711,6 +711,7 @@ async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - 
     """Exercise the actual child response, shell-only tool surface, and persisted mount through the delegate API."""
     paths = _local_shell_paths(tmp_path / "runtime", {"PARENT_SECRET": "synthetic"})
     config = _local_config(paths)
+    config.agents["leader"].instructions = ["This is the caller's instruction."]
     workspace = agent_workspace_root_path(paths.storage_root, "leader")
     project = workspace / "project"
     project.mkdir(parents=True)
@@ -785,7 +786,8 @@ async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - 
         assert "local directory sandbox" in direct_failure_text(await tools.continue_subagent(subagent_id, "Again"))
     assert offered_tools(model)[:4] == [["run_shell_command"]] * 4
     assert offered_tools(model)[-1] == ["run_shell_command"]
-    assert "Keep it short." in system_prompts(model)[0]
+    assert system_prompts(model)[0].startswith("Keep it short.\n\n<your_role>")
+    assert "This is the caller's instruction." not in system_prompts(model)[0]
     assert "Internet is disabled" in system_prompts(model)[0]
     assert "Public internet via the HTTP/HTTPS proxy" in system_prompts(model)[-1]
     assert "run_shell_command" not in seen_tools
@@ -816,17 +818,25 @@ def test_named_local_directory_options(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_sandbox_available")
-async def test_named_local_mount_uses_caller_root_and_target_zone(
+async def test_named_local_mount_uses_caller_root_and_target_zone(  # noqa: PLR0915 - exercise one named delegate end to end
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The storage exception belongs to the caller; a wider named target keeps its model but not registered files."""
+    """The named shell keeps the target's configured identity in its zone without importing ambient files."""
     paths = _paths(tmp_path, _DOCKER)
     config = _named_local_config(paths)
     config.agents["leader"].allow_ai_tags = ["local"]
     config.agents["leader"].default_subagent_model = "default"
     config.agents["helper"].allow_ai_tags = ["remote"]
     config.agents["helper"].model = "helper-model"
+    config.agents["leader"].role = "Plan as the caller."
+    config.agents["leader"].instructions = ["This is the caller's instruction."]
+    config.agents["helper"].role = "Review as the specialist."
+    config.agents["helper"].instructions = ["Check the patch.", "Report tradeoffs."]
+    config.agents["helper"].context_files = ["notes.md"]
+    config.prompts["SUBAGENT_IDENTITY_CONTEXT_TEMPLATE"] = (
+        "Delegate: {display_name} ({agent_name}) for {caller}. {guidance}"
+    )
     config.models["default"].tags = ["local"]
     config.models["helper-model"] = ModelConfig(provider="openai", id="named-test-model", tags=["remote"])
     workspace = agent_workspace_root_path(paths.storage_root, "leader")
@@ -835,6 +845,7 @@ async def test_named_local_mount_uses_caller_root_and_target_zone(
     project.mkdir(parents=True)
     target_project = target_workspace / "project"
     target_project.mkdir(parents=True)
+    (target_workspace / "notes.md").write_text("Synthetic target workspace context")
     source = workspace / "registered.txt"
     source.write_text("Synthetic caller file outside the mount")
     identity = _identity()
@@ -872,6 +883,14 @@ async def test_named_local_mount_uses_caller_root_and_target_zone(
     assert stored["model_name"] == "helper-model"
     assert offered_tools(model) == [["run_shell_command"]]
     assert context.runtime_attachment_ids == [registered.attachment_id]
+    [prompt] = system_prompts(model)
+    assert "Delegate: Helper (helper) for `leader`." in prompt
+    assert "Review as the specialist." in prompt
+    assert "- Check the patch.\n- Report tradeoffs." in prompt
+    assert "Shell only;" in prompt
+    assert "Plan as the caller." not in prompt
+    assert "This is the caller's instruction." not in prompt
+    assert "Synthetic target workspace context" not in prompt
 
 
 def _revoke_local_grant(config: Config, agent_name: str, grant: str) -> None:
@@ -1172,11 +1191,13 @@ async def test_named_local_directory_continues_after_restart(tmp_path: Path, mon
     )
     await reserve_subagent_turn(pending, owner=owner, runtime_paths=paths)
     restarted = config.model_copy(deep=True)
+    restarted.agents["helper"].instructions = ["Use the reloaded specialist instructions."]
     resumed = ScriptedModel([calls(tool_call("run_shell_command", "read-again", args=read)), answer("Resumed")])
     ScriptedAgents({"helper": resumed}).install(monkeypatch)
     with tool_runtime_context(_delegate_runtime_context(restarted, paths, execution_identity=owner)):
         result = await _tools(restarted, paths).continue_subagent(subagent_id, "Read after restart")
     assert subagent_id_from_result(result) == subagent_id
     assert offered_tools(resumed) == [["run_shell_command"]] * 2
+    assert "Use the reloaded specialist instructions." in system_prompts(resumed)[0]
     [output] = [msg for msg in resumed.requests[-1].messages if msg.tool_call_id == "read-again"]
     assert "result" in str(output.content)

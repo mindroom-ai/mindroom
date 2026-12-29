@@ -2309,6 +2309,26 @@ def _create_sandbox_agent(
 
         toolkit = LocalSubagentShell(runtime_paths, worker_sandbox, authorize_launch)
         internet = "Public internet via the HTTP/HTTPS proxy." if worker_sandbox.network else "Internet is disabled."
+        confinement = (
+            f"{worker_sandbox.workspace_description()} Shell only; other host projects are not visible. "
+            f"Git is read-only: leave changes uncommitted. HOME is temporary per command. {internet}"
+        )
+        prompt = (
+            PromptSpec(
+                role=join_sections(
+                    (
+                        _subagent_context(config, agent_name, delegation_depth, (), channel=channel),
+                        agent_config.role,
+                        confinement,
+                        "Sandbox limits override any assumptions in your role or instructions about other tools, "
+                        "workspace context, skills, or memory.",
+                    ),
+                ),
+                instructions=tuple(agent_config.instructions),
+            )
+            if child.caller_agent_name != agent_name
+            else PromptSpec(persona=persona_prompt, role=confinement, instructions=())
+        )
         return AgentBuild(
             spec=AgentSpec(
                 id=agent_name,
@@ -2320,12 +2340,7 @@ def _create_sandbox_agent(
                 max_model_calls_per_turn=agent.max_model_calls_per_turn,
             ),
             model_name=model.model_name,
-            prompt=PromptSpec(
-                persona=persona_prompt,
-                role=f"{worker_sandbox.workspace_description()} Shell only; other host projects are not visible. "
-                f"Git is read-only: leave changes uncommitted. HOME is temporary per command. {internet}",
-                instructions=(),
-            ),
+            prompt=prompt,
             request_template=request_template,
             history_settings=agent.history_settings,
             surface=AgentSurface(mode="standard", worker_sandbox=worker_sandbox),
