@@ -147,6 +147,8 @@ class ChunkState:
     shrunk_budget_tokens: int | None = None
     fork_only: bool = False
     warm_failure: Exception | None = field(default=None, init=False)
+    # A failed attempt or a partial chunk is not a validated replacement for a rejected rewrite.
+    rewrite_fit_error: HistorySummaryBudgetError | None = field(default=None, init=False)
 
     def _xml_models(self) -> Iterator[SummaryModel]:
         """Try backups first after a failed warm fork, skipping the primary if XML cannot fix the failure."""
@@ -348,10 +350,17 @@ async def _validate_summary(
     max_summary_tokens: int | None,
     model: ModelProvider | None,
     validate_final_summary: Callable[[str], None] | None,
+    state: ChunkState,
 ) -> None:
     await _check_summary_budget(summary, max_summary_tokens, model)
-    if validate_final_summary is not None:
+    if validate_final_summary is None:
+        return
+    try:
         await asyncio.to_thread(validate_final_summary, summary)
+    except HistorySummaryBudgetError as error:
+        state.rewrite_fit_error = error
+        raise
+    state.rewrite_fit_error = None
 
 
 def _after_native_checkpoint(previous_summary: str | None, runs: Sequence[AnyRunRecord]) -> _SummarySource | None:
@@ -459,7 +468,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             reject_tool_calls=True,
             committed_work=committed_work,
         )
-        await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
+        await _validate_summary(summary, max_summary_tokens, model, validate_final_summary, state)
     except Exception as exc:
         if committed_work.is_set():
             raise
@@ -670,6 +679,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     max_summary_tokens if check_replay_fit else None,
                     model,
                     validate_final_summary if final_chunk else None,
+                    st,
                 )
             except Exception as exc:
                 if committed_work.is_set():
@@ -720,8 +730,9 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             st.warm_failure = None
             return SummaryChunk(summary, list(runs[:folded_count]), candidate.name, provider.identity.id)
 
-    if last_error is not None:
-        raise last_error
+    error = st.rewrite_fit_error or last_error
+    if error is not None:
+        raise error
     unfocused_budget = first.input_budget_tokens + summarizer.focus_tokens
     if summarizer.focus_tokens and (await build(unfocused_budget, first.estimate)).text:
         raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)

@@ -1482,6 +1482,32 @@ async def test_rewritten_request_over_the_limit_raises_the_summary_budget_error(
 
 
 @pytest.mark.asyncio
+async def test_automatic_run_local_rewrite_failure_survives_a_tighter_retry_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The active model's 4,000-token window is too small for an implicit summary fallback.
+    config, paths = _config(tmp_path)
+    summary = summary_model("x" * 20_000, TimeoutError(), default=None)
+    install_model_providers(monkeypatch, {"summary": summary})
+    model = ToolLoopModel(tool_rounds=5)
+    agent = _Agent(model, config, paths)
+
+    with pytest.raises(
+        HistorySummaryBudgetError,
+        match="Saved conversation summary exceeds the available history budget",
+    ):
+        await _run(agent, "Do the task")
+
+    initial, retry = summary.requests
+    assert retry.messages[-1].content == initial.messages[-1].content
+    assert retry.messages[0].content != initial.messages[0].content
+    assert len(model.requests) <= model.tool_rounds
+    assert not any(is_compaction_summary(message) for request in model.requests for message in request.messages)
+    assert [record.status for record in agent.records] == [RunStatus.error]
+
+
+@pytest.mark.asyncio
 async def test_rewritten_request_within_the_model_window_is_sent(
     tmp_path: Path,
     summary_calls: SummaryCalls,
@@ -3051,7 +3077,7 @@ async def test_run_local_oversized_rewrite_falls_back_to_active_model(
 ) -> None:
     config, paths = _config(tmp_path, enabled=not manual, context_window=8000, replay_window_tokens=4000)
     oversized = "x" * 32_000
-    primary = summary_model(oversized, oversized, default=None)
+    primary = summary_model(oversized, TimeoutError(), default=None)
     install_model_providers(monkeypatch, {"summary": primary})
     # Larger than the replay window, but small enough for the active model's window.
     recovered = "fact " * 3600
