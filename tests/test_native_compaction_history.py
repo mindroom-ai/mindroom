@@ -420,7 +420,7 @@ def test_resume_native_policy_distinguishes_missing_and_bounded_replay(
     tool_limit: int | None,
     keeps_native: bool,
 ) -> None:
-    """Only restore can use the recorded basis when the replay plan is unknown."""
+    """With no replay plan, restore keeps the checkpoint but rebase drops it."""
     model = responses_adapter(tmp_path, store=False)
     native = model.native_compaction_settings(threshold=1024, history_generation="", allow_authored=False)
     assert native is not None
