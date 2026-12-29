@@ -216,7 +216,7 @@ def test_discovery_topics_can_be_reused_verbatim() -> None:
 
 
 def test_discovery_guides_have_copyable_links_and_their_own_limit(guide_catalog: dict[str, str]) -> None:
-    """Guide links and destination links bind to the same conversation; only destinations heed limit."""
+    """Guide links and destination links bind to the same conversation; only destinations heed limit and kind."""
     result = search_ui_destinations("room people", limit=1, room_id="!room:example.org", thread_id="$root")
     assert result["guides"] == [
         {
@@ -230,9 +230,9 @@ def test_discovery_guides_have_copyable_links_and_their_own_limit(guide_catalog:
     assert [guide["question"] for guide in search_ui_destinations("thread", limit=1)["guides"]] == [
         guide_catalog[guide_id] for guide_id in ("pin-thread", "resolve-thread", "snooze-thread")
     ]
-    filtered = search_ui_destinations("thread", kind="room_setting")
-    assert filtered["guides"] == []
-    assert "topics" not in filtered
+    unfiltered, filtered = (search_ui_destinations("thread", kind=kind) for kind in (None, "room_setting"))
+    assert {entry["kind"] for entry in filtered["results"]} <= {"room_setting"}
+    assert (filtered["guides"], filtered["topics"]) == (unfiltered["guides"], unfiltered["topics"])
 
 
 @pytest.mark.parametrize(

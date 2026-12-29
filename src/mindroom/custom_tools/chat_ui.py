@@ -444,7 +444,7 @@ class ChatUITools(Toolkit):
 
         Args:
             query: Question, keywords, or destination ID.
-            kind: Filter by destination kind without guides.
+            kind: Filter destinations by kind.
             limit: Maximum destinations (1 to 25).
 
         """

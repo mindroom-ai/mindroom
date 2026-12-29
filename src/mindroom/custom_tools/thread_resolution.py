@@ -96,8 +96,6 @@ class ThreadResolutionTools(Toolkit):
 
         - `resolve`: mark `thread_id` (omit for active thread) as resolved and end any active snooze.
         - `reopen`: remove resolved state from `thread_id` (omit for active thread).
-
-        A thread the user cannot find is not the active one: explain how to find it, or ask for its link.
         """
         if (
             error := validate_action_params("thread_resolution", action, _ALLOWED_PARAMS, {"thread_id": thread_id})

@@ -501,7 +501,7 @@ def search_ui_destinations(
     catalog = _load_catalog()
     words = _words(query)
     terms = _terms(words)
-    candidates = catalog.guides if kind is None and words else ()
+    candidates = catalog.guides if words else ()
     exact = next((guide for guide in candidates if words == _words(guide.question)), None)
     matches = [exact] if exact is not None else _rank_guides(candidates, terms)
     bases = {entry.id: entry for entry in catalog.destinations if not entry.fixed_params}
@@ -545,7 +545,7 @@ def search_ui_destinations(
             metadata["advanced"] = True
         results.append(metadata)
     response: dict[str, object] = {"guides": guides, "results": results, "patterns": patterns}
-    if kind is None and exact is None:
+    if exact is None:
         questions = [guide.question for guide in catalog.guides]
         titles = (entry.title for entry in catalog.destinations)
         response["topics"] = list(dict.fromkeys([*questions, *titles]))

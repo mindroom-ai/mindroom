@@ -2877,7 +2877,7 @@
             },
             "kind": {
               "type": "string",
-              "description": "Filter by destination kind without guides."
+              "description": "Filter destinations by kind."
             },
             "limit": {
               "type": "integer",
@@ -13736,7 +13736,7 @@
     "functions": [
       {
         "name": "thread_resolution",
-        "description": "Resolve or reopen the current or specified Matrix thread in the current room.\n- `resolve`: mark `thread_id` (omit for active thread) as resolved and end any active snooze.\n- `reopen`: remove resolved state from `thread_id` (omit for active thread).\n\nA thread the user cannot find is not the active one: explain how to find it, or ask for its link.",
+        "description": "Resolve or reopen the current or specified Matrix thread in the current room.\n- `resolve`: mark `thread_id` (omit for active thread) as resolved and end any active snooze.\n- `reopen`: remove resolved state from `thread_id` (omit for active thread).",
         "parameters": {
           "type": "object",
           "properties": {
