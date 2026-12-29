@@ -103,7 +103,7 @@ if TYPE_CHECKING:
         ResolvedReplayPlan,
     )
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.llm.provider import Capabilities, ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
@@ -652,6 +652,11 @@ async def _finish_fold(
         compaction.stopped_config = None
 
 
+def _may_bind_prefix(capabilities: Capabilities) -> bool:
+    """Whether the route can bind the prefix on a later request or approval resume."""
+    return capabilities.strict_tool_continuation or capabilities.strict_thinking_prefix is not None
+
+
 async def _offer_unread_results(
     compaction: _MidTurnCompaction,
     state: LoopState,
@@ -661,12 +666,9 @@ async def _offer_unread_results(
 ) -> None:
     """Try one extra request size estimate after the baseline fold and all its effects have committed."""
     model = compaction.model
-    capabilities = model.capabilities
     if (
         (offer := compaction.offer_unread_results) is None
-        or capabilities.strict_tool_continuation
-        # A prefix binding can apply on the next request or resume even when it does not apply now.
-        or capabilities.strict_thinking_prefix is not None
+        or _may_bind_prefix(model.capabilities)
         or original.fallback_model is not None
         or state.staged_message_ids
         or layout.after_summary
@@ -1084,7 +1086,7 @@ async def _compact_scope(
         or replay_plan.num_history_runs is not None
         or replay_plan.num_history_messages is not None
         or live_request.native_compaction is not None
-        or compaction.model.capabilities.strict_thinking_prefix is not None
+        or _may_bind_prefix(compaction.model.capabilities)
         or has_in_turn_fallback(messages)
         or bool(active_model and active_model.fallbacks)
     )

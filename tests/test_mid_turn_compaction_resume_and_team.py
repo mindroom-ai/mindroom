@@ -654,8 +654,11 @@ def _pad_checkpoint_history(agent: _Resumable, *, start: int = 0) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("resume_probe")
-@pytest.mark.parametrize("binding", ["primary", "fallback", "possible primary", "configured fallback"])
-async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_approval_resume(
+@pytest.mark.parametrize(
+    "binding",
+    ["primary", "fallback", "possible primary", "configured fallback", "strict tool continuation"],
+)
+async def test_failed_mid_turn_compaction_preserves_bound_prefix_on_approval_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
@@ -668,13 +671,16 @@ async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_ap
     thinking = {
         "claude_blocks": [{"type": "thinking", "thinking": "Check the measurement.", "signature": "synthetic"}],
     }
-    gate[-1].message.provider_data = thinking
+    strict_tool_continuation = binding == "strict tool continuation"
+    if not strict_tool_continuation:
+        gate[-1].message.provider_data = thinking
     if binding == "fallback":
         for turn in (fold[-1], gate[-1]):
             turn.message.meta = replace(turn.message.meta, fallback_model="strict-backup")
     model = ScriptedModel(
         [fold, gate, answer("Done")],
         capabilities=Capabilities(
+            strict_tool_continuation=strict_tool_continuation,
             strict_thinking_prefix=(
                 (lambda _: binding == "primary") if binding in {"primary", "possible primary"} else None
             ),
@@ -712,7 +718,8 @@ async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_ap
     assert len(original) == 4
     assert [m.content for m in paused_request.messages if m.from_history] == original
     assert [m.content for m in resumed.messages if m.from_history] == original
-    assert any(m.provider_data == thinking for m in resumed.messages)
+    if not strict_tool_continuation:
+        assert any(m.provider_data == thinking for m in resumed.messages)
     assert summary_rows_of(agent.store, TEST_AGENT_SCOPE.key) == []
 
 

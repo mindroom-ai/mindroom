@@ -102,8 +102,8 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
   Any configured or effective replay limit, including a scheduled message cap that the current history fits within, disables intermediate rows because a later replay can drop older messages but keep their summary.
   A turn paused in the same session blocks further intermediate rows without invalidating an otherwise valid final fold.
-  Intermediate rows are also disabled when native replay is enabled, the primary can bind signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
-  An approval resume rebuilds history from storage, so saving an intermediate row could invalidate a native checkpoint or signed thinking that still depends on the old prefix.
+  Intermediate rows are also disabled when native replay is enabled, the primary can bind pending tool calls or signed thinking to the replayed prefix, the turn has used a fallback, or the primary has configured fallbacks.
+  An approval resume rebuilds history from storage, so replacing the prefix could invalidate a native checkpoint or signed thinking, or prevent a parked provider session from resuming.
   Saving stops at the first chunk that cannot be saved independently, including a chunk with a budget-truncated run or a replayed pruned inline result that an approval resume might no longer be able to look up.
   That chunk and all later chunks stay in memory until the final fold.
   A restart can reuse a saved prefix, but later runs appended to storage during the fold are not absorbed into its proof or summary.
