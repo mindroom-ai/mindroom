@@ -474,7 +474,7 @@ class _LockedTurn:
     replaces_text: bool = False
     team_member_names: tuple[str, ...] = ()
     team_mode: str | None = None
-    collect_only: bool = False
+    workflow_reply: bool = False
 
 
 def _skill_learning_enabled(config: Config, agent_name: str) -> bool:
@@ -2496,7 +2496,7 @@ class ResponseRunner:
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        if turn.collect_only or not self.deps.delivery_gateway.allows_live_answer(
+        if turn.workflow_reply or not self.deps.delivery_gateway.allows_live_answer(
             request.response_envelope.origin,
             contact_turn=request.contact is not None,
         ):
@@ -2752,6 +2752,8 @@ class ResponseRunner:
                 tool_trace=outcome.tool_trace,
                 extra_content=outcome.extra_content,
             )
+        if turn.workflow_reply and outcome.completed:
+            return replace(outcome, response_cost_usd=0.0)
         if not finished:
             return outcome
         attempt = finished[-1]
@@ -3260,7 +3262,7 @@ class ResponseRunner:
                 matrix_metadata=_turn_run_metadata(request),
                 storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
             ),
-            collect_only=selection is not None,
+            workflow_reply=selection is not None,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
                 queue_memory_persistence=queue_memory_persistence,

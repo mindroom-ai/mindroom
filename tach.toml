@@ -1109,7 +1109,6 @@ expose = [
     "build_terminal_note_ai_run_metadata_content",
     "model_payload",
     "prompt_input_tokens",
-    "reply_cost_usd",
     "streaming_ai_run_content",
 ]
 

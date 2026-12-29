@@ -14,6 +14,7 @@ import pytest
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api import run_approvals, run_service
 from mindroom.api.app_state import app_state
+from mindroom.api.openai_compat import api_execution_identity
 from mindroom.api.run_service import RunService
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig
@@ -47,9 +48,11 @@ from mindroom.shell import policy as shell_policy
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.tool_function import ToolGate
+from mindroom.usage.turn import predecessor_run_ids
 from tests.api.conftest import publish_api_config
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import PROBE_TOOL, ProbeTools, registered_probe_tools, registered_toolkit
 from tests.support.plugins import publish_hook_plugin
@@ -233,7 +236,7 @@ async def test_recovered_partial_cost_requests_a_recount(
     install_model_providers(monkeypatch, {"default": model})
     async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, store, service):
         row, _ = await store.api_runs.submit("old", PERSON, PERSON, None, "general", "Work")
-        identity = run_service.api_execution_identity("general", PERSON, row.session_id, paths)
+        identity = api_execution_identity("general", PERSON, row.session_id, paths)
         metrics = RunMetrics()
         metrics.add(usage(250_000, 0), model_id=IDENTITY.id, provider=IDENTITY.provider)
         priced = ProviderCall(
@@ -270,6 +273,9 @@ async def test_recovered_partial_cost_requests_a_recount(
         if mode == "cancelled":
             await store.api_runs.cancel(row.id, row.owner, row.caller)
         await service.start()
+        live = service.live(row.id)
+        assert live is not None
+        await asyncio.wait_for(live.task, 8)
         ended = await wait_ended(store.api_runs, row)
         assert ended.state == ("cancelled" if mode == "cancelled" else "completed"), ended.error
         assert monitor._spend_usd(PERSON) == 0.0
@@ -911,6 +917,63 @@ async def test_completion_only_text_appears_at_each_pause(tmp_path: Path, monkey
                 cursor = events[-1].number + 1
                 assert await service.decide(row, call["approval_id"], "approved", None) == "accepted"
             assert (await wait_ended(service.store, row)).output == "First.\n\nSecond.\n\nDone."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metered", [False, True], ids=["missing-usage", "metered"])
+async def test_approval_retains_empty_retry_cost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    metered: bool,
+) -> None:
+    """A real approval resume retains the empty attempt's ledger-only evidence exactly once."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = gated_run_config()
+    config.budgets = BudgetsConfig(fallback_model="default")
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    set_month_spend(monitor, {})
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    empty = (
+        answer("", usage(125_000, 0))
+        if metered
+        else (TurnCompleted(message=Message(role="assistant"), stop_reason="end"),)
+    )
+    model = ScriptedModel(
+        [
+            empty,
+            calls(tool_call("read_file", "a", path="note"), metrics=usage(250_000, 0)),
+            answer("Done.", usage(125_000, 0)),
+        ],
+        identity=IDENTITY,
+    )
+    install_model_providers(monkeypatch, {"default": pipeline_provider(model)})
+    async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, _, service):
+        with registered_probe_tools():
+            await service.start()
+            row, _ = await service.submit(PERSON, PERSON, None, "general", "Read the note")
+            (approval,) = await wait_approvals(service.store, row)
+            assert len(model.requests) == 2
+            identity = api_execution_identity("general", PERSON, row.session_id, paths)
+            storage = create_session_storage("general", config, paths, identity)
+            (paused,) = storage.list_runs(row.session_id)
+            assert paused.status is RunStatus.paused
+            (empty_id,) = predecessor_run_ids(paused.metadata)
+            (empty_call,) = storage.run_provider_calls(row.session_id, (empty_id,), include_members=False).value
+            assert (empty_call.tokens is not None) is metered
+            live = service.live(row.id)
+            assert live is not None
+            assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
+            await asyncio.wait_for(live.task, 8)
+            ended = await wait_ended(service.store, row)
+            assert ended.output == "Done.", ended.error
+            assert len(model.requests) == 3
+            events = await service.store.events(row.id, 0)
+            assert sum(event.kind == "tool_finished" for event in events) == 1
+            assert ended.cost_usd == (pytest.approx(0.5) if metered else None)
+            assert monitor._wake.is_set() is not metered
+            assert monitor._spend_usd(PERSON) == (pytest.approx(0.5) if metered else 0.0)
+            await monitor._scan(requested=True)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.5 if metered else 0.375)
 
 
 @pytest.mark.asyncio
