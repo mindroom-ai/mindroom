@@ -1300,7 +1300,9 @@ async def test_optional_guidance_does_not_strand_carried_summary_or_skip_the_pri
 async def test_run_local_xml_uses_full_input_budget_without_replay_body_room() -> None:
     input_budget = 4_000
     carried = "c" * (input_budget - 220)
-    primary = summary_model(carried, "Final handoff", token_counter=TokenCounter(estimate=utf8_byte_bound), default=None)
+    primary = summary_model(
+        carried, "Final handoff", token_counter=TokenCounter(estimate=utf8_byte_bound), default=None
+    )
     summarizer = _summarizer(primary, input_budget)
     wrapper = estimate_summary_text_tokens("", primary, upper_bound=True)
 

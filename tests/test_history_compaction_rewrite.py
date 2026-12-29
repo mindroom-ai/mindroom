@@ -1315,6 +1315,32 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
 
 
 @pytest.mark.asyncio
+async def test_compaction_reports_success_for_committed_prefix_when_tighter_retry_times_out(tmp_path: Path) -> None:
+    config, runtime_paths = _make_config(tmp_path)
+    storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
+    run_ids = ("run-1", "run-2")
+    session = _session("session-1", runs=[_filler_run(run_id, words=600) for run_id in run_ids])
+    primary = summary_model("First chunk summary", "Oversized summary " * 100, TimeoutError(), default=None)
+
+    report = await _rewrite_single_run(
+        storage=storage,
+        working_session=session,
+        selected_run_ids=run_ids,
+        summary_input_budget=2_500,
+        max_summary_tokens=200,
+        summary_model=primary,
+    )
+
+    _assert_fold_reported(report, storage, 1)
+    assert not report.await_args.kwargs.get("failed", False)
+    assert report.await_args.args[0].summary == "First chunk summary"
+    assert folded_run_ids(storage) == ["run-1"]
+    _, draft, retry = primary.requests
+    assert retry.messages[-1].content == draft.messages[-1].content
+    assert retry.messages[0].content != draft.messages[0].content
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("observer_cancelled", [False, True], ids=["observer-completes", "observer-cancels"])
 async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fails(
     tmp_path: Path,

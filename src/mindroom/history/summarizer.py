@@ -680,7 +680,9 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     break
                 if _terminal_summary_error(exc):
                     raise
-                last_error = exc
+                # A failed correction leaves the replay rejection as this route's error.
+                if not tighter_guidance:
+                    last_error = exc
                 if (
                     attempt < retry.max_attempts
                     and model is not None
