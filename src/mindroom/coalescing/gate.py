@@ -787,7 +787,7 @@ class CoalescingGate:
             if not (backlog or expired_open) and text and pending.text_debounce_seconds > 0 and marker is None:
                 if immediate_count:
                     return immediate_count
-            elif marker is not None or text:
+            elif text:
                 immediate_count = index + 1
             if marker is not None:
                 event_addressing = None if promoting and marker.more else CoalescingGate._submission_for_another(group)

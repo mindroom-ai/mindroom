@@ -4179,14 +4179,15 @@ async def test_adaptive_text_burst_waits_and_mention_flushes(mention: bool) -> N
         ([0, 60], ("$0:localhost",)),
         ([60, 0, 60], ("$0:localhost", "$1:localhost")),
         ([0, 0, 60], ("$0:localhost", "$1:localhost")),
+        ([None, 0.1], ("$0:localhost", "$1:localhost")),
     ],
 )
 async def test_later_adaptive_text_cannot_delay_an_immediate_prefix(
-    delays: list[float],
+    delays: list[float | None],
     immediate_ids: tuple[str, ...],
     backlog: bool,
 ) -> None:
-    """Live text retains its immediate boundary; active-response backlogs still flush together."""
+    """Only immediate text establishes a live prefix, not a completed media-only send."""
     batches: list[tuple[str, ...]] = []
     dispatched = asyncio.Event()
 
@@ -4204,8 +4205,11 @@ async def test_later_adaptive_text_cannot_delay_an_immediate_prefix(
     try:
         # All admissions precede the drain's first chance to select a window.
         for event_id, delay in zip(event_ids, delays, strict=True):
-            pending = _pending(_text_event(event_id, "message", 1_000_000))
-            pending.text_debounce_seconds = delay
+            if delay is None:
+                pending = _image_pending(event_id, 1_000_000, submission={"id": "photo", "more": False})
+            else:
+                pending = _pending(_text_event(event_id, "message", 1_000_000))
+                pending.text_debounce_seconds = delay
             await _admit_ready(gate, key, pending)
 
         await asyncio.wait_for(dispatched.wait(), timeout=1)
@@ -4213,7 +4217,8 @@ async def test_later_adaptive_text_cannot_delay_an_immediate_prefix(
     finally:
         await gate.drain_all()
 
-    assert batches == ([event_ids] if backlog else [immediate_ids, event_ids[len(immediate_ids) :]])
+    remaining = event_ids[len(immediate_ids) :]
+    assert batches == ([event_ids] if backlog or not remaining else [immediate_ids, remaining])
 
 
 @pytest.mark.asyncio

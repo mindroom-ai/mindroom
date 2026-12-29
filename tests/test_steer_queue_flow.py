@@ -11,7 +11,7 @@ import asyncio
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
@@ -1042,21 +1042,27 @@ async def test_missing_submission_close_preserves_waiting_turns(  # noqa: C901, 
 ) -> None:
     """Expiry batches compatible text, while an open send cannot hold or supersede earlier text."""
     idle = arrival.startswith("idle")
+    adaptive = arrival == "idle-adaptive"
     upload_first = arrival != "busy-text-first"
     second_upload = arrival == "idle-upload"
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
     turn.bot.config.agents["general"].thread_mode = "thread"
-    room, thread = _room(), "$thread"
+    bob, thread = "@bob:localhost", "$thread"
+    room = _room(bob if adaptive else _REQUESTER)
     room.members_synced = True
     turn.bot.client.rooms[_ROOM] = room
     if upload_first:
         # For busy backlog, the text arrives after the opener's wait but before idle.
         monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.4 if idle else 0.0)
-    if arrival == "idle-adaptive":
-        turn.bot.config.agents["general"].participation = ParticipationConfig(debounce_seconds=5, judgment="disabled")
     _serve_photo(turn)
     upload, text = "$upload", "$independent"
     visible = [make_visible_message(sender=_AGENT_ID, body="Earlier reply", thread_id=thread)]
+    if adaptive:
+        turn.bot.config.agents["general"].participation = ParticipationConfig(debounce_seconds=5, judgment="disabled")
+        visible.insert(0, make_visible_message(event_id=thread, sender=bob, body="Help me with a photo"))
+    gate = turn.bot._coalescing_gate
+    admissions = Mock(wraps=gate.submit_lane_slot)
+    monkeypatch.setattr(gate, "submit_lane_slot", admissions)
 
     async def read_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
         return thread_history_result(visible, is_full_history=True)
@@ -1096,7 +1102,11 @@ async def test_missing_submission_close_preserves_waiting_turns(  # noqa: C901, 
     model = turn.models["default"]
     if not idle:
         model.turns.extend([_first_batch_during(arrive), answer("Finished.")])
-    model.turns.append(answer("Next."))
+    model.turns.extend(
+        [answer('{"action":"respond","reason":"They asked for help."}'), answer("Next.")]
+        if adaptive
+        else [answer("Next.")],
+    )
     if not upload_first or second_upload:
         model.turns.append(answer("Looked."))
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
@@ -1109,6 +1119,11 @@ async def test_missing_submission_close_preserves_waiting_turns(  # noqa: C901, 
             assert await turn.bot.journal_principal().is_pending(upload)
         await drain_coalescing(turn.bot)
 
+    assert [
+        call.kwargs["ready_result"].pending_event.text_debounce_seconds
+        for call in admissions.call_args_list
+        if call.kwargs.get("source_event_id") == text
+    ] == [5.0 if adaptive else 0.0]
     if upload_first:
         record = await turn.bot._turn_store.get_turn_record(text)
         assert record is not None
@@ -1116,7 +1131,7 @@ async def test_missing_submission_close_preserves_waiting_turns(  # noqa: C901, 
         expected_sources = ("$other-photo" if second_upload else upload, text)
         assert record.source_event_ids == expected_sources
         expected_requests = 2 if second_upload else (1 if idle else 3)
-        assert len(model.requests) == expected_requests
+        assert len(model.requests) == expected_requests + int(adaptive)
         if second_upload:
             assert _current_images(model.requests[0]) == [image_bytes()]
             first_record = await turn.bot._turn_store.get_turn_record("$describe")
