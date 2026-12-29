@@ -12,7 +12,7 @@ import socket
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from subprocess import DEVNULL, PIPE
 from typing import TYPE_CHECKING
@@ -22,7 +22,6 @@ import aiohttp
 import pytest
 import uvicorn
 from aiohttp import web
-from starlette.requests import Request
 from yarl import URL
 
 from mindroom.api import sandbox_runner_app, worker_preview
@@ -37,7 +36,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from pytest_mock import MockerFixture
-    from starlette.types import Message
 
 pytestmark = [
     pytest.mark.skipif(sys.platform != "linux", reason="The relay reads sockets and their holders from Linux."),
@@ -61,6 +59,7 @@ _CLOSE_CODES = web.AppKey("close_codes", asyncio.Queue[int | None])
 @dataclass(frozen=True)
 class _Runner:
     port: int
+    requests: set[asyncio.Task[None]]
 
     @property
     def root(self) -> str:
@@ -90,7 +89,7 @@ async def _runner(
                 if serving.done():
                     await serving
                 await asyncio.sleep(0.01)
-        yield _Runner(listener.getsockname()[1])
+        yield _Runner(listener.getsockname()[1], server.server_state.tasks)
     finally:
         server.should_exit = True
         await serving
@@ -266,38 +265,32 @@ async def test_relay_passes_a_chunked_upload(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True], ids=["complete", "cancel"])
-async def test_relay_closes_the_upstream_once_when_streaming_ends(mocker: MockerFixture, cancel: bool) -> None:
-    """Both upstream resources stay open through streaming and close once when it ends."""
+async def test_relay_streams_an_answer_as_the_app_writes_it_and_closes_the_upstream_once(
+    tmp_path: Path,
+    mocker: MockerFixture,
+    cancel: bool,
+) -> None:
+    """The TCP client gets the first chunk before release, and both upstream resources close once at the end."""
     close_session = mocker.spy(aiohttp.ClientSession, "close")
     close_response = mocker.spy(aiohttp.ClientResponse, "close")
     released = asyncio.Event()
-    chunks = bytearray()
-
-    async def send(message: Message) -> None:
-        if not (body := message.get("body", b"")):
-            return
-        close_session.assert_not_called()
-        close_response.assert_not_called()
-        chunks.extend(body)
-        if chunks == b"first;":
-            if cancel:
-                task = asyncio.current_task()
-                assert task is not None
-                task.cancel()
-            else:
-                released.set()
-
-    async with _app(released=released) as port, asyncio.timeout(5):
-        scope = {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}}
-        request = Request(scope)
-        response = await worker_preview._relay(request, URL(f"http://127.0.0.1:{port}/stream"), None, nullcontext())
-        streaming = asyncio.create_task(response(scope, request.receive, send))
+    async with _app(released=released) as port, _runner(tmp_path) as runner, aiohttp.ClientSession() as client:
         try:
-            with pytest.raises(asyncio.CancelledError) if cancel else nullcontext():
+            async with asyncio.timeout(5), client.get(f"{runner.root}/{port}/stream", headers=_AUTH) as response:
+                assert await response.content.readexactly(6) == b"first;"
+                close_session.assert_not_called()
+                close_response.assert_not_called()
+                (streaming,) = runner.requests
+                if cancel:
+                    streaming.cancel()
+                    with pytest.raises(aiohttp.ClientPayloadError):
+                        await response.content.read()
+                else:
+                    released.set()
+                    assert await response.content.read() == b"second"
                 await streaming
-            assert chunks == (b"first;" if cancel else b"first;second")
-            close_response.assert_called_once()
-            close_session.assert_awaited_once()
+                close_response.assert_called_once()
+                close_session.assert_awaited_once()
         finally:
             released.set()
 
