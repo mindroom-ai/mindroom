@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -2760,7 +2760,6 @@ class TestAgentBot(AgentBotTestBase):
             membership_index=bot._runtime_view.agent_reply_memberships,
             retitle=False,
             use_global_ai_policy=None,
-            logging_config_provider=ANY,
         )
         assert "thread_summary_!test:localhost_$thread" in scheduled_names
 
@@ -2894,7 +2893,6 @@ class TestAgentBot(AgentBotTestBase):
             membership_index=bot._runtime_view.agent_reply_memberships,
             retitle=False,
             use_global_ai_policy=None,
-            logging_config_provider=ANY,
         )
         mock_send_compaction_lifecycle_start.assert_awaited_once()
         compaction_notice_kwargs = mock_send_compaction_lifecycle_start.await_args.kwargs

@@ -604,7 +604,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         logger.exception(
             "Could not prepare the requested mid-turn compaction",
             run_id=state.record.run_id,
-            exc_info=not payload_logging_vetoed(policy.config),
+            exc_info=not payload_logging_vetoed(policy.config, provider_warnings=True),
         )
         failure = compaction_failure_reason(error)
     else:
@@ -869,7 +869,7 @@ async def _summarize(
             "Mid-turn compaction failed; continuing without it",
             run_id=record.run_id,
             error_type=type(error).__name__,
-            exc_info=not payload_logging_vetoed(policy.config),
+            exc_info=not payload_logging_vetoed(policy.config, provider_warnings=True),
         )
         return compaction_failure_reason(error)
 

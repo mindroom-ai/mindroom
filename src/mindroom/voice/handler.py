@@ -170,8 +170,8 @@ def _finalize_inflight_voice_normalization_task(
         normalized = task.result()
     except (asyncio.CancelledError, AIPolicyError):
         normalized = None
-    except Exception:
-        logger.exception("Voice normalization task failed")
+    except Exception as error:
+        logger.error("Voice normalization task failed", error_type=type(error).__name__)  # noqa: TRY400 - no transcript traceback
         normalized = None
 
     if normalized is not None:
@@ -503,7 +503,7 @@ async def _handle_voice_message(
                 logger.warning("Failed to transcribe audio or empty transcription")
                 return None
 
-            logger.info("voice_transcription_received", transcription=transcription)
+            logger.info("voice_transcription_received", length=len(transcription))
 
             # Normalize mentions and light ASR errors without inventing commands
             formatted_message = await _process_transcription(
@@ -514,7 +514,7 @@ async def _handle_voice_message(
                 available_team_names=available_team_names,
             )
 
-        logger.info("voice_message_formatted", formatted_message=formatted_message)
+        logger.info("voice_message_formatted", length=len(formatted_message or ""))
 
         if formatted_message:
             # Add a note that this was transcribed from voice
@@ -522,8 +522,8 @@ async def _handle_voice_message(
 
     except AIPolicyError:
         raise
-    except Exception:
-        logger.exception("Error handling voice message")
+    except Exception as error:
+        logger.error("Error handling voice message", error_type=type(error).__name__)  # noqa: TRY400 - no transcript traceback
         return None
     return None
 
@@ -781,8 +781,8 @@ async def transcribe_speech(
     except TimeoutError:
         logger.warning("stt_transcription_timeout", timeout_seconds=effective_timeout)
         return None
-    except Exception:
-        logger.exception("Error transcribing audio")
+    except Exception as error:
+        logger.error("Error transcribing audio", error_type=type(error).__name__)  # noqa: TRY400 - no transcript traceback
         return None
 
 
@@ -879,8 +879,8 @@ async def _process_transcription(
 
     except AIPolicyError:
         pass  # Keep the raw transcript; the model gate already logged the block.
-    except Exception:
-        logger.exception("Error processing transcription")
+    except Exception as error:
+        logger.error("Error processing transcription", error_type=type(error).__name__)  # noqa: TRY400 - no transcript traceback
 
     return _sanitize_unavailable_mentions(
         transcription,

@@ -40,6 +40,7 @@ from mindroom.history.session_runs import (
 )
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.provider import RequestOverrides
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import get_logger
 from mindroom.memory.functions import append_agent_daily_memory, list_all_agent_memories
 from mindroom.memory.legacy_auto_flush import (
@@ -390,7 +391,6 @@ async def _extract_memory_summary(
     lines: list[str],
     existing_context: str,
     execution_identity: ToolExecutionIdentity | None,
-    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> str | None:
     extractor = config.memory.auto_flush.extractor
     existing_block = (
@@ -412,7 +412,6 @@ async def _extract_memory_summary(
         runtime_paths,
         model_name,
         purpose="memory",
-        logging_config_provider=logging_config_provider,
     )
     response = await complete_prompt(
         provider,
@@ -550,7 +549,8 @@ class _MemoryAutoFlushWorker:
             if budget <= 0 or self._superseded(plan):
                 break
             limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
-            budget -= await self._process_target(plan, target, state, now, limit)
+            with bind_logging_config(lambda: self.logging_config_provider()):
+                budget -= await self._process_target(plan, target, state, now, limit)
 
     async def _load_pass_state(self, plan: _FlushPlan, now: float) -> _FlushState:
         # The load can reset and write progress, so shutdown must drain it just like a checkpoint.
@@ -771,11 +771,7 @@ class _MemoryAutoFlushWorker:
                     timeout_seconds=settings.extractor.max_extraction_seconds,
                 )
             else:
-                vetoed = payload_logging_vetoed(
-                    config,
-                    scope.agent_name,
-                    logging_config_provider=self.logging_config_provider,
-                )
+                vetoed = payload_logging_vetoed(config, scope.agent_name)
                 logger.exception(
                     "Memory auto-flush failed",
                     agent=scope.agent_name,
@@ -817,7 +813,6 @@ class _MemoryAutoFlushWorker:
                 lines=lines,
                 existing_context=_existing_memory_context(memories, config),
                 execution_identity=scope.execution_identity,
-                logging_config_provider=self.logging_config_provider,
             )
         if self._superseded(plan):
             return False

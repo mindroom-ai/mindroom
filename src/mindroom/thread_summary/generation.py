@@ -23,7 +23,7 @@ from mindroom.timing import timed
 from mindroom.tool_system.events import body_without_tool_markers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
     import nio
@@ -161,7 +161,6 @@ def _summary_provider(
     config: Config,
     runtime_paths: RuntimePaths,
     model_name: str,
-    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> ModelProvider:
     """Return the summary model's provider without the temperature its config authors.
 
@@ -183,7 +182,6 @@ def _summary_provider(
         runtime_paths,
         model_name,
         purpose="summary",
-        logging_config_provider=logging_config_provider,
     )
 
 
@@ -292,7 +290,6 @@ async def generate_summary(
     room_instructions: str | None = None,
     current_title: str | None = None,
     allow_fallback: bool = False,
-    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> GeneratedSummary | None:
     """Summarize a thread's ordinary messages with ``model_name``, plus one-shot tags from ``tag_vocabulary`` when given.
 
@@ -300,7 +297,7 @@ async def generate_summary(
     ``current_title`` is shown after the thread, and the system rules let the model keep it unless the topic changed.
     ``allow_fallback`` keeps the shortest intact ``<= 80``-char candidate if every attempt exceeds the word limit.
     """
-    provider = await asyncio.to_thread(_summary_provider, config, runtime_paths, model_name, logging_config_provider)
+    provider = await asyncio.to_thread(_summary_provider, config, runtime_paths, model_name)
     prompt = config.render_prompt(
         "THREAD_SUMMARY_USER_PROMPT_TEMPLATE",
         conversation=escape(_conversation_text(messages)),

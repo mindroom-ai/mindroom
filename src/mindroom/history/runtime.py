@@ -1003,7 +1003,7 @@ async def run_scope_compaction_with_lifecycle(
             scope=scope.key,
             mode=mode,
             error_type=type(error).__name__,
-            exc_info=not payload_logging_vetoed(config, scope.scope_id),
+            exc_info=not payload_logging_vetoed(config, scope.scope_id, provider_warnings=True),
         )
         return _ScopeCompactionLifecycleResult(outcome=None, reply_outcome=status, failure_reason=reason)
 

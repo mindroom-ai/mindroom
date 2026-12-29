@@ -1821,6 +1821,30 @@ async def test_a_conversation_that_starts_over_gives_the_slot_of_its_idle_proces
     assert len(cli.events("exit")) == 1
 
 
+async def test_a_reused_cli_logs_stderr_length_without_echoing_text(
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    echo = "invented stderr echo of a tool result"
+    cli = fake_cli(tmp_path, {"turns": [text_turn("One."), text_turn("Two.", stderr=echo)]})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    messages = [user("Hi")]
+    first = await complete(provider, ModelRequest(messages=messages))
+
+    with capture_logs() as logs:
+        second = await complete(provider, ModelRequest(messages=[*messages, first.message, user("More?")]))
+        # The SDK's stderr reader runs independently of its reply reader.
+        async with asyncio.timeout(5):
+            while not any(entry["event"] == "claude_code_stderr" for entry in logs):  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+
+    assert (first.content, second.content) == ("One.", "Two.")
+    assert len(cli.events("spawn")) == 1
+    assert echo not in capfd.readouterr().err
+    assert echo not in str(logs)
+    assert [entry["length"] for entry in logs if entry["event"] == "claude_code_stderr"] == [len(echo)]
+
+
 @pytest.mark.parametrize(
     ("tool_choice", "overrides"),
     [("none", RequestOverrides()), (None, RequestOverrides(prompt_cache=False))],

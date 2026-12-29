@@ -323,7 +323,8 @@ async def _launch(
                 extra_args={"no-session-persistence": None},
                 max_buffer_size=_MAX_MESSAGE_BYTES,
                 client_app=f"mindroom/{__version__}",
-                stderr=lambda line: logger.debug("claude_code_stderr", line=target.redact(line)),
+                # Keep stderr piped without logging text from a process that can outlive any turn.
+                stderr=lambda line: logger.debug("claude_code_stderr", length=len(line)),
             )
             sdk_options.cli_path = launcher
             if tools:

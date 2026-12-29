@@ -352,6 +352,7 @@ class RunService:
                 vetoed = config is None or payload_logging_vetoed(
                     config,
                     row.agent,
+                    known_principal=row.agent,
                     logging_config_provider=lambda: config,
                 )
                 logger.error("API run failed", run_id=row.id, exc_info=False if vetoed else error)

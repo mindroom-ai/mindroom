@@ -780,7 +780,7 @@ def _log_completion_failure(
 ) -> None:
     # The inner stream may already have unwound. Take the roster from this request, not a reloaded team.
     with entity_ai_policy_scope(config, entity):
-        vetoed = payload_logging_vetoed(config, entity)
+        vetoed = payload_logging_vetoed(config, entity, provider_warnings=True)
     fields = {"team": entity} if session_id is None else {"model": entity, "session_id": session_id}
     error_type = type(error).__name__ if error is not None else None
     if traceback:

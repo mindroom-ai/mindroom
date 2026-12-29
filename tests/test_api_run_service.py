@@ -362,6 +362,41 @@ async def test_a_refused_final_write_settles_the_run_as_failed(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, True], ids=["inherited", "removed"])
+async def test_run_failure_logging_remembers_an_agent_removed_during_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    removed: bool,
+) -> None:
+    """A reloaded config cannot erase the failing run's principal from the logging decision."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    entered, release = asyncio.Event(), asyncio.Event()
+    detail = "synthetic run failure"
+
+    async def fail(*_args: object) -> None:
+        entered.set()
+        await release.wait()
+        raise RuntimeError(detail)
+
+    monkeypatch.setattr(run_service, "prepare_agent_turn", fail)
+    async with api_run_runtime(tmp_path, paths) as (app, store, service):
+        with capture_logs() as logs:
+            await service.start()
+            row, _ = await service.submit("caller", None, None, "general", "Work")
+            await asyncio.wait_for(entered.wait(), 5)
+            if removed:
+                config = run_config()
+                del config.agents["general"]
+                publish_api_config(app, config)
+            release.set()
+            ended = await wait_ended(store.api_runs, row)
+        assert (ended.state, ended.error) == ("failed", detail)
+    [failure] = [entry for entry in logs if entry["event"] == "API run failed"]
+    assert bool(failure.get("exc_info")) is not removed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["restart", "cancel", "stale"])
 async def test_agent_removed_or_owner_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str) -> None:
     """Do not open an unavailable agent's history, or accept a cancel for a different owner."""

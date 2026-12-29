@@ -73,6 +73,7 @@ from mindroom.tool_system.runtime_context import (
     current_plugins,
     custom_event_scope,
     live_runtime_config,
+    logging_runtime_config,
     payload_logging_vetoed,
 )
 from mindroom.tool_system.sync_entrypoint import (
@@ -713,9 +714,9 @@ def _record_answer(
     resolved_context: _ResolvedToolContext,
 ) -> None:
     """Record a call that answered: a failed outcome always, as a failure; a success when LLM requests are logged."""
-    config = resolved_context.current_config
+    config = resolved_context.config
     failed = _answered_failure(result)
-    if not failed and not config.debug.log_llm_requests:
+    if not failed and not (logging_runtime_config(config) or config).debug.log_llm_requests:
         return
     summary = _debug_summary(config, resolved_context.agent_name, failed=failed)
     arguments = {} if summary is not None else args
@@ -747,7 +748,7 @@ def _record_failure(
     text_mask: Callable[[str], str],
 ) -> None:
     """Record and log a failed call; a record that cannot be written never masks the tool's own error."""
-    summary = _debug_summary(resolved_context.current_config, resolved_context.agent_name, failed=True)
+    summary = _debug_summary(resolved_context.config, resolved_context.agent_name, failed=True)
     try:
         failure_record = record_tool_failure(
             tool_name=tool_name,

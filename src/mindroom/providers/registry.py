@@ -27,6 +27,7 @@ from mindroom.config.models import (
 )
 from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
 from mindroom.llm.provider import ModelRequest
+from mindroom.llm.request_context import current_logging_config_provider
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -74,7 +75,7 @@ from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 from mindroom.tool_system.plugins import model_stage_binding
-from mindroom.tool_system.runtime_context import live_runtime_config, payload_logging_vetoed
+from mindroom.tool_system.runtime_context import live_runtime_config, logging_runtime_config, payload_logging_vetoed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -269,7 +270,6 @@ def build_model_provider(
     *,
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
-    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> ModelProvider:
     """Build a configured provider with its full request pipeline and configured fallbacks.
 
@@ -282,7 +282,6 @@ def build_model_provider(
         model_name,
         execution_identity=execution_identity,
         purpose=purpose,
-        logging_config_provider=logging_config_provider,
     )
 
 
@@ -336,7 +335,6 @@ _UNSET: Final = _Unset.VALUE
 class _ModelBuildKwargs(TypedDict, total=False):
     execution_identity: ToolExecutionIdentity | None
     purpose: AIPurpose
-    logging_config_provider: Callable[[], Config | None]
 
 
 async def abuild_model_provider(
@@ -346,7 +344,6 @@ async def abuild_model_provider(
     *,
     execution_identity: ToolExecutionIdentity | _Unset | None = _UNSET,
     purpose: AIPurpose | _Unset = _UNSET,
-    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> ModelProvider:
     """Build a configured provider with its full request pipeline and configured fallbacks.
 
@@ -359,8 +356,6 @@ async def abuild_model_provider(
         kwargs["execution_identity"] = execution_identity
     if purpose is not _UNSET:
         kwargs["purpose"] = purpose
-    if logging_config_provider is not None:
-        kwargs["logging_config_provider"] = logging_config_provider
     model_args = () if model_name is _UNSET else (model_name,)
     return await asyncio.to_thread(build_model_provider, config, runtime_paths, *model_args, **kwargs)
 
@@ -395,13 +390,13 @@ def _build_model_provider(
     purpose: AIPurpose = "chat",
     budget_monitor: BudgetMonitor | None = None,
     fallback_models: Sequence[str] | None = None,
-    logging_config_provider: Callable[[], Config | None] | None = None,
 ) -> ModelProvider:
     binding = model_stage_binding(config, runtime_paths)
     if config.model_stage != (binding[0][2] if binding else None):
         msg = "The configured model stage does not match the publication"
         raise ModelStageError(msg)
     bound_scope = current_ai_policy_scope()
+    logging_config_provider = current_logging_config_provider()
     payload_vetoed = partial(
         payload_logging_vetoed,
         config,
@@ -666,7 +661,7 @@ def _build_single_provider(
     request_log = RequestLog(
         model_name=model_name,
         configured_provider=model_config.provider,
-        debug=lambda: ((logging_config_provider or live_runtime_config)() or config).debug,
+        debug=lambda: (logging_runtime_config(config, logging_config_provider=logging_config_provider) or config).debug,
         payload_vetoed=payload_vetoed,
         warning_payload_veto=warning_payload_vetoed,
         storage_root=runtime_paths.storage_root,

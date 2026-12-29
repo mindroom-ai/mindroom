@@ -265,7 +265,11 @@ class KnowledgeGraphIngestionWorker:
         return scopes
 
     def _payload_vetoed(self, scope: GraphScope) -> bool:
-        return payload_logging_vetoed(agent_name=scope.agent_name, logging_config_provider=self.config_provider)
+        return payload_logging_vetoed(
+            agent_name=scope.agent_name,
+            known_principal=scope.agent_name,
+            logging_config_provider=self.config_provider,
+        )
 
     def _hold_failure(self, scope: GraphScope, message: str, exc: Exception) -> None:
         """Report a graph's failure and keep health failing until its next clean pass, however others' passes end."""

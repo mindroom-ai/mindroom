@@ -4685,16 +4685,8 @@ class TestTeamCompletion:
         assert response.status_code == 500
         assert response.json()["error"]["message"] == "Team execution failed"
 
-    @pytest.mark.parametrize("opt_out", [False, True])
-    def test_team_streaming_build_failure_returns_500(
-        self,
-        team_app_client: TestClient,
-        team_config: Config,
-        opt_out: bool,
-    ) -> None:
-        """Streaming team build failures should surface a server error response before SSE starts."""
-        if opt_out:
-            team_config.agents["code"].log_llm_requests = False
+    def test_team_streaming_build_failure_returns_500(self, team_app_client: TestClient) -> None:
+        """Return a server error before SSE starts, without logging the build traceback."""
         with (
             patch("mindroom.teams.envelope._build_detached_team", side_effect=RuntimeError("team build failed")),
             capture_logs() as logs,
@@ -4711,7 +4703,8 @@ class TestTeamCompletion:
         assert response.status_code == 500
         assert response.json()["error"]["message"] == "Team execution failed"
         [failure] = [entry for entry in logs if entry["event"] == "Team execution failed"]
-        assert bool(failure.get("exc_info")) is not opt_out
+        assert failure["error_type"] == "RuntimeError"
+        assert not failure.get("exc_info")
 
     def test_a_member_that_fails_to_build_is_a_failed_delegation_the_leader_answers_around(
         self,

@@ -31,7 +31,7 @@ from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.types import HistoryScope
 from mindroom.history.warm_frames import has_fork_frame, warm_frame_key
-from mindroom.llm.request_context import bind_llm_request_log_context
+from mindroom.llm.request_context import bind_llm_request_log_context, bind_logging_config
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tag_content, parse_thread_tag_record
@@ -167,15 +167,22 @@ class IdleCompactionService:
     async def _process_candidate(self, key: _CandidateKey, candidate: _PendingCandidate) -> None:
         correlation_id = f"idle-compact:{uuid4().hex}"
         log_context = _idle_log_context(key, candidate, correlation_id)
-        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context), ExitStack() as owner_logs:
+        with (
+            bound_log_context(**log_context),
+            bind_llm_request_log_context(**log_context),
+            bind_logging_config(self.config_provider),
+            ExitStack() as owner_logs,
+        ):
+            config = None
             try:
-                await self._attempt(key, candidate, correlation_id, owner_logs)
+                config = self.config_provider()
+                await self._attempt(key, candidate, correlation_id, owner_logs, config)
             except ConversationChangedError:
                 logger.debug("Idle compaction no longer eligible", entity=key.entity_name)
             except Exception as error:
-                live = self.config_provider()
-                with entity_ai_policy_scope(live, key.entity_name):
-                    vetoed = payload_logging_vetoed(live)
+                vetoed = True
+                with suppress(Exception):  # A failing config source must not escape while handling a failure.
+                    vetoed = config is None or payload_logging_vetoed(config, key.entity_name, provider_warnings=True)
                 if isinstance(error, SummaryBudgetExceededError):
                     logger.warning(
                         "Idle compaction skipped",
@@ -201,11 +208,11 @@ class IdleCompactionService:
         candidate: _PendingCandidate,
         correlation_id: str,
         owner_logs: ExitStack,
+        config: Config,
     ) -> None:
         entity, session_id = key.entity_name, key.session_id
         target, requester_id = candidate.target, candidate.requester_id
         room, thread = target.room_id, target.resolved_thread_id
-        config = self.config_provider()
         history = _enabled_history(config, entity)
         if (
             history is None

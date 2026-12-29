@@ -1238,18 +1238,22 @@ async def test_a_tool_that_answers_with_a_failed_outcome_reaches_its_observers_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("global_logging", [True, False])
+@pytest.mark.parametrize(
+    ("global_logging", "mode"),
+    [(True, "opt-out"), (False, "opt-out"), (True, "removed"), (True, "inherited")],
+)
 async def test_live_agent_opt_out_keeps_tool_diagnostics_and_unmodified_results(
     tmp_path: Path,
-    *,
     global_logging: bool,
+    mode: str,
 ) -> None:
     """Only the operator diagnostics lose payloads; the caller and the normal recorder still see them."""
     runtime = _tool_runtime_context(tmp_path, log_llm_requests=global_logging)
     live = runtime.config.model_copy(deep=True)
-    live.agents["code"] = AgentConfig.model_validate(
-        live.agents["code"].model_dump() | {"log_llm_requests": False},
-    )
+    if mode == "removed":
+        del live.agents["code"]
+    elif mode == "opt-out":
+        live.agents["code"].log_llm_requests = False
     bridge = tool_policy(HookRegistry.empty())
     finished: list[object] = []
 
@@ -1287,16 +1291,19 @@ async def test_live_agent_opt_out_keeps_tool_diagnostics_and_unmodified_results(
     assert finished == ["payload result", refusal, error]
     [warning] = [record for record in logs if record["event"] == "tool_call_failed"]
     assert warning["error_type"] == "ValueError"
-    assert "payload" not in str(warning)
+    assert ("payload" in str(warning)) == (mode == "inherited")
     assert not warning.get("exc_info")
 
     flush_tool_call_logs()
     log_path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     raw = log_path.read_text()
     records = [json.loads(line) for line in raw.splitlines()]
-    assert "payload" not in raw
+    assert ("payload" in raw) == (mode == "inherited")
     assert [record["success"] for record in records] == ([True] if global_logging else []) + [False, False]
-    assert all(record["arguments"] == {} and record["duration_ms"] >= 0 for record in records)
+    assert all(
+        record["arguments"] == (args if mode == "inherited" else {}) and record["duration_ms"] >= 0
+        for record in records
+    )
 
 
 @pytest.mark.asyncio

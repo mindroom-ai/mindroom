@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import _attachment_id_for_event, load_attachment
 from mindroom.config.agent import AgentConfig
@@ -26,11 +29,14 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
 from mindroom.history.types import HistoryScope
+from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, InboundTurnNormalizerDeps, VoiceNormalizationRequest
 from mindroom.llm.media import Audio
+from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_STRUCTURED_KEY, ROUTE_VOICE_TRANSCRIPTS_KEY
 from mindroom.message_target import MessageTarget
+from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_policy import DispatchPlan
 from mindroom.turn_record import TurnRecord
@@ -38,6 +44,7 @@ from mindroom.voice.handler import prepare_voice_message
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import isolated_membership_index
 from tests.bot_helpers import make_test_agent_bot
+from tests.providers.golden_support import Wire, streamed_reply
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, serve_media_from_download
 from tests.support.config_reload import orchestrator_runtime_paths
 from tests.support.turn_deps import (
@@ -502,6 +509,98 @@ async def test_router_skips_unauthorized_sidecar_commands_before_hydration(tmp_p
     bot.client.download.assert_not_awaited()
     mock_cancel.assert_not_awaited()
     turn_store.record_turn.assert_called_once_with(TurnRecord.create([event.event_id]), room_id=room.room_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opt_out", [False, True], ids=["inherited", "reload-opt-out"])
+async def test_inbound_voice_logging_observes_reload_during_stt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    opt_out: bool,
+) -> None:
+    """Retain normalization and usage while protecting the spoken text after a reload."""
+    config = _attach_runtime_paths(
+        with_current_room_member_access(
+            Config(
+                authorization={},
+                agents={"home": {"display_name": "Home", "rooms": ["!test:example.com"]}},
+                models={
+                    "default": {
+                        "provider": "openai",
+                        "api": "chat_completions",
+                        "id": "test-model",
+                        "api_key": "sk-test",
+                    },
+                },
+                voice={"enabled": True},
+                debug={"log_llm_requests": True},
+            ),
+        ),
+        tmp_path,
+    )
+    paths = runtime_paths_for(config)
+    runtime = SimpleNamespace(client=MagicMock(), config=config, agent_reply_memberships=isolated_membership_index())
+    normalizer = InboundTurnNormalizer(InboundTurnNormalizerDeps(runtime, get_logger(__name__), tmp_path, paths))
+    room = _make_room("@mindroom_home:localhost", "@alice:example.com")
+    event = _make_voice_event(sender="@alice:example.com", event_id="$held-voice")
+    transcript, normalized = "invented voice transcript", "Invented normalized text."
+    wire = Wire(
+        lambda _: streamed_reply(
+            {
+                "id": "chatcmpl-test",
+                "model": "test-model",
+                "created": 1,
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": normalized}, "finish_reason": "stop"},
+                ],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 4, "total_tokens": 19},
+            },
+        ),
+    )
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stt(*_args: object, **_kwargs: object) -> str:
+        entered.set()
+        await release.wait()
+        return transcript
+
+    monkeypatch.setattr("mindroom.voice.handler._transcribe_audio", stt)
+    monkeypatch.setattr(
+        "mindroom.voice.handler._download_audio",
+        AsyncMock(return_value=Audio(content=b"voice", mime_type="audio/ogg")),
+    )
+    record_usage = AsyncMock()
+    monkeypatch.setattr("mindroom.voice.handler.record_system_usage", record_usage)
+    with capture_logs() as logs:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            task = group.create_task(normalizer.prepare_voice_event(VoiceNormalizationRequest(room, event, None)))
+            await entered.wait()
+            if opt_out:
+                live = config.model_copy(deep=True)
+                live.agents["home"].log_llm_requests = False
+                runtime.config = live
+            release.set()
+    result = task.result()
+    assert result is not None
+    assert result.event.body == f"{VOICE_PREFIX}{normalized}"
+    assert len(wire.requests) == 1
+    assert transcript in str(wire.body())
+    record_usage.assert_awaited_once()
+    assert record_usage.await_args.kwargs["kind"] == "voice_normalization"
+    records = [
+        json.loads(line)
+        for path in (paths.storage_root / "logs" / "llm_requests").glob("*.jsonl")
+        for line in path.read_text().splitlines()
+    ]
+    assert sorted(record.get("record", "request") for record in records) == ([] if opt_out else ["request", "response"])
+    diagnostics = [
+        entry for entry in logs if entry["event"] in {"voice_transcription_received", "voice_message_formatted"}
+    ]
+    assert len(diagnostics) == 2
+    assert transcript not in str(diagnostics)
+    assert normalized not in str(diagnostics)
 
 
 @pytest.mark.asyncio

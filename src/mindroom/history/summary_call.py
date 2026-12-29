@@ -212,7 +212,7 @@ def _consume_detached_compaction_request_result(response_task: asyncio.Task[Mode
         logger.warning(
             "Detached compaction request raised after caller moved on",
             error_type=type(error).__name__,
-            exc_info=not payload_logging_vetoed(),
+            exc_info=not payload_logging_vetoed(provider_warnings=True),
         )
 
 

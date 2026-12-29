@@ -21,6 +21,7 @@ from mindroom.attachments.storage import (
 from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.dispatch_handoff import MediaDispatchEvent, PreparedIngress
 from mindroom.dispatch_source import VOICE_SOURCE_KIND
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.client_visible_messages import resolve_visible_event_source
 from mindroom.matrix.image_handler import download_image
@@ -175,7 +176,10 @@ class InboundTurnNormalizer:
         """Normalize one audio message into a prepared text event."""
         client = self._client()
         effective_thread_id = request.thread_id
-        with bound_log_context(room_id=request.room.room_id, thread_id=effective_thread_id):
+        with (
+            bound_log_context(room_id=request.room.room_id, thread_id=effective_thread_id),
+            bind_logging_config(lambda: self.deps.runtime.config),
+        ):
             prepared_voice = await prepare_voice_message(
                 client,
                 self.deps.storage_path,

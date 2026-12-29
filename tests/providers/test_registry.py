@@ -1530,6 +1530,42 @@ async def test_chat_terminal_diagnostics_follow_warning_policy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("principal", ["normal", "synthetic"])
+async def test_live_agent_removal_only_vetoes_a_previously_known_principal(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    principal: str,
+) -> None:
+    config = _debug_logging_config()
+    live = config
+    response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
+    wire.replies.append(lambda _: encoded_response(response))
+    calls: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=[_user("retained payload")],
+        provider_call_sink=ProviderCallSink(record=calls.append),
+    )
+    with bind_llm_request_log_context(agent_id=principal), live_config_context(lambda: live):
+        provider = build_model_provider(config, runtime_paths)
+        stream = provider.stream(request)
+        await anext(stream)
+        [first] = _debug_records(runtime_paths)
+        live = config.model_copy(deep=True)
+        del live.agents["normal"]
+        assert any(isinstance(event, TurnCompleted) for event in [event async for event in stream])
+        await complete(provider, request)
+        assert len(_debug_records(runtime_paths)) == (1 if principal == "normal" else 4)
+        live.agents["normal"] = config.agents["normal"].model_copy(update={"log_llm_requests": True})
+        await complete(provider, request)
+
+    assert len(wire.requests) == len(calls) == 3
+    assert all(call.tokens is not None for call in calls)
+    records = _debug_records(runtime_paths)
+    assert first in records
+    assert len(records) == (3 if principal == "normal" else 6)
+
+
+@pytest.mark.asyncio
 async def test_live_opt_out_suppresses_pending_response_and_retry_payloads(
     runtime_paths: RuntimePaths,
     wire: Wire,

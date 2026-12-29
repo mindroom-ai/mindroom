@@ -317,15 +317,13 @@ def install_model_providers(monkeypatch: pytest.MonkeyPatch, providers: Mapping[
             *,
             purpose: AIPurpose = "chat",
             execution_identity: "ToolExecutionIdentity | None" = None,
-            logging_config_provider: Callable[[], Config | None] | None = None,
         ) -> "ModelProvider":
             if model_name in providers:
                 return providers[model_name]
             if earlier is real:
                 msg = f"no provider installed for model {model_name!r}"
                 raise LookupError(msg)
-            kwargs = {"logging_config_provider": logging_config_provider} if logging_config_provider is not None else {}
-            return earlier(config, paths, model_name, execution_identity=execution_identity, purpose=purpose, **kwargs)
+            return earlier(config, paths, model_name, execution_identity=execution_identity, purpose=purpose)
 
         return build
 
