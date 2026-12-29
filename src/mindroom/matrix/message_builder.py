@@ -21,6 +21,7 @@ from pygments.util import ClassNotFound
 
 from mindroom.matrix.event_info import UNQUOTED_REPLY_RELATION_KEY
 from mindroom.matrix.inline_dollar_math import match_inline_dollar
+from mindroom.matrix.ui_destination_links import is_mindroom_ui_href
 from mindroom.matrix_content_keys import (
     EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
@@ -242,40 +243,40 @@ def markdown_fenced_code_ranges(text: str) -> list[tuple[int, int]]:
     return ranges
 
 
-def _transform_markdown_outside_fenced_code(text: str, transform: Callable[[str], str]) -> str:
-    """Apply a transform only to Markdown outside fenced code blocks."""
-    transformed_parts: list[str] = []
+def _prepare_markdown(text: str) -> str:
+    """Escape raw HTML openers and separate block HTML from Markdown, leaving fenced code alone."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "<" not in text:
+        return text
+
+    parts: list[str] = []
     cursor = 0
     for fence_start, fence_end in markdown_fenced_code_ranges(text):
         prose = text[cursor:fence_start]
+        # A block immediately before a fence needs its boundary even before escaping openers.
         if prose and _needs_block_html_boundary_after_line(prose.splitlines(keepends=True)[-1]):
             prose = f"{prose}\n" if prose.endswith("\n") else f"{prose}\n\n"
-        transformed_parts.append(transform(prose))
-        transformed_parts.append(text[fence_start:fence_end])
+        parts.append(_prepare_prose(prose))
+        parts.append(text[fence_start:fence_end])
         cursor = fence_end
-    transformed_parts.append(transform(text[cursor:]))
-    return "".join(transformed_parts)
+    parts.append(_prepare_prose(text[cursor:]))
+    return "".join(parts)
 
 
-def _escape_html_block_openers_in_text(text: str) -> str:
-    """Escape comment/declaration/PI openers that CommonMark treats as raw HTML blocks."""
-    escaped_lines: list[str] = []
-    for line in text.splitlines(keepends=True):
-        stripped_line = line.lstrip(" ")
-        if len(line) - len(stripped_line) <= 3:
-            if stripped_line.startswith(("<!--", "<!", "<?")):
-                escaped_lines.append(line[: len(line) - len(stripped_line)] + escape(stripped_line))
-                continue
-            raw_tag_match = _RAW_HTML_TAG_LINE_START_PATTERN.match(line)
-            if raw_tag_match is not None and raw_tag_match.group(3).lower() not in _ALLOWED_FORMATTED_BODY_TAGS:
-                escaped_lines.append(raw_tag_match.group(1) + escape(line[len(raw_tag_match.group(1)) :]))
-                continue
-        escaped_lines.append(line)
-    return "".join(escaped_lines)
-
-
-def _escape_html_block_openers(text: str) -> str:
-    return _transform_markdown_outside_fenced_code(text, _escape_html_block_openers_in_text)
+def _prepare_prose(text: str) -> str:
+    """Escape unsupported block openers before testing which lines still need an HTML boundary."""
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if indent > 3 or not stripped.startswith("<"):
+            continue
+        tag = _RAW_HTML_TAG_LINE_START_PATTERN.match(line)
+        if stripped.startswith(("<!", "<?")) or (tag and tag.group(3).lower() not in _ALLOWED_FORMATTED_BODY_TAGS):
+            lines[index] = line[:indent] + escape(stripped)
+        elif index + 1 < len(lines) and lines[index + 1].strip() and _needs_block_html_boundary_after_line(line):
+            lines[index] += "\n"
+    return "".join(lines)
 
 
 def _sanitize_url_attribute(value: str, allowed_schemes: frozenset[str]) -> str | None:
@@ -318,35 +319,6 @@ def _sanitize_style_attribute(value: str) -> str | None:
     return "; ".join(sanitized_declarations) or None
 
 
-def _normalize_input_line_endings(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n")
-
-
-def _normalize_supported_block_html_boundaries_in_text(text: str) -> str:
-    """Insert the blank lines CommonMark needs after supported block HTML."""
-    lines = text.splitlines(keepends=True)
-    normalized_parts: list[str] = []
-    for index, line in enumerate(lines):
-        normalized_parts.append(line)
-        if index == len(lines) - 1:
-            continue
-        stripped_line = line.rstrip()
-        if not stripped_line:
-            continue
-        next_line = lines[index + 1]
-        if not next_line.strip():
-            continue
-        # Only <hr> needs this special-case void-tag boundary fix because it is the
-        # only allowed void tag that starts a CommonMark block HTML construct.
-        if _needs_block_html_boundary_after_line(line):
-            normalized_parts.append("\n")
-    return "".join(normalized_parts)
-
-
-def _normalize_supported_block_html_boundaries(text: str) -> str:
-    return _transform_markdown_outside_fenced_code(text, _normalize_supported_block_html_boundaries_in_text)
-
-
 def _escape_unterminated_html_fragment(line_match: re.Match[str]) -> str:
     """Escape a line from its first tag opener that no later ``>`` closes."""
     line = line_match.group(0)
@@ -381,6 +353,8 @@ def _image_not_sent_note(attrs: list[tuple[str, str | None]]) -> str | None:
 
 def _sanitize_attribute_value(tag_name: str, attr_name: str, attr_value: str) -> str | None:
     if attr_name in _URL_ATTRIBUTES:
+        if tag_name == "a" and attr_name == "href" and is_mindroom_ui_href(attr_value):
+            return attr_value
         allowed_schemes = _ALLOWED_HREF_SCHEMES if attr_name == "href" else _ALLOWED_URL_SCHEMES
         return _sanitize_url_attribute(attr_value, allowed_schemes)
     if attr_name == "style":
@@ -640,9 +614,7 @@ def markdown_to_html(text: str, *, enable_footnotes: bool = True) -> str:
     Unlike the old ``markdown`` library, tables parse correctly even without a
     blank line before them.
     """
-    normalized_input = _normalize_input_line_endings(text)
-    escaped_text = _escape_html_block_openers(normalized_input)
-    normalized_text = _normalize_supported_block_html_boundaries(escaped_text)
+    normalized_text = _prepare_markdown(text)
     if enable_footnotes:
         env: dict[str, Any] = {}
         html_text: str = _MARKDOWN_RENDERER.render(normalized_text, env)

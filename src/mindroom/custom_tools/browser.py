@@ -183,12 +183,12 @@ def _browser_control_description(*, offers_desktop: bool) -> str:
     host_target = '"target":"host",' if offers_desktop else ""
     target_note = (
         "target=host (worker browser; first call auto-shows Computer panel if chat_ui is present, "
-        "open_panel(panel='computer') only reopens it). "
+        "open_ui('room/panel/computer') only reopens it). "
         "target=desktop controls the user's browser with full stable targeting (extension, profile, or cdp; "
         "tabs open in the background unless focus=true)."
         if offers_desktop
         else "First call auto-shows the Computer panel if chat_ui is present "
-        "(open_panel(panel='computer') only reopens it)."
+        "(open_ui('room/panel/computer') only reopens it)."
     )
     return (
         f"Drive {subject}: start/stop profiles, open URLs or local HTML, focus/close tabs, navigate, "

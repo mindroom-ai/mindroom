@@ -1,4 +1,4 @@
-"""Materialize, estimate, and fit persisted history within one replay budget."""
+"""Materialize, verify, and fit persisted history replay."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.history.request_messages import request_layout, scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
-from mindroom.history.summary_message import compaction_summary_message
+from mindroom.history.summary_message import compaction_summary_message, compaction_summary_text, is_scope_summary
 from mindroom.history.types import (
     NO_STORED_HISTORY,
     HistoryPolicy,
@@ -19,6 +19,7 @@ from mindroom.history.types import (
     replayed_summary_text,
 )
 from mindroom.llm.provider import ModelRequest
+from mindroom.llm.request_identity import message_digest
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_checkpoint_id
 from mindroom.token_counting.counts import count
@@ -39,7 +40,9 @@ __all__ = [
     "estimate_prompt_visible_history_tokens",
     "estimate_summary_text_tokens",
     "estimate_summary_tokens",
+    "estimate_summary_wrapper_tokens",
     "has_effective_persisted_replay",
+    "holds_fold_basis",
     "log_replay_plan",
     "plan_replay_that_fits",
     "prompt_visible_history",
@@ -128,6 +131,14 @@ def estimate_summary_text_tokens(summary: str, model: ModelProvider, *, upper_bo
     return max(tokens, _added_tokens(model, (message,)))
 
 
+def estimate_summary_wrapper_tokens(model: ModelProvider) -> int | None:
+    """Return the empty replay message's size when its text counter is available."""
+    wrapper = compaction_summary_message("", run_local=False)
+    if model.token_counter.estimate(str(wrapper.content)) is None:
+        return None
+    return estimate_summary_text_tokens("", model, upper_bound=True)
+
+
 def scope_visible_runs(session: ConversationSession) -> list[AnyRunRecord]:
     """Return the model-history-visible runs of the scope owning ``session``, in stored order."""
     scope = owner_scope(session)
@@ -137,6 +148,35 @@ def scope_visible_runs(session: ConversationSession) -> list[AnyRunRecord]:
 def current_summary_text(session: ConversationSession) -> str | None:
     """Return the session's durable summary as replay reads it (``replayed_summary_text``), or None without one."""
     return replayed_summary_text(session.summary.text) if session.summary is not None else None
+
+
+def holds_fold_basis(
+    history: Sequence[Message],
+    *,
+    basis_summary: str | None,
+    basis_runs: Sequence[AnyRunRecord],
+    scope: HistoryScope,
+    pruned_tool_outputs: Mapping[str, int] | None = None,
+) -> bool:
+    """Return whether the scope summary text and ordered run messages match the fold's stored basis."""
+    scope_summaries = [message for message in history if is_scope_summary(message)]
+    expected_summary = replayed_summary_text(basis_summary)
+    if len(scope_summaries) > 1 or bool(scope_summaries) != (expected_summary is not None):
+        return False
+    if scope_summaries:
+        try:
+            rendered = replayed_summary_text(compaction_summary_text(scope_summaries[0]))
+        except ValueError:
+            return False
+        if rendered != expected_summary:
+            return False
+
+    non_summary = [message for message in history if not is_scope_summary(message)]
+    expected = scope_history_messages(basis_runs, scope=scope, pruned_tool_outputs=pruned_tool_outputs)
+    return len(non_summary) == len(expected) and all(
+        (digest := message_digest(actual)) is not None and digest == message_digest(target)
+        for actual, target in zip(non_summary, expected, strict=True)
+    )
 
 
 def compaction_marker(session: ConversationSession) -> tuple[str | None, str | None]:

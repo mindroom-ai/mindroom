@@ -1,0 +1,77 @@
+name: Sync Chat UI catalog
+
+on:
+  schedule:
+    - cron: '37 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-chat-ui-catalog
+
+jobs:
+  sync:
+    if: github.repository == 'mindroom-ai/mindroom' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CATALOG: src/mindroom/custom_tools/ui_destinations_catalog_v1.json
+    # This job holds a write token, so the tests that check the catalog run on the pull request instead.
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Download the Chat catalog
+        id: catalog
+        run: |
+          curl --fail --silent --show-error --retry 3 --max-time 60 --output "$CATALOG" \
+            https://raw.githubusercontent.com/mindroom-ai/mindroom-chat/main/src/app/destinations/__fixtures__/ui-destinations-catalog-v1.json
+          git diff --quiet -- "$CATALOG" || echo 'changed=true' >> "$GITHUB_OUTPUT"
+      - name: Mint release bot token
+        id: pr-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open, update, or close the catalog pull request
+        shell: bash
+        env:
+          CHANGED: ${{ steps.catalog.outputs.changed }}
+          GH_TOKEN: ${{ steps.pr-token.outputs.token }}
+        run: |
+          branch=chore/sync-chat-ui-catalog
+          ref="refs/heads/$branch"
+          # The title names the exact catalog, so a later run can tell whether a person already closed it.
+          title="Sync Chat UI catalog ($(sha256sum "$CATALOG" | cut -c1-12))"
+          prs=$(gh pr list --head "$branch" --state all --limit 100 --json number,state,title,isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not))')
+          open=$(jq -r 'map(select(.state == "OPEN"))[0].number // ""' <<< "$prs")
+          state=$(jq -r --arg title "$title" 'map(select(.title == $title and .state != "MERGED"))[0].state // ""' <<< "$prs")
+          if [[ "$CHANGED" != true || "$state" == CLOSED ]]; then
+            if [[ -n "$open" ]]; then
+              # Drop the hash: only a catalog that a person closed stays closed.
+              gh pr edit "$open" --title 'Sync Chat UI catalog (withdrawn)'
+              gh pr close "$open" --delete-branch --comment 'Chat no longer publishes this catalog.'
+            fi
+            exit 0
+          fi
+          if [[ "$state" == OPEN ]]; then
+            exit 0
+          fi
+          remote=$(git ls-remote origin "$ref" | cut -f1)
+          git add -- "$CATALOG"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Sync Chat UI catalog'
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --force-with-lease="$ref:$remote" origin "HEAD:$ref"
+          if [[ -n "$open" ]]; then
+            gh pr edit "$open" --title "$title"
+          else
+            gh pr create --base main --head "$branch" --title "$title" \
+              --body 'Copy the current public destination and guide export from MindRoom Chat.'
+          fi

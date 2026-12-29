@@ -25,13 +25,18 @@ from mindroom.delegation.sessions import (
 )
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, display_title
 from mindroom.delegation.workers import (
+    LOCAL_SANDBOX_ACCESS_REQUIRED,
     dedicated_worker_refusal,
+    local_sandbox_eligible,
+    local_sandbox_request,
     parse_delegation_sandbox,
     sandbox_persona_refusal,
     validate_sandbox_child,
 )
 from mindroom.tool_system.context_scope import get_detached_requester_context
 from mindroom.tool_system.runtime_context import live_plugins
+from mindroom.workers.models import WorkerSandboxConfig
+from mindroom.workers.sandbox_mounts import validate_sandbox_option_types
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -44,7 +49,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild, SubagentPersona
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-    from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
+    from mindroom.workers.models import ScriptResourceProfileName
 
 __all__ = [
     "DelegationTarget",
@@ -141,6 +146,8 @@ async def lookup_follow_up_target(
         previous_child = await _load_settled_target(subagent_id, owner, live_config, runtime_paths, depth)
     except SubagentSessionError as error:
         return _FollowUpLookup(refusal=str(error), unavailable=error.unavailable)
+    if _local_child(previous_child) and workflow_run_id is not None:
+        return _FollowUpLookup(refusal="Cannot continue a local directory sandbox in a workflow.")
     if refusal := previous_child.fork_follow_up_refusal(workflow_run_id):
         return _FollowUpLookup(refusal=refusal)
     refusal = follow_up_refusal(
@@ -172,7 +179,11 @@ async def lookup_follow_up_target(
     )
 
 
-async def resolve_run_subagent_target(  # noqa: C901, PLR0911
+def _local_child(child: DelegationChild) -> bool:
+    return child.worker_sandbox is not None and child.worker_sandbox.network is not None
+
+
+async def resolve_run_subagent_target(  # noqa: C901, PLR0911, PLR0912
     args: Mapping[str, object],
     *,
     caller_name: str,
@@ -200,6 +211,8 @@ async def resolve_run_subagent_target(  # noqa: C901, PLR0911
             source = await _load_settled_target(fork_of.strip(), owner, config, runtime_paths, depth)
         except SubagentSessionError as exc:
             return str(exc)
+        if _local_child(source):
+            return "Cannot fork a local directory sandbox."
         if refusal := source.fork_follow_up_refusal(None) or workflow_participant_refusal(source.persona):
             return refusal
         if source.status not in TERMINAL_CHILD_STATUSES:
@@ -210,6 +223,7 @@ async def resolve_run_subagent_target(  # noqa: C901, PLR0911
     target = resolve_fresh_target(
         args,
         source=source,
+        owner=owner,
         caller_name=caller_name,
         config=config,
         runtime_paths=runtime_paths,
@@ -239,6 +253,7 @@ def resolve_fresh_target(
     args: Mapping[str, object],
     *,
     source: DelegationChild | None = None,
+    owner: ToolExecutionIdentity | None = None,
     caller_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -248,9 +263,7 @@ def resolve_fresh_target(
 ) -> DelegationTarget | str:
     """Resolve a fresh child and any persona it authors.
 
-    ``workspace_root`` returns the caller's workspace, resolved only to read a profile or the caller's skills, and
-    ``cap`` is the persona of the authored subagent making the call, if any. On-disk ``mount_dir`` existence is
-    intentionally not checked here; callers validate it via ``validate_sandbox_target`` after authorization.
+    ``cap`` is the calling subagent's authored persona, if any. Mounts are resolved only after authorization.
     """
     child_name, task, minimal = args.get("agent_name"), args.get("task"), args.get("minimal")
     model, title = cast("str | None", args.get("model")), args.get("title")
@@ -258,10 +271,15 @@ def resolve_fresh_target(
         child_name = caller_name
     if (refusal := _option_refusal(minimal, title)) or not isinstance(child_name, str) or not isinstance(task, str):
         return refusal or "Cannot delegate: task must be a string and agent_name must be a string or null."
-    parsed = parse_delegation_sandbox(args, runtime_paths=runtime_paths)
+    local = local_sandbox_request(args, runtime_paths)
+    parsed = _local_sandbox_options(args) if local else parse_delegation_sandbox(args, runtime_paths=runtime_paths)
     if isinstance(parsed, str):
         return parsed
     dedicated_worker, resource_profile, sandbox = parsed
+    if local and (
+        owner is None or not local_sandbox_eligible(caller_name, child_name, config, runtime_paths, owner, cap)
+    ):
+        return LOCAL_SANDBOX_ACCESS_REQUIRED
     if dedicated_worker and (
         refusal := dedicated_worker_refusal(
             caller_name,
@@ -282,7 +300,7 @@ def resolve_fresh_target(
         knowledge=args.get("knowledge"),
         profile=args.get("profile"),
         model=model,
-        minimal=cast("bool | None", minimal),
+        minimal=True if local else cast("bool | None", minimal),
         workspace_root=workspace_root,
         # The copy runs one level deeper, where delegate may no longer be offered.
         available_toolkits=lambda: caller_toolkit_names(
@@ -321,13 +339,32 @@ def resolve_fresh_target(
         task,
         # Stored, copied to follow-ups, and shown as the same short value.
         title=display_title(title),
-        agent_mode=request.agent_mode,
+        agent_mode="standard" if local else request.agent_mode,
         persona=request.persona,
         model=model,
         dedicated_worker=dedicated_worker,
         resource_profile=resource_profile,
         sandbox=sandbox,
     )
+
+
+def _local_sandbox_options(args: Mapping[str, object]) -> tuple[bool, None, WorkerSandboxConfig] | str:
+    if args.get("fork_of") is not None:
+        return "Cannot fork into a local directory sandbox."
+    if args.get("resource_profile") is not None or any(
+        args.get(key) is not None and args[key] is not False for key in ("sandbox", "dedicated_worker")
+    ):
+        return "Cannot combine a local directory sandbox with dedicated worker options."
+    network = args.get("network")
+    if network is not None and type(network) is not bool:
+        return "Local sandbox network must be a boolean."
+    try:
+        _, mount, read_only = validate_sandbox_option_types(None, args.get("mount_dir"), args.get("mount_read_only"))
+    except ValueError as exc:
+        return str(exc)
+    if not mount or not mount.strip():
+        return "Local sandbox network and mount_read_only require mount_dir."
+    return False, None, WorkerSandboxConfig(mount, bool(read_only), network is not False)
 
 
 def _option_refusal(minimal: object, title: object) -> str | None:

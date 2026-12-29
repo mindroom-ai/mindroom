@@ -304,10 +304,7 @@ def agent_instances(
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
     Exceptions that escape the scan or routing check propagate; diagnostics collected by the scan do not.
     """
-    listing = discover_agent_instances(config, runtime_paths, agent_names)
-    if listing.errors:
-        raise listing.errors[0]
-    return listing.instances
+    return _instances_or_raise(discover_agent_instances(config, runtime_paths, agent_names))
 
 
 @dataclass(frozen=True)
@@ -319,6 +316,13 @@ class AgentInstanceListing:
     uncertain_scopes: frozenset[tuple[str, Path | None]]
     # Exceptions that escaped a scan or routing check, not the scan's ordinary per-entry diagnostics.
     errors: tuple[Exception, ...] = ()
+
+
+def _instances_or_raise(listing: AgentInstanceListing) -> list[tuple[str, str | None]]:
+    """Return verified instances unless a scan or routing check raised."""
+    if listing.errors:
+        raise listing.errors[0]
+    return listing.instances
 
 
 def discover_agent_instances(
@@ -389,11 +393,14 @@ def agent_execution_instances(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_names: Iterable[str],
+    *,
+    on_incomplete: Callable[[], None] | None = None,
 ) -> Iterator[tuple[str, ToolExecutionIdentity | None]]:
-    """Resolve verified instances for background work, isolating discovery errors to one agent."""
+    """Resolve verified instances for background work, optionally reporting incomplete discovery."""
     for agent_name in agent_names:
         try:
-            for agent, requester in agent_instances(config, runtime_paths, (agent_name,)):
+            listing = discover_agent_instances(config, runtime_paths, (agent_name,))
+            for agent, requester in _instances_or_raise(listing):
                 yield (
                     agent,
                     (
@@ -408,3 +415,8 @@ def agent_execution_instances(
                 )
         except Exception as exc:
             logger.warning("Could not resolve agent instances for background work", agent=agent_name, error=str(exc))
+            if on_incomplete is not None:
+                on_incomplete()
+        else:
+            if listing.incomplete_agents and on_incomplete is not None:
+                on_incomplete()

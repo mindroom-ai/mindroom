@@ -75,7 +75,6 @@ __all__ = [
     "MatrixEventTooLargeError",
     "MatrixSidecarUploadError",
     "calculate_event_size",
-    "content_fits_normal_event",
     "fit_reasoning_to_ordinary_event",
     "fit_silent_run_content",
     "fits_one_event",
@@ -395,6 +394,8 @@ def fit_silent_run_content(
 def _trim_audit_trace_field(trace: dict[str, Any], field_name: str) -> None:
     """Remove optional detail without discarding the calls it describes."""
     for entry in trace.get("events", ()):
+        if field_name == "tool_call_id" and entry.get("background_job_id") is not None:
+            continue  # A handoff is not a valid trace entry without its call ID.
         if field_name in entry:
             del entry[field_name]
             entry["truncated"] = trace["content_truncated"] = True
@@ -759,11 +760,6 @@ def sidecar_upload_is_usable(
         return False
 
     return not room_encrypted or _sidecar_upload_has_encrypted_metadata(mxc_uri, file_info)
-
-
-def content_fits_normal_event(content: dict[str, Any]) -> bool:
-    """Return whether one content payload fits a normal Matrix event send."""
-    return calculate_event_size(content) <= _NORMAL_MESSAGE_LIMIT
 
 
 def fit_reasoning_to_ordinary_event(

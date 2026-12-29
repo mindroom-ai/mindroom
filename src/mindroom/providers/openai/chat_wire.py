@@ -107,6 +107,7 @@ class ChatWire:
     system_role: Literal["system", "developer"]
     replay_reasoning_content: bool | None = None
     endpoint: str | None = None
+    llama_media_errors: bool = False
 
     @property
     def replays_reasoning_content(self) -> bool:

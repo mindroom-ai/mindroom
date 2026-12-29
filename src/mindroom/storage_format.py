@@ -87,6 +87,11 @@ class VolumeFormatStatus:
     mindroom_version: str | None = None
     detail: str | None = None
 
+    @property
+    def v2_converged(self) -> bool:
+        """Whether this volume has passed the v2 milestone, independent of later format bumps."""
+        return self.format_version is not None and self.format_version >= 2
+
 
 class StorageFormatError(PermanentStartupError):
     """Storage cannot be safely opened or stamped by this MindRoom release."""

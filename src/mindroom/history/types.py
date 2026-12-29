@@ -447,6 +447,11 @@ class ResolvedReplayPlan:
     # A schedule can also use mode="limited", but that history must not be widened.
     cut_to_fit: bool = False
 
+    @property
+    def replays_whole_history(self) -> bool:
+        """Return whether this plan replays stored history without a run or message cap."""
+        return self.add_history_to_context and self.num_history_runs is None and self.num_history_messages is None
+
     def to_metadata(self) -> dict[str, int | bool | None]:
         """Store the replay bound, not the request's estimates or a snapshot of its history."""
         return {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -52,6 +53,7 @@ async def homeserver_unstable_features(
     failure_message: str,
     ssl: ssl_module.SSLContext | bool | None = None,
     headers: Mapping[str, str] | None = None,
+    client: aiohttp.ClientSession | None = None,
 ) -> dict[str, object] | None:
     """Return the homeserver's ``unstable_features``, empty when it lists none, or None when the check failed.
 
@@ -64,12 +66,17 @@ async def homeserver_unstable_features(
         None if headers is None else {name: headers[name] for name in headers if name.lower() != "authorization"}
     )
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:  # noqa: SIM117 - own the client until response cleanup completes
-            async with client.get(url, allow_redirects=False, ssl=request_ssl, headers=request_headers) as response:
-                if response.status != 200:
-                    logger.warning(failure_message, status=response.status)
-                    return None
-                body = await collect_bounded_bytes(response.content.iter_chunked(4096), max_bytes=16384)
+        session = (
+            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) if client is None else nullcontext(client)
+        )
+        async with (
+            session as http,
+            http.get(url, allow_redirects=False, ssl=request_ssl, headers=request_headers) as response,
+        ):
+            if response.status != 200:
+                logger.warning(failure_message, status=response.status)
+                return None
+            body = await collect_bounded_bytes(response.content.iter_chunked(4096), max_bytes=16384)
         payload = json.loads(body)
     except (aiohttp.ClientError, TimeoutError, ByteLimitExceededError, ValueError, UnicodeError, RecursionError) as exc:
         logger.warning(failure_message, error=type(exc).__name__)

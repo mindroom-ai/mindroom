@@ -407,6 +407,7 @@ def _cut_short(work: Segment, *, recorded_by_span: Mapping[str, Sequence[ToolTra
                 is_error=is_error,
                 result_preview=result_preview,
                 truncated=truncated,
+                background_job_id=None if completed is None else completed.background_job_id,
                 started_at=None,
             )
     return replace(work, text=text, tool_trace=tuple(trace), trace_span_ids=())

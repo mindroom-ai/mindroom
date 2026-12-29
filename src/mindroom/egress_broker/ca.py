@@ -347,6 +347,7 @@ def materialize_ca_bundle(
     *,
     kept_bundles: Sequence[Path] = (),
     kept_node_extra: Path | None = None,
+    public_roots_only: bool = False,
 ) -> tuple[Path, Path]:
     """Materialize CA bundle files in the given directory, which is created with mode 0700 if missing.
 
@@ -370,7 +371,7 @@ def materialize_ca_bundle(
     # Build combined bundle: system roots + broker CA
     # Try ssl.get_default_verify_paths().cafile first, fall back to certifi
     default_paths = ssl.get_default_verify_paths()
-    if default_paths.cafile and Path(default_paths.cafile).exists():
+    if not public_roots_only and default_paths.cafile and Path(default_paths.cafile).exists():
         system_roots_path = Path(default_paths.cafile)
     else:
         system_roots_path = Path(certifi.where())

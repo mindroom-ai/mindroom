@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future
-from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -474,8 +474,47 @@ def _post_kill_shell_scope(
         logger.warning("worker_shell_scope_kill_failed", url=url, shell_scope_id=shell_scope_id, exc_info=True)
 
 
-async def _post_execute_stdin(
+@contextmanager
+def _bind_execute_stdin(
+    stream: CallOutputStream,
+    client_context: ExitStack,
     post: Callable[..., _WorkerProxyResponse],
+) -> Iterator[None]:
+    """Keep the execute client open until the last admitted stdin POST returns."""
+    lock = threading.Lock()
+    pending = 0
+    retired = False
+    deferred_close: ExitStack | None = None
+
+    def guarded_post(payload: dict[str, object]) -> _WorkerProxyResponse | None:
+        # The thread, not its cancellable asyncio awaiter, owns this borrow.
+        nonlocal pending
+        with lock:
+            if retired:
+                return None
+            pending += 1
+        try:
+            return post(json=payload)
+        finally:
+            with lock:
+                pending -= 1
+                close = deferred_close if pending == 0 else None
+            if close is not None:
+                close.close()
+
+    stream.write_stdin = functools.partial(_post_execute_stdin, guarded_post, [-1, 0])
+    try:
+        yield
+    finally:
+        with lock:
+            retired = True
+            stream.write_stdin = None
+            if pending:
+                deferred_close = client_context.pop_all()
+
+
+async def _post_execute_stdin(
+    post: Callable[[dict[str, object]], _WorkerProxyResponse | None],
     failing: list[int],
     seq: int,
     data: str,
@@ -483,15 +522,16 @@ async def _post_execute_stdin(
 ) -> bool:
     """Write one chunk to the stdin of a streamed call's command, and return whether its stdin takes more.
 
-    ``post`` sends through the call's own client, which keeps one connection for the chunks. Only the runner's
-    answer says that stdin is closed. TimeoutError says the chunk is to be sent again, which writes it once: the
-    command has not read what it was sent, or the request or its answer was lost on the way. A call that ended
-    closed its client, and the chunk sent again finds no call to write to. ``failing`` holds the chunk that failed
-    last and how often, to log one that fails again.
+    ``post`` uses the call's own client, or returns None if the call no longer admits writes. Once sent, the
+    runner's answer says whether stdin is closed. TimeoutError says the chunk is to be sent again, which writes
+    it once: the command has not read what it was sent, or the request or its answer was lost on the way.
+    ``failing`` holds the chunk that failed last and how often, to log one that fails again.
     """
     request = StdinRequest(protocol=WORKER_PROTOCOL_VERSION, seq=seq, b=data, eof=eof)
     try:
-        response = await asyncio.to_thread(post, json=request.model_dump(mode="json"))
+        response = await asyncio.to_thread(post, request.model_dump(mode="json"))
+        if response is None:
+            return False
         # A 408 or 429 passes, as a 5xx does, so that chunk is sent again too; any other 4xx is a refusal.
         passing = response.status_code in (httpx.codes.REQUEST_TIMEOUT, httpx.codes.TOO_MANY_REQUESTS)
         if not (refused := httpx.codes.is_client_error(response.status_code) and not passing):
@@ -576,6 +616,8 @@ def _arm_cancellation_and_stdin(
     cancellation: WorkerCallCancellation | None,
     *,
     client: _WorkerProxyClient,
+    client_context: ExitStack,
+    stdin_context: ExitStack,
     client_factory: _WorkerProxyClientFactory,
     worker_handle: WorkerHandle | None,
     config: WorkerProxyClientConfig,
@@ -592,7 +634,7 @@ def _arm_cancellation_and_stdin(
     if stream is not None:
         stdin_url = f"{cancel_url.removesuffix('/cancel')}/{cancellation.request_id}/stdin"
         post_stdin = functools.partial(client.post, stdin_url, headers=headers)
-        stream.write_stdin = functools.partial(_post_execute_stdin, post_stdin, [-1, 0])
+        stdin_context.enter_context(_bind_execute_stdin(stream, client_context, post_stdin))
     return {"request_id": cancellation.request_id}
 
 
@@ -718,7 +760,11 @@ def execute_worker_proxy_request(
             headers = worker_request_headers(worker_handle, config=config) | output_write_tracking_headers()
             execute_url = _operation_url(worker_handle, config, "execute")
             lease_url = _operation_url(worker_handle, config, "leases")
-            with _open_worker_http_client(client_factory, timeout=config.proxy_timeout_seconds) as client:
+            # Retire stdin before the client context exits so an active POST can take over cleanup.
+            with ExitStack() as client_context, ExitStack() as stdin_context:
+                client = client_context.enter_context(
+                    _open_worker_http_client(client_factory, timeout=config.proxy_timeout_seconds),
+                )
                 run_as_job = job_owns_execution()
                 sent: dict[str, object] = {
                     "run_as_job": run_as_job,
@@ -727,6 +773,8 @@ def execute_worker_proxy_request(
                     **_arm_cancellation_and_stdin(
                         cancellation,
                         client=client,
+                        client_context=client_context,
+                        stdin_context=stdin_context,
                         client_factory=client_factory,
                         worker_handle=worker_handle,
                         config=config,
@@ -787,10 +835,6 @@ def execute_worker_proxy_request(
             )
             record(exc, worker_handle=worker_handle, worker_manager=worker_manager)
             raise
-        finally:
-            if stream is not None:
-                # The client that reached the command's stdin is closed.
-                stream.write_stdin = None
 
         answer = _checked_execute_answer(
             data,

@@ -8,6 +8,7 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
@@ -24,7 +25,8 @@ from mindroom.config.models import (
     split_model_reference,
     unsupported_level_message,
 )
-from mindroom.llm.errors import AuthenticationFailed
+from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
+from mindroom.llm.provider import ModelRequest
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -58,21 +60,23 @@ from mindroom.providers.openai.codex_auth import (
     user_codex_usage_scope,
     uses_dashboard_shared_codex,
 )
+from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.request_log import RequestLog
-from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
+from mindroom.tool_system.plugins import model_stage_binding
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
     from mindroom.budgets.monitor import BudgetMonitor
@@ -80,8 +84,10 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent, TokenCounter
+    from mindroom.llm.provider import ModelIdentity, ModelProvider, StreamEvent, TokenCounter
     from mindroom.providers.pipeline.fallback import FallbackEligibility
+    from mindroom.providers.pipeline.wrapped import ModelStage
+    from mindroom.tool_system.plugins import StageBinding
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -383,6 +389,10 @@ def _build_model_provider(
     budget_monitor: BudgetMonitor | None = None,
     fallback_models: Sequence[str] | None = None,
 ) -> ModelProvider:
+    binding = model_stage_binding(config, runtime_paths)
+    if config.model_stage != (binding[0][2] if binding else None):
+        msg = "The configured model stage does not match the publication"
+        raise ModelStageError(msg)
     bound_scope = current_ai_policy_scope()
     provider = _build_single_provider(
         config,
@@ -391,6 +401,7 @@ def _build_model_provider(
         execution_identity=execution_identity,
         purpose=purpose,
         bound_scope=bound_scope,
+        binding=binding,
     )
     chain = _fallback_chain(
         config,
@@ -399,6 +410,7 @@ def _build_model_provider(
         execution_identity=execution_identity,
         purpose=purpose,
         references=fallback_models,
+        binding=binding,
     )
     if chain:
         stage = partial(
@@ -501,6 +513,7 @@ def _fallback_chain(
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
     references: Sequence[str] | None = None,
+    binding: StageBinding | None,
 ) -> tuple[ChainModel, ...]:
     """Return the models ``model_name`` falls back to, in configured order, each built only when first tried.
 
@@ -521,6 +534,7 @@ def _fallback_chain(
                 fallback=True,
                 purpose=purpose,
                 bound_scope=bound_scope,
+                binding=binding,
             ),
         )
         chain.append(
@@ -540,6 +554,66 @@ def _fallback_chain(
     return tuple(chain)
 
 
+def _stage(binding: StageBinding, name: str, identity: ModelIdentity) -> ModelStage | None:
+    msg = f"Selected model stage {binding[0][2]} could not bind a stage"
+    try:
+        result = binding[1](split_model_reference(name)[0], identity.provider, identity)
+    except (Exception, SystemExit):
+        raise ModelStageError(msg) from None
+    if result is None:
+        return None
+    if isinstance(result, tuple) and len(result) == 2:
+        stream, projection = result
+        valid = isinstance(projection, RequestProjection) and callable(projection.rewrite)
+        inputs = getattr(projection, "inputs", None)
+        if valid and callable(stream) and (inputs is None or callable(inputs)):
+
+            def project[**P, T](callback: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+                try:
+                    return callback(*args, **kwargs)
+                except (ModelStageError, ProviderError):
+                    raise
+                except Exception as error:
+                    logger.warning("Stage projection failed", stage=binding[0][2], error_type=type(error).__name__)
+                    detail = f"Selected model stage {binding[0][2]} could not project the request"
+                    raise ModelStageError(detail) from None
+
+            def rewrite(inner: ModelProvider, request: ModelRequest) -> ModelRequest:
+                projected = project(projection.rewrite, inner, request)
+                if not isinstance(projected, ModelRequest):
+                    detail = (
+                        f"Selected model stage {binding[0][2]} could not project the request: expected ModelRequest"
+                    )
+                    raise ModelStageError(detail)
+                return projected
+
+            checked_inputs = partial(project, inputs) if inputs is not None else None
+            return stream, RequestProjection(rewrite, checked_inputs)
+    raise ModelStageError(msg)
+
+
+def _guard_stage(
+    config: Config,
+    paths: RuntimePaths,
+    binding: StageBinding | None,
+) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
+    def check() -> None:
+        current = model_stage_binding(config, paths)
+        if (current[0] if current else None) != (binding[0] if binding else None):
+            msg = "The model stage publication changed; rebuild the model provider"
+            raise ModelStageError(msg)
+
+    def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        async def on_send(body: Mapping[str, Any]) -> None:
+            await request.on_send(body)
+            check()
+
+        check()
+        return inner.stream(replace(request, on_send=on_send, check_dispatch=check))
+
+    return guard
+
+
 def _build_single_provider(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -548,6 +622,7 @@ def _build_single_provider(
     execution_identity: ToolExecutionIdentity | None,
     purpose: AIPurpose,
     bound_scope: AIPolicyScope | None,
+    binding: StageBinding | None,
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
@@ -566,6 +641,9 @@ def _build_single_provider(
         execution_identity=execution_identity,
         codex_requester_id=codex_owner,
     )
+    model_stage = _stage(binding, model_name, adapter.identity) if binding else None
+    if model_stage is not None and isinstance(adapter, ResponsesAdapter) and adapter.wire.store is None:
+        adapter = replace(adapter, wire=replace(adapter.wire, store=False))
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))
@@ -588,13 +666,14 @@ def _build_single_provider(
         ),
     )
 
-    # Refuse before preparing media, and recheck at each adapter dispatch after media downloads and retry waits.
+    guard = _guard_stage(config, runtime_paths, binding)
     policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
     provider = wrap_provider(
-        WrappedProvider(adapter, policy_guard),
+        WrappedProvider(WrappedProvider(adapter, guard), policy_guard),
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
+        model_stage=model_stage,
     )
     return WrappedProvider(provider, policy_guard)
 

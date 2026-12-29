@@ -13,6 +13,7 @@ import nio
 from mindroom.event_journal.projection import ProjectedEvent, thread_root
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, VISIBLE_MESSAGE_EVENT_TYPES, is_timeline_event
 from mindroom.matrix.polls import parse_poll_start_event_content
+from mindroom.matrix_content_keys import is_tool_approval_notice
 from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.tool_system.events import tool_markers_in_text
 
@@ -66,6 +67,9 @@ def projected_event(room_id: str, event: nio.Event) -> ProjectedEvent | None:
         return None
     content = event.source.get("content")
     content = content if isinstance(content, dict) else {}
+    # Like the legacy custom event type, approval cards are not conversation messages.
+    if event_type == "m.room.message" and is_tool_approval_notice(content):
+        return None
     is_poll = event_type in POLL_START_EVENT_TYPES
     if not is_poll and has_agent_username(event.sender):
         # Matrix holds an agent's reply without its tool markers; the projection holds it with them.

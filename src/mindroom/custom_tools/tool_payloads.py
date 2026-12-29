@@ -19,12 +19,15 @@ def custom_tool_payload(
     tool_name: str,
     status: str,
     sort_keys: bool = True,
+    compact: bool = False,
     /,
     **fields: object,
 ) -> str:
     """Build the JSON payload returned by custom tools."""
     payload: dict[str, object] = {"status": status, "tool": tool_name}
     payload.update(fields)
+    if compact:
+        return json.dumps(payload, sort_keys=sort_keys, ensure_ascii=False, separators=(",", ":"))
     return json.dumps(payload, sort_keys=sort_keys)
 
 

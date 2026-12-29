@@ -47,6 +47,7 @@ from mindroom.reactive_triggers.store import (
     ReactiveTriggerStoreError,
 )
 from mindroom.requester_identity import equivalent_requester_ids
+from mindroom.room_agent_access import joined_room_members
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterator
@@ -139,9 +140,10 @@ class UpdateRoomTriggerRequest(BaseModel):
 
 
 @router.get("/triggers")
-async def list_room_triggers(request: Request, member: _Member, room_id: str) -> dict[str, list[TriggerRow]]:
+async def list_room_triggers(request: Request, user: _Client, room_id: str) -> dict[str, list[TriggerRow]]:
     """Return triggers targeting or watching ``room_id`` with cross-room watch redaction."""
-    rooms = await _list_trigger_rows(request, member.user_id, room_id=room_id)
+    await joined_room_members(request, user.user_id, room_id, for_listing=True)
+    rooms = await _list_trigger_rows(request, user.user_id, room_id=room_id)
     return {"triggers": rooms.get(room_id, [])}
 
 
@@ -187,13 +189,9 @@ async def _list_trigger_rows(
         and isinstance(record.source, ScriptCheckSourceSpec)
     }
 
-    def _load_checkpoints() -> dict[str, ScriptCheckCheckpoint | None]:
-        return {
-            trigger_id: reactive_store.get_script_check_checkpoint(trigger_id, expected_rule_uid=rule_uid)
-            for trigger_id, rule_uid in script_checks.items()
-        }
-
-    checkpoints = await _run_store(_load_checkpoints) if script_checks else {}
+    checkpoints = (
+        await _run_store(partial(reactive_store.get_script_check_checkpoints, script_checks)) if script_checks else {}
+    )
     room_states: dict[str, RoomStateSnapshot | None] = {}
 
     async def _load_room_state(target_room_id: str) -> RoomStateSnapshot | None:

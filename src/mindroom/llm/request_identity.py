@@ -39,9 +39,6 @@ __all__ = [
 
 _STAMP_VERSION = "v2:"
 
-# The message fields no route sends.
-_UNSENT_FIELDS = frozenset({"id", "created_at", "from_history", "metrics"})
-
 
 def v2_digest(payload: object) -> str:
     """Fingerprint a stably serialized payload with the wire-derived stamp version."""
@@ -152,8 +149,7 @@ def message_digest(message: Message, *, count_queued_notices: bool = False, omit
         if not count_queued_notices:
             return b""
         message = replace(message, provider_data=None, meta=EMPTY_META)
-    without_media = replace(message, images=None, audio=None, videos=None, files=None)
-    fields = {key: value for key, value in without_media.to_dict().items() if key not in _UNSENT_FIELDS}
+    fields = message.to_dict(for_identity=True)
     media: list[object] = []
     for kind, item in media_items(message):
         identity = item.id if kind == "audio" and (message.from_history or omit_audio) else _media_identity(item)

@@ -259,6 +259,17 @@ def read_room_after(
     if limit <= 0:
         msg = "A room read requires a positive limit"
         raise ValueError(msg)
+    # Sync can record a new loss after the caller's repair. Check in the page's
+    # own snapshot so its cursor cannot pass messages that still need repair.
+    repair_pending = transaction.fetchone(
+        """
+        SELECT 1 FROM room_history_recovery
+        WHERE principal_id = ? AND room_id = ? AND state = 'repairable'
+        """,
+        (principal_id, room_id),
+    )
+    if repair_pending is not None:
+        return RoomPage(messages=(), refresh_pending=(), more=False, last_cursor=None, stopped_at=None)
     cursor_clause = "" if after is None else _ROOM_CURSOR_CLAUSE
     cursor_params: tuple[object, ...] = () if after is None else (after.created_ts, after.logical_event_id)
     if until_ts is not None:
@@ -811,7 +822,7 @@ def thread_fingerprint(
     marker = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
     if marker is None:
         return None
-    rows = transaction.fetchall(
+    rows = transaction.fetchset(
         """
         SELECT logical_event_id, revision_event_id, refresh_token FROM visible_messages
         WHERE principal_id = ? AND room_id = ? AND thread_id = ?
@@ -823,7 +834,7 @@ def thread_fingerprint(
     )
     return (
         tuple(marker[column] for column in ("hydrated_epoch", "complete", "attempted_policy_rank", "recovery_state")),
-        frozenset((row["logical_event_id"], row["revision_event_id"], row["refresh_token"]) for row in rows),
+        rows,
     )
 
 

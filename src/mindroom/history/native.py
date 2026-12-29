@@ -111,14 +111,9 @@ def _resumed_native_compaction(
         if native_replay(persisted_run.messages, current.route).route is None:
             return None
         return replace(current, basis=candidate.basis) if stamp_basis and candidate is not None else current
-    narrowed = (
-        replay_plan is not None
-        and (
-            not replay_plan.add_history_to_context
-            or replay_plan.num_history_runs is not None
-            or replay_plan.num_history_messages is not None
-        )
-    ) or (history_settings is not None and not history_settings.replays_whole_history)
+    narrowed = (replay_plan is not None and not replay_plan.replays_whole_history) or (
+        history_settings is not None and not history_settings.replays_whole_history
+    )
     runs = [run for run in scope_visible_runs(session) if run.run_id != persisted_run.run_id]
     if narrowed or _has_projected_tool_outputs(session, runs):
         return None

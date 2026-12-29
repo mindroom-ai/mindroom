@@ -52,6 +52,7 @@ __all__ = [
     "is_retryable_upload_error",
     "is_video_message_event",
     "matrix_profile_avatar_uri",
+    "media_filename",
     "media_mime_type",
     "media_payload_exceeds_limit",
     "media_size_exceeds_limit",
@@ -447,6 +448,16 @@ def _event_id_for_log(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> s
     return event_id if isinstance(event_id, str) else None
 
 
+def media_filename(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> str | None:
+    """Prefer the explicit Matrix media filename over the event body, which may be a caption."""
+    source = event.source
+    content = source.get("content") if isinstance(source, dict) else None
+    filename = content.get("filename") if isinstance(content, dict) else None
+    if isinstance(filename, str) and filename:
+        return filename
+    return event.body if isinstance(event.body, str) and event.body else None
+
+
 def media_mime_type(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> str | None:
     """Extract MIME type from Matrix media events."""
     if isinstance(event, nio.RoomEncryptedMedia):
@@ -502,11 +513,8 @@ def extract_media_caption(
     default: str,
 ) -> str:
     """Extract user caption from Matrix media event content using MSC2530 semantics."""
-    source = event.source
-    content = source.get("content", {}) if isinstance(source, dict) else {}
-    filename = content.get("filename")
     body = event.body
-    if isinstance(filename, str) and filename and isinstance(body, str) and body and filename != body:
+    if isinstance(body, str) and body and media_filename(event) != body:
         return body
     return default
 

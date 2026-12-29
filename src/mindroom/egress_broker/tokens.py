@@ -39,6 +39,7 @@ class WorkerClaims:
     # Minted for a shell call in the primary, which can dial around the broker anyway, so its private-address guard
     # protects nothing and the broker opens private networks for it. Tokens without the claim are worker tokens.
     primary_shell: bool = False
+    public_only: bool = False
 
     @staticmethod
     def from_worker_target(target: ResolvedWorkerTarget) -> WorkerClaims | None:
@@ -154,8 +155,10 @@ class TokenSigner:
 
         exp = int(now + self._ttl_seconds)
 
-        # A worker token leaves out `primary_shell`, keeping the format releases without the claim accept.
-        signed_claims = {key: value for key, value in asdict(claims).items() if key != "primary_shell" or value}
+        # Omit false flags to preserve the existing token formats.
+        signed_claims = {
+            key: value for key, value in asdict(claims).items() if key not in {"primary_shell", "public_only"} or value
+        }
         # Sort per-call entropy before the claims so a tail without the nonce does not determine the signed payload.
         payload_dict = {"call_nonce": secrets.token_urlsafe(16), "claims": signed_claims, "exp": exp}
         payload_bytes = json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -252,8 +255,11 @@ def _unexpired_claims(payload_bytes: bytes, *, now: float) -> dict[str, Any] | N
 
 def _claims_from_dict(claims_dict: dict[str, Any]) -> WorkerClaims | None:
     """Return the claims when exactly the expected keys are present, each with its expected type, or None."""
-    claims_dict = {"primary_shell": False, **claims_dict}
-    if set(claims_dict) != _CLAIM_KEYS or not isinstance(claims_dict["primary_shell"], bool):
+    flags = ("primary_shell", "public_only")
+    claims_dict = {**dict.fromkeys(flags, False), **claims_dict}
+    if set(claims_dict) != _CLAIM_KEYS or any(type(claims_dict[key]) is not bool for key in flags):
+        return None
+    if claims_dict["primary_shell"] and claims_dict["public_only"]:
         return None
     if not isinstance(claims_dict["worker_key"], str) or not isinstance(claims_dict["agent_name"], str):
         return None

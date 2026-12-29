@@ -125,12 +125,14 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.turn_model import ModelScope, TeamTurnModelSelection, resolve_team_turn_models
 from mindroom.usage.stats import collect_admin_usage
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.agent_loop.helpers import toolkit
 from tests.api.conftest import publish_api_config
+from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
 from tests.fakes.knowledge import RecordingRefreshScheduler, published_index_lookup
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
-from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
+from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app, ready_runtime
 from tests.scripted_agent_helpers import (
     APPLICATION_WAIT_TOOL,
     PROBE_TOOL,
@@ -140,6 +142,7 @@ from tests.scripted_agent_helpers import (
 )
 from tests.teams.squad import built_team, resolved_members, team_spec
 from tests.teams.squad import member as team_member
+from tests.test_named_workers import _FakeBackend, _route_through
 from tests.turn_model_helpers import turn_model
 
 _INITIALIZING_KB_NOTICE = "Knowledge base `docs` is initializing and unavailable for semantic search this turn."
@@ -1618,6 +1621,65 @@ def _post_to_a_real_turn(
             "/v1/chat/completions",
             json={"model": "general", "messages": [{"role": "user", "content": "Hi"}], "stream": stream},
         )
+
+
+@pytest.mark.parametrize("mapped", [False, True], ids=["unmapped", "mapped"])
+def test_auxiliary_scratch_requires_a_mapped_api_requester(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mapped: bool,
+) -> None:
+    """A real API turn offers scratch only when its exact shell call has a requester."""
+    config = Config(
+        agents={"general": AgentConfig(display_name="General", tools=["shell"], worker_tools=[], named_workers=1)},
+        models={"default": ModelConfig(provider="ollama", id="test-model")},
+    )
+    if mapped:
+        config.agents["general"].access = ResponderAccessConfig(users=["@alice:localhost"])
+    config.defaults.allow_shell_without_worker = True
+    config.memory.backend = "none"
+    paths = scratch_runtime_paths(tmp_path)
+    paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "OPENAI_COMPAT_API_KEYS": "test-key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"test-key": "@alice:localhost"}) if mapped else "{}",
+        },
+    )
+    persist_entity_accounts(config, paths)
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    posts = _route_through(monkeypatch, backend, lambda *_: {"ok": True, "result": "remote-ok"})
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "ordinary", args="printf local-ok")),
+            calls(tool_call("run_worker_command", "scratch", worker="build", args="true")),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    jobs = ready_runtime(config, paths)._tool_job_runtime
+    jobs.publish_authorizer()
+    try:
+        with idle_worker_cleanup_owner(auxiliary_scratch=True), _openai_client(config, paths) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={"model": "general", "messages": [{"role": "user", "content": "Run a command"}]},
+            )
+    finally:
+        jobs.release_instance()
+    assert response.status_code == 200, response.text
+    tools = {tool.name for tool in model.requests[0].tools}
+    assert "run_shell_command" in tools
+    assert ("run_worker_command" in tools) is mapped
+    results = {
+        message.tool_call_id: str(message.content) for message in model.requests[-1].messages if message.role == "tool"
+    }
+    assert "local-ok" in results["ordinary"]
+    assert ("remote-ok" in results["scratch"]) is mapped, results
+    assert len(posts) == int(mapped)
 
 
 def test_openai_compat_preserves_application_wait_arguments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

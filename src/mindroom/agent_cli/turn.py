@@ -15,7 +15,6 @@ from uuid import uuid4
 
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.checkpoint import BatchCheckpoint
-from mindroom.agent_cli.events import emit_cli_tool_event
 from mindroom.agent_cli.json_io import (
     MAX_ENVELOPE_BYTES,
     MAX_LONG_POLL_SECONDS,
@@ -67,6 +66,7 @@ from mindroom.tool_system.agent_tool_calls import (
     execute_agent_shell_call,
     execute_agent_tool_call,
 )
+from mindroom.tool_system.cli_events import discard_pending_cli_handoff, emit_cli_tool_event
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.invocation import client_tool_result
@@ -82,6 +82,7 @@ from mindroom.tool_system.runtime_context import (
     retained_runtime_attachment_ids,
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
+from mindroom.tool_system.tool_environment import current_worker_env, worker_env_scope
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 from mindroom.workers.named import named_shell_refusal
@@ -639,9 +640,10 @@ class LiveTurnTools(TurnToolBridge):
     async def write_stdin(self, call_id: str, seq: int, data: str, *, eof: bool, window: str | None) -> bool:
         """Write one numbered chunk to the stdin of a streamed call's command; False once it takes no more."""
         call, stream = self._streamed_call(call_id, window)
-        if stream.write_stdin is None or call.receipt.status in _TERMINAL_STATUSES:
+        write = stream.write_stdin
+        if write is None or call.receipt.status in _TERMINAL_STATUSES:
             return False
-        return await stream.write_stdin(seq, data, eof)
+        return await write(seq, data, eof)
 
     @staticmethod
     def _show_progress(call: _Call, text: str) -> None:
@@ -954,6 +956,7 @@ class LiveTurnTools(TurnToolBridge):
                         parent_bash_call_id=parent,
                         requirements=(waiting,),
                         delegation_depth=self._delegation_depth,
+                        uses_bash_exports=current_worker_env() is not None,
                     ).to_dict(),
                 ),
             )
@@ -1165,6 +1168,7 @@ class LiveTurnTools(TurnToolBridge):
             async with display_progress(partial(self._show_progress, call), limit=_MAX_PROGRESS_LENGTH) as report:
                 with (
                     structured as metadata,
+                    worker_env_scope(operation.worker_env),
                     call_progress_sink_scope(
                         report,
                         on_refused=mark_refused,
@@ -1214,8 +1218,13 @@ class LiveTurnTools(TurnToolBridge):
                         "shell",
                         config.resolve_agent(agent).tools.worker_tools,
                     )
-                    with self.catalog.tool_scope():
-                        reason = named_shell_refusal(agent, config, paths, routed=routed)
+                    reason = named_shell_refusal(
+                        agent,
+                        config,
+                        paths,
+                        routed=routed,
+                        identity=context.execution_identity,
+                    )
                     if reason is not None:
                         result, refused = reason, True
         except (ValueError, PermissionError):
@@ -1229,6 +1238,8 @@ class LiveTurnTools(TurnToolBridge):
             result = "Internal CLI operation failed"
             raise
         finally:
+            if not observed_terminal:
+                discard_pending_cli_handoff(call_id)
             try:
                 attachments = [
                     reference

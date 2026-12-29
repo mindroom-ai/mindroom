@@ -94,6 +94,24 @@ Users choose the agents and tools the optional [MCP Gateway](deployment/mcp-gate
 Users signed in from Chat have no email, so when MCP accounts are [SCIM-provisioned](deployment/mcp-gateway.md#managed-account-provisioning), that section uses the one active account whose `userName` maps to the signed-in Matrix user through `MINDROOM_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE` and `MINDROOM_TRUSTED_UPSTREAM_EMAIL_DOMAIN`, the mapping a trusted upstream sign-in with that email uses.
 Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM` (a signed Matrix claim takes precedence over the template), or when more than one active account maps to the same Matrix user, the section works only for users who sign in through the trusted upstream.
 
+## Matrix Account
+
+If your own personal agent or a shared agent you can use offers `matrix_user`, select **Connect** under **Agents & tools** and approve the device code as the same Matrix account you are using in Connections.
+This lets the agent use your account in unencrypted rooms; it does not give it your encryption keys.
+Use **Reconnect** if the saved login stops working, or **Disconnect** to remove it and revoke the device on the homeserver.
+If Connections warns that it could not revoke the old login, remove the device in your Matrix client.
+If you have no visible agent in Connections, end the login by removing the MindRoom device in your Matrix client.
+Agents you can use only through `access.current_room_members` do not open Connections.
+The operator must configure a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and the homeserver must support OAuth device login and allow MindRoom's native client registration.
+Tuwunel supports this with `well_known.client` set and either `authentication.oidc.native_auth` or an identity provider; Synapse has no built-in device login.
+If `MATRIX_HOMESERVER` is an internal address, set [`MATRIX_PUBLIC_HOMESERVER`](configuration/index.md#matrix) to the homeserver URL browsers can reach, for example `http://localhost:8008` for a local Compose stack.
+When the OAuth issuer uses that public origin, the browser still opens the public verification link while MindRoom sends credentials to the internal homeserver.
+The issuer and browser verification links must use HTTPS or loopback HTTP.
+An issuer on a separate origin receives its own OAuth requests directly.
+If the public origin changes, reconnect logins routed through the internal homeserver; logins that go directly to their issuer keep working as long as `MATRIX_HOMESERVER` is unchanged and still usable.
+On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
+If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
+
 ## Model Accounts
 
 **Model accounts** appears when an operator sets `extra_kwargs.auth_scope: user` on a `provider: codex` model, so each person uses their own ChatGPT account and Codex plan limits for the listed models.

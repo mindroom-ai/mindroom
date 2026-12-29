@@ -614,7 +614,7 @@ async def test_tags_written_after_join_do_not_disclose_hidden_roots() -> None:
 
 @pytest.mark.parametrize("kind", ["edit", "reaction", "reply"])
 async def test_send_event_enforces_all_raw_relation_targets(kind: str) -> None:
-    """Dry runs and sends both reject old targets; unrestricted rooms skip history lookups."""
+    """Dry runs and sends both reject old targets; unrestricted rooms skip visibility lookups."""
     ctx = _make_context(relations=make_relation_lookup(threads={"$old": None, "$new": None}))
     ctx.client.room_send.return_value = nio.RoomSendResponse("$sent", ctx.room_id)
     ctx.client.room_get_event.side_effect = lambda _, target: nio.RoomGetEventResponse.from_dict(
@@ -652,7 +652,8 @@ async def test_send_event_enforces_all_raw_relation_targets(kind: str) -> None:
         ctx.client.room_get_state.return_value = nio.RoomGetStateResponse([_CREATE], ctx.room_id)
         shared = await tool.matrix_api_write("send_event", event_type=event_type, content=content("$old"))
         assert json.loads(shared)["status"] == "ok"
-        ctx.client.room_get_event.assert_not_awaited()
+        # An edit still reads its target, since that could be an approval card.
+        assert ctx.client.room_get_event.await_count == (1 if kind == "edit" else 0)
 
 
 async def test_unattended_ignores_the_internal_mindroom_user() -> None:

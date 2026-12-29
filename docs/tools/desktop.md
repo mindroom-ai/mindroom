@@ -136,7 +136,7 @@ For a session saved without it, `mindroom desktop run --cloudflare-access` enabl
 
 Two environment variables on the MindRoom server change what `!desktop setup` prints:
 
-- `MINDROOM_DESKTOP_MATRIX_HOMESERVER`: the public Matrix URL local Desktop clients should use when the server reaches Matrix through an internal address; server traffic keeps using `MATRIX_HOMESERVER`.
+- [`MATRIX_PUBLIC_HOMESERVER`](../configuration/index.md#matrix) sets the homeserver URL for Desktop pairing when the runtime uses an internal address; `MINDROOM_DESKTOP_MATRIX_HOMESERVER` still works when the new setting is unset.
 - `MINDROOM_DESKTOP_CLOUDFLARE_ACCESS=true`: add `--cloudflare-access` to the printed setup command.
 
 For unattended proxies that issue machine credentials instead, put the exact request headers the proxy requires in a JSON object of string keys and values:

@@ -14,6 +14,7 @@ from mindroom.atomic_file import atomic_write_file_at
 from mindroom.durable_write import write_json_file_durable
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.workers.backends._lifecycle import WorkerLifecycleState
+from mindroom.workers.backends.legacy_docker_worker_metadata import discard_retired_control_record_keys
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -74,6 +75,7 @@ def load_worker_metadata[MetadataT](
     if not isinstance(data, dict):
         return None
 
+    discard_retired_control_record_keys(data)
     lifecycle_data = {name: data.pop(name) for name in _LIFECYCLE_FIELD_NAMES if name in data}
     try:
         return metadata_type(**data, lifecycle=WorkerLifecycleState(**lifecycle_data))

@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
@@ -119,8 +120,8 @@ class ClaudeCodeProvider:
                 session.bridge.resolve(results)
             else:
                 await session.send(blocks)
-        except BaseException:
-            SESSIONS.retire(session)
+        except BaseException as error:
+            SESSIONS.retire(session, error=error)
             raise
         return True
 
@@ -142,15 +143,16 @@ class ClaudeCodeProvider:
                 system=system,
                 tools=tools,
                 replaces=session,
+                check_dispatch=request.check_dispatch,
                 thinking=None if request.overrides.omit_thinking_setting else thinking,
                 **self._launch_options,
             )
             sent = {"mode": "rebuild", "system": system, "tools": [tool.name for tool in tools], "input": blocks}
             await request.on_send({"model": self.identity.id, **sent})
             await session.send(blocks)
-        except BaseException:
+        except BaseException as error:
             if session is not None:
-                SESSIONS.retire(session)
+                SESSIONS.retire(session, error=error)
             raise
         return session
 
@@ -172,7 +174,7 @@ class ClaudeCodeProvider:
             if session is None or not await self._continue(request, continued, session):
                 session = await self._rebuild(request, session)
             rests = False
-            closed_early = False
+            failure: ProviderError | GeneratorExit | None = None
             try:
                 async for event in read_step(session, self.identity, timer):
                     answer = session.answer
@@ -193,15 +195,15 @@ class ClaudeCodeProvider:
                     raise
                 # The process that starts over closes this one when it takes its slot, and no sooner.
                 rests = True
-            except GeneratorExit:
-                closed_early = True
+            except (GeneratorExit, ProviderError) as error:
+                failure = error
                 raise
             else:
                 return
             finally:
                 if not rests:
-                    retirement = SESSIONS.retire(session)
-                    if closed_early:
+                    retirement = SESSIONS.retire(session, error=failure)
+                    if isinstance(failure, GeneratorExit):
                         # A guard retry can start as soon as aclose() returns.
                         await retirement
 

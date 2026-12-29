@@ -80,9 +80,12 @@ from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, Too
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage
+from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
+from tests.auxiliary_shell_helpers import scratch_runtime_paths
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import fake_token_counter
@@ -682,6 +685,13 @@ async def test_wrapped_tool_gives_the_realtime_model_the_text_of_a_tool_result()
         return ToolValue(content=f"sum={a + b}")
 
     assert await _wrap(_function(add))({"a": 1, "b": 1}) == "sum=2"
+
+
+@pytest.mark.asyncio
+async def test_wrapped_ordinary_tool_result_stays_capped() -> None:
+    """The builtin result allowance does not apply to other tools, even if one uses the same name."""
+    function = _function(lambda: "x" * 8_001, name="find_ui")
+    assert await _wrap(function)({}) == "x" * 8_000 + " …(truncated)"
 
 
 @pytest.mark.asyncio
@@ -2409,6 +2419,35 @@ async def test_build_call_tools_offers_every_function_of_the_build_in_offer_orde
 
 
 @pytest.mark.asyncio
+async def test_realtime_find_ui_returns_the_complete_published_lookup(tmp_path: Path) -> None:
+    """The actual realtime tool can read the topic index and its hits, even at the largest result limit."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["chat_ui"])
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id=f"!{'r' * 43}:example.org",
+        thread_id=f"${'t' * 43}",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+    assert tooling.close is not None
+    try:
+        (find_ui,) = (tool for tool in tooling.tools if tool.info.raw_schema["name"] == "find_ui")
+        topics = json.loads(await find_ui({"query": "please"}))["topics"]
+        assert topics["guides"][0]["group"] == "Finding your way"
+        assert "Message Spacing" in topics["destinations"]["Settings"]["Appearance"]
+        result = json.loads(await find_ui({"query": "room", "limit": 25}))
+        assert result["topics"] == topics
+        assert len(result["guides"]) == 5
+        assert len(result["results"]) + len(result["patterns"]) == 25
+    finally:
+        await tooling.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
 async def test_build_call_tools_hides_the_knowledge_search_when_it_needs_approval(
     tmp_path: Path,
@@ -2501,6 +2540,47 @@ async def test_build_call_tools_hides_offered_functions_needing_text_chat(
     )
 
     assert _tool_names(tooling.tools) == ["safe"]
+
+
+@pytest.mark.asyncio
+async def test_realtime_call_offers_named_workers_only_to_its_subagent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct tools have no turn owner, but a subagent started by the call owns its turn."""
+    runtime_paths = scratch_runtime_paths(tmp_path)
+    config = _ollama_config(
+        runtime_paths,
+        tools=["shell"],
+        worker_tools=[],
+        named_workers=2,
+        delegate_to=[AGENT],
+        include_default_tools=False,
+    )
+    config.defaults.allow_shell_without_worker = True
+    with_responder_access(config, AGENT, users=[REQUESTER])
+    child = ScriptedModel([answer("Child finished.")])
+    install_model_providers(monkeypatch, {"default": child})
+    context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
+    with idle_worker_cleanup_owner(auxiliary_scratch=True):
+        assert "run_worker_command" in _cached_call_build(config, runtime_paths, context).spec.model_functions
+        tooling = await build_call_tools(
+            agent_name=AGENT,
+            config=config,
+            runtime_paths=runtime_paths,
+            tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+            room_id="!room:example.org",
+            requester_id=REQUESTER,
+            authorize_operation=_authorized_call_operation,
+        )
+        tools = dict(zip(_tool_names(tooling.tools), tooling.tools, strict=True))
+        assert "run_shell_command" in tools
+        assert "run_worker_command" not in tools
+        result = await tools["run_subagent"]({"agent_name": AGENT, "task": "Check the build."})
+
+    assert "Child finished." in result
+    [request] = child.requests
+    assert "run_worker_command" in {tool.name for tool in request.tools}
 
 
 @pytest.mark.asyncio

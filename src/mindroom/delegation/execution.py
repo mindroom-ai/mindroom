@@ -78,6 +78,7 @@ from mindroom.tool_system.tool_function import (
     normalize_output_path_argument,
 )
 from mindroom.turn_model import ModelScope, resolve_turn_model
+from mindroom.workers.named import named_worker_owner
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
@@ -158,7 +159,7 @@ async def _run_child(
                 check_config(live)
             # Compaction can select a new config snapshot between provider requests in the same turn.
             guard = summary_config_guard(child.session_id, check_config)
-        with guard:
+        with guard, named_worker_owner(child.delegation_id, job_attempt_id=observation.turn_id):
             response = await _execute_child(
                 child,
                 observation=observation,

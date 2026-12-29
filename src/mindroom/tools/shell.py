@@ -229,6 +229,8 @@ def _launch_env(env: dict[str, str], cwd: str | None, *, launcher_storage_root: 
     # Append after scrubbing so an exhausted PATH gets its system fallback first.
     if launcher_storage_root is not None and (path := env.get("PATH")) is not None:
         env["PATH"] = append_agent_cli_path(launcher_storage_root, path)
+    # Explicit scratch exports belong only to the command, not the runner or its inherited settings.
+    env.update(current_tool_environment().scratch_exports)
     return env
 
 
@@ -452,7 +454,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._base_process_env = dict(runtime_paths.process_env)
             self._shell_path_prepend = shell_path_prepend
 
-        def offered_function(self, function: ToolFunction) -> ToolFunction:
+        def offered_function(self, function: ToolFunction) -> ToolFunction:  # noqa: C901 - shell-specific schemas
             """Describe the ordinary shell placement or the explicit worker choices this toolkit exposes."""
             if function.name == "run_unsandboxed_shell_command":
                 return replace(
@@ -476,6 +478,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     properties.pop("environment", None)
                 if self._local_sandbox_active and self._local_sandbox == "read_only":
                     properties.pop("outputs", None)
+                if not self._scratch_workers or self._local_sandbox_active:
+                    properties.pop("pass_env", None)
                 if self._scratch_workers:
                     properties = {
                         name: value for name, value in properties.items() if name not in (*_WORKER_FLAGS, "mount_dir")
@@ -485,7 +489,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     if self._scratch_workers
                     else "Shares the agent workspace unless sandboxed."
                 )
-                description = f"{function.description} {placement} Reuse its name in this reply."
+                description = f"{function.description} {placement} Reuse its name in this run."
                 return replace(
                     function,
                     description=description,
@@ -627,6 +631,23 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 cwd=launch_cwd,
             )
 
+        def _assemble_command_launch(
+            self,
+            command_args: list[str],
+            workdir: str | None,
+            env: dict[str, str],
+            *,
+            local_policy: LocalSandboxPolicy | None = None,
+        ) -> tuple[list[str], dict[str, str], str | None]:
+            """Assemble the subprocess argv, environment and cwd from prepared command inputs."""
+            # A sandboxed tilde selects the workspace without changing the child's HOME.
+            cwd = self._resolve_workdir(workdir, {"HOME": str(local_policy.workspace)} if local_policy else env)
+            launcher_root = (
+                self._runtime_paths.storage_root if self._in_sandbox_request and local_policy is None else None
+            )
+            env = _launch_env(env, cwd, launcher_storage_root=launcher_root)
+            return shell_subprocess_args(command_args, env), env, cwd
+
         def command_launch(
             self,
             *args: object,
@@ -649,13 +670,14 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             if workdir is not None and not isinstance(workdir, str):
                 msg = "workdir must be a string path."
                 raise ValueError(msg)
-            env = self._command_env(process_environ)
-            cwd = self._resolve_workdir(workdir, env)
-            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
-            env = _launch_env(env, cwd, launcher_storage_root=launcher_storage_root)
-            argv = shell_subprocess_args(normalize_shell_args(call["args"]), env)
-            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd)
-            return launch, shell_call_timeout(kill_after)
+            command_args = normalize_shell_args(call["args"])
+            argv, env, cwd = self._assemble_command_launch(command_args, workdir, self._command_env(process_environ))
+            return TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd), shell_call_timeout(kill_after)
+
+        def primary_shell_environment(self) -> Mapping[str, str]:
+            """Use the ordinary command launch environment as the source for scratch exports."""
+            launch, _ = self.command_launch("true", process_environ=None)
+            return launch.env
 
         def _background_log_policy(self, log_root: Path | None) -> BackgroundLogPolicy:
             if log_root is None or not _shell_log_dirs_writable(log_root):
@@ -780,6 +802,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             resource_profile: ScriptResourceProfileName | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
             environment: str | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
             inputs: list[str] | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
+            pass_env: list[str] | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
             outputs: list[str] | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
             sandbox: bool | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
             mount_dir: str | None = None,  # noqa: ARG002 - dispatched by the primary stand-in
@@ -796,6 +819,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 resource_profile: Compute size, selected on first use.
                 environment: Installed software, selected on first use; requires empty isolated scratch.
                 inputs: Workspace-relative files to stage without overwriting worker files; use fresh paths or a new worker.
+                pass_env: Names of local shell environment variables to send for this command (default none).
                 outputs: Workspace-relative files to bring back on success without overwriting local files; use fresh paths.
                 sandbox: Isolate from the workspace and credentials.
                 mount_dir: Optional workspace subdirectory to mount in the sandbox.
@@ -866,18 +890,12 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             try:
                 command_args = normalize_shell_args(args)
                 _validate_kill_after(kill_after)
-                # A sandboxed tilde never selects the host HOME as cwd.
-                cwd_env = {"HOME": str(local_policy.workspace)} if local_policy else subprocess_env
-                cwd = self._resolve_workdir(workdir, cwd_env)
-                subprocess_env = (
-                    await asyncio.to_thread(
-                        _launch_env,
-                        subprocess_env,
-                        cwd,
-                        launcher_storage_root=self._runtime_paths.storage_root,
-                    )
-                    if self._in_sandbox_request and local_policy is None and "PATH" in subprocess_env
-                    else _launch_env(subprocess_env, cwd)
+                argv, subprocess_env, cwd = await asyncio.to_thread(
+                    self._assemble_command_launch,
+                    command_args,
+                    workdir,
+                    subprocess_env,
+                    local_policy=local_policy,
                 )
             except (OSError, ValueError) as exc:
                 refused = _not_started(f"Error: {exc}")
@@ -885,7 +903,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 if isinstance(exc, ValueError) and named_worker and not structured_result_requested():
                     raise
                 return refused
-            argv = shell_subprocess_args(command_args, subprocess_env)
             log_root = self._resolved_workspace_dir or self._resolved_base_dir
             read_only = (
                 (local_policy is not None and local_policy.mode == "read_only")

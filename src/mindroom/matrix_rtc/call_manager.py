@@ -297,18 +297,16 @@ class _LogicalCallState:
     roster_gap_deadline_ms: int | None = None
     #: Mid-call speaking rate override preserved across media-session reconnects.
     speaking_rate: float | None = None
-    # Screen-derived commentary can outlast Stop and media reconnects in the delegate's history.
+    # Keep the sharing device pinned across Stop and media reconnects.
     screen_device_id: str | None = None
-    native_exposed: bool = False
     screen_seen: set[str] = field(default_factory=set)
     screen_stopped: set[tuple[ScreenShare, bool]] = field(default_factory=set)
     # Reconnects keep the same call history, so they also keep its ordinary-Desktop fence.
     screen_call: asyncio.Event = field(default_factory=asyncio.Event)
 
-    def pin_screen(self, device_id: str, *, native: bool = False) -> None:
-        """Restrict this logical call before a still delegation or the first native sample."""
+    def pin_screen(self, device_id: str) -> None:
+        """Pin call membership to the sharing device before admitting native video or a still."""
         self.screen_device_id = device_id
-        self.native_exposed |= native
 
     def update_screen(
         self,
@@ -350,23 +348,6 @@ class _LogicalCallState:
             ack(False)
         if active:
             self.screen_seen.add(share.share_id)
-
-
-def _live_transcript_hooks(
-    call: _LogicalCallState,
-    transcript: CallTranscript,
-) -> tuple[Callable[[str, str, float], None], Callable[[list[str]], None]]:
-    """Apply the logical privacy pin before recording live speech or tool use."""
-
-    def record_turn(speaker: str, text: str, spoken_at: float) -> None:
-        if call.screen_device_id is None:
-            transcript.record(speaker, text, spoken_at)
-
-    def record_tools(names: list[str]) -> None:
-        if not call.native_exposed:
-            transcript.record_tool_use(names)
-
-    return record_turn, record_tools
 
 
 def _effective_starting_speaking_rate(
@@ -2878,8 +2859,6 @@ class CallManager:
             async def get_live_instructions() -> str:
                 return instructions
 
-            public_turn, public_tools = _live_transcript_hooks(logical_call, transcript)
-
             return LiveVoiceAgentOptions(
                 get_instructions=get_live_instructions,
                 model=live_config.model,
@@ -2890,7 +2869,7 @@ class CallManager:
                 speed=effective_speed,
                 respond=tooling.responder,
                 native_video=native_video,
-                on_native_exposure=partial(logical_call.pin_screen, native=True) if native_video else None,
+                on_native_exposure=logical_call.pin_screen if native_video else None,
                 screen_available=tooling.screen_available,
                 on_screen_delegation=logical_call.pin_screen,
                 record_usage=partial(
@@ -2901,8 +2880,8 @@ class CallManager:
                 ),
                 close_responder=tooling.close,
                 greeting_instructions="Briefly greet the caller and let them know you joined the call.",
-                on_conversation_turn=public_turn,
-                on_tools_executed=public_tools,
+                on_conversation_turn=transcript.record,
+                on_tools_executed=transcript.record_tool_use,
                 on_session_terminated=on_session_terminated,
                 on_session_error=on_session_error,
             )

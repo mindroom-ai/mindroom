@@ -20,6 +20,7 @@ from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system import worker_proxy_client
 from mindroom.tool_system.media_transport import encode_media_result
 from mindroom.tool_system.progress import tool_progress_reporter
+from mindroom.tool_system.runtime_context import CallOutputStream
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_proxy_client import (
     WorkerCallCancellation,
@@ -76,6 +77,8 @@ def _client(
     lines: Callable[[dict[str, Any]], Iterator[str]],
     seen: list[dict[str, Any]],
     posts: list[tuple[str, object]] | None = None,
+    *,
+    before_post: Callable[[int], None] | None = None,
 ) -> type:
     class _Client:
         def __init__(self, *, timeout: float) -> None:
@@ -85,13 +88,15 @@ def _client(
         def post(self, url: str, **kwargs: Any) -> httpx.Response:  # noqa: ANN401
             assert posts is not None
             posts.append((url, kwargs["json"]))
+            if before_post is not None:
+                before_post(kwargs["json"]["seq"])
             return httpx.Response(200, json={"open": not kwargs["json"]["eof"]}, request=httpx.Request("POST", url))
 
         def __enter__(self) -> Self:
             return self
 
         def __exit__(self, *_exc: object) -> None:
-            return
+            seen.append({"closed": True})
 
         @contextmanager
         def stream(self, method: str, url: str, **kwargs: Any) -> Iterator[_StreamedResponse]:  # noqa: ANN401
@@ -130,7 +135,11 @@ def _execute(
     on_frame: Callable[[dict[str, object]], None] | None = None,
     stream: Any = None,  # noqa: ANN401
     posts: list[tuple[str, object]] | None = None,
+    before_post: Callable[[int], None] | None = None,
 ) -> object:
+    client_factory = (
+        httpx.Client if lines is None else _client(lines, [] if seen is None else seen, posts, before_post=before_post)
+    )
     return execute_worker_proxy_request(
         config=WorkerProxyClientConfig(
             proxy_url=None,
@@ -145,7 +154,7 @@ def _execute(
         worker_target=None,
         worker_handle=worker_handle,
         worker_manager=manager or _Manager(),
-        client_factory=httpx.Client if lines is None else _client(lines, [] if seen is None else seen, posts),
+        client_factory=client_factory,
         cancellation=cancellation,
         stream=stream,
         on_frame=on_frame,
@@ -299,8 +308,78 @@ def test_stdin_chunks_go_through_the_calls_own_client() -> None:
     assert posts == [(url, chunk), (url, chunk | {"seq": 1, "b": "", "eof": True})]
     assert answers == [True, False]
     assert len([entry for entry in seen if "client" in entry]) == 1
+    assert seen.count({"closed": True}) == 1
     # Once the call ended, nothing writes through its closed client.
     assert stream.write_stdin is None
+
+
+@pytest.mark.parametrize("stdin_outcome", ["answer", "cancelled", "timeout"])
+def test_execute_result_leaves_client_open_until_stdin_post_finishes(stdin_outcome: str) -> None:
+    """Returning the result detaches stdin without closing the client under its active POST."""
+    seen: list[dict[str, Any]] = []
+    finish_execute = threading.Event()
+    finish_post = threading.Event()
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        stream = CallOutputStream(loop)
+        writer_ready = asyncio.Event()
+        post_started = asyncio.Event()
+
+        def lines(_payload: dict[str, Any]) -> Iterator[str]:
+            loop.call_soon_threadsafe(writer_ready.set)
+            assert finish_execute.wait(10)
+            yield _result("done")
+
+        def before_post(seq: int) -> None:
+            assert seq == 0, "A stale stdin writer reached the client"
+            loop.call_soon_threadsafe(post_started.set)
+            assert finish_post.wait(10)
+            if stdin_outcome == "timeout":
+                msg = "stdin answer lost"
+                raise httpx.ReadTimeout(msg)
+
+        execute = asyncio.create_task(
+            asyncio.to_thread(
+                _execute,
+                lines,
+                cancellation=WorkerCallCancellation(),
+                seen=seen,
+                stream=stream,
+                posts=[],
+                before_post=before_post,
+            ),
+        )
+        try:
+            async with asyncio.timeout(5):
+                await writer_ready.wait()
+                writer = stream.write_stdin
+                assert writer is not None
+                stdin = asyncio.create_task(writer(0, "aGk=", False))
+                await post_started.wait()
+                if stdin_outcome == "cancelled":
+                    stdin.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await stdin
+
+                finish_execute.set()
+                assert await execute == "done"
+                assert stream.write_stdin is None
+                assert {"closed": True} not in seen, "The client closed while the stdin POST was still running"
+                assert await writer(1, "", True) is False
+
+                finish_post.set()
+                if stdin_outcome == "timeout":
+                    with pytest.raises(TimeoutError):
+                        await stdin
+                elif stdin_outcome == "answer":
+                    assert await stdin is True
+        finally:
+            finish_execute.set()
+            finish_post.set()
+
+    asyncio.run(run())  # Join the actual POST thread even when its awaiter was cancelled.
+    assert seen.count({"closed": True}) == 1
 
 
 def test_a_call_keeps_its_worker_from_idle_cleanup_while_it_runs() -> None:

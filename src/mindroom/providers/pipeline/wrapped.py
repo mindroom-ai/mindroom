@@ -52,9 +52,17 @@ if TYPE_CHECKING:
     )
     from mindroom.llm.usage import MessageMetrics
 
-__all__ = ["RequestProjection", "Retry", "WrappedProvider", "attempts", "with_carried_usage"]
+__all__ = [
+    "ModelStage",
+    "RequestProjection",
+    "Retry",
+    "WrappedProvider",
+    "attempts",
+    "with_carried_usage",
+]
 
 type _Stage = Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]
+type ModelStage = tuple[_Stage, RequestProjection]
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +86,7 @@ class WrappedProvider:
     inner: ModelProvider
     stage: _Stage
     projection: RequestProjection | None = None
+    portable_history: bool = False
 
     @property
     def identity(self) -> ModelIdentity:
@@ -91,8 +100,8 @@ class WrappedProvider:
 
     @property
     def native_history_route(self) -> NativeHistoryRoute | None:
-        """The wrapped provider's native-history route."""
-        return self.inner.native_history_route
+        """The wrapped provider's native-history route, unless this stage requires portable history."""
+        return None if self.portable_history else self.inner.native_history_route
 
     @property
     def token_counter(self) -> TokenCounter:

@@ -203,11 +203,11 @@ def test_code_running_jobs_hold_no_write_scope_or_persisted_token(workflow_name:
     """Dependency code these jobs install must find neither a write token nor the checkout credential on disk."""
     workflow = _load_workflow(workflow_name)
     permissions = _job_permissions(workflow, job)
-    checkouts = [
-        step for step in workflow["jobs"][job]["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")
-    ]
+    steps = workflow["jobs"][job]["steps"]
+    checkouts = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
 
     assert "write" not in permissions.values()
+    assert not any("create-github-app-token" in str(step.get("uses", "")) for step in steps)
     assert checkouts
     assert all(step.get("with", {}).get("persist-credentials") is False for step in checkouts)
 
@@ -234,6 +234,7 @@ def test_generated_docs_are_checked_rather_than_pushed_from_ci() -> None:
         "platform-backend-tests.yml",
         "publish-helm-charts.yml",
         "release.yml",
+        "sync-chat-ui-catalog.yml",
         "tailnet-gateway.yml",
     ],
 )
