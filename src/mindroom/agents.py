@@ -54,6 +54,8 @@ from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import (
+    active_delegation_edges,
+    execution_caller_access,
     live_delegation_config,
     reauthorize_child,
     running_child_job_turn,
@@ -2263,9 +2265,8 @@ def _create_sandbox_agent(
             msg = "A local directory sandbox requires a matching running subagent."
             raise ValueError(msg)
         child = obs.child
-        base_identity = child_execution_identity(child)
-        caller_identity = replace(base_identity, agent_name=child.caller_agent_name)
-        target_identity = replace(base_identity, agent_name=agent_name)
+        target_identity = child_execution_identity(child)
+        caller_identity = replace(target_identity, agent_name=child.caller_agent_name)
 
         def authorize_launch() -> tuple[Path, ResolvedWorkerTarget] | None:
             authorized = reauthorize_child(
@@ -2278,9 +2279,32 @@ def _create_sandbox_agent(
             )
             if isinstance(authorized, str):
                 return None
+            edges = active_delegation_edges(target_identity)
+            if not edges:
+                return None
+            if (context := get_tool_runtime_context()) is not None:
+                membership_index = context.require_agent_reply_memberships()
+            elif (detached := get_detached_requester_context()) is not None:
+                membership_index = detached.agent_reply_memberships
+            else:
+                return None
+            caller_failure, _ = execution_caller_access(
+                authorized,
+                target_identity,
+                edges,
+                runtime_paths,
+                membership_index,
+            )
+            if caller_failure is not None:
+                return None
             return (
                 local_sandbox_caller_root(child.caller_agent_name, authorized, runtime_paths, caller_identity),
-                resolve_agent_execution(agent_name, authorized, runtime_paths, target_identity).worker_target,
+                resolve_agent_execution(
+                    agent_name,
+                    authorized,
+                    runtime_paths,
+                    execution_identity=target_identity,
+                ).worker_target,
             )
 
         toolkit = LocalSubagentShell(runtime_paths, worker_sandbox, authorize_launch)

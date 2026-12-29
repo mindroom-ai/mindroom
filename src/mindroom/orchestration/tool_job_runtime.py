@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import uuid4
 
 from mindroom.ai_policy import current_ai_policy_scope
-from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
+from mindroom.authorization import accessed_entities
 from mindroom.constants import EXACT_MENTIONS_KEY
 from mindroom.contacts.parties import remote_target
 from mindroom.contacts.turns import contact_room
@@ -28,7 +28,10 @@ from mindroom.delegation.lifecycle import (
     bot_in_room,
     caller_grants_child,
     delegation_grant,
+    execution_caller_access,
+    requester_access,
     running_child_run,
+    transport_allows_actor,
     workflow_runs_agent,
 )
 from mindroom.delegation.parent_updates import latest_blocker_seq
@@ -113,23 +116,6 @@ _REFUSED_RUNTIME_UNAVAILABLE = "This tool is currently unavailable in the curren
 _REFUSED_PLUGIN_NOT_LOADED = "The plugin that supplied this tool for this turn did not load in the current runtime."
 
 
-def _caller_refusal_reason(
-    *,
-    valid_transport: bool,
-    allowed_edges: bool,
-    requester_id: str | None,
-    requester_access: JobGrant | None,
-) -> str | None:
-    """Return the caller-side refusal reason, or None when transport, delegation, and requester access pass."""
-    if not valid_transport:
-        return "invalid_transport"
-    if not allowed_edges:
-        return "delegation_revoked"
-    if requester_id is None:
-        return "missing_requester"
-    return "requester_denied" if requester_access == "denied" else None
-
-
 def _refuse_execution(
     owner: ToolExecutionIdentity,
     tool: JobTool,
@@ -183,18 +169,6 @@ def _unavailability_reason(
         return result if check_local(tools=diagnostic_tools) else None
     except ToolConfigOverrideError:
         return None
-
-
-def _transport_allows_actor(config: Config, recipient: str, actor: str) -> bool:
-    """Validate a runtime-owned actor against its configured or ad hoc transport."""
-    if recipient == actor:
-        return True
-    team = config.teams.get(recipient)
-    if team is not None:
-        return actor in team.agents
-    # Ad hoc teams use an ordinary agent's Matrix account. Their actual members
-    # are materialized by the team driver; requester access is rechecked below.
-    return recipient in config.agents and actor in config.agents
 
 
 def _is_subagent_job(job: BackgroundJob) -> bool:
@@ -479,35 +453,17 @@ class ToolJobRuntimeCoordinator:
             )
         ):
             return "denied"
-        if answers_for_caller and not _transport_allows_actor(config, owner.recipient, owner.agent_name):
+        if answers_for_caller and not transport_allows_actor(config, owner.recipient, owner.agent_name):
             return "denied"
-        access = self._requester_access(config, owner.requester_id, owner.room_id, entities)
+        access = requester_access(
+            config,
+            owner.requester_id,
+            owner.room_id,
+            entities,
+            self.runtime_paths,
+            self.agent_reply_memberships,
+        )
         return "pending" if runs is None and access == "allowed" else access
-
-    def _requester_access(
-        self,
-        config: Config,
-        requester_id: str,
-        room_id: str | None,
-        entities: Iterable[str],
-    ) -> JobGrant:
-        """Whether the requester may still converse with every entity, or membership is still resolving."""
-        pending = False
-        for entity_name in entities:
-            try:
-                if not is_sender_allowed_for_responder(
-                    requester_id,
-                    entity_name,
-                    room_id,
-                    config,
-                    self.runtime_paths,
-                    self.agent_reply_memberships,
-                    require_resolved_membership=True,
-                ):
-                    return "denied"
-            except ReplyMembershipPendingError:
-                pending = True
-        return "pending" if pending else "allowed"
 
     def _authorize_execution(
         self,
@@ -552,31 +508,16 @@ class ToolJobRuntimeCoordinator:
             _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="dedicated_worker_revoked")
 
         # Evaluate caller, transport, delegation, and requester access before inspecting tool availability.
-        root = edges[0][0] if edges else owner.agent_name
-        recipient = owner.transport_agent_name or root
-        valid_transport = _transport_allows_actor(config, recipient, root)
-        # A workflow participant is granted by its caller's workflow tool, any other child by its delegate list.
-        allowed_edges = all(caller_grants_child(caller, child, config, grant) for caller, child, grant in edges)
-        agent_configured = owner.agent_name in config.agents
-        requester_access: JobGrant | None = None
-        if agent_configured and valid_transport and allowed_edges and owner.requester_id is not None:
-            # Delegated children and their callers need their own grants; the root actor may hold its team's.
-            callers = ({owner.agent_name, *(caller for caller, _, _ in edges)} - {root}) | accessed_entities(
-                config,
-                recipient,
-                root,
-            )
-            requester_access = self._requester_access(config, owner.requester_id, owner.room_id, callers)
-
-        caller_failure = _caller_refusal_reason(
-            valid_transport=valid_transport,
-            allowed_edges=allowed_edges,
-            requester_id=owner.requester_id,
-            requester_access=requester_access,
+        caller_failure, access = execution_caller_access(
+            config,
+            owner,
+            edges,
+            self.runtime_paths,
+            self.agent_reply_memberships,
         )
         if isinstance(tool.toolkit, WorkflowPeerTools | SubagentParentTools):
             # Runtime-attached to a live child; authorize its binding instead of config tools.
-            if not (agent_configured and tool.toolkit.matches_caller(owner)):
+            if owner.agent_name not in config.agents or not tool.toolkit.matches_caller(owner):
                 reason = (
                     "workflow_peer_mismatch"
                     if isinstance(tool.toolkit, WorkflowPeerTools)
@@ -587,7 +528,6 @@ class ToolJobRuntimeCoordinator:
                 _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=caller_failure)
             return
 
-        # Accepted work keeps executing while membership resolves; only a proven denial stops it, as revocation does.
         if caller_failure is not None:
             _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=caller_failure)
 
@@ -611,13 +551,7 @@ class ToolJobRuntimeCoordinator:
         )
         if not check_local(tools=live_plugins.tools):
             diagnostic = (
-                _unavailability_reason(live_plugins, construction, check_local)
-                if agent_configured
-                and valid_transport
-                and allowed_edges
-                and owner.requester_id is not None
-                and requester_access == "allowed"
-                else None
+                _unavailability_reason(live_plugins, construction, check_local) if access == "allowed" else None
             )
             reason, message = diagnostic or ("not_locally_allowed", _REFUSED_NOT_AUTHORIZED)
             _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=reason, message=message)

@@ -37,6 +37,8 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TURN_BEFORE_REQUEST
 from mindroom.shell.local_sandbox import LocalSandboxError, _probe_local_sandbox
+from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import (
@@ -64,6 +66,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool
 from tests.identity_helpers import entity_ids
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.test_tool_hooks import _plugin
+from tests.tool_job_helpers import DelegatingLeader, tool_job_runtime
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -970,6 +973,89 @@ async def test_named_local_shell_rechecks_live_delegation(
     subagent_id_from_result(result)
     [refusal] = [message for message in model.requests[1].messages if message.tool_call_id == "revoked"]
     assert refusal.content == "Local directory sandbox shell access was revoked."
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("enforce_turn_authorization", "require_bubblewrap")
+@pytest.mark.parametrize("revocation", [None, "delegate_to", "requester"])
+async def test_named_local_shell_rechecks_inline_ancestry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    revocation: str | None,
+) -> None:
+    """A nested local shell uses the middle caller's mount only while the whole inline chain is authorized."""
+    paths = _local_shell_paths(tmp_path, {})
+    config = _named_local_config(paths)
+    config.agents["middle"] = config.agents["leader"].model_copy(deep=True, update={"display_name": "Middle"})
+    config.agents["leader"].delegate_to = ["middle"]
+    for agent_name in ("leader", "middle"):
+        with_responder_access(config, agent_name, users=[_REQUESTER])
+    config.background_tool_jobs.enabled = True
+    config.background_tool_jobs.exclude_toolkits = ["delegate"]
+    entity_ids(config, paths)
+    live = config.model_copy(deep=True)
+    project = agent_workspace_root_path(paths.storage_root, "middle") / "project"
+    project.mkdir(parents=True)
+
+    def unexpected_probe(*_args: object) -> None:
+        pytest.fail("Revoked ancestor let the local shell reach mount validation")
+
+    async def update_grant() -> None:
+        if revocation is None:
+            return
+        if revocation == "delegate_to":
+            live.agents["leader"].delegate_to = []
+        else:
+            with_responder_access(live, "middle", users=["@bob:example.org"])
+        monkeypatch.setattr("mindroom.custom_tools.local_subagent_shell.local_child_launch_settings", unexpected_probe)
+
+    middle = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "nested",
+                    task="Check",
+                    agent_name="helper",
+                    mount_dir="project",
+                    network=False,
+                ),
+            ),
+            answer("Middle finished"),
+        ],
+    )
+    helper = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "first", args="printf before > before")),
+            [Await(update_grant), *calls(tool_call("run_shell_command", "next", args="printf after > after"))],
+            answer("Helper finished"),
+        ],
+    )
+    agents = ScriptedAgents({"middle": middle, "helper": helper})
+    agents.install(monkeypatch)
+    owner = _identity()
+    context = _delegate_runtime_context(config, paths, execution_identity=owner)
+    runtime = await tool_job_runtime(paths.storage_root)
+    instance = pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+    try:
+        with tool_runtime_context(replace(context, config_provider=lambda: live)):
+            await DelegatingLeader(config, paths, owner, agents).reply(
+                calls(tool_call("run_subagent", "delegate", task="Delegate again", agent_name="middle")),
+                answer("Leader finished"),
+            )
+        assert not runtime.retained_jobs()
+    finally:
+        release_background_tool_jobs(paths, instance)
+        await runtime.shutdown()
+    assert (project / "before").read_text() == "before"
+    if revocation is None:
+        assert (project / "after").read_text() == "after"
+    else:
+        assert not (project / "after").exists()
+        [refusal] = [message for message in helper.requests[-1].messages if message.tool_call_id == "next"]
+        assert refusal.content == "Local directory sandbox shell access was revoked."
 
 
 @pytest.mark.asyncio

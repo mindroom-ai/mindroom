@@ -18,7 +18,7 @@ from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
 from mindroom.ai_policy import subagent_ai_policy_scope, subagent_widens_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload, prompt_input_tokens
-from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
+from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.run_budget import (
@@ -107,7 +107,7 @@ from mindroom.workflow_constants import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
     from pathlib import Path
     from typing import TypeGuard
 
@@ -115,6 +115,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopState, TextContinuation
     from mindroom.agent_modes import AgentMode
+    from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.budgets.run_budget import BudgetStatus, PendingReceipts
@@ -130,7 +131,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.control import JobControl
-    from mindroom.tool_jobs.runtime import ToolJobRuntime
+    from mindroom.tool_jobs.runtime import JobGrant, ToolJobRuntime
     from mindroom.tool_system.output_files import ToolOutputFileRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -159,6 +160,7 @@ __all__ = [
     "delegation_cost_limit",
     "delegation_grant",
     "detached_child_run_scope",
+    "execution_caller_access",
     "finish_child_turn",
     "live_delegation_config",
     "note_child_run_id",
@@ -173,6 +175,7 @@ __all__ = [
     "remind_lead_about_jobs",
     "report_child_approval_wait",
     "reported_context_peak",
+    "requester_access",
     "reserve_child_turn",
     "retained_child_own_usage",
     "running_child_id",
@@ -180,6 +183,7 @@ __all__ = [
     "running_child_run",
     "settle_child_response",
     "start_child_turn",
+    "transport_allows_actor",
     "workflow_call_prompt",
     "workflow_node_admission",
     "workflow_runs_agent",
@@ -387,6 +391,75 @@ def active_delegation_edges(owner: ToolExecutionIdentity) -> tuple[tuple[str, st
         edges.append((child.caller_agent_name, child.child_agent_name, delegation_grant(child)))
         observation = observation.parent
     return tuple(reversed(edges))
+
+
+def execution_caller_access(
+    config: Config,
+    owner: ToolExecutionIdentity,
+    edges: tuple[tuple[str, str, _DelegationGrant], ...],
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> tuple[str | None, JobGrant | None]:
+    """Return an execution refusal reason and any requester decision for the current caller chain."""
+    root = edges[0][0] if edges else owner.agent_name
+    recipient = owner.transport_agent_name or root
+    if not transport_allows_actor(config, recipient, root):
+        return "invalid_transport", None
+    if not all(caller_grants_child(caller, child, config, grant) for caller, child, grant in edges):
+        return "delegation_revoked", None
+    if owner.requester_id is None:
+        return "missing_requester", None
+    if owner.agent_name not in config.agents:
+        return None, None  # The tool's binding/availability check handles a removed agent.
+
+    # Delegated children and their callers need their own grants; the root actor may hold its team's.
+    callers = ({owner.agent_name, *(caller for caller, _, _ in edges)} - {root}) | accessed_entities(
+        config,
+        recipient,
+        root,
+    )
+    access = requester_access(config, owner.requester_id, owner.room_id, callers, runtime_paths, membership_index)
+    # Accepted work keeps executing while membership resolves; only a proven denial stops it.
+    return ("requester_denied" if access == "denied" else None), access
+
+
+def transport_allows_actor(config: Config, recipient: str, actor: str) -> bool:
+    """Validate a runtime-owned actor against its configured or ad hoc transport."""
+    if recipient == actor:
+        return True
+    team = config.teams.get(recipient)
+    if team is not None:
+        return actor in team.agents
+    # Ad hoc teams use an ordinary agent's Matrix account. Their actual members
+    # are materialized by the team driver; requester access is rechecked below.
+    return recipient in config.agents and actor in config.agents
+
+
+def requester_access(
+    config: Config,
+    requester_id: str,
+    room_id: str | None,
+    entities: Iterable[str],
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> JobGrant:
+    """Whether the requester may still converse with every entity, or membership is still resolving."""
+    pending = False
+    for entity_name in entities:
+        try:
+            if not is_sender_allowed_for_responder(
+                requester_id,
+                entity_name,
+                room_id,
+                config,
+                runtime_paths,
+                membership_index,
+                require_resolved_membership=True,
+            ):
+                return "denied"
+        except ReplyMembershipPendingError:
+            pending = True
+    return "pending" if pending else "allowed"
 
 
 def child_tool_runtime_context(
