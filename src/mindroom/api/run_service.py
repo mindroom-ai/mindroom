@@ -219,12 +219,16 @@ class _Resumed(NamedTuple):
 
 
 def _ending(result: TurnResult, attempt: _Resumed, config: Config) -> _Ending:
-    completed = result.completed
-    outcome = completed or result.failed
+    completed, failed = result.completed, result.failed
+    failed_record = failed.record if failed else None
+    paused_failure = (
+        attempt.paused is not None and failed_record is not None and failed_record.status is RunStatus.paused
+    )
+    # Only the exact retained snapshot proves validation refused before a new provider dispatch.
     budget = turn_budget_quote(
-        outcome.record if outcome else None,
+        completed.record if completed else failed_record,
         config,
-        completed=completed is not None,
+        completed=completed is not None or (paused_failure and failed_record is attempt.paused),
         require_dated=True,
     )
     wire = result.run_metadata.get(keys.AI_RUN_METADATA_KEY, {})
@@ -232,16 +236,16 @@ def _ending(result: TurnResult, attempt: _Resumed, config: Config) -> _Ending:
     cost = None
     if not (wire.get("cost_unknown") or result.subagent_cost.unknown):
         cost = _total_cost(float(usd), result.subagent_cost) if usd is not None else attempt.cost
-        if attempt.paused is not None and result.failed is not None:
-            if (record := result.failed.record) is None:
+        if attempt.paused is not None and failed is not None:
+            if failed_record is None:
                 cost = None  # This attempt may have dispatched without saving a terminal snapshot.
-            elif record.status is RunStatus.paused:
+            elif paused_failure:
                 cost = attempt.cost
     if completed is not None and completed.status is not RunStatus.error:
         return _Ending("completed", cost=cost, budget_cost=budget)
     error = result.text if completed else "Agent execution failed"
-    if result.failed:
-        error = redact_sensitive_text(failure_text(result.failed.reply.error))
+    if failed:
+        error = redact_sensitive_text(failure_text(failed.reply.error))
     return _Ending("failed", error, cost, budget)
 
 

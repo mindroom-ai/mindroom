@@ -30,8 +30,9 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.hooks.decorators import hook
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted
+from mindroom.llm.provider import ModelIdentity, TextDelta, ToolCallReady, TurnCompleted
 from mindroom.llm.runs import (
     PROVIDER_CALLS_INCOMPLETE,
     RunRecord,
@@ -42,6 +43,7 @@ from mindroom.llm.runs import (
 )
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.prompts import SUBAGENT_RESTART_CONTINUATION_PROMPT
+from mindroom.providers import registry as provider_registry
 from mindroom.response_turn import PausedAttempt
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -57,7 +59,7 @@ from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import openai_compat_app
-from tests.scripted_agent_helpers import PROBE_TOOL, ProbeTools, registered_probe_tools, registered_toolkit
+from tests.scripted_agent_helpers import PROBE_TOOL, ProbeTools, raising, registered_probe_tools, registered_toolkit
 from tests.support.plugins import publish_hook_plugin
 from tests.support.sessions import persist_session
 from tests.support.turn_mocks import install_model_providers
@@ -1142,6 +1144,65 @@ async def test_completion_only_text_appears_at_each_pause(tmp_path: Path, monkey
             assert (await wait_ended(service.store, row)).output == "First.\n\nSecond.\n\nDone."
 
 
+def _approval_budget_models(config: Config, monkeypatch: pytest.MonkeyPatch, *, mode: str) -> ScriptedModel:
+    """Script a ledger-only first attempt and a gated pause with optional quota failover."""
+    mixed = mode.startswith("mixed")
+    missing = mode == "mixed-missing-refused"
+    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
+    cap = 0.10 if mixed else (0.32 if mode == "refused" else 0.40)
+    config.budgets = BudgetsConfig(monthly_limit_usd=cap, fallback_model="fallback")
+    if mode == "unreadable":
+        monkeypatch.setattr(ConversationStore, "run_provider_calls", _unreadable_predecessors)
+    empty = (
+        (TurnCompleted(message=Message(role="assistant"), stop_reason="end"),)
+        if mode == "missing-usage"
+        else answer("", usage(125_000, 0))
+    )
+    read = tool_call("read_file", "a", path="note")
+    pause = calls(read, metrics=usage(250_000, 0))
+    quota = ProviderError("quota", provider="Ollama", status_code=429, code=QUOTA_EXHAUSTED)
+    follow = answer("Under cap.", usage(0, 0))
+    model = ScriptedModel(
+        [empty, [raising(quota)] if mixed else pause, follow if mixed else answer("Done.", usage(125_000, 0)), follow],
+        identity=IDENTITY,
+    )
+    fallback = ScriptedModel(
+        [answer("Fallback.", usage(0, 0)) for _ in range(2)],
+        identity=ModelIdentity(id="fallback", provider="Ollama"),
+    )
+    if mixed:
+        config.models["default"].fallbacks = ["quota-fallback"]
+        config.models["quota-fallback"] = ModelConfig(
+            provider="ollama",
+            id="quota-fallback",
+            pricing=config.models["default"].pricing if missing else None,
+        )
+        fallback_pause = (
+            [
+                ToolCallReady(read),
+                TurnCompleted(message=Message(role="assistant", tool_calls=[read]), stop_reason="tool_use"),
+            ]
+            if missing
+            else pause
+        )
+        models = {
+            "default": model,
+            "fallback": fallback,
+            "quota-fallback": ScriptedModel(
+                [fallback_pause, follow],
+                identity=ModelIdentity(id="quota-fallback", provider="Ollama"),
+            ),
+        }
+        monkeypatch.setattr(
+            provider_registry,
+            "_build_single_provider",
+            lambda _config, _paths, name, **_kwargs: pipeline_provider(models[name]),
+        )
+    else:
+        install_model_providers(monkeypatch, {"default": pipeline_provider(model), "fallback": fallback})
+    return model
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "scan_while_paused"),
@@ -1152,6 +1213,9 @@ async def test_completion_only_text_appears_at_each_pause(tmp_path: Path, monkey
         ("unreadable", True),
         ("takeover", True),
         ("refused", True),
+        ("mixed-refused", False),
+        ("mixed-refused", True),
+        ("mixed-missing-refused", False),
     ],
 )
 async def test_approval_retains_empty_retry_cost(
@@ -1163,34 +1227,12 @@ async def test_approval_retains_empty_retry_cost(
     """Exact approval usage enforces the cap; refusals and incomplete evidence cannot erase booked spend."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     config = gated_run_config()
-    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
-    config.budgets = BudgetsConfig(monthly_limit_usd=0.32 if mode == "refused" else 0.40, fallback_model="fallback")
+    model = _approval_budget_models(config, monkeypatch, mode=mode)
     monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
     await monitor._scan(requested=True)
     assert monitor.spend_ready_for(config)
     app = openai_compat_app(paths, budget_monitor=monitor)
-    metered = mode != "missing-usage"
-    if mode == "unreadable":
-        monkeypatch.setattr(ConversationStore, "run_provider_calls", _unreadable_predecessors)
-    empty = (
-        answer("", usage(125_000, 0))
-        if metered
-        else (TurnCompleted(message=Message(role="assistant"), stop_reason="end"),)
-    )
-    model = ScriptedModel(
-        [
-            empty,
-            calls(tool_call("read_file", "a", path="note"), metrics=usage(250_000, 0)),
-            answer("Done.", usage(125_000, 0)),
-            answer("Unexpected primary.", usage(0, 0)),
-        ],
-        identity=IDENTITY,
-    )
-    fallback = ScriptedModel(
-        [answer("Fallback.", usage(0, 0)) for _ in range(2)],
-        identity=ModelIdentity(id="fallback", provider="Ollama"),
-    )
-    install_model_providers(monkeypatch, {"default": pipeline_provider(model), "fallback": fallback})
+    refused = mode.endswith("refused")
     async with (
         api_run_runtime(tmp_path, paths, app=app, config=config) as (_, journal, original),
         AsyncExitStack() as stack,
@@ -1202,11 +1244,11 @@ async def test_approval_retains_empty_retry_cost(
             (approval,) = await wait_approvals(service.store, row)
             assert len(model.requests) == 2
             if mode != "unreadable":
-                _assert_billed_empty_retry(config, paths, row, metered=metered)
+                _assert_billed_empty_retry(config, paths, row, metered=mode != "missing-usage")
             paused_spend = 0.0
             if scan_while_paused:
                 await monitor._scan(requested=True)
-                paused_spend = 0.375 if metered else 0.25
+                paused_spend = 0.125 if mode.startswith("mixed") else (0.25 if mode == "missing-usage" else 0.375)
             assert monitor._spend_usd(PERSON) == pytest.approx(paused_spend)
             monitor._wake.clear()
             if mode == "takeover":
@@ -1218,13 +1260,13 @@ async def test_approval_retains_empty_retry_cost(
             assert live is not None
             if mode == "takeover":
                 assert (live.row.state, live.row.restarts) == ("waiting", 0)
-            if mode == "refused":
+            if refused:
                 config.agents["general"].tools = [{PROBE_TOOL: {"exclude_tools": ["read_file"]}}]
                 publish_api_config(app, config)
             assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
             await asyncio.wait_for(live.task, 8)
-            if mode == "refused":
-                await _assert_refusal_budget(service, row, monitor, model)
+            if refused:
+                await _assert_refusal_budget(service, row, monitor, model, mode=mode)
                 return
             assert len(model.requests) == 3
             await _assert_approval_budget(service, row, monitor, config, mode, paused_spend)
@@ -1245,16 +1287,28 @@ async def _assert_refusal_budget(
     row: ApiRun,
     monitor: BudgetMonitor,
     model: ScriptedModel,
+    *,
+    mode: str,
 ) -> None:
     ended = await wait_ended(service.store, row)
     assert ended.state == "failed"
     assert "read_file" in (ended.error or "")
     assert len(model.requests) == 2
-    await _assert_fallback_dispatch(service)
-    assert monitor._spend_usd(PERSON) == pytest.approx(0.375)
-    assert ended.cost_usd == pytest.approx(0.375)
+    mixed = mode.startswith("mixed")
+    missing = mode == "mixed-missing-refused"
+    expected = 0.125 if mixed else 0.375
+    assert ended.cost_usd == (None if mixed else pytest.approx(expected))
+    recount = monitor._wake.is_set()
+    if missing:
+        next_run, _ = await service.submit(PERSON, PERSON, None, "general", "Follow up")
+        assert (await wait_ended(service.store, next_run)).output == "Under cap."
+    else:
+        await _assert_fallback_dispatch(service)
+    assert monitor._spend_usd(PERSON) == pytest.approx(0.0 if missing else expected)
+    assert recount is missing
     await monitor._scan(requested=True)
-    assert monitor._spend_usd(PERSON) == pytest.approx(0.375)
+    assert monitor._spend_usd(PERSON) == pytest.approx(expected)
+    await _assert_fallback_dispatch(service)
 
 
 async def _assert_approval_budget(
