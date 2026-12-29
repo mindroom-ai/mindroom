@@ -7169,7 +7169,7 @@
       "question": "How do I open the command palette and what can it find?"
     },
     {
-      "answer": "Use “Compact view” in the room header or the room menu (“More Options”, ⋮) when offered; it isn’t shown inside an open thread. Compact displays cards you can open, while the other view shows the room’s messages.",
+      "answer": "Use “Compact view” in the room header or the room menu (“More Options”, ⋮) when offered; it isn’t shown inside an open thread. Compact displays cards you can open, while the other view shows the room’s messages. Choose “Use room default” in the menu when offered to clear your personal choice.",
       "id": "compact-view",
       "keywords": [
         "layout",
@@ -7189,7 +7189,7 @@
       "question": "What does the Compact view switch do?"
     },
     {
-      "answer": "In a room with a computer-enabled agent, choose “Show Computer” in the room menu (“More Options”, ⋮), or use the monitor button in the header if it is already there.",
+      "answer": "In a room with a computer-enabled agent, choose “Show Computer” in the room menu (“More Options”, ⋮), or use the monitor button in the header if it is already there. Choose “Hide Computer” to close it.",
       "id": "computer-panel",
       "keywords": [
         "screen",
@@ -7224,6 +7224,16 @@
       "question": "How do I connect a model account, an API key, or an external app?"
     },
     {
+      "answer": "Open the message’s “More Options” (⋮) menu and choose “Copy Text” to copy the text, not a link. For replies with tool calls, “Copy Text with Tool Calls” may be a terminal icon beside it instead of a separate row. For a message that offers “Forward”, use that to pick where to forward it instead.",
+      "id": "copy-or-forward-message",
+      "keywords": [
+        "copy contents",
+        "forwarded"
+      ],
+      "links": [],
+      "question": "How do I copy a message without its link or forward it?"
+    },
+    {
       "answer": "If you have invite permission, use “Invite” in the room menu (“More Options”, ⋮) to add an existing agent. If you can edit room settings, use that same menu’s “Room Settings” → “MindRoom” to change room-wide agent instructions, the default model, and reply behavior. Create agents and change their underlying configuration in MindRoom itself, not in those room settings.",
       "id": "create-or-configure-agent",
       "keywords": [
@@ -7241,7 +7251,19 @@
       "question": "Can I create or configure an agent in Chat?"
     },
     {
-      "answer": "Open the command palette with Ctrl+K or ⌘K or “Find anything”, then choose “Create Room” or “Create Space” if offered. In a room that supports sub-rooms, open the room menu (“More Options”, ⋮) and choose “New Sub-room” if you have permission.",
+      "answer": "In the room or thread where people should vote, open the plus menu (“More actions”) next to the composer and choose “Create poll”. If available, the command palette also offers “Create poll”, or enter “/poll” in the composer and submit it to open the editor. Enter a question and at least two answers, choose single or multiple selections and whether to show results before the poll closes, then press “Create poll”. Poll creation is not offered in a fork draft or a thread whose first message hasn’t been confirmed by the server yet.",
+      "id": "create-poll",
+      "keywords": [
+        "ballot",
+        "questionnaire",
+        "survey",
+        "vote"
+      ],
+      "links": [],
+      "question": "How do I create a poll?"
+    },
+    {
+      "answer": "Open the command palette with Ctrl+K or ⌘K or “Find anything”, then choose “Create Room” or “Create Space” if offered. On Home, the plus by “Outside spaces” can also offer “New Space”. In a room that supports sub-rooms, open the room menu (“More Options”, ⋮) and choose “New Sub-room” if you have permission.",
       "id": "create-room-or-space",
       "keywords": [
         "new chat",
@@ -7286,12 +7308,14 @@
       "question": "How do I start a direct message with a person or an agent?"
     },
     {
-      "answer": "Open the message’s “More Options” (⋮) and choose “Edit Message” on your own editable message. Choose “Delete” when you are allowed to remove the message, and confirm.",
+      "answer": "Open the message’s “More Options” (⋮) and choose “Edit Message” on your own editable message. Choose “Delete” when you are allowed to remove the message, and confirm. To flag someone else’s sent message to the server’s moderators, choose “Report Message”, enter a reason and confirm.",
       "id": "edit-delete-message",
       "keywords": [
         "correct",
         "typo",
-        "redact"
+        "redact",
+        "report message",
+        "moderators"
       ],
       "links": [],
       "question": "How do I edit or delete a message?"
@@ -7317,7 +7341,7 @@
       "question": "How do I filter or sort threads in a room?"
     },
     {
-      "answer": "When offered in an open thread, “Fork thread” under “Thread options” (⋮) branches from the latest message. To branch from an earlier sent message, look for “Fork from here” in its “More Options” (⋮) menu. Send the draft’s first message to create a separate thread without changing the original.",
+      "answer": "When offered in an open thread, “Fork thread” under “Thread options” (⋮) branches from the latest message. To branch from an earlier sent message, look for “Fork from here” in its “More Options” (⋮) menu. To branch into another room, choose “Fork to room…” in either menu when offered and select the destination room. Send the draft’s first message to create a separate thread without changing the original.",
       "id": "fork-thread",
       "keywords": [
         "split",
@@ -7329,7 +7353,7 @@
       "question": "How do I branch a thread from an earlier message?"
     },
     {
-      "answer": "With a supported Mac and an eligible agent, use “Give Mac Access” in the room header or room menu (“More Options”, ⋮), or “Mac Access” if access is already active. In the Mac app, choose the agent, then “Choose limits...” to set limits or “Allow Full Access” to allow full access.",
+      "answer": "With a supported Mac and an eligible agent, use “Give Mac Access” in the room header or room menu (“More Options”, ⋮), or “Mac Access” if access is already active. In the native app, “/desktop” by itself also opens the dialog when access is available. In the Mac app, choose the agent, then “Choose limits...” to set limits or “Allow Full Access” to allow full access.",
       "id": "give-mac-access",
       "keywords": [
         "pair",
@@ -7360,7 +7384,7 @@
       "question": "How do I stop following a thread or make it show up again?"
     },
     {
-      "answer": "If you have permission to invite, choose “Invite” in the room menu (“More Options”, ⋮). Search by name or Matrix ID, use People or Agents to narrow the list, and choose “Invite” beside the result.",
+      "answer": "If you have permission to invite, choose “Invite” in the room menu (“More Options”, ⋮). Search by name or Matrix ID, use People or Agents to narrow the list, and choose “Invite” beside the result. For a space, choose “Invite” in its menu; in a space overview, the header menu has “Invite” and an individual room’s menu has “Invite” if you can invite there. Find the room’s member list with “Show Members” in its header or room menu.",
       "id": "invite-to-room",
       "keywords": [
         "add",
@@ -7376,6 +7400,32 @@
         }
       ],
       "question": "How do I invite a person or an agent to a room?"
+    },
+    {
+      "answer": "In Home, open the plus menu by “Outside spaces” and choose “Join a Room” to search or paste a Matrix address or link. You can also browse public rooms and spaces in “Explore Community” and open a result to join or request access if offered. For an invite, go to Activity and open the invite there.",
+      "id": "join-room-or-space",
+      "keywords": [
+        "room address",
+        "space invite"
+      ],
+      "links": [
+        {
+          "destination": "page/join-room",
+          "params": {},
+          "title": "Join a Room"
+        },
+        {
+          "destination": "page/explore",
+          "params": {},
+          "title": "Explore Community"
+        },
+        {
+          "destination": "page/activity/invites",
+          "params": {},
+          "title": "Activity"
+        }
+      ],
+      "question": "How do I join a public space or a room someone sent me?"
     },
     {
       "answer": "Open the room menu (“More Options”, ⋮), select “Jump to Time”, choose the date and time, and press “Open Timeline”.",
@@ -7421,11 +7471,30 @@
       "id": "mark-as-read",
       "keywords": [
         "unread",
-        "clear badge",
-        "read receipt"
+        "clear badge"
       ],
       "links": [],
       "question": "How do I mark one room or all rooms as read?"
+    },
+    {
+      "answer": "In the message’s “More Options” (⋮) menu, pick a quick emoji or use “Add Reaction” for the emoji picker. Select your own reaction again to remove it. When the message has reactions, choose “View Reactions” in the same menu to see who sent each one.",
+      "id": "message-reactions",
+      "keywords": [
+        "emoji reaction",
+        "reacted"
+      ],
+      "links": [],
+      "question": "How do I react to a message or see who reacted?"
+    },
+    {
+      "answer": "Open the sent message’s “More Options” (⋮) menu and choose “Read by” when it is offered. It lists people whose shared read receipt has reached that message; it can’t tell you who read it without sharing a receipt.",
+      "id": "message-read-receipts",
+      "keywords": [
+        "read receipt",
+        "seen by"
+      ],
+      "links": [],
+      "question": "How do I see who read a message?"
     },
     {
       "answer": "Press Ctrl+Shift+F or ⌘⇧F to search messages in all your rooms, or choose “Message Search” in the room menu (“More Options”, ⋮) for one room. The server cannot search encrypted rooms, so “Message Search” is not available there. The shortcut and “Find anything” still find encrypted messages that are saved and readable on this device, unless “Search downloaded history” is turned off in Settings → Storage & offline.",
@@ -7477,7 +7546,7 @@
       "question": "Where can I find the canvases an agent made?"
     },
     {
-      "answer": "When you can pin a thread, choose “Pin thread” in “Thread options” (⋯ or ⋮) to keep it at the top of its list or section. To label a thread you can edit, use “Edit tags” or the tag controls in that menu, then use the tag filter to find labeled threads.",
+      "answer": "When you can pin a thread, choose “Pin thread” in “Thread options” (⋯ or ⋮) to keep it at the top of its list or section. To label a thread you can edit, use “Edit tags” or the tag controls in that menu, then use the tag filter to find labeled threads. When tags are read-only, look for “Tags”. To undo a thread pin, choose “Unpin thread”.",
       "id": "pin-and-tag-thread",
       "keywords": [
         "label",
@@ -7497,7 +7566,7 @@
       "question": "How do I pin or tag a thread?"
     },
     {
-      "answer": "If you have permission, choose “Pin Message” in the message’s “More Options” (⋮) to add it to “Pinned Messages” in the room header or room menu (“More Options”, ⋮). “Pin thread” in “Thread options” (⋯ or ⋮) instead keeps the whole thread at the top of its list or section, and adds its first message to the pinned messages.",
+      "answer": "If you have permission, choose “Pin Message” in the message’s “More Options” (⋮) to add it to “Pinned Messages” in the room header or room menu (“More Options”, ⋮). To remove the pin, choose “Unpin Message” in the message menu. “Pin thread” in “Thread options” (⋯ or ⋮) instead keeps the whole thread at the top of its list or section, and adds its first message to the pinned messages.",
       "id": "pin-message",
       "keywords": [
         "stick",
@@ -7568,7 +7637,7 @@
       "question": "Where can I see what a reply cost, its model, and its tokens?"
     },
     {
-      "answer": "Open the thread and send your reply from its composer, not from the room composer. In Compact view, use a thread card to open it.",
+      "answer": "Open the thread and send your reply from its composer, not from the room composer. In Compact view, use a thread card to open it. To reply to a specific sent message, open its “More Options” (⋮) menu and choose “Reply”; the composer shows the message you’re replying to. On a room message that offers “Reply in Thread”, choose that instead to continue in a thread.",
       "id": "reply-in-thread",
       "keywords": [
         "respond",
@@ -7677,7 +7746,7 @@
       "question": "How do I see or switch off triggers for an agent?"
     },
     {
-      "answer": "On a sent message, open “More Options” (⋮) and choose “Save for later” or, if reminders are available, “Remind me” and pick a time. Find them in Activity under Saved or Reminders.",
+      "answer": "On a sent message, open “More Options” (⋮) and choose “Save for later” or, if reminders are available, “Remind me” and pick a time. Use “Remove from Saved” on a saved message to remove it from the list. Find them in Activity under Saved or Reminders.",
       "id": "save-or-remind-message",
       "keywords": [
         "bookmark",
@@ -7721,7 +7790,7 @@
       "question": "Can I schedule a message to send automatically tomorrow at 9?"
     },
     {
-      "answer": "For a room, choose “Copy Link” in the room menu (“More Options”, ⋮). For a thread, use “Copy thread link” in “Thread options” (⋯ or ⋮); for a sent message, choose “Copy Link” in its “More Options” (⋮) menu. Paste the copied link where you want to share it.",
+      "answer": "For a room, choose “Copy Link” in the room menu (“More Options”, ⋮). For a thread, use “Copy thread link” in “Thread options” (⋯ or ⋮); for a sent message, choose “Copy Link” in its “More Options” (⋮) menu. For a space, use “Copy Link” in the space’s menu. Paste the copied link where you want to share it. To connect two threads without copying messages, use “Link a thread…” in the thread menu when offered and pick a different thread or paste its link.",
       "id": "share-link",
       "keywords": [
         "permalink",
@@ -7828,7 +7897,7 @@
       "question": "How do I show or hide tool calls in one thread, one room, or everywhere?"
     },
     {
-      "answer": "Open Settings → Sidebar and toggle the buttons you want to see. On desktop you can also open a sidebar button’s context menu and use the switches under “Show in sidebar”.",
+      "answer": "Open Settings → Sidebar and toggle the buttons you want to see. On desktop you can also open a sidebar button’s context menu and use the switches under “Show in sidebar” or choose “Sidebar settings…”. To keep a space or thread in the sidebar, use “Pin to Sidebar” in its menu; use “Unpin from Sidebar” to remove just that shortcut.",
       "id": "sidebar-buttons",
       "keywords": [
         "rail",
@@ -7846,7 +7915,7 @@
       "question": "How do I choose which buttons show in the sidebar?"
     },
     {
-      "answer": "For tomorrow morning, choose “Tomorrow 09:00” under “Thread options” (⋯ or ⋮) → “Snooze”. Pinned or resolved threads cannot be snoozed.",
+      "answer": "For tomorrow morning, choose “Tomorrow 09:00” under “Thread options” (⋯ or ⋮) → “Snooze”. Pinned or resolved threads cannot be snoozed. To lift an existing snooze early, choose “Unsnooze” when offered.",
       "id": "snooze-thread",
       "keywords": [
         "later",
@@ -7864,6 +7933,16 @@
         }
       ],
       "question": "Can I hide a thread until tomorrow morning?"
+    },
+    {
+      "answer": "If you can manage what’s in the space, open its menu and expand “Add to space”, or use the “Add” chip by an editable subspace in the overview. Choose “Add Existing Room” or “Add Existing Sub-space” to link one you already have, or “New Room” or “New Sub-space” to make one there. If you can edit the space, “Remove” in a room’s overview row menu only unlinks it; it does not make you leave the room.",
+      "id": "space-contents",
+      "keywords": [
+        "space hierarchy",
+        "nest subspace"
+      ],
+      "links": [],
+      "question": "How do I add an existing room or create a subspace inside a space?"
     },
     {
       "answer": "If the composer at the bottom of the room says it will start a new thread, write your first message there and send it. In Compact view that opens the new thread right away.",
@@ -7907,7 +7986,17 @@
       "question": "How do I stop a reply, and what happens if I send while the agent is replying?"
     },
     {
-      "answer": "In an agent thread that offers model selection, open “Choose model”, the provider icon next to the composer, and pick a model there. To change the room default instead, use Room Settings → MindRoom → Model if you can edit room settings.",
+      "answer": "On a wide screen, open a thread card’s “Thread options” (⋯ or ⋮) menu and choose “Open in second column” when offered, or use Ctrl+Enter or ⌘↵ on the focused card. If a thread is filling the room, use “Show the thread beside the messages” in the open thread’s menu when there’s room for a column, or “Show the thread in full” to fill the room again.",
+      "id": "thread-beside",
+      "keywords": [
+        "second column",
+        "split view"
+      ],
+      "links": [],
+      "question": "How do I open a thread beside another thread?"
+    },
+    {
+      "answer": "In an agent thread that offers model selection, open “Choose model”, the provider icon next to the composer, and pick a model there. To change the room default instead, use “MindRoom Settings” in the room menu (“More Options”, ⋮) when present, or Room Settings → MindRoom, then Model if you can edit room settings.",
       "id": "thread-model",
       "keywords": [
         "switch",
@@ -7964,9 +8053,10 @@
       "question": "What do the marks on a thread card mean?"
     },
     {
-      "answer": "A thread uses the start of its first message as the title until it has a summary. To name it yourself, choose “Edit summary” in “Thread options” (⋯ or ⋮) when offered.",
+      "answer": "A thread uses the start of its first message as the title until it has a summary. To name it yourself, choose “Edit summary” in “Thread options” (⋯ or ⋮) when offered. To ask an agent for a new title, choose “Regenerate summary” in that menu when offered, select an agent, and choose “Send request”. The agent needs the thread summary tool.",
       "id": "thread-titles",
       "keywords": [
+        "regenerate title",
         "rename",
         "heading"
       ],
@@ -8000,7 +8090,7 @@
       "question": "How do I approve a tool call, auto-approve for a time, or stop auto-approval?"
     },
     {
-      "answer": "Use the phone icon in the room header, shown when calls are available. If it is labeled “Start a call”, it opens the call panel, and “Join” there starts the call. In a room with agents that can take voice calls, the icon can instead say “Call” with an agent’s name, which calls that agent, or “Call an agent”, which lets you choose one.",
+      "answer": "Use the phone icon in the room header, shown when calls are available. If it is labeled “Start a call”, it opens the call panel, and “Join” there starts the call. In a room with agents that can take voice calls, the icon can instead say “Call” with an agent’s name, which calls that agent, or “Call an agent”, which lets you choose one. Separately, on a supported Mac in an eligible unencrypted room, the room menu (“More Options”, ⋮) can offer “Transcribe a meeting”; confirm the recording in the Mac prompt.",
       "id": "voice-call",
       "keywords": [
         "talk",

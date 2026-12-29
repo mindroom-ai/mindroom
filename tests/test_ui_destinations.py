@@ -173,6 +173,10 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         ("How do I start a new conversation in a room?", "start-thread"),
         ("How do I jump to a room by name?", "command-palette"),
         ("How do I change the model for my next reply in this thread?", "thread-model"),
+        ("How can I make a vote in this room?", "create-poll"),
+        ("How do I see who has read my message?", "message-read-receipts"),
+        ("How do I see who reacted with an emoji?", "message-reactions"),
+        ("Can I add a room I already have to a space?", "space-contents"),
     ],
 )
 def test_published_guides_answer_common_questions(query: str, guide_id: str) -> None:
