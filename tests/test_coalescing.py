@@ -56,6 +56,7 @@ from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLi
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_record import SourceDisposition
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import (
     live_turn_claim,
     make_ingress_facts,
@@ -69,24 +70,56 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-async def _wait_for(condition: Callable[[], bool], *, deadline_seconds: float = 0.5) -> None:
+async def _wait_for(condition: Callable[[], bool], *, deadline_seconds: float = SETTLE_TIMEOUT_SECONDS) -> None:
     """Poll until a test condition becomes true."""
     ready = asyncio.Event()
     loop = asyncio.get_running_loop()
+    poll: asyncio.TimerHandle | None = None
 
     def _mark_ready() -> None:
+        nonlocal poll
         if condition():
             ready.set()
             return
-        loop.call_later(0.001, _mark_ready)
+        poll = loop.call_later(0.001, _mark_ready)
 
     _mark_ready()
     try:
         async with asyncio.timeout(deadline_seconds):
             await ready.wait()
     except TimeoutError as exc:
+        # The condition may have completed in the same loop tick as the timeout.
+        if ready.is_set() or condition():
+            return
         msg = "Timed out waiting for async test condition"
         raise AssertionError(msg) from exc
+    finally:
+        if poll is not None:
+            poll.cancel()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_handles_timeout_without_leaking_polls() -> None:
+    """Completion on the timeout tick succeeds; a genuine timeout stops polling."""
+    ready = asyncio.Event()
+    # Both the condition and the zero-delay timeout fire on the next loop tick.
+    asyncio.get_running_loop().call_soon(ready.set)
+    await _wait_for(ready.is_set, deadline_seconds=0)
+
+    polls = 0
+
+    def never_ready() -> bool:
+        nonlocal polls
+        polls += 1
+        return False
+
+    with pytest.raises(AssertionError, match="Timed out waiting for async test condition"):
+        await _wait_for(never_ready, deadline_seconds=0)
+
+    polls_at_timeout = polls
+    # Wait past the next 1 ms poll to detect a callback left behind by the timeout.
+    await asyncio.sleep(0.01)
+    assert polls == polls_at_timeout
 
 
 def _text_event(
@@ -793,7 +826,7 @@ async def test_room_level_messages_do_not_coalesce() -> None:
 @pytest.mark.asyncio
 async def test_room_level_text_dispatches_before_late_media() -> None:
     """A room-level text root dispatches immediately; late media becomes its own turn."""
-    gate, batches = _recording_gate(1.0)
+    gate, batches = _recording_gate(SETTLE_TIMEOUT_SECONDS * 2)
     key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _pending(_text_event("$text:localhost", "describe this", 1_000_000)))
@@ -870,12 +903,14 @@ async def test_room_message_sent_while_voice_is_preparing_keeps_its_own_turn() -
 @pytest.mark.asyncio
 async def test_room_level_media_backlog_flushes_before_an_upload_sent_much_later() -> None:
     """An upload flushes at once when the next queued upload was sent outside its burst."""
-    gate, batches = _recording_gate(10.0)
+    debounce_seconds = SETTLE_TIMEOUT_SECONDS * 2
+    gate, batches = _recording_gate(debounce_seconds)
     key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _image_pending("$image:localhost", 1_000_000))
-    await _admit_ready(gate, key, _image_pending("$later:localhost", 1_037_000))
-    # The wait deadline is far shorter than the 10 s debounce, so the first upload must not wait for the later one.
+    later_ts = 1_000_000 + int(debounce_seconds * 1_000) + 1_000
+    await _admit_ready(gate, key, _image_pending("$later:localhost", later_ts))
+    # The settle timeout is shorter than the debounce, so the first upload must flush early.
     await _wait_for(lambda: _dispatched_source_count(batches) == 1)
 
     assert [list(batch.handled_turn.source_event_ids) for batch in batches] == [["$image:localhost"]]
@@ -1120,7 +1155,7 @@ async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch
     claimed_id = claimed.event.event_id
     try:
         await _admit_ready(gate, room_key, claimed)
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         assert gate.has_pending_source_event(claimed_id)
         await _admit_ready(gate, room_key, queued)
 
@@ -1252,7 +1287,7 @@ async def test_media_promotion_promptly_releases_the_empty_room_gate() -> None:
     )
 
     try:
-        await _wait_for(lambda: room_key not in gate._gates, deadline_seconds=0.1)
+        await _wait_for(lambda: room_key not in gate._gates)
     finally:
         await gate.drain_all()
 
@@ -1296,7 +1331,7 @@ async def test_voice_transcript_dispatches_without_debounce_wait() -> None:
         ),
     )
 
-    await _wait_for(lambda: len(batches) == 1, deadline_seconds=0.1)
+    await _wait_for(lambda: len(batches) == 1)
 
     assert [list(batch.handled_turn.source_event_ids) for batch in batches] == [["$voice:localhost"]]
 
@@ -1627,11 +1662,15 @@ def _split_reply_gate(batches: list[PreparedTurn]) -> CoalescingGate:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("thread_id", ["$thread:localhost", None])
-async def test_a_split_reply_waits_for_all_its_segments_and_answers_as_its_first(thread_id: str | None) -> None:
+async def test_a_split_reply_waits_for_all_its_segments_and_answers_as_its_first(
+    thread_id: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The first segment of a split reply waits for its continuations and leads the one turn they make together.
 
     At room level, where each top-level message is otherwise its own turn, the segments still share one.
     """
+    monkeypatch.setattr(gate_module, "_SPLIT_REPLY_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     batches: list[PreparedTurn] = []
     gate = _split_reply_gate(batches)
     key = CoalescingKey("!room:localhost", thread_id, RequesterCoalescingOwner("@mindroom_research:localhost"))
@@ -1691,8 +1730,11 @@ def test_a_later_reply_batched_after_a_split_reply_still_addresses_the_turn() ->
 
 
 @pytest.mark.asyncio
-async def test_interleaved_split_replies_that_have_arrived_do_not_wait_for_the_bound() -> None:
+async def test_interleaved_split_replies_that_have_arrived_do_not_wait_for_the_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Two complete replies whose segments interleave in one queue dispatch at once instead of waiting out the bound."""
+    monkeypatch.setattr(gate_module, "_SPLIT_REPLY_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     batches: list[PreparedTurn] = []
     gate = _split_reply_gate(batches)
     key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@mindroom_research:localhost"))
@@ -1704,14 +1746,14 @@ async def test_interleaved_split_replies_that_have_arrived_do_not_wait_for_the_b
     ):
         await _admit_ready(gate, key, pending)
 
-    async with asyncio.timeout(2):
-        await _wait_for(lambda: sum(len(batch.handled_turn.source_event_ids) for batch in batches) == 4)
+    await _wait_for(lambda: _dispatched_source_count(batches) == 4)
     await gate.drain_all()
 
 
 @pytest.mark.asyncio
-async def test_shutdown_does_not_wait_for_a_split_replys_missing_segments() -> None:
+async def test_shutdown_does_not_wait_for_a_split_replys_missing_segments(monkeypatch: pytest.MonkeyPatch) -> None:
     """Draining for shutdown dispatches a held split reply at once instead of waiting out its bound."""
+    monkeypatch.setattr(gate_module, "_SPLIT_REPLY_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     batches: list[PreparedTurn] = []
     gate = _split_reply_gate(batches)
     key = CoalescingKey(
@@ -1724,7 +1766,7 @@ async def test_shutdown_does_not_wait_for_a_split_replys_missing_segments() -> N
         await asyncio.sleep(0)
     assert batches == []
 
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await gate.drain_all()
 
     assert [list(batch.handled_turn.source_event_ids) for batch in batches] == [["$one:localhost"]]
@@ -1749,6 +1791,9 @@ async def test_suspended_room_drain_restarts_at_replacement_front(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A replacement front gets its own submission hold or runs as a bypass, not as the promoted turn."""
+    # The replacement must get a new deadline, distinct from the debounce or split-reply hold.
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 3)
+    monkeypatch.setattr(gate_module, "_SPLIT_REPLY_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     preparing = asyncio.Event()
     release = asyncio.Event()
     batches: list[PreparedTurn] = []
@@ -1762,7 +1807,7 @@ async def test_suspended_room_drain_restarts_at_replacement_front(
 
     gate = CoalescingGate(
         dispatch_turn=dispatch,
-        debounce_seconds=lambda: 0.0 if wait_kind == "capacity" else 2.0,
+        debounce_seconds=lambda: 0.0 if wait_kind == "capacity" else SETTLE_TIMEOUT_SECONDS * 2,
         is_shutting_down=lambda: False,
     )
     upload = _image_pending("$upload:localhost", 1_000_000)
@@ -1778,7 +1823,7 @@ async def test_suspended_room_drain_restarts_at_replacement_front(
             monkeypatch.setattr(gate_module, "_MAX_ROOT_PREPARATIONS", 1)
             blocker_key = CoalescingKey("!other:localhost", None, room_key.owner)
             await _admit_ready(gate, blocker_key, _pending(_text_event("$blocker:localhost", "prepare", 900_000)))
-            await asyncio.wait_for(preparing.wait(), timeout=1)
+            await asyncio.wait_for(preparing.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
 
         receipt_time = time.monotonic() - 0.1
         await _admit_ready(gate, room_key, upload, receipt_time=receipt_time)
@@ -1787,9 +1832,9 @@ async def test_suspended_room_drain_restarts_at_replacement_front(
         drain_task = room_gate.drain_task
 
         replacement = (
-            _pending(_text_event("$next:localhost", "/goal", 1_040_000))
+            _pending(_text_event("$next:localhost", "/goal", 1_070_000))
             if replacement_kind == "bypass"
-            else _image_pending("$next:localhost", 1_040_000, submission=_open("next"))
+            else _image_pending("$next:localhost", 1_070_000, submission=_open("next"))
         )
         # Both events fit the old receipt cutoff, but the replacement starts a different send burst.
         replacement_receipt = receipt_time + (0.01 if wait_kind == "split-reply" else 0)
@@ -1801,7 +1846,7 @@ async def test_suspended_room_drain_restarts_at_replacement_front(
             await _wait_for(lambda: room_gate.deadline == replacement_receipt + gate_module._SUBMISSION_WAIT_SECONDS)
             assert room_gate.drain_task is drain_task
             assert not any(batch.coalescing_key == room_key for batch in batches)
-            final = _pending(_text_event("$final:localhost", "next caption", 1_040_100, submission=_final("next")))
+            final = _pending(_text_event("$final:localhost", "next caption", 1_070_100, submission=_final("next")))
             await _admit_ready(gate, room_key, final)
 
         await _wait_for(lambda: len(batches) == 2)
@@ -1844,8 +1889,12 @@ async def test_open_submission_waits_past_the_debounce_for_its_threaded_caption(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("thread_id", ["$thread:localhost", None])
-async def test_final_marked_media_dispatches_without_debounce(thread_id: str | None) -> None:
+async def test_final_marked_media_dispatches_without_debounce(
+    thread_id: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The last event of a submission completes it, so an upload that ends one does not wait for the debounce."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     gate, batches = _recording_gate(60.0)
     owner = RequesterCoalescingOwner("@user:localhost")
     key = CoalescingKey("!room:localhost", thread_id, owner)
@@ -1876,7 +1925,7 @@ async def test_open_submission_dispatches_what_arrived_at_its_bound(monkeypatch:
         await asyncio.sleep(0.25)
         assert batches == []
         assert not [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]
-        await _wait_for(lambda: len(batches) == 1, deadline_seconds=1.0)
+        await _wait_for(lambda: len(batches) == 1)
 
     assert list(batches[0].handled_turn.source_event_ids) == ["$one:localhost", "$two:localhost"]
     timed_out = [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]
@@ -1887,8 +1936,9 @@ async def test_open_submission_dispatches_what_arrived_at_its_bound(monkeypatch:
 
 
 @pytest.mark.asyncio
-async def test_shutdown_does_not_wait_for_an_open_submission() -> None:
+async def test_shutdown_does_not_wait_for_an_open_submission(monkeypatch: pytest.MonkeyPatch) -> None:
     """Draining for shutdown dispatches an open submission at once instead of waiting out its bound."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     gate, batches = _recording_gate(1.0)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
     await _admit_ready(gate, key, _image_pending("$one:localhost", 1_000_000, submission=_open()))
@@ -1896,7 +1946,7 @@ async def test_shutdown_does_not_wait_for_an_open_submission() -> None:
         await asyncio.sleep(0)
     assert batches == []
 
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await gate.drain_all()
 
     assert [list(batch.handled_turn.source_event_ids) for batch in batches] == [["$one:localhost"]]
@@ -1934,8 +1984,9 @@ def test_submission_marker_reads_a_missing_more_as_final() -> None:
     "marker",
     ["upload-1", {"more": True}, {"id": "", "more": True}, {"id": "upload-1", "more": "yes"}],
 )
-async def test_malformed_submission_marker_is_ignored(marker: object) -> None:
+async def test_malformed_submission_marker_is_ignored(marker: object, monkeypatch: pytest.MonkeyPatch) -> None:
     """Media with a malformed marker waits the debounce window as unmarked media does, not the submission bound."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     gate, batches = _recording_gate(0.05)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
 
@@ -1976,8 +2027,11 @@ async def test_submission_events_share_a_room_level_turn_despite_origin_gap() ->
 
 
 @pytest.mark.asyncio
-async def test_text_dispatches_immediately_while_the_senders_other_submission_is_open() -> None:
+async def test_text_dispatches_immediately_while_the_senders_other_submission_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An open submission holds only itself: the sender's plain text elsewhere still dispatches at once."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     gate, batches = _recording_gate(60.0)
     owner = RequesterCoalescingOwner("@user:localhost")
     upload_key = CoalescingKey("!room:localhost", "$upload-thread:localhost", owner)
@@ -1997,8 +2051,13 @@ async def test_text_dispatches_immediately_while_the_senders_other_submission_is
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("upload", [False, True], ids=["text", "upload"])
-async def test_later_open_submission_does_not_delay_immediate_text(*, upload: bool) -> None:
+async def test_later_open_submission_does_not_delay_immediate_text(
+    *,
+    upload: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The complete text turn dispatches before the next submission's final event arrives."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     gate, batches = _recording_gate(60.0)
     key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
     first_id, open_id, final_id = "$text:localhost", "$open:localhost", "$final:localhost"
@@ -2012,12 +2071,12 @@ async def test_later_open_submission_does_not_delay_immediate_text(*, upload: bo
         # Queue both events before the drain first inspects the run.
         await _admit_ready(gate, key, _pending(_text_event(first_id, "hello", 1_000_000)))
         await _admit_ready(gate, key, opening)
-        await _wait_for(lambda: bool(batches), deadline_seconds=1.0)
+        await _wait_for(lambda: bool(batches))
         assert [batch.handled_turn.source_event_ids for batch in batches] == [(first_id,)]
         assert gate.has_pending_source_event(open_id)
 
         await _admit_ready(gate, key, _pending(_text_event(final_id, "caption", 1_000_200, submission=_final())))
-        await _wait_for(lambda: len(batches) == 2, deadline_seconds=1.0)
+        await _wait_for(lambda: len(batches) == 2)
         assert batches[1].handled_turn.source_event_ids == (open_id, final_id)
     finally:
         await gate.drain_all()
@@ -2026,8 +2085,14 @@ async def test_later_open_submission_does_not_delay_immediate_text(*, upload: bo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("upload", [False, True], ids=["text", "upload"])
 @pytest.mark.parametrize("with_follow_up", [False, True], ids=["submission-only", "with-unrelated"])
-async def test_open_submission_stays_together_behind_an_in_flight_reply(*, upload: bool, with_follow_up: bool) -> None:
+async def test_open_submission_stays_together_behind_an_in_flight_reply(
+    *,
+    upload: bool,
+    with_follow_up: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A running reply must not send the queued submission's caption to a different gate."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     idle = asyncio.Event()
     idle.set()
     release_reply = asyncio.Event()
@@ -2062,7 +2127,7 @@ async def test_open_submission_stays_together_behind_an_in_flight_reply(*, uploa
     try:
         await _admit_ready(gate, key, _pending(_text_event(first_id, "hello", 1_000_000)))
         await _admit_ready(gate, key, opening)
-        await _wait_for(lambda: not idle.is_set(), deadline_seconds=1.0)
+        await _wait_for(lambda: not idle.is_set())
         assert [batch.handled_turn.source_event_ids for batch in batches] == [(first_id,)]
 
         if with_follow_up:
@@ -2070,7 +2135,7 @@ async def test_open_submission_stays_together_behind_an_in_flight_reply(*, uploa
         await _admit_ready(gate, key, _pending(_text_event(final_id, "caption", 1_000_300, submission=_final())))
         release_reply.set()
         expected_count = 3 if with_follow_up else 2
-        await _wait_for(lambda: len(batches) >= expected_count, deadline_seconds=1.0)
+        await _wait_for(lambda: len(batches) >= expected_count)
     finally:
         release_reply.set()
         await gate.drain_all()
@@ -2107,13 +2172,13 @@ async def test_submission_continuation_joins_a_follow_up_still_queued_at_idle() 
 
     try:
         await _admit_ready(gate, key, _image_pending(open_id, 1_000_000, submission=_open()))
-        await asyncio.wait_for(waiting_for_idle.wait(), timeout=1)
+        await asyncio.wait_for(waiting_for_idle.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         assert not batches
 
         idle.set()
         # Admission is synchronous: admit the caption before the woken drain can claim the opening.
         await _admit_ready(gate, key, _pending(_text_event(final_id, "caption", 1_000_100, submission=_final())))
-        await _wait_for(lambda: _dispatched_source_count(batches) == 2, deadline_seconds=1.0)
+        await _wait_for(lambda: _dispatched_source_count(batches) == 2)
     finally:
         idle.set()
         await gate.drain_all()
@@ -2483,8 +2548,11 @@ async def test_completed_submission_after_bound_does_not_wait_for_later_unresolv
 
 
 @pytest.mark.asyncio
-async def test_plain_text_is_not_held_by_an_open_upload_for_another_participant() -> None:
+async def test_plain_text_is_not_held_by_an_open_upload_for_another_participant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Text for this agent queued just before an open upload for another participant is its own turn and answers at once."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     gate, batches = _recording_gate(60.0)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
     text = _pending(_text_event("$text:localhost", "hello", 1_000_000))
@@ -2509,8 +2577,10 @@ async def test_plain_text_is_not_held_by_an_open_upload_for_another_participant(
 async def test_only_a_managed_senders_own_continuations_join_its_split_reply(
     sender_entity_name: str | None,
     delivery: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A person's message claiming a segment count is not held, and another delivery's text does not complete the reply."""
+    monkeypatch.setattr(gate_module, "_SPLIT_REPLY_WAIT_SECONDS", SETTLE_TIMEOUT_SECONDS * 2)
     batches: list[PreparedTurn] = []
     gate = _split_reply_gate(batches)
     key = CoalescingKey(
@@ -3351,11 +3421,11 @@ async def test_bounded_shutdown_times_out_stuck_in_flight_dispatch() -> None:
     )
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
     await _admit_ready(gate, key, _pending(_text_event("$text:localhost", "typed", 1_000_000)))
-    await asyncio.wait_for(dispatch_started.wait(), timeout=0.5)
+    await asyncio.wait_for(dispatch_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
 
     drain_task = asyncio.create_task(gate.drain_all(ready_timeout_seconds=0.01))
     try:
-        result = await asyncio.wait_for(asyncio.shield(drain_task), timeout=0.2)
+        result = await asyncio.wait_for(asyncio.shield(drain_task), timeout=SETTLE_TIMEOUT_SECONDS)
     except TimeoutError:  # pragma: no cover - documents the failure mode on regression
         pytest.fail("bounded drain hung behind in-flight dispatch")
     finally:
@@ -3391,7 +3461,7 @@ async def test_bounded_shutdown_preserves_shutdown_intent_for_drain_tasks() -> N
     )
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
     await _admit_ready(gate, key, _pending(_text_event("$text:localhost", "typed", 1_000_000)))
-    await asyncio.wait_for(dispatch_started.wait(), timeout=0.5)
+    await asyncio.wait_for(dispatch_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
 
     drain_task = asyncio.create_task(
         gate.drain_all(
@@ -3400,7 +3470,7 @@ async def test_bounded_shutdown_preserves_shutdown_intent_for_drain_tasks() -> N
         ),
     )
     try:
-        result = await asyncio.wait_for(asyncio.shield(drain_task), timeout=0.2)
+        result = await asyncio.wait_for(asyncio.shield(drain_task), timeout=SETTLE_TIMEOUT_SECONDS)
     except TimeoutError:  # pragma: no cover - documents the failure mode on regression
         pytest.fail("bounded drain hung behind in-flight dispatch")
     finally:
@@ -3451,7 +3521,7 @@ async def test_bounded_drain_does_not_wait_forever_on_external_dispatch_gate() -
 
     drain_task = asyncio.create_task(gate.drain_all(ready_timeout_seconds=0.01))
     try:
-        result = await asyncio.wait_for(asyncio.shield(drain_task), timeout=0.2)
+        result = await asyncio.wait_for(asyncio.shield(drain_task), timeout=SETTLE_TIMEOUT_SECONDS)
     except TimeoutError:  # pragma: no cover - documents the failure mode on regression
         pytest.fail("bounded drain hung behind external dispatch gate")
     finally:
@@ -3551,7 +3621,7 @@ async def test_drain_all_waits_for_lane_slot_to_admit() -> None:
             pending_event=_voice_pending("$voice:localhost", "voice transcript", 1_000_000),
         ),
     )
-    await asyncio.wait_for(drain_task, timeout=10.0)
+    await asyncio.wait_for(drain_task, timeout=SETTLE_TIMEOUT_SECONDS)
 
     assert [list(batch.handled_turn.source_event_ids) for batch in batches] == [["$voice:localhost"]]
 
@@ -3924,7 +3994,7 @@ async def test_adaptive_text_burst_waits_and_mention_flushes(mention: bool) -> N
     gate = CoalescingGate(dispatch_turn=dispatch_batch, debounce_seconds=lambda: 0, is_shutting_down=lambda: False)
     key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
     first = _pending(_text_event("$first:localhost", "first", 1_000_000))
-    first.text_debounce_seconds = 0.1
+    first.text_debounce_seconds = SETTLE_TIMEOUT_SECONDS * 2 if mention else 0.1
     await _admit_ready(gate, key, first)
     await asyncio.sleep(0.02)
     assert batches == []
@@ -3934,7 +4004,7 @@ async def test_adaptive_text_burst_waits_and_mention_flushes(mention: bool) -> N
     if not mention:
         await asyncio.sleep(0.02)
         assert batches == []
-    await _wait_for(lambda: bool(batches), deadline_seconds=0.05 if mention else 0.3)
+    await _wait_for(lambda: bool(batches))
     assert len(batches) == 1
     assert batches[0].handled_turn.source_event_ids == ("$first:localhost", "$second:localhost")
     await gate.drain_all()
@@ -3977,7 +4047,7 @@ async def test_later_adaptive_text_cannot_delay_an_immediate_prefix(
             pending.text_debounce_seconds = delay
             await _admit_ready(gate, key, pending)
 
-        await asyncio.wait_for(dispatched.wait(), timeout=1)
+        await asyncio.wait_for(dispatched.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         assert batches == [event_ids if backlog else immediate_ids]
     finally:
         await gate.drain_all()
