@@ -14,10 +14,12 @@ Keep summary-only replay distinct from replay off: the former may read the scope
 Apply the saved bound in conjunction with current policy and the remaining scheduled allowance so none can widen the others.
 Reuse the scheduled replay owner from #5448 rather than adding a second scheduled-team policy.
 Keep #5443 separate because preserving fitted consumer budgets for idle compaction and identifying the model that prepared them do not restore a paused turn's bound.
-Use the same effective plan for request materialization, native history restoration, loop hooks, and tool-output lookup so they agree on what can replay.
+Use the same effective plan for request materialization, native history restoration, and loop hooks so they agree on what can replay.
+Tool-output lookup honors whether persisted replay is on or off, but it does not apply the plan’s run or message count limits.
 Preserve the plugin's configured-history view for genuine `cut_to_fit` plans without re-enabling that view when the scheduled owner suppresses it.
 If the signal is missing or unreadable, fall back to existing configured and scheduled replay behavior without a migration.
-Carry the restriction through another pause of the same run, not into a new turn.
+Carry the restriction through subsequent pauses of the same run.
+This is a same-run continuation bound, not part of the separate CLI recovery report or the fit for a new turn.
 
 ## Tradeoffs and checks
 
