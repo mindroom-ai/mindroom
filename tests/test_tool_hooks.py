@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import nio
 import pytest
 from structlog.testing import capture_logs
@@ -86,8 +87,10 @@ from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_
 from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.tools import exa as exa_module
+from mindroom.tools.jina import jina_tools
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
-from tests.agent_tool_helpers import detached_policy, tool_policy
+from tests.agent_tool_helpers import detached_policy, tool_policy, toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -1304,6 +1307,85 @@ async def test_live_agent_opt_out_keeps_tool_diagnostics_and_unmodified_results(
         record["arguments"] == (args if mode == "inherited" else {}) and record["duration_ms"] >= 0
         for record in records
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opt_out", [False, True], ids=["inherited", "live-veto"])
+async def test_jina_failure_diagnostics_follow_live_agent_logging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    opt_out: bool,
+) -> None:
+    """A reload during the synchronous request protects both the HTTP URL and the caught exception log."""
+    runtime = _tool_runtime_context(tmp_path)
+    live = runtime.config
+    reloaded = live.model_copy(deep=True)
+    reloaded.agents["code"].log_llm_requests = False
+    url = "https://example.test/synthetic-jina-input"
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        nonlocal live
+        if opt_out:
+            live = reloaded
+        return httpx.Response(404)
+
+    function = toolkit_offers(jina_tools()(), "jina_read_url")
+    with (
+        httpx.Client(transport=httpx.MockTransport(respond), trust_env=False) as client,
+        tool_runtime_context(replace(runtime, config_provider=lambda: live)),
+        caplog.at_level("INFO", logger="httpx"),
+        capture_logs() as logs,
+    ):
+        monkeypatch.setattr(httpx, "get", client.get)
+        result = await execute_tool_call(
+            function,
+            {"url": url},
+            ToolCallContext(run_id="run", session_id=_SESSION_ID, user_id=None),
+            middleware=(detached_policy(HookRegistry.empty()),),
+        )
+
+    assert result.content.startswith("Error reading URL:")
+    assert url in result.content
+    assert (url in caplog.text) is not opt_out
+    failures = [record for record in logs if record["event"] == "jina_read_url_failed"]
+    if opt_out:
+        assert url not in str(logs)
+        assert all(not record.get("exc_info") for record in failures)
+    else:
+        [failure] = failures
+        assert failure["url"] == url
+        assert failure["exc_info"] is True
+
+
+@pytest.mark.asyncio
+async def test_exa_explicit_result_logging_does_not_expose_the_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The explicit Exa result setting remains independent of the agent's request logging veto."""
+    runtime = _tool_runtime_context(tmp_path)
+    runtime.config.agents["code"].log_llm_requests = False
+    query, answer_text = "synthetic-exa-input", "synthetic-exa-result"
+    client = SimpleNamespace(answer=MagicMock(return_value=SimpleNamespace(answer=answer_text, citations=[])))
+    monkeypatch.setattr(
+        exa_module,
+        "_require_exa",
+        lambda: exa_module._ExaImports(exa_cls=lambda *_args, **_kwargs: client, timeout_error_cls=TimeoutError),
+    )
+    function = toolkit_offers(exa_module.exa_tools()(api_key="test", show_results=True), "exa_lookup")
+    with tool_runtime_context(runtime), capture_logs() as logs:
+        result = await execute_tool_call(
+            function,
+            {"action": "answer", "query": query},
+            ToolCallContext(run_id="run", session_id=_SESSION_ID, user_id=None),
+            middleware=(detached_policy(HookRegistry.empty()),),
+        )
+
+    assert json.loads(result.content)["answer"] == answer_text
+    [logged_result] = [record for record in logs if record["event"] == "exa_answer_results"]
+    assert logged_result["results"] == result.content
+    assert query not in str(logs)
 
 
 @pytest.mark.asyncio

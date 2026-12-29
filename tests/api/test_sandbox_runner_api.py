@@ -1194,6 +1194,28 @@ async def test_execute_request_inprocess_marks_tool_failures(
 
 
 @pytest.mark.asyncio
+async def test_execute_request_inprocess_omits_jina_payload_logs_without_a_live_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Without a live caller policy, the worker omits direct tool detail but preserves its result."""
+    runtime_paths = resolve_runtime_paths(storage_path=tmp_path / "storage", process_env={})
+    url = "https://example.test/synthetic-worker-input"
+    call = execute_call(runtime_paths, Config(), tool_name="jina", function_name="jina_read_url", args=[url])
+    transport = httpx.MockTransport(lambda _request: httpx.Response(404))
+    with httpx.Client(transport=transport, trust_env=False) as client, capture_logs() as logs:
+        monkeypatch.setattr(httpx, "get", client.get)
+        response = await sandbox_runner_module._execute_request_inprocess(call)
+
+    assert response.ok
+    assert isinstance(response.result, str)
+    assert response.result.startswith("Error reading URL:")
+    assert url in response.result
+    assert url not in str(logs)
+    assert all(not record.get("exc_info") for record in logs if record["event"] == "jina_read_url_failed")
+
+
+@pytest.mark.asyncio
 async def test_execute_request_inprocess_serializes_oauth_connection_required(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

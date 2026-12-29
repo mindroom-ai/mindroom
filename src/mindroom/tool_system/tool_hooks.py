@@ -55,7 +55,7 @@ from mindroom.hooks.types import (
 )
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import denial_note_for
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, tool_payload_log_guard
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.redaction import REDACTED, redact_issued_tokens
 from mindroom.secret_requests import secret_holder, temporary_secrets
@@ -1014,7 +1014,10 @@ async def _execute_bridge(  # noqa: C901, PLR0915
                 _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, live)
             if (refusal := restriction_refusal(kwargs)) is not None:
                 return refusal
-            with observe_raw_tool_result(observe_native_failure if track_activity else None):
+            with (
+                tool_payload_log_guard(lambda: payload_logging_vetoed(resolved_context.config, agent_name)),
+                observe_raw_tool_result(observe_native_failure if track_activity else None),
+            ):
                 return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what

@@ -443,6 +443,9 @@ Credentials such as tokens, cookies, passwords, API keys, authorization headers,
 Set `agents.<name>.log_llm_requests: false` to omit that agent's provider request and response JSONL records and full-prompt diagnostics and to omit arguments, results, and error text from its tool-call diagnostics.
 The field is a nullable boolean: absent, `null`, and `true` follow the global setting and do not enable JSONL logging when it is off.
 When the global setting is on, opted-out tool calls still record timing and outcome without payloads; failure summaries are recorded even when it is off.
+During opted-out tool execution, MindRoom omits built-in tools' own diagnostic events and HTTPX request URL lines.
+Workers omit those diagnostics during tool execution because they do not have the caller's live setting.
+An explicit tool result logging option, such as Exa's `show_results`, can still log results, but does not override the omission of request diagnostics.
 Changing this field takes effect on config reload and does not delete existing logs.
 The change does not normally restart an agent, but an authored config change while a voice call is active can restart the bot handling that call.
 It covers calls made for the agent, including helper and fallback model calls and teams in which it participates, but data handed off to another named agent follows that agent's setting.

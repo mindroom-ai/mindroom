@@ -80,6 +80,11 @@ class RequestLog:
         debug = cast("Callable[[], DebugConfig]", source)() if callable(source) else source
         return debug if debug.log_llm_requests and not self.payload_vetoed() else None
 
+    def _write_if_enabled(self, write: Callable[[DebugConfig], None]) -> None:
+        """Recheck live settings when the executor starts, before the writer does any work."""
+        if (debug := self._enabled_debug()) is not None:
+            write(debug)
+
 
 def _attribution(context: Mapping[str, Any]) -> dict[str, Any]:
     """Return the fields of the request context that attribute a request to its turn, leaving its prompts out."""
@@ -473,7 +478,11 @@ class _RequestAttempt:
                         "cache_write_tokens": usage.tokens.cache_write_tokens,
                     },
                 }
-                await run_blocking_until_complete(_write_line, active_log_path, response)
+
+                def write_response(_debug: DebugConfig) -> None:
+                    _write_line(active_log_path, response)
+
+                await run_blocking_until_complete(log._write_if_enabled, write_response)
         except Exception:
             logger.exception(
                 "Failed to emit LLM response telemetry",
@@ -503,11 +512,11 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         attempt.provider_attempt_id = request_log_id = uuid4().hex
         attempt.started_at = time()
         attempt.started_monotonic = monotonic()
-        if (debug := log._enabled_debug()) is None:
+        if log._enabled_debug() is None:
             return
         current_attempt = attempt
 
-        def write() -> None:
+        def write(debug: DebugConfig) -> None:
             # Keep Zstandard out of the provider import path until request logging is used.
             from mindroom.providers.pipeline.request_log_retention import (  # noqa: PLC0415
                 acquire_active_log_path,
@@ -546,7 +555,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             current_attempt.active_log_path = canonical_path
 
         try:
-            await run_blocking_until_complete(write)
+            await run_blocking_until_complete(log._write_if_enabled, write)
         except Exception:
             logger.exception("Failed to persist LLM request log", model_name=log.model_name, model_id=inner.identity.id)
 

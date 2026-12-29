@@ -39,6 +39,7 @@ from mindroom.ai_policy import (
     subagent_ai_policy_scope,
     team_ai_policy_scope,
 )
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config, iter_config_validation_messages
@@ -75,6 +76,8 @@ from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, accepted_ex
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.codex_auth import user_codex_home, user_codex_usage_scope, write_codex_auth
 from mindroom.providers.openai.responses import ResponsesAdapter
+from mindroom.providers.pipeline import request_log as request_log_stage
+from mindroom.providers.pipeline import request_log_retention as retention
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
 from mindroom.providers.registry import (
@@ -1609,6 +1612,72 @@ async def test_live_opt_out_suppresses_pending_response_and_retry_payloads(
     assert _debug_records(runtime_paths) == [first]
     assert any(entry["event"] == "provider_request_retried" for entry in logs)
     assert "retry detail" not in str(logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued_write", [1, 2], ids=["request", "response"])
+@pytest.mark.parametrize("disable", ["agent", "global"])
+async def test_queued_debug_write_obeys_disabling_reload(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    monkeypatch: pytest.MonkeyPatch,
+    queued_write: int,
+    disable: str,
+) -> None:
+    config = _debug_logging_config()
+    live = config
+    disabled = config.model_copy(deep=True)
+    if disable == "agent":
+        disabled.agents["normal"].log_llm_requests = False
+    else:
+        disabled.debug.log_llm_requests = False
+    loop = asyncio.get_running_loop()
+    published = threading.Event()
+    handoffs = 0
+
+    def publish_reload() -> None:
+        nonlocal live
+        live = disabled
+        published.set()
+
+    async def hold_write[Result](operation: Callable[..., Result], *args: object) -> Result:
+        nonlocal handoffs
+        handoffs += 1
+        if handoffs != queued_write:
+            return await run_blocking_until_complete(operation, *args)
+
+        def after_reload() -> Result:
+            # Publish on the event loop after to_thread has captured the request context, but before the writer runs.
+            loop.call_soon_threadsafe(publish_reload)
+            assert published.wait(5)
+            return operation(*args)
+
+        return await run_blocking_until_complete(after_reload)
+
+    path_lookup = Mock(wraps=request_log_stage._daily_log_path)
+    maintenance = Mock()
+    monkeypatch.setattr("mindroom.providers.pipeline.request_log.run_blocking_until_complete", hold_write)
+    monkeypatch.setattr(request_log_stage, "_daily_log_path", path_lookup)
+    monkeypatch.setattr(retention, "schedule_request_log_maintenance", maintenance)
+    response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
+    wire.replies.append(lambda _: encoded_response(response))
+    calls: list[ProviderCall] = []
+    with bind_llm_request_log_context(agent_id="normal"), live_config_context(lambda: live):
+        provider = build_model_provider(config, runtime_paths)
+        turn = await complete(
+            provider,
+            ModelRequest(messages=[_user("queued payload")], provider_call_sink=ProviderCallSink(record=calls.append)),
+        )
+
+    assert published.is_set()
+    assert wire.body()["messages"][-1]["content"] == "queued payload"
+    [usage] = calls
+    assert usage.tokens == turn.message.metrics.tokens
+    assert turn.message.metrics.tokens.input_tokens > 0
+    request_count = queued_write - 1
+    assert [record.get("record", "request") for record in _debug_records(runtime_paths)] == ["request"] * request_count
+    assert path_lookup.call_count == maintenance.call_count == request_count
+    assert not any(path.is_relative_to(runtime_paths.storage_root.resolve()) for path in retention._active_log_paths)
 
 
 # --- The refusal and malformed tool-call policies, on real routes -------------------------------------------

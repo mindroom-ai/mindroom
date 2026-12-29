@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, log_explicit_tool_result
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -202,7 +202,7 @@ class _ExaTools(Toolkit):
             raw = call()
             serialized = self._parse_results(raw) if serializer is None else serializer(raw)
             if self.show_results:
-                logger.info(f"{event}_results", results=serialized)
+                log_explicit_tool_result(__name__, f"{event}_results", results=serialized)
         except (TimeoutError, self._timeout_error_cls) as exc:
             logger.exception(f"{event}_timeout", timeout=self.timeout, error=str(exc))
             return f"Error: {exc}"
