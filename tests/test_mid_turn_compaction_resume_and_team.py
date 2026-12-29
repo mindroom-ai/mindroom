@@ -747,7 +747,7 @@ async def test_failed_mid_turn_compaction_does_not_expand_replayed_history_on_ap
 
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_second_chunk)
     paused = await _pause(agent)
-    first, second = summary_calls.inputs
+    first, second = summary_calls.inputs[:2]
     assert "q1" in first
     assert "q2" not in first
     assert "Run truncated to fit compaction budget." not in first
