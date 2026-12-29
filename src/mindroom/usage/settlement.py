@@ -4,20 +4,22 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+from functools import partial
 from math import isfinite
 from typing import TYPE_CHECKING
 
-from mindroom.budgets.pricing import aggregate_cost_usd, cache_savings_usd, cost_usd
+from mindroom.budgets.pricing import aggregate_cost_usd, cache_savings_usd, cost_usd, model_prices
 from mindroom.usage.evidence import attempt_evidence, billable_components, live_evidence, usage_model_key
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from mindroom.budgets.pricing import PricedModel
+    from mindroom.config.main import Config
     from mindroom.llm.usage import ProviderCall, RequestUsage, RunMetrics
-    from mindroom.usage.evidence import AttemptEvidence, BillablePiece, ModelKey
+    from mindroom.usage.evidence import AttemptEvidence, BillableEvidence, BillablePiece, ModelKey
 
-__all__ = ["price_provider_calls", "price_run_usage", "revalue_piece"]
+__all__ = ["budget_evidence_quote", "price_provider_calls", "price_run_usage", "revalue_piece"]
 
 
 type _Prices = Mapping[ModelKey, PricedModel]
@@ -63,19 +65,23 @@ def _settle_attempts(
     prices: _Prices,
     *,
     unpriced_as_zero: bool = False,
+    settled_prices: _Prices | None = None,
 ) -> tuple[tuple[ProviderCall, ...], bool]:
     calls = []
     for attempt in attempts:
         call = attempt.call
         amount = call.cost_usd
-        if (
-            unpriced_as_zero
-            and amount is None
-            and _unpriced_model(usage_model_key(call.provider, call.model_id), prices)
-        ):
+        key = usage_model_key(call.provider, call.model_id)
+        unknown = call.cost_unknown or attempt.partial
+        if amount is not None and settled_prices is not None and settled_prices.get(key) != prices.get(key):
+            # A changed tariff invalidates settled USD, not missing usage or an incomplete dispatch.
+            if call.tokens is None or unknown:
+                calls.append(replace(call, cost_usd=None, cost_unknown=True))
+                continue
+            amount = None
+        if unpriced_as_zero and amount is None and _unpriced_model(key, prices):
             calls.append(replace(call, cost_usd=None, cost_unknown=False))
             continue
-        unknown = call.cost_unknown or attempt.partial
         if amount is None:
             values, partial = _quote(attempt.pieces, prices, unpriced_as_zero=unpriced_as_zero)
             amount = float(sum(values, Decimal(0))) if values else None
@@ -114,7 +120,22 @@ def price_run_usage(
         requests=requests,
         attempts_complete=attempts_complete,
     )
-    priced, unknown = _settle_attempts(evidence.attempts, prices, unpriced_as_zero=unpriced_as_zero)
+    return _price_evidence(evidence, prices, unpriced_as_zero=unpriced_as_zero)
+
+
+def _price_evidence(
+    evidence: BillableEvidence,
+    prices: _Prices,
+    *,
+    unpriced_as_zero: bool,
+    settled_prices: _Prices | None = None,
+) -> tuple[float | None, bool, tuple[ProviderCall, ...]]:
+    priced, unknown = _settle_attempts(
+        evidence.attempts,
+        prices,
+        unpriced_as_zero=unpriced_as_zero,
+        settled_prices=settled_prices,
+    )
     amounts, partial = _quote(evidence.residual, prices, unpriced_as_zero=unpriced_as_zero)
     amounts.extend(Decimal(str(call.cost_usd)) for call in priced if call.cost_usd is not None)
     unknown |= partial or evidence.counters_incomplete or not evidence.attempts_complete
@@ -122,3 +143,29 @@ def price_run_usage(
         return None, unknown, priced
     total = float(sum(amounts, Decimal(0)))
     return (total, unknown, priced) if isfinite(total) else (None, True, priced)
+
+
+def budget_evidence_quote(
+    evidence: BillableEvidence,
+    generation: Config,
+    *,
+    completed: bool,
+) -> Callable[[Config], float | None]:
+    """Keep only interpreted usage and the old tariffs of attempts that already have a quote."""
+    prices = model_prices(generation)
+    settled = {
+        usage_model_key(call.provider, call.model_id)
+        for attempt in evidence.attempts
+        if (call := attempt.call).cost_usd is not None
+    }
+    return partial(_budget_cost, evidence, {key: prices[key] for key in settled if key in prices}, completed=completed)
+
+
+def _budget_cost(evidence: BillableEvidence, old_prices: _Prices, config: Config, *, completed: bool) -> float | None:
+    amount, unknown, _ = _price_evidence(
+        evidence,
+        model_prices(config),
+        unpriced_as_zero=completed,
+        settled_prices=old_prices,
+    )
+    return None if unknown else (0.0 if amount is None and completed else amount)

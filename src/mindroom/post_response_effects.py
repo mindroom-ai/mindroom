@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     import nio
     import structlog
 
+    from mindroom.budgets.monitor import BudgetCost
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.matrix.conversation_reads import ConversationReader
@@ -61,7 +62,7 @@ class PostResponseEffectsDeps:
     queue_memory_persistence: Callable[[], None] | None = None
     queue_skill_review: Callable[[str], Awaitable[None]] | None = None
     # Receives the reply's cost (zero for no priced model, None if unknown) and whether it succeeded.
-    notify_response_finished: Callable[[float | None, bool], None] | None = None
+    notify_response_finished: Callable[[BudgetCost, bool], None] | None = None
     persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None
     should_queue_thread_summary: Callable[[str, str, int | None], bool] | None = None
     queue_thread_summary: Callable[[str, str, str | None, DeliveredResponse], None] | None = None
@@ -170,7 +171,7 @@ class PostResponseEffectsSupport:
         membership_turn_id: str,
         queue_memory_persistence: Callable[[], None] | None = None,
         queue_skill_review: Callable[[str], Awaitable[None]] | None = None,
-        notify_response_finished: Callable[[float | None, bool], None] | None = None,
+        notify_response_finished: Callable[[BudgetCost, bool], None] | None = None,
         persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> PostResponseEffectsDeps:
         """Build the per-response post-effect dependency surface."""

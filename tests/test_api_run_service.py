@@ -170,12 +170,14 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["run", "json", "sse"])
-async def test_fresh_api_turn_recounts_after_reload_before_usage(
+@pytest.mark.parametrize("used_rate_changes", [False, True], ids=["unused-rate", "used-rate"])
+async def test_fresh_api_turn_enforces_live_rates_after_reload_before_usage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     route: str,
+    used_rate_changes: bool,
 ) -> None:
-    """A recount during the held request misses its usage; settlement must request another at the new rates."""
+    """The next request uses live rates even when a completed reload scan missed the held request."""
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "data",
@@ -189,8 +191,10 @@ async def test_fresh_api_turn_recounts_after_reload_before_usage(
     config.agents["general"].tools = []
     config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
     config.budgets = BudgetsConfig(monthly_limit_usd=0.10, fallback_model="fallback")
+    if not used_rate_changes:
+        config.models["default"].pricing = ModelPricing(input=10, output=20)
     repriced = config.model_copy(deep=True)
-    repriced.models["default"].pricing = ModelPricing(input=10, output=20)
+    repriced.models["default" if used_rate_changes else "fallback"].pricing = ModelPricing(input=10, output=20)
     dispatched, release = asyncio.Event(), asyncio.Event()
 
     async def hold_usage() -> None:
@@ -198,7 +202,10 @@ async def test_fresh_api_turn_recounts_after_reload_before_usage(
         await release.wait()
 
     primary = ScriptedModel(
-        [[Await(hold_usage), *answer("Metered.", usage(10_000, 1_000), chunk=32)]],
+        [
+            [Await(hold_usage), *answer("Metered.", usage(10_000, 1_000), chunk=32)],
+            answer("Wrong primary.", usage(1, 0), chunk=32),
+        ],
         identity=IDENTITY,
     )
     fallback = ScriptedModel(
@@ -246,12 +253,11 @@ async def test_fresh_api_turn_recounts_after_reload_before_usage(
         output, public_cost = first.result()
         assert "Metered." in output
         if route == "run":
-            assert public_cost == pytest.approx(0.012)
-        assert monitor._spend_usd(PERSON) == 0.0
-        assert monitor._wake.is_set()
-        await monitor._scan(requested=True)
-        assert monitor._spend_usd(PERSON) == pytest.approx(0.12)
+            assert public_cost == pytest.approx(0.012 if used_rate_changes else 0.12)
+        immediate_spend = monitor._spend_usd(PERSON)
         assert "Fallback." in (await invoke())[0]
+        assert immediate_spend == pytest.approx(0.12)
+        assert not monitor._wake.is_set()
         assert (len(primary.requests), len(fallback.requests)) == (1, 1)
 
 
@@ -279,13 +285,19 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
     )
     install_model_providers(monkeypatch, {"default": first})
     config = run_config()
-    if not priced:
-        config.models["default"].pricing = None
-    async with api_run_runtime(tmp_path, paths, config=config) as (app, store, original):
+    config.models["default"].pricing = config.models["default"].pricing if priced else None
+    config.budgets = BudgetsConfig(fallback_model="default")
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    async with api_run_runtime(
+        tmp_path,
+        paths,
+        app=openai_compat_app(paths, budget_monitor=monitor),
+        config=config,
+    ) as (app, store, original):
         resumed = RunService(app, paths, store.api_runs)
         with registered_probe_tools():
             await original.start()
-            row, _ = await original.submit("caller", None, None, "general", "Read the note")
+            row, _ = await original.submit(PERSON, PERSON, None, "general", "Read the note")
             await asyncio.wait_for(held.wait(), 8)
             await original.close()
             stopped = await store.api_runs.get(row.id, row.caller)
@@ -293,8 +305,18 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             assert stopped.state == "running"
             next_model = ScriptedModel([answer("All done.", usage(200, 30))], identity=IDENTITY)
             install_model_providers(monkeypatch, {"default": next_model})
+            await monitor._scan(requested=True)
+            before_recovery = 0.00014 if priced else 0.0
+            assert monitor._spend_usd(PERSON) == pytest.approx(before_recovery)
             await resumed.start()
+            live = resumed.live(row.id)
+            assert live is not None
+            await asyncio.wait_for(live.task, 8)
             ended = await wait_ended(store.api_runs, row)
+            assert monitor._spend_usd(PERSON) == pytest.approx(before_recovery)
+            assert monitor._wake.is_set()
+            await monitor._scan(requested=True)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.0004 if priced else 0.0)
             assert ended.state == "completed", ended.error
             assert ended.restarts == 1
             assert ended.output == "I will read it.\n\nAll done."

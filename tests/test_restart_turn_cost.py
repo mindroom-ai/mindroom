@@ -102,6 +102,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.budgets.monitor import BudgetCost
     from mindroom.hooks.context import BeforeResponseContext, TurnLifecycleContext
     from mindroom.llm.provider import ModelProvider
     from mindroom.response_runner import ResponseRunner
@@ -1472,8 +1473,9 @@ async def test_restart_continued_reply_passes_undated_started_at_to_budgets_to_a
     recorded_calls: list[tuple[str | None, float | None, object]] = []
     original = bot.orchestrator.budgets.response_finished
 
-    def capture(requester_id: str | None, cost_usd: float | None, started_at: object) -> None:
-        recorded_calls.append((requester_id, cost_usd, started_at))
+    def capture(requester_id: str | None, cost_usd: BudgetCost, started_at: object) -> None:
+        quote = cost_usd(bot.orchestrator.config) if callable(cost_usd) else cost_usd
+        recorded_calls.append((requester_id, quote, started_at))
         original(requester_id, cost_usd, started_at)  # type: ignore[arg-type]
 
     monkeypatch.setattr(bot.orchestrator.budgets, "response_finished", capture)

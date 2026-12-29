@@ -13118,7 +13118,7 @@ expose = [
 from = ["mindroom.teams"]
 
 [[interfaces]]
-expose = ["envelope.detached_team_cost_usd", "envelope.detached_team_events", "envelope.detached_team_token_counts"]
+expose = ["envelope.detached_team_budget_quote", "envelope.detached_team_events", "envelope.detached_team_token_counts"]
 from = ["mindroom.teams"]
 visibility = ["mindroom.api.openai_compat", "mindroom._headless_team"]
 
@@ -17654,6 +17654,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.providers.identity",
     "mindroom.run_metadata_keys",
+    "mindroom.usage.evidence",
     "mindroom.usage.settlement",
 ]
 

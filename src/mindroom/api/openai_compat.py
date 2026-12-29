@@ -72,7 +72,7 @@ from mindroom.response_turn import CompletedAttempt, ResponseTurnContext, TurnSi
 from mindroom.routing import suggest_responder
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import TerminalRecord
-from mindroom.teams.envelope import detached_team_cost_usd, detached_team_events, detached_team_token_counts
+from mindroom.teams.envelope import detached_team_budget_quote, detached_team_events, detached_team_token_counts
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.context_scope import detached_requester_context
@@ -85,7 +85,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
-from mindroom.usage.turn import turn_budget_cost_usd
+from mindroom.usage.turn import turn_budget_quote
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
@@ -95,7 +95,7 @@ if TYPE_CHECKING:
     from mindroom.api.app_state import EmbeddedRuntime
     from mindroom.api.openai_request_parsing import ChatCompletionRequest
     from mindroom.api.openai_streaming_protocol import ToolStreamState
-    from mindroom.budgets.monitor import BudgetMonitor
+    from mindroom.budgets.monitor import BudgetCost, BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -156,9 +156,8 @@ def _release_openai_completion_lock(completion_lock: asyncio.Lock) -> None:
 class _CompletionCost:
     """The USD cost of one completion's turn: zero when it used no priced model, None until known."""
 
-    usd: float | None = None
+    quote: BudgetCost = field(default=None, repr=False)
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-    priced_with: Config | None = None
 
 
 async def _finish_openai_completion(
@@ -169,7 +168,7 @@ async def _finish_openai_completion(
 ) -> None:
     """Release the session lock and add the finished completion's cost to its requester's spend."""
     _release_openai_completion_lock(completion_lock)
-    budget_monitor.response_finished(requester_id, cost.usd, cost.started_at, priced_with=cost.priced_with)
+    budget_monitor.response_finished(requester_id, cost.quote, cost.started_at)
 
 
 def _attach_openai_completion_lock_release(
@@ -649,7 +648,7 @@ async def _chat_completions(
     )
     execution_identity = api_execution_identity(agent_name, requester_id, session_id, runtime_paths)
     runtime = app_state(request.app).runtime
-    cost = _CompletionCost(priced_with=config)
+    cost = _CompletionCost()
     completion_lock = _openai_completion_lock(
         runtime_paths=runtime_paths,
         agent_name=agent_name,
@@ -778,7 +777,7 @@ async def _non_stream_completion(
     """Handle non-streaming chat completion: the streamed turn, collected into one answer."""
     agent_name, session_id = turn.entity_label, turn.session_id
     result = await ai_response(replace(turn, show_tool_calls=False), runtime_paths, config)
-    cost.usd = result.budget_cost_usd(config)
+    cost.quote = result.budget_quote(config)
     failed = result.failed
 
     # A failed turn completes no attempt, also when it failed after part of its answer, which its text then holds. One
@@ -916,7 +915,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
         finally:
             await stream.aclose()
             attempt = finished[-1] if finished else None
-            cost.usd = turn_budget_cost_usd(
+            cost.quote = turn_budget_quote(
                 attempt.record if attempt else None,
                 config,
                 completed=stream_completed and isinstance(attempt, CompletedAttempt),
@@ -953,7 +952,7 @@ async def _non_stream_team_completion(
         logger.exception("Team execution failed", team=team_name)
         return error_response(500, "Team execution failed", error_type="server_error")
     finally:
-        cost.usd = detached_team_cost_usd(records.record, config)
+        cost.quote = detached_team_budget_quote(records.record, config)
     record = records.terminal(team_name)
     # The leader's answer, the text a streamed team completion sends; members' text reaches the client through it. A
     # failed team run raises above after it hands over its record, so this one's text is never a failure's.
@@ -1042,7 +1041,7 @@ async def _stream_team_completion(  # noqa: C901
             stream_completed = not failed
         finally:
             await stream.aclose()
-            cost.usd = detached_team_cost_usd(records.record, config)
+            cost.quote = detached_team_budget_quote(records.record, config)
 
     response = OpenAIStreamingResponse(
         _event_generator(),

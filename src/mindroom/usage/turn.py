@@ -16,7 +16,8 @@ from mindroom.run_metadata_keys import (
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
-from mindroom.usage.settlement import price_run_usage
+from mindroom.usage.evidence import live_evidence
+from mindroom.usage.settlement import budget_evidence_quote, price_run_usage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -38,7 +39,7 @@ __all__ = [
     "prior_usage_by_run",
     "project_turn_usage",
     "stored_by_id",
-    "turn_budget_cost_usd",
+    "turn_budget_quote",
     "turn_members",
     "turn_metrics",
     "turn_metrics_by_run",
@@ -135,7 +136,6 @@ def project_turn_usage(
     scope: UsageScope,
     model_name: str | None = None,
     live_elapsed_seconds: float | None = None,
-    unpriced_as_zero: bool = False,
 ) -> TurnUsage:
     """Quote one run or its full turn. Live elapsed time already includes paused legs of the same run."""
     members = turn_members(record) if scope == "turn" else ()
@@ -146,9 +146,7 @@ def project_turn_usage(
         if live_elapsed_seconds is not None:
             live_elapsed_seconds += sum(leg.duration or 0.0 for key, leg in legs.items() if key != record.run_id)
         metrics = _sum_legs(tuple(legs.values()))
-    name = record.model_name or model_name
-    configured = config.models.get(name) if name is not None else None
-    identity = model_identity(configured) if configured is not None else None
+    provider, model_id = _turn_model_identity(record, config, model_name)
     evidence = (
         _turn_calls(record, runs)
         if scope == "turn"
@@ -157,24 +155,47 @@ def project_turn_usage(
     cost, unknown, calls = price_run_usage(
         metrics,
         evidence.value,
-        model_provider=record.model_provider or (identity.provider if identity else None),
-        model_id=record.model or (identity.id if identity else None),
+        model_provider=provider,
+        model_id=model_id,
         prices=model_prices(config),
         attempts_complete=evidence.complete,
-        unpriced_as_zero=unpriced_as_zero,
     )
     elapsed = live_elapsed_seconds if live_elapsed_seconds is not None else (metrics.duration if metrics else None)
     return TurnUsage(metrics, elapsed, cost, unknown, tuple(sorted(calls, key=dispatch_order)))
 
 
-def turn_budget_cost_usd(record: AnyRunRecord | None, config: Config, *, completed: bool) -> float | None:
-    """Return exact own-turn spend, zero for completed unpriced work, or None to reconcile from storage."""
+def _turn_model_identity(
+    record: AnyRunRecord,
+    config: Config,
+    model_name: str | None = None,
+) -> tuple[str | None, str | None]:
+    name = record.model_name or model_name
+    configured = config.models.get(name) if name is not None else None
+    identity = model_identity(configured) if configured is not None else None
+    return record.model_provider or (identity.provider if identity else None), record.model or (
+        identity.id if identity else None
+    )
+
+
+def turn_budget_quote(
+    record: AnyRunRecord | None,
+    generation: Config,
+    *,
+    completed: bool,
+) -> Callable[[Config], float | None] | None:
+    """Project only own usage, pinning its identity before the monitor quotes it with live rates."""
     if record is None:
         return None
-    usage = project_turn_usage(record, config, scope="turn", unpriced_as_zero=completed)
-    if usage.cost_unknown:
-        return None
-    return 0.0 if completed and usage.cost_usd is None else usage.cost_usd
+    calls = carry_provider_calls(record)
+    provider, model_id = _turn_model_identity(record, generation)
+    evidence = live_evidence(
+        turn_metrics(record),
+        calls.value,
+        model_provider=provider,
+        model_id=model_id,
+        attempts_complete=calls.complete,
+    )
+    return budget_evidence_quote(evidence, generation, completed=completed)
 
 
 def dispatch_order(call: ProviderCall) -> tuple[float, str]:

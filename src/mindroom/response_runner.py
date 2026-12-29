@@ -173,7 +173,7 @@ from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
-from mindroom.usage.turn import turn_budget_cost_usd
+from mindroom.usage.turn import turn_budget_quote
 from mindroom.usage.turn_storage import prior_provider_calls
 
 from .delivery_gateway import (
@@ -470,7 +470,7 @@ class _LockedTurn:
         [PreparedResponseRuntime, set[str], CompactionLifecycle | None, TurnSinks],
         AsyncIterator[StreamInputChunk],
     ]
-    post_response_deps: Callable[[Config | None], PostResponseEffectsDeps]
+    post_response_deps: Callable[[], PostResponseEffectsDeps]
     replaces_text: bool = False
     team_member_names: tuple[str, ...] = ()
     team_mode: str | None = None
@@ -2467,9 +2467,8 @@ class ResponseRunner:
             run_id=run_id,
             replaces_text=True,
             stream=stream,
-            post_response_deps=lambda priced_with: self.locked.post_response_deps(
+            post_response_deps=lambda: self.locked.post_response_deps(
                 request,
-                priced_with=priced_with,
                 queue_memory_persistence=queue_memory_persistence,
                 persist_response_event_id=persist_response_event_id,
             ),
@@ -2599,9 +2598,7 @@ class ResponseRunner:
                 progress=progress,
                 response_function=generate,
                 build_post_response_outcome=build_post_response_outcome,
-                post_response_deps=lambda: dispatched.post_response_deps(
-                    None if dispatched.workflow_reply else telemetry.config,
-                ),
+                post_response_deps=dispatched.post_response_deps,
                 approval_suspension_handler=lambda pause: self.approvals.suspend_for_approval(
                     _paused_with_committed_presentation(
                         pause,
@@ -2770,7 +2767,7 @@ class ResponseRunner:
         attempt = finished[-1]
         return replace(
             outcome,
-            response_cost_usd=turn_budget_cost_usd(
+            response_cost_usd=turn_budget_quote(
                 attempt.record,
                 recorder.telemetry.config if recorder.telemetry is not None else self.deps.runtime.config,
                 completed=outcome.completed,
@@ -3275,9 +3272,8 @@ class ResponseRunner:
                 storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
             ),
             workflow_reply=selection is not None,
-            post_response_deps=lambda priced_with: self.locked.post_response_deps(
+            post_response_deps=lambda: self.locked.post_response_deps(
                 request,
-                priced_with=priced_with,
                 queue_memory_persistence=queue_memory_persistence,
                 queue_skill_review=queue_skill_review,
                 persist_response_event_id=persist_response_event_id,

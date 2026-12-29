@@ -639,7 +639,10 @@ async def test_a_reply_that_started_last_month_adds_nothing_and_requests_a_scan(
     await monitor.sync(_config())
     await _until(lambda: monitor.status().snapshot is not None)
 
-    monitor.response_finished(ALICE, 6.0, datetime(2026, 10, 31, 23, 50, tzinfo=UTC))
+    def quote(_config: Config) -> float:
+        pytest.fail("A previous month's usage must be recounted, not quoted")
+
+    monitor.response_finished(ALICE, quote, datetime(2026, 10, 31, 23, 50, tzinfo=UTC))
 
     assert monitor._spend_usd(ALICE) == 1.0
     await _until(lambda: scans.calls == 2)
@@ -790,23 +793,32 @@ async def test_a_reply_counts_for_the_person_a_scan_charges(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale", [False, True], ids=["same-prices", "newly-priced"])
-async def test_a_zero_quote_requests_a_scan_only_if_prices_changed(
+@pytest.mark.parametrize("undated", [False, True], ids=["dated", "undated"])
+async def test_a_fresh_quote_uses_live_config_only_for_dated_human_usage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    stale: bool,
+    undated: bool,
 ) -> None:
     monitor, scans, current = await _started(tmp_path, monkeypatch, {ALICE: 3.0})
-    priced_with = current[0].model_copy(deep=True)
-    if stale:
-        priced_with.models["luna"].pricing = None
+    quoted = []
 
-    monitor.response_finished(ALICE, 0.0, OCTOBER, priced_with=priced_with)
-    if stale:
+    def quote(config: Config) -> float:
+        quoted.append(config)
+        return 0.0
+
+    current[0] = current[0].model_copy(deep=True)
+    monitor.response_finished(None, quote, OCTOBER)
+    monitor.response_finished(ALICE, quote, None if undated else OCTOBER)
+    if undated:
         await _until(lambda: scans.calls == 2)
     else:
         await _quiet()
-    assert scans.calls == (2 if stale else 1)
+    assert scans.calls == (2 if undated else 1)
+    if undated:
+        assert not quoted
+    else:
+        [config] = quoted
+        assert config is current[0]
     assert [(user.user_id, user.spend_usd) for user in monitor.status().users] == [(ALICE, 3.0)]
     await monitor.stop()
 

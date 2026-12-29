@@ -159,7 +159,7 @@ from mindroom.tool_system.runtime_context import current_plugins, detached_tool_
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
-from mindroom.usage.turn import turn_budget_cost_usd, with_prior_usage
+from mindroom.usage.turn import turn_budget_quote, with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -1701,10 +1701,10 @@ class TurnResult:
     stop_reason: LoopStopReason | Literal["completed", "error"] = "completed"
     model_calls: int = 0
 
-    def budget_cost_usd(self, config: Config) -> float | None:
-        """Quote only the turn's own spend, without reading its reporting metadata."""
+    def budget_quote(self, config: Config) -> Callable[[Config], float | None] | None:
+        """Prepare a live quote for the turn's own spend, without reading its reporting metadata."""
         ending = self.completed or self.failed
-        return turn_budget_cost_usd(ending.record if ending else None, config, completed=self.completed is not None)
+        return turn_budget_quote(ending.record if ending else None, config, completed=self.completed is not None)
 
     @cached_property
     def run_metadata(self) -> dict[str, Any]:

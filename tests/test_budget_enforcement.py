@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import count
 from typing import TYPE_CHECKING, Any
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -211,9 +213,76 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
         ]
         assert published[-1]["cost"] == {"usd": "0.008"}
         assert published[-1]["cost_unknown"] is True
-    recount = usage_kind in {"partial", "repriced-after-delivery"}
-    assert monitor._wake.is_set() is recount
-    assert monitor._spend_usd("@user:localhost") == pytest.approx(0.0 if recount or usage_kind == "unpriced" else 0.008)
+    expected = {"partial": 0.0, "unpriced": 0.0, "repriced-after-delivery": 0.053}
+    assert monitor._wake.is_set() is (usage_kind == "partial")
+    assert monitor._spend_usd("@user:localhost") == pytest.approx(expected.get(usage_kind, 0.008))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("used_rate_changes", [False, True], ids=["unused-rate", "used-rate"])
+async def test_matrix_dispatch_enforces_live_rates_after_reload_before_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    used_rate_changes: bool,
+) -> None:
+    bot = _bot(tmp_path)
+    coordinator = unwrap_extracted_collaborator(bot._response_runner)
+    config = bot.orchestrator.config
+    _budget(config, monthly_limit_usd=0.01)
+    if not used_rate_changes:
+        config.models["default"].pricing = ModelPricing(input=50, output=30)
+    repriced = config.model_copy(deep=True)
+    repriced.models["default" if used_rate_changes else "luna"].pricing = ModelPricing(input=50, output=30)
+    monitor = BudgetMonitor(
+        runtime_paths=coordinator.deps.runtime_paths,
+        config_provider=lambda: bot.orchestrator.config,
+    )
+    monkeypatch.setattr(bot.orchestrator, "_budgets", monitor)
+    assert bot.client is not None
+    event_ids = count()
+    bot.client.room_send.side_effect = lambda **_: nio.RoomSendResponse(
+        event_id=f"$response-{next(event_ids)}",
+        room_id="!room:localhost",
+    )
+    dispatched, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_usage() -> None:
+        dispatched.set()
+        await release.wait()
+
+    primary = ScriptedModel(
+        [[Await(hold_usage), *answer("Metered.", usage(1_000, 100))], answer("Wrong primary.", usage(1, 0))],
+        identity=model_identity(config.models["default"]),
+    )
+    fallback = ScriptedModel([answer("Fallback.", usage(1, 0))], identity=model_identity(config.models["luna"]))
+    install_model_providers(monkeypatch, {"default": primary, "luna": fallback})
+    await monitor._scan(requested=True)
+    with patch_response_runner_module(
+        typing_indicator=_noop_typing,
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(coordinator.generate_response(_plain_request(_target())))
+            await asyncio.wait_for(dispatched.wait(), 8)
+            monkeypatch.setattr(bot.orchestrator, "config", repriced)
+            await monitor._scan(requested=True)
+            assert monitor.spend_ready_for(repriced)
+            assert monitor._spend_usd("@user:localhost") == 0.0
+            release.set()
+        immediate_spend = monitor._spend_usd("@user:localhost")
+        public = [
+            call.kwargs["content"].get("m.new_content", call.kwargs["content"])[AI_RUN_METADATA_KEY]
+            for call in bot.client.room_send.call_args_list
+            if AI_RUN_METADATA_KEY in call.kwargs["content"].get("m.new_content", call.kwargs["content"])
+        ]
+        assert public[-1]["cost"]["usd"] == ("0.008" if used_rate_changes else "0.053")
+        next_request = _plain_request(_target(reply_to_event_id="$next"), source_event_id="$next")
+        await coordinator.generate_response(next_request)
+        assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=coordinator.deps.runtime)
+
+    assert (len(primary.requests), len(fallback.requests)) == (1, 1)
+    assert immediate_spend == pytest.approx(0.053)
+    assert not monitor._wake.is_set()
 
 
 def _budgets_with_spend(
@@ -591,14 +660,26 @@ def test_openai_compat_completion_adds_its_cost_for_its_requester(
     if cost == 0.0:
         model_name = "local"
         config.agents["general"].model = model_name
-    provider = ScriptedModel([answer("Hi", usage(1_000, 100))], identity=model_identity(config.models[model_name]))
+    live = config
+
+    async def publish_before_usage() -> None:
+        nonlocal live
+        if model.startswith("team/"):
+            live = config.model_copy(deep=True)
+            live.models["luna"].pricing = ModelPricing(input=2, output=12.5)
+
+    provider = ScriptedModel(
+        [[Await(publish_before_usage), *answer("Hi", usage(1_000, 100))]],
+        identity=model_identity(config.models[model_name]),
+    )
     if cost is None:
         _with_interrupted_call(provider)
     install_model_providers(monkeypatch, {model_name: provider})
-    monitor = budget_monitor_with_spend(_runtime_paths(tmp_path), {})
+    monitor = BudgetMonitor(runtime_paths=_runtime_paths(tmp_path), config_provider=lambda: live)
+    set_month_spend(monitor, {})
     with (
         _openai_client(tmp_path, config, authenticated=True) as client,
-        patch.object(monitor, "response_finished") as response_finished,
+        patch.object(monitor, "response_finished", wraps=monitor.response_finished) as response_finished,
         patch("mindroom.ai.build_memory_prompt_parts", new=AsyncMock(return_value=MemoryPromptParts())),
         patch("mindroom.teams.envelope._build_detached_team", return_value=_memberless_team(provider)),
         patch(
@@ -615,13 +696,13 @@ def test_openai_compat_completion_adds_its_cost_for_its_requester(
 
     assert reply.status_code == 200
     # Alice is over her zero cap, so the reply runs on luna: 1,000 input tokens at $0.20 and 100 at $1.25 per million.
-    response_finished.assert_called_once_with(
-        "@alice:localhost",
-        None if cost is None else pytest.approx(cost),
-        ANY,
-        priced_with=config,
-    )
-    assert response_finished.call_args.args[2] <= datetime.now(UTC)
+    response_finished.assert_called_once()
+    requester, _, started_at = response_finished.call_args.args
+    assert requester == "@alice:localhost"
+    expected = 0.00325 if model.startswith("team/") else cost
+    assert monitor._spend_usd(requester) == pytest.approx(expected or 0.0)
+    assert monitor._wake.is_set() is (expected is None)
+    assert started_at <= datetime.now(UTC)
 
 
 @pytest.mark.asyncio
