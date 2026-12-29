@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from functools import cache
 from importlib.resources import files
 from ipaddress import IPv4Address
+from math import fsum, log
 from typing import TYPE_CHECKING, Annotated, Literal
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -444,10 +446,14 @@ def _rank(declaration: _Declaration, query: str) -> int:
 
 
 def _rank_guides(guides: tuple[_Guide, ...], terms: set[str]) -> list[_Guide]:
+    """Prefer words that few guides use, and count a word found only in the answer half."""
+    headings = [_terms(_words(" ".join((guide.id, guide.question, *guide.keywords)))) for guide in guides]
+    texts = [heading | _terms(_words(guide.answer)) for heading, guide in zip(headings, guides, strict=True)]
+    uses = Counter(term for text in texts for term in text & terms)
     matches = [
-        (score, guide)
-        for guide in guides
-        if (score := len(terms & _terms(_words(" ".join((guide.id, guide.question, *guide.keywords))))))
+        (fsum(log(1 + len(guides) / uses[term]) * (1 if term in heading else 0.5) for term in text & terms), guide)
+        for heading, text, guide in zip(headings, texts, guides, strict=True)
+        if text & terms
     ]
     matches.sort(key=lambda item: (-item[0], item[1].id))
     return [guide for _, guide in matches[:3]]

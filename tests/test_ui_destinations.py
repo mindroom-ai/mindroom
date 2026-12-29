@@ -139,11 +139,12 @@ def guide_catalog(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         ("Where in the app can I see about resolving my threads?", "resolve-thread"),
         ("How can I hide this thread until later?", "snooze-thread"),
         ("How much do my replies cost?", "cost"),
-        ("stats", None),
+        ("stats", "cost"),
+        ("wallpaper", None),
     ],
 )
 def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], query: str, guide_id: str | None) -> None:
-    """Match word forms and keywords, but never match a word found only in an answer."""
+    """Match word forms, keywords, and words found only in an answer."""
     found = search_ui_destinations(query)
     if guide_id is None:
         assert found["guides"] == []
@@ -181,6 +182,22 @@ def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], que
         ("How do I look at two threads next to each other?", "thread-beside"),
         ("How do I unpin a thread?", "pin-and-tag-thread"),
         ("How do I join a call?", "voice-call"),
+        ("How do I create a DM?", "direct-message"),
+        ("How do I create a chat with someone?", "direct-message"),
+        ("How do I add an image to a room?", "attach-files"),
+        ("How do I add a room in Home?", "create-room-or-space"),
+        ("How do I send feedback about an answer?", "report-a-bug"),
+        ("How do I copy a room link to invite people?", "share-link"),
+        ("How do I leave a space?", "leave-room"),
+        ("How do I pin a space to the sidebar?", "sidebar-buttons"),
+        ("Can I reply to this message with my voice?", "voice-message"),
+        ("How do I cancel a message reply in progress?", "stop-or-steer-reply"),
+        ("How do I mark a thread as resolved?", "resolve-thread"),
+        ("How do I ignore someone?", "block-or-remove-person"),
+        ("How do I log in with another account?", "switch-accounts"),
+        ("Can I show that I'm away?", "personal-status"),
+        ("How do I sort my rooms alphabetically?", "sort-room-list"),
+        ("How do I change my password?", "change-password"),
     ],
 )
 def test_published_guides_answer_common_questions(query: str, guide_id: str) -> None:
