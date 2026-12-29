@@ -257,7 +257,9 @@ A call stopped together with its turn logs `error_type` `CancelledError`.
 
 Count it grouped by `tool_name` and alert when one tool fails far more often than usual.
 Failures that share a `correlation_id` came from a single turn, and `error_type` and `error_message` give the cause.
-If the primary reports a worker tool exception as `RuntimeError`, check the worker's `sandbox_tool_execution_failed` record for the original exception class, message shape, and stack locations without the exception text.
+If the primary reports a worker tool exception as `RuntimeError`, look for `sandbox_tool_execution_failed` by tool and function in the worker runner's logs.
+For subprocess calls, the runner logs only a recognized `error_label`, such as `HTTPError (HTTP 429)`, `HTTPError (HTTP 503)`, or `ConnectionError`, and does not log unclassified exceptions from the child.
+For in-process calls, the same event reports `error_type`, `error_shape`, `error_frames`, and any recognized `error_label`, without the exception text.
 For a tool that uses an OAuth connection, also check for [`oauth_credentials_refresh_failed`](#oauth_credentials_refresh_failed) records.
 
 ### `worker_cold_start`

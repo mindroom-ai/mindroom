@@ -9,6 +9,7 @@ import inspect
 import io
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -56,7 +57,7 @@ from mindroom.config.yaml_includes import load_yaml_config_source
 from mindroom.constants import EXECUTION_ENV_TOOL_NAMES
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.file_access import agent_file_access
-from mindroom.logging_config import exception_log_fields, get_logger
+from mindroom.logging_config import exception_log_fields, exception_log_label, get_logger
 from mindroom.media_delivery import view_agent_image
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.runtime_env_policy import (
@@ -207,6 +208,10 @@ __all__ = [
 logger = get_logger(__name__)
 
 _SUBPROCESS_WORKER_ARG = "--sandbox-subprocess-worker"
+_SUBPROCESS_ERROR_LABEL_KEY = "_sandbox_error_label"
+_SUBPROCESS_ERROR_LABEL = re.compile(
+    r"HTTPError(?: \(HTTP [1-5][0-9]{2}\))?|ConnectionError|ConnectTimeout|ReadTimeout|Timeout|UnexpectedEmptyPageError",
+)
 # A spawned request child writes its progress lines to this socket descriptor.
 _PROGRESS_FD_ARG = "--progress-fd"
 # How long a worker's eager setup may run before it counts as failed and the first command prepares what is missing.
@@ -1451,11 +1456,18 @@ def _redirected_failure_metadata(
     return metadata
 
 
+def _safe_subprocess_error_label(label: object) -> str | None:
+    """Accept only fixed diagnostics, even when a request child controls the response."""
+    return label if isinstance(label, str) and _SUBPROCESS_ERROR_LABEL.fullmatch(label) else None
+
+
 async def _invoke_resolved_entrypoint(
     prepared: PreparedSandboxRunnerExecuteRequest,
     execution_identity: ToolExecutionIdentity | None,
     toolkit: Toolkit,
     entrypoint: Callable[..., object],
+    *,
+    in_child: bool = False,
 ) -> ExecuteResponse:
     native_failure = False
 
@@ -1498,16 +1510,19 @@ async def _invoke_resolved_entrypoint(
         except OAuthConnectionRequired as exc:
             return _oauth_connection_required_response(prepared, exc)
         except Exception as exc:
+            label = _safe_subprocess_error_label(exception_log_label(exc))
             logger.warning(
                 "sandbox_tool_execution_failed",
                 tool_name=prepared.tool_name,
                 function_name=prepared.function_name,
+                error_label=label,
                 **exception_log_fields(exc),
             )
             return ExecuteResponse(
                 ok=False,
                 error=f"Sandbox tool execution failed: {type(exc).__name__}: {exc}",
                 failure_kind="tool",
+                metadata={_SUBPROCESS_ERROR_LABEL_KEY: label} if in_child and label is not None else None,
             )
 
     metadata = _redirected_failure_metadata(metadata, result, native_failure=native_failure and not is_error)
@@ -1529,6 +1544,7 @@ async def _execute_prepared_request_inprocess(
     tools: ToolRegistry,
     *,
     credentials_manager: CredentialsManager | None = None,
+    in_child: bool = False,
 ) -> ExecuteResponse:
     try:
         execution_identity, toolkit, entrypoint = _resolve_prepared_entrypoint(
@@ -1540,7 +1556,7 @@ async def _execute_prepared_request_inprocess(
         )
     except OAuthConnectionRequired as exc:
         return _oauth_connection_required_response(prepared, exc)
-    return await _invoke_resolved_entrypoint(prepared, execution_identity, toolkit, entrypoint)
+    return await _invoke_resolved_entrypoint(prepared, execution_identity, toolkit, entrypoint, in_child=in_child)
 
 
 _inprocess_shell_registry = ProcessRegistry()
@@ -1758,7 +1774,7 @@ def _subprocess_failure_response(error: str) -> ExecuteResponse:
     return ExecuteResponse(ok=False, error=error, failure_kind="worker")
 
 
-def _parse_subprocess_response(completed: subprocess.CompletedProcess[str]) -> ExecuteResponse:
+def _parse_subprocess_response(completed: subprocess.CompletedProcess[str], request: ExecuteRequest) -> ExecuteResponse:
     # The worker writes the JSON response to stderr after a marker line so that
     # tool stdout does not corrupt the protocol.
     stderr = completed.stderr or ""
@@ -1767,9 +1783,21 @@ def _parse_subprocess_response(completed: subprocess.CompletedProcess[str]) -> E
     response_json = sandbox_protocol.extract_response_json(stderr)
     if response_json:
         try:
-            return ExecuteResponse.model_validate_json(response_json)
+            response = ExecuteResponse.model_validate_json(response_json)
         except ValidationError:
             pass
+        else:
+            if not response.ok and response.metadata:
+                label = _safe_subprocess_error_label(response.metadata.pop(_SUBPROCESS_ERROR_LABEL_KEY, None))
+                response.metadata = response.metadata or None
+                if label is not None and response.failure_kind == "tool":
+                    logger.warning(
+                        "sandbox_tool_execution_failed",
+                        tool_name=request.tool_name,
+                        function_name=request.function_name,
+                        error_label=label,
+                    )
+            return response
 
     if completed.returncode != 0:
         error = (
@@ -1784,6 +1812,7 @@ def _execute_request_forkserver(
     runtime_paths: RuntimePaths,
     config: Config,
     *,
+    request: ExecuteRequest,
     subprocess_context: _PreparedSandboxSubprocessContext,
     envelope: str,
     timeout_seconds: float | None,
@@ -1831,7 +1860,7 @@ def _execute_request_forkserver(
         return None
     except sandbox_forkserver.ForkserverError as exc:
         return _subprocess_failure_response(str(exc))
-    return _parse_subprocess_response(completed)
+    return _parse_subprocess_response(completed, request)
 
 
 def _shell_subprocess_dispatch_context(
@@ -1923,6 +1952,7 @@ def _execute_request_subprocess_sync(call: _ExecuteCall) -> ExecuteResponse:
         forkserver_response = _execute_request_forkserver(
             runtime_paths,
             call.route.config,
+            request=call.request,
             subprocess_context=subprocess_context,
             envelope=envelope,
             timeout_seconds=timeout_seconds,
@@ -1930,6 +1960,7 @@ def _execute_request_subprocess_sync(call: _ExecuteCall) -> ExecuteResponse:
         if forkserver_response is not None:
             return forkserver_response
     return _execute_request_spawn(
+        request=call.request,
         subprocess_context=subprocess_context,
         envelope=envelope,
         timeout_seconds=timeout_seconds,
@@ -1938,6 +1969,7 @@ def _execute_request_subprocess_sync(call: _ExecuteCall) -> ExecuteResponse:
 
 def _execute_request_spawn(
     *,
+    request: ExecuteRequest,
     subprocess_context: _PreparedSandboxSubprocessContext,
     envelope: str,
     timeout_seconds: float | None,
@@ -1958,7 +1990,7 @@ def _execute_request_spawn(
         return _subprocess_failure_response("Sandbox subprocess timed out.")
     except OSError as exc:
         return _subprocess_failure_response(f"Failed to start sandbox subprocess: {exc}")
-    return _parse_subprocess_response(completed)
+    return _parse_subprocess_response(completed, request)
 
 
 def _kill_request_process_group(process: subprocess.Popen[str]) -> None:
@@ -2120,7 +2152,9 @@ def _run_subprocess_worker_payload(payload: str, report_progress: Callable[[str]
         # A fresh child loads the request's plugins itself, except the ones its template preloaded.
         tools = refresh_plugins(config, runtime_paths).tools
         stage_ends.append(time.monotonic())
-        response = asyncio.run(_execute_prepared_request_inprocess(request, runtime_paths, config, tools))
+        response = asyncio.run(
+            _execute_prepared_request_inprocess(request, runtime_paths, config, tools, in_child=True),
+        )
         stage_ends.append(time.monotonic())
     if shell_scope is not None and shell_scope.had_backgrounded:
         response = response.model_copy(update={"shell_backgrounded": True})

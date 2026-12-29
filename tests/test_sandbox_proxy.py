@@ -6760,6 +6760,7 @@ async def test_worker_arxiv_search_failure_logs_only_metadata(
 
     [worker] = [log for log in logs if log["event"] == "sandbox_tool_execution_failed"]
     assert worker["error_type"] == "HTTPError"
+    assert worker["error_label"] == "HTTPError (HTTP 429)"
     assert any(frame.startswith("sandbox_runner.py:") for frame in worker["error_frames"])
     assert "exc_info" not in worker
     [caller] = [log for log in logs if log["event"] == "tool_call_failed"]
