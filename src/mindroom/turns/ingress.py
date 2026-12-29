@@ -742,7 +742,7 @@ class TurnIngress:
             scheduled_observer=(
                 not_for_this_agent
                 # Explicit addressing also rules out the steward's fallback routing.
-                and for_another_participant is True
+                and for_another_participant is not None
                 and facts.sender_is_managed
                 and facts.source_kind in (SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND)
                 and not facts.routed_event_ids

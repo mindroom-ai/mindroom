@@ -6316,16 +6316,26 @@ async def test_scheduled_fire_into_persisted_thread_keeps_thread_session(config:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("silent", [False, True])
-@pytest.mark.parametrize("addressed_elsewhere", [False, True])
+@pytest.mark.parametrize(
+    ("mention_names", "agent_name", "is_observer"),
+    [
+        pytest.param((), "research", False, id="unmentioned"),
+        pytest.param(("general",), "research", True, id="single-observer"),
+        pytest.param(("general", "research"), "research", True, id="team-observer"),
+        pytest.param(("general", "research"), "general", False, id="team-owner"),
+    ],
+)
 async def test_scheduled_observer_settles_while_its_thread_is_busy(
     config: Config,
     tmp_path: Path,
     silent: bool,
-    addressed_elsewhere: bool,
+    mention_names: tuple[str, ...],
+    agent_name: str,
+    is_observer: bool,
 ) -> None:
-    """A tagged schedule for another bot settles here without waiting for an unrelated response."""
-    harness = _build_harness(config, tmp_path, agent_name="research", thread_history=_follow_up_history(config))
-    room = _room_with_members(config, "research", "general")
+    """Only the owner of a tagged schedule waits behind its own running response."""
+    harness = _build_harness(config, tmp_path, agent_name=agent_name, thread_history=_follow_up_history(config))
+    room = _room_with_members(config, agent_name, "general" if agent_name == "research" else "research")
     idle = asyncio.Event()
     first: asyncio.Future[str] = asyncio.get_running_loop().create_future()
 
@@ -6348,15 +6358,15 @@ async def test_scheduled_observer_settles_while_its_thread_is_busy(
     )
     _replace_harness_deps(harness, coalescing_gate=gate)
     extra: dict[str, Any] = {"m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD_ROOT}}
-    if addressed_elsewhere:
-        extra["m.mentions"] = {"user_ids": [_entity_user_id(config, "general")]}
+    if mention_names:
+        extra["m.mentions"] = {"user_ids": [_entity_user_id(config, name) for name in mention_names]}
     factory = _silent_schedule_event if silent else _scheduled_fire_event
     event = factory(config, extra_content=extra)
     try:
         await harness.ingress.handle_text_event(room, event)
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-            assert await first == ("dispatched" if addressed_elsewhere else "queued")
-        assert harness.ignored_dispatch_sources == ([(event.event_id,)] if addressed_elsewhere else [])
+            assert await first == ("dispatched" if is_observer else "queued")
+        assert harness.ignored_dispatch_sources == ([(event.event_id,)] if is_observer else [])
         assert harness.runner.requests == []
     finally:
         idle.set()
