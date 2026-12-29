@@ -12,9 +12,11 @@ from itertools import count
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import nio
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 from mindroom.ai import TurnResult
 from mindroom.background_tasks import wait_for_background_tasks
@@ -57,7 +59,7 @@ from tests.identity_helpers import persist_entity_accounts
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
-from tests.scripted_agent_helpers import raising
+from tests.scripted_agent_helpers import PROBE_TOOL, raising, registered_probe_tools
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import completed_ai_response_mock, install_model_providers, patch_response_runner_module
@@ -67,6 +69,9 @@ from tests.test_delegate_tools import _delegate_runtime_context, _make_config, _
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+
+    from starlette.types import Message as ASGIMessage
+    from starlette.types import Receive, Scope, Send
 
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import BeforeResponseContext
@@ -876,6 +881,102 @@ def test_openai_compat_completion_adds_its_cost_for_its_requester(
     assert monitor._spend_usd(requester) == pytest.approx(expected or 0.0)
     assert monitor._wake.is_set() is (expected is None)
     assert started_at <= datetime.now(UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_usage", [False, True], ids=["known-unpriced-fallback", "missing-priced-usage"])
+async def test_disconnected_agent_stream_settles_completed_generation_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_usage: bool,
+) -> None:
+    """An ASGI failure sending [DONE] must not discard known spend from the completed turn."""
+    config = _openai_config()
+    config.agents["general"].tools = [PROBE_TOOL]
+    config.memory.backend = "none"
+    config.budgets = BudgetsConfig(fallback_model="luna", monthly_limit_usd=0.005)
+    config.models["default"].fallbacks = ["local"]
+    if missing_usage:
+        config.models["local"].pricing = ModelPricing(input=5, output=30)
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "alice-key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"alice-key": _ALICE}),
+        },
+    )
+    persist_entity_accounts(config, paths)
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    app = openai_compat_app(paths, budget_monitor=monitor)
+    publish_api_config(app, config)
+    primary = model_identity(config.models["default"])
+    quota_error = ProviderError("quota", provider=primary.provider, status_code=429, code=QUOTA_EXHAUSTED)
+    quota_fallback_turn = (
+        [
+            TextDelta("Quota fallback."),
+            TurnCompleted(message=Message(role="assistant", content="Quota fallback."), stop_reason="end"),
+        ]
+        if missing_usage
+        else answer("Quota fallback.", usage(1_000, 100))
+    )
+    models = {
+        "default": ScriptedModel(
+            [
+                calls(tool_call("read_file", "read", path="note"), metrics=usage(1_000, 100)),
+                [raising(quota_error)],
+                answer("Primary.", usage(0, 0)),
+            ],
+            identity=primary,
+        ),
+        "local": ScriptedModel(
+            [quota_fallback_turn, answer("Quota fallback again.", usage(0, 0))],
+            identity=model_identity(config.models["local"]),
+        ),
+        "luna": ScriptedModel(
+            [answer("Budget fallback.", usage(0, 0))],
+            identity=model_identity(config.models["luna"]),
+        ),
+    }
+    monkeypatch.setattr(
+        provider_registry,
+        "_build_single_provider",
+        lambda _config, _paths, model, **_kwargs: pipeline_provider(models[model]),
+    )
+    sent: list[bytes] = []
+
+    async def disconnect_at_done(scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_until_done(message: ASGIMessage) -> None:
+            body = message.get("body", b"")
+            if body == b"data: [DONE]\n\n":
+                msg = "client left at [DONE]"
+                raise OSError(msg)
+            sent.append(body)
+            await send(message)
+
+        await app({**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}, receive, send_until_done)
+
+    await monitor._scan(requested=True)
+    request = {"model": "general", "messages": [{"role": "user", "content": "Read the note"}]}
+    with registered_probe_tools():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=disconnect_at_done),
+            base_url="http://localhost",
+            headers={"Authorization": "Bearer alice-key"},
+        ) as client:
+            with pytest.raises(ClientDisconnect):
+                await client.post("/v1/chat/completions", json={**request, "stream": True})
+            assert any(b'"finish_reason":"stop"' in chunk for chunk in sent)
+            assert (len(models["default"].requests), len(models["local"].requests)) == (2, 1)
+            immediate = monitor._spend_usd(_ALICE)
+            recount = monitor._wake.is_set()
+            next_reply = await client.post("/v1/chat/completions", json=request)
+            assert next_reply.status_code == 200
+            assert len(models["luna"].requests) == (0 if missing_usage else 1)
+            assert immediate == pytest.approx(0.0 if missing_usage else 0.008)
+            assert recount is missing_usage
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd(_ALICE) == pytest.approx(0.008)
 
 
 @pytest.mark.asyncio

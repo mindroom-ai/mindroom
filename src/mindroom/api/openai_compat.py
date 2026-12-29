@@ -918,7 +918,7 @@ async def _stream_completion(  # noqa: C901, PLR0915
             cost.quote = turn_budget_quote(
                 attempt.record if attempt else None,
                 config,
-                completed=stream_completed and isinstance(attempt, CompletedAttempt),
+                completed=isinstance(attempt, CompletedAttempt),
             )
 
     response = OpenAIStreamingResponse(
