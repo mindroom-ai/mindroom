@@ -132,8 +132,9 @@ def estimate_summary_text_tokens(summary: str, model: ModelProvider, *, upper_bo
 def estimate_summary_wrapper_tokens(model: ModelProvider) -> int | None:
     """Return the empty replay message's size when its text counter is available."""
     wrapper = compaction_summary_message("", run_local=False)
-    tokens = model.token_counter.estimate(str(wrapper.content))
-    return None if tokens is None else max(tokens, _added_tokens(model, (wrapper,)))
+    if model.token_counter.estimate(str(wrapper.content)) is None:
+        return None
+    return estimate_summary_text_tokens("", model, upper_bound=True)
 
 
 def scope_visible_runs(session: ConversationSession) -> list[AnyRunRecord]:
