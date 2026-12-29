@@ -49,8 +49,10 @@ from mindroom.history.summary_message import (
 )
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
+    SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS,
     apply_pruned_tool_outputs,
     can_prune_tool_outputs,
+    is_inline_prunable_tool_output,
     is_prunable_tool_output,
     select_mid_turn_tier1_prune_ids,
 )
@@ -106,6 +108,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.summary_rows import FoldBasis
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -576,8 +579,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
                 compaction,
                 policy,
                 layout,
-                messages,
-                state.record,
+                state,
                 scope_fold,
                 request_size.tokens,
                 # Size the lead request with staged input, but do not let a summary fork read it yet.
@@ -796,8 +798,7 @@ async def _summarize(
     compaction: _MidTurnCompaction,
     policy: _Policy,
     layout: _Layout,
-    messages: list[Message],
-    record: AnyRunRecord,
+    state: LoopState,
     scope_fold: tuple[ConversationStore, ConversationSession] | None,
     request_tokens: int,
     live_request: ModelRequest,
@@ -813,6 +814,7 @@ async def _summarize(
     Returns a prepared fold or a redacted failure reason when the request is unchanged.
     """
     # Replay limits trim history; the running turn's own tool results must all reach the summary.
+    messages, record = state.messages, state.record
     settings = replace(policy.inputs.history_settings, max_tool_calls_from_history=None)
     inputs = replace(policy.inputs, history_settings=settings)
     plan = inputs.execution_plan
@@ -846,8 +848,7 @@ async def _summarize(
             policy,
             inputs,
             layout,
-            messages,
-            record,
+            state,
             request_tokens,
             live_request,
             size_request,
@@ -1004,13 +1005,31 @@ def _size_prefix_replay(
     return size_request([*messages[:start], *replay, *(m for m in messages[start:] if id(m) not in history_ids)])
 
 
+def _prefix_excluded_run_ids(layout: _Layout, state: LoopState, basis: FoldBasis) -> frozenset[str]:
+    """Keep pruned inline output recallable when the live reader cannot recall disk folds."""
+    reader = state.run.tool_output_reader
+    if reader is None or reader.stored is None or reader.include_folded or not basis.pruned_tool_outputs:
+        return frozenset()
+    replayed_pruned_ids = {
+        message.id
+        for message in layout.history
+        if message.role == "tool" and basis.pruned_tool_outputs.get(message.id) in SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS
+    }
+    return frozenset(
+        run.run_id
+        for run in basis.runs
+        if any(
+            message.id in replayed_pruned_ids and is_inline_prunable_tool_output(message) for message in run.messages
+        )
+    )
+
+
 async def _compact_scope(
     compaction: _MidTurnCompaction,
     policy: _Policy,
     inputs: HistoryPreparationInputs,
     layout: _Layout,
-    messages: list[Message],
-    record: AnyRunRecord,
+    state: LoopState,
     request_tokens: int,
     live_request: ModelRequest,
     size_request: Callable[[list[Message]], int],
@@ -1026,6 +1045,7 @@ async def _compact_scope(
 
     Only the final append changes the live request and record.
     """
+    messages, record = state.messages, state.record
     basis = await asyncio.to_thread(read_fold_basis, store, session)
     if basis is None:
         logger.warning("Mid-turn compaction skipped because the conversation changed", run_id=record.run_id)
@@ -1070,6 +1090,7 @@ async def _compact_scope(
     plan = inputs.execution_plan
     snapshots = _snapshots(record, layout, inputs)
     strict_prefix = compaction.model.capabilities.strict_thinking_prefix
+    prefix_excluded_run_ids = _prefix_excluded_run_ids(layout, state, basis) if basis_matches else frozenset()
 
     conversation_changed = False
 
@@ -1131,6 +1152,7 @@ async def _compact_scope(
                     and (strict_prefix is None or not strict_prefix(live_request))
                     else None
                 ),
+                prefix_excluded_run_ids=prefix_excluded_run_ids,
                 progress=progress,
             )
         except ConversationChangedError:

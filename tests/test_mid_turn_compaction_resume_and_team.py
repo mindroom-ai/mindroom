@@ -29,7 +29,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
-from mindroom.history.storage import new_scope_session
+from mindroom.history.storage import new_scope_session, update_pruned_tool_outputs
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, CompactionOutcome
 from mindroom.llm.errors import ModelSafeguardRefusal
@@ -61,6 +61,7 @@ from tests.history_helpers import (
     RecordingCompactionLifecycle,
     SummaryCalls,
     ToolLoopModel,
+    _completed_run,
     _completed_team_run,
     _team_session,
     folds_of,
@@ -198,6 +199,7 @@ def _resumable(
     model: ToolLoopModel | ScriptedModel,
     *,
     context_window: int | None = 4000,
+    summary_context_window: int = 100_000,
     replays_history: bool = False,
     with_compaction_tool: bool = False,
     deferred_compaction_tool: bool = False,
@@ -214,7 +216,7 @@ def _resumable(
         "memory": {"backend": "none"},
         "models": {
             "default": {"provider": "openai", "id": "test-model", "context_window": context_window},
-            "summary": {"provider": "openai", "id": "summary-model", "context_window": 100_000},
+            "summary": {"provider": "openai", "id": "summary-model", "context_window": summary_context_window},
         },
         "tool_approval": {"rules": [{"match": "approve_me", "action": "require_approval"}]},
         "background_tool_jobs": {"enabled": False},
@@ -658,10 +660,10 @@ async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_ap
         monkeypatch,
         model,
         context_window=100_000,
+        summary_context_window=6_000,
         replays_history=True,
         with_compaction_tool=True,
     )
-    agent.config.models["summary"].context_window = 6_000
     # Each historical run fits whole, but two runs do not fit the same summary request.
     counter = TokenCounter(estimate=lambda text: len(text) + 2_000 * text.count("<run "))
     install_model_providers(monkeypatch, {"summary": summary_model(token_counter=counter)})
@@ -683,6 +685,72 @@ async def test_failed_mid_turn_compaction_preserves_strict_thinking_prefix_on_ap
     assert [m.content for m in resumed.messages if m.from_history] == ["q1", "a1", "q2", "a2"]
     assert any(m.provider_data == thinking for m in resumed.messages)
     assert summary_rows_of(agent.store, TEST_AGENT_SCOPE.key) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("resume_probe")
+async def test_failed_mid_turn_compaction_keeps_pruned_output_recallable_on_approval_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    model = ScriptedModel(
+        [
+            calls(tool_call("approve_me", "gate")),
+            calls(tool_call("compact_context", "fold")),
+            calls(tool_call("read_tool_output", "recall", tool_call_id="original", message_id="original-result")),
+            answer("Done"),
+        ],
+    )
+    agent = _resumable(
+        tmp_path,
+        monkeypatch,
+        model,
+        context_window=100_000,
+        summary_context_window=8_000,
+        replays_history=True,
+        with_compaction_tool=True,
+    )
+    raw = "Original exact value " * 110
+    past = _completed_run(
+        "run-with-output",
+        messages=[
+            Message(role="user", content="Measure it"),
+            Message(role="assistant", tool_calls=[tool_call("probe", "original")]),
+            Message(role="tool", id="original-result", tool_name="probe", tool_call_id="original", content=raw),
+            Message(role="assistant", content="Measured"),
+        ],
+    )
+    agent.store.save_run(agent.session, past, record_usage=False)
+    update_pruned_tool_outputs(agent.store, session=agent.session, add_ids=["original-result"])
+    counter = TokenCounter(estimate=lambda text: len(text) // 4 + 3_100 * text.count("<run "))
+    install_model_providers(monkeypatch, {"summary": summary_model(token_counter=counter)})
+
+    async def fail_after_history(**kwargs: Any) -> str:  # noqa: ANN401
+        summary_calls.fail = len(summary_calls.inputs) >= 3
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_after_history)
+    paused = await _pause(agent)
+    identity = replace(
+        build_requester_execution_identity(
+            agent_name="test_agent",
+            runtime_paths=agent.runtime_paths,
+            requester_id=None,
+        ),
+        session_id=agent.session.session_id,
+    )
+    finished = await _resume(agent, paused, identity=identity)
+
+    assert finished.status is RunStatus.completed
+    assert len(summary_calls.inputs) >= 4
+    assert raw in summary_calls.inputs[2]
+    _, _, after_failure, after_lookup = model.requests
+    [placeholder] = [m for m in after_failure.messages if m.id == "original-result"]
+    assert "read_tool_output" in placeholder.get_content_string()
+    [recall] = [m for m in after_lookup.messages if m.role == "tool" and m.tool_call_id == "recall"]
+    assert raw in recall.get_content_string()
+    assert [row.summary for row in summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)] == ["SUMMARY-1", "SUMMARY-2"]
 
 
 @pytest.mark.asyncio

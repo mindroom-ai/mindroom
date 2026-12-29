@@ -101,6 +101,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   Chunks that use a budget-truncated run excerpt stay in memory until the final fold.
   Focused compaction and requests that did not replay the full stored basis do not save intermediate rows.
   Requests with strict signed-thinking prefixes also skip intermediate rows so an approval resume can keep replaying the prefix the turn saw.
+  A chunk stays in memory if saving it would make a pruned tool output in the live request unavailable to that turn's reader.
   A restart can reuse a saved prefix, but later runs appended to storage during the fold are not absorbed into its proof or summary.
   The live request stays unchanged until the final row atomically stores all current-turn fold effects, so a later failed or cancelled chunk can leave historical progress without folding any of the running turn.
   After a failure, compaction observers receive the saved prefix only if it is still the current summary row.

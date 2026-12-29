@@ -698,12 +698,14 @@ async def compact_running_turn(  # noqa: C901, PLR0915 - prefix and final fold s
     fork: SummaryFork | None = None,
     hook_mode: CompactionMode = "auto",
     prefix_request_tokens: Callable[[], int] | None = None,
+    prefix_excluded_run_ids: frozenset[str] = frozenset(),
     progress: Callable[[CompactionLifecycleProgress], Awaitable[None]] | None = None,
 ) -> CompactionOutcome:
     """Persist replayable historical prefixes, then commit all running-turn effects in one fold.
 
     ``prefix_request_tokens`` is supplied only when the live request replays the exact historical basis and has no
     compaction focus. It sizes a replay of the stored prefix without rewriting the live request.
+    ``prefix_excluded_run_ids`` identifies historical runs that must stay replayable until the final fold.
     """
     scope = owner_scope(session)
     original_runs = basis.runs
@@ -742,6 +744,8 @@ async def compact_running_turn(  # noqa: C901, PLR0915 - prefix and final fold s
             return
         count = len(chunk.included_runs)
         if tuple(chunk.included_runs) != basis.runs[:count]:
+            return
+        if any(run.run_id in prefix_excluded_run_ids for run in chunk.included_runs):
             return
         try:
             await check_summary_budget(chunk.summary, max_summary_tokens, model)
