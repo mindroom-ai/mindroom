@@ -152,6 +152,7 @@ class DynamicToolsToolkit(Toolkit):
         if not query_groups:
             return self._listing()
         scored = _rank_functions(_index_functions(self._deferred_toolkits()), query_groups, raw_query)
+        scored = _narrow_exact_match(scored, raw_query)
         matches = scored[: max(1, min(max_results, _MAX_RESULTS_LIMIT))]
         rendered_matches, instructions, any_stubbed = self._render_matches(matches)
         usage = "Call a match with call_tool(name, arguments), passing arguments as a JSON object."
@@ -384,3 +385,22 @@ def _rank_functions(
     # Stable sort preserves original registration order on ties.
     matches.sort(key=lambda match: (match.exact, match.covered, match.score), reverse=True)
     return matches
+
+
+def _narrow_exact_match(matches: list[_SearchMatch], raw_query: str) -> list[_SearchMatch]:
+    """Keep only an unambiguous exact function match from the ranked results."""
+    if len(matches) < 2 or not matches[0].exact or matches[1].exact:
+        return matches
+
+    exact = matches[0]
+    target = exact.doc.deferred.deferral
+    bare = raw_query == exact.doc.definition["name"].lower()
+    for match in matches[1:]:
+        other = match.doc.deferred.deferral
+        # A bare name can also be a request to browse a toolkit's other functions.
+        if bare and other.domain_name.lower() == raw_query:
+            return matches
+        # An authored domain can expand to toolkits with different guidance.
+        if other.domain_name == target.domain_name and other.instructions and other.instructions != target.instructions:
+            return matches
+    return [exact]
