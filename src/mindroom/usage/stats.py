@@ -7,9 +7,9 @@ from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from functools import cache
+from itertools import chain
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.budgets.pricing import model_prices
 from mindroom.llm.usage import TokenCounts
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.usage.evidence import UNKNOWN_MODEL, BillableEvidence, ModelKey, stored_token_counts
@@ -30,11 +30,14 @@ from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
+    from datetime import date
 
     from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.usage.evidence import BillablePiece
+    from mindroom.usage.settlement import CountedUsage
     from mindroom.usage.storage import UsageKind
 
 __all__ = [
@@ -477,9 +480,14 @@ class _DailyUsageAccumulator:
     buckets: dict[str, _Aggregate] = dataclass_field(default_factory=dict)
     model_buckets: dict[str, dict[tuple[str, str], _Aggregate]] = dataclass_field(default_factory=dict)
     unavailable_sources: set[str] = dataclass_field(default_factory=set)
+    counted_period: tuple[str, str] | None = None
+    counted: defaultdict[tuple[str, str, str | None], list[BillablePiece]] = dataclass_field(
+        default_factory=lambda: defaultdict(list),
+    )
 
-    def add_run(self, entry: _ModelUsageEntry, *, source_path: str) -> None:
+    def add_run(self, entry: _ModelUsageEntry, *, source_path: str, session_id: str | None = None) -> None:
         run, evidence = entry
+        root_id = run.parent_run_id or run.run_id
         counted_models: set[tuple[str, str]] = set()
         for piece in evidence.dated_totals:
             if piece.created_at is None:
@@ -496,7 +504,11 @@ class _DailyUsageAccumulator:
         if not self.prices:
             return
         # Spend may include attempts whose counters never made it into the logical run report.
-        for piece in evidence.pieces():
+        attributed = chain(
+            ((attempt.call.provider_attempt_id, piece) for attempt in evidence.attempts for piece in attempt.pieces),
+            ((None, piece) for piece in evidence.residual),
+        )
+        for attempt_id, piece in attributed:
             amount, savings, _ = revalue_piece(piece, self.prices)
             if amount is None:
                 continue
@@ -508,6 +520,15 @@ class _DailyUsageAccumulator:
             self.buckets.setdefault(day, _Aggregate())
             bucket = self.model_buckets.setdefault(day, {}).setdefault(piece.model, _Aggregate())
             bucket.cost_usd = (bucket.cost_usd or 0.0) + amount
+            if (
+                self.counted_period is not None
+                and self.counted_period[0] <= day < self.counted_period[1]
+                and session_id is not None
+                and run.kind == "run"
+                and root_id is not None
+                and run.requester_id is not None
+            ):
+                self.counted[session_id, root_id, attempt_id].append(replace(piece, created_at=None))
             if savings is None:
                 bucket.cache_savings_incomplete = True
             else:
@@ -856,18 +877,19 @@ def collect_requester_daily_usage(
     config: Config,
     runtime_paths: RuntimePaths,
     since: float,
-    prices: Mapping[tuple[str, str], PricedModel] | None = None,
-) -> tuple[dict[str | None, tuple[UsageDailyBreakdownRow, ...]], UsageCoverage]:
+    prices: Mapping[tuple[str, str], PricedModel],
+    period: tuple[date, date],
+) -> tuple[dict[str | None, tuple[UsageDailyBreakdownRow, ...]], UsageCoverage, dict[str, CountedUsage]]:
     """Collect each canonical requester's daily usage by model across admin sources, with the scan's daily coverage.
 
     The rows and coverage equal the ``user_breakdown`` daily rows and the ``daily_coverage`` of
     ``collect_admin_usage(include_daily=True, since=since)``, without computing the report's other views.
-    ``prices`` overrides the config-derived rates applied to those rows.
+    Also index the billed pieces admitted to the requested period, for settlement against this scan.
     """
     scanned_sources: set[str] = set()
     unavailable_sources: set[str] = set()
     requester_days: dict[str | None, _DailyUsageAccumulator] = {}
-    prices = model_prices(config) if prices is None else prices
+    counted_period = (period[0].isoformat(), period[1].isoformat())
     for row, entries in _dated_admin_rows(
         discover_admin_usage_sources(config=config, runtime_paths=runtime_paths),
         since,
@@ -876,16 +898,21 @@ def collect_requester_daily_usage(
         canonical_requester=_canonical_requester_resolver(config, runtime_paths),
     ):
         for entry in entries:
-            requester_days.setdefault(entry[0].requester_id, _DailyUsageAccumulator(prices)).add_run(
-                entry,
-                source_path=row.source.path_label,
-            )
+            requester_days.setdefault(
+                entry[0].requester_id,
+                _DailyUsageAccumulator(prices, counted_period=counted_period),
+            ).add_run(entry, source_path=row.source.path_label, session_id=row.row_key)
     # The report's days and these requesters' days together take the same admitted runs, so they miss the same sources.
     for days in requester_days.values():
         unavailable_sources |= days.unavailable_sources
     return (
         {requester_id: days.rows() for requester_id, days in requester_days.items()},
         UsageCoverage(len(scanned_sources), len(unavailable_sources), _DAILY_COVERAGE_NOTE),
+        {
+            user: {key: tuple(pieces) for key, pieces in days.counted.items()}
+            for user, days in requester_days.items()
+            if user is not None and days.counted
+        },
     )
 
 

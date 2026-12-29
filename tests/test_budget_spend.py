@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 from anthropic.types import Usage
 
+from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.budgets.pricing import PricedModel, cost_usd, model_prices
 from mindroom.budgets.spend import SpendSnapshot, _UnpricedModelUsage, collect_monthly_spend, month_bounds
 from mindroom.config.agent import AgentConfig, TeamConfig
@@ -21,16 +22,19 @@ from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
+from mindroom.history.session_context import create_scope_session_storage
+from mindroom.history.types import HistoryScope
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.llm.usage import MessageMetrics, ModelMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.usage import Decoded, MessageMetrics, ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix_rtc.call_tools import record_call_token_usage
 from mindroom.matrix_rtc.voice_agent import RealtimeCallUsage, _RealtimeResponseUsage
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
 from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage import stats
@@ -48,6 +52,7 @@ from mindroom.usage.stats_storage import (
     retained_evidence,
 )
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
+from mindroom.usage.turn import turn_budget_quote, with_prior_usage
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import persist_runs, persist_session
 from tests.support.usage import usage_paths
@@ -95,6 +100,122 @@ def _config() -> Config:
         authorization=AuthorizationConfig(aliases={ALICE: [ALICE_BRIDGE]}),
         budgets={"fallback_model": "luna", "monthly_limit_usd": 10},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ordering",
+    ["member", "retry", "updated-row", "updated-attempt", "updated-counters", "incomplete", "settled"],
+)
+async def test_finish_debits_only_work_missing_from_the_last_successful_scan(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ordering: str,
+) -> None:
+    """Read actual ledger rows before an uncovered leg finishes, then fail the next scan."""
+    config, paths = _config(), usage_paths(tmp_path)
+    model = model_identity(config.models["astra"])
+    is_team = ordering in {"member", "incomplete", "settled"}
+    scope = (
+        HistoryScope(kind="team", scope_id="engineering") if is_team else HistoryScope(kind="agent", scope_id="code")
+    )
+    store = create_scope_session_storage(scope=scope, config=config, runtime_paths=paths, execution_identity=None)
+    session = ConversationSession(session_id="session", kind=scope.kind, owner_id=scope.scope_id)
+    monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config, clock=lambda: NOW)
+    monkeypatch.setattr("mindroom.session_storage.store.time", lambda: NOW.timestamp())
+
+    def leg(run_id: str, count: int, *, parent: str | None = None) -> RunRecord:
+        tokens = TokenCounts(input_tokens=count).with_totals()
+        return RunRecord(
+            run_id=run_id,
+            session_id=session.session_id,
+            parent_run_id=parent,
+            user_id=ALICE_BRIDGE,
+            model=model.id,
+            model_provider=model.provider,
+            created_at=int(NOW.timestamp()),
+            status=RunStatus.completed,
+            metrics=RunMetrics(tokens=tokens),
+            provider_calls=[
+                ProviderCall(
+                    provider_attempt_id=f"{run_id}-attempt",
+                    run_id=run_id,
+                    parent_run_id=parent,
+                    provider=model.provider,
+                    model_id=model.id,
+                    started_at=NOW.timestamp(),
+                    duration_ms=1,
+                    outcome="completed",
+                    tokens=tokens,
+                ),
+            ],
+        )
+
+    first = leg("first", 2_000, parent="last" if is_team else None)
+    if ordering == "updated-counters":
+        first.provider_calls = []
+    await persist_to(store, session, replays=lambda _: is_team)(first)
+    if ordering == "retry":
+        assert store.get_run(first.run_id) is None  # Ledger only, not visible to conversation replay.
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd(ALICE) == pytest.approx(0.01)
+    last = leg("last", 6_000)
+    if ordering == "settled":
+        last.provider_calls = [replace(last.provider_calls[0], cost_usd=0.25)]
+    if is_team:
+        record = TeamRunRecord(
+            run_id=last.run_id,
+            session_id=session.session_id,
+            team_id=scope.scope_id,
+            user_id=last.user_id,
+            created_at=last.created_at,
+            status=last.status,
+            model=last.model,
+            model_provider=last.model_provider,
+            metrics=last.metrics,
+            provider_calls=last.provider_calls,
+            ended_member_runs=[first],
+            metadata={PROVIDER_CALLS_INCOMPLETE: ordering == "incomplete"},
+        )
+    elif ordering == "retry":
+        for leg_record, count in [(first, 2_000), (last, 6_000)]:
+            leg_record.metrics = RunMetrics()
+            leg_record.metrics.add(
+                MessageMetrics(tokens=TokenCounts(input_tokens=count).with_totals()),
+                model_id=model.id,
+                provider=model.provider,
+            )
+        assert first.metrics is not None
+        last.metadata = with_prior_usage(None, {first.run_id: first.metrics})
+        last.prior_provider_calls = store.run_provider_calls(session.session_id, (first.run_id,), include_members=False)
+        assert last.prior_provider_calls == Decoded(tuple(first.provider_calls))
+        record = last
+    else:
+        record = leg(first.run_id, 8_000)
+        if ordering == "updated-row":
+            record.provider_calls = [*first.provider_calls, replace(last.provider_calls[0], run_id=record.run_id)]
+        elif ordering == "updated-counters":
+            record.provider_calls = []
+    await persist_to(store, session)(record)
+    successful = monitor._snapshot
+    with monkeypatch.context() as failed:
+
+        def unreadable(*_args: object) -> SpendSnapshot:
+            raise OSError
+
+        failed.setattr("mindroom.budgets.monitor.collect_monthly_spend", unreadable)
+        await monitor._scan(requested=True)
+    assert monitor._snapshot is successful
+
+    quote = turn_budget_quote(record, config, completed=True)
+    assert quote is not None
+    total = 0.26 if ordering == "settled" else 0.04
+    assert quote(config) == (None if ordering == "incomplete" else pytest.approx(total))
+    monitor.response_finished(ALICE_BRIDGE, quote, NOW)
+    assert monitor._wake.is_set() is (ordering == "incomplete")
+    assert monitor._spend_usd(ALICE) == pytest.approx(0.01 if ordering == "incomplete" else total)
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd(ALICE) == pytest.approx(0.04)
 
 
 def _source(scope: str = "shared_agent") -> UsageStorageSource:
@@ -823,7 +944,7 @@ def test_spend_matches_pricing_the_full_admin_report(tmp_path: Path, monkeypatch
 
     expected = _spend_from_admin_report(config, paths, NOW, prices)
     assert snapshot.spend_usd == pytest.approx(expected.spend_usd)
-    assert replace(snapshot, spend_usd={}) == replace(expected, spend_usd={})
+    assert replace(snapshot, spend_usd={}, counted_usage={}) == replace(expected, spend_usd={})
     assert set(snapshot.spend_usd) == {ALICE, BOB}
     assert {(model.provider, model.model) for model in snapshot.unpriced_models} == {local, ("unknown", "unknown")}
     assert (snapshot.scanned_sources, snapshot.unavailable_sources) == (5, 4)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING
 
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.usage.settlement import CountedUsage
 
 __all__ = ["SpendSnapshot", "collect_monthly_spend", "month_bounds"]
 
@@ -39,6 +40,7 @@ class SpendSnapshot:
     unpriced_models: tuple[_UnpricedModelUsage, ...]
     scanned_sources: int
     unavailable_sources: int
+    counted_usage: Mapping[str, CountedUsage] = field(default_factory=dict, repr=False)
 
 
 def month_bounds(now: datetime) -> tuple[date, date]:
@@ -59,11 +61,12 @@ def collect_monthly_spend(
     start, end = month_bounds(now)
     # Usage dated by its start, such as a voice call that began the day before, can hold requests in this month.
     since = datetime.combine(start - timedelta(days=1), time(), UTC).timestamp()
-    requester_days, coverage = collect_requester_daily_usage(
+    requester_days, coverage, counted_usage = collect_requester_daily_usage(
         config=config,
         runtime_paths=runtime_paths,
         since=since,
         prices=prices,
+        period=(start, end),
     )
     spend: defaultdict[str, float] = defaultdict(float)
     unpriced: defaultdict[tuple[str, str], int] = defaultdict(int)
@@ -87,4 +90,5 @@ def collect_monthly_spend(
         ),
         scanned_sources=coverage.scanned_sources,
         unavailable_sources=coverage.unavailable_sources,
+        counted_usage=counted_usage,
     )

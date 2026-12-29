@@ -2,24 +2,34 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import Decimal
-from functools import partial
+from itertools import chain
 from math import isfinite
 from typing import TYPE_CHECKING
 
 from mindroom.budgets.pricing import aggregate_cost_usd, cache_savings_usd, cost_usd, model_prices
-from mindroom.usage.evidence import attempt_evidence, billable_components, live_evidence, usage_model_key
+from mindroom.usage.evidence import attempt_evidence, billable_components, live_evidence, model_totals, usage_model_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
     from mindroom.llm.usage import ProviderCall, RequestUsage, RunMetrics
     from mindroom.usage.evidence import AttemptEvidence, BillableEvidence, BillablePiece, ModelKey
 
-__all__ = ["budget_evidence_quote", "price_provider_calls", "price_run_usage", "revalue_piece"]
+__all__ = [
+    "BudgetQuote",
+    "CountedUsage",
+    "budget_evidence_quote",
+    "price_provider_calls",
+    "price_run_usage",
+    "revalue_piece",
+]
+
+# (session ID, root run ID, provider attempt ID); None denotes a run's residual counters.
+type CountedUsage = Mapping[tuple[str, str, str | None], tuple[BillablePiece, ...]]
 
 
 type _Prices = Mapping[ModelKey, PricedModel]
@@ -145,12 +155,95 @@ def _price_evidence(
     return (total, unknown, priced) if isfinite(total) else (None, True, priced)
 
 
+@dataclass(frozen=True, slots=True)
+class BudgetQuote:
+    """Detached live evidence, with only the old tariffs of attempts that have settled USD."""
+
+    evidence: BillableEvidence
+    old_prices: _Prices
+    completed: bool
+    session_id: str | None
+    run_ids: frozenset[str]
+
+    def __call__(self, config: Config, counted: CountedUsage | None = None) -> float | None:
+        """Quote at current rates, excluding evidence already counted by the latest published scan."""
+        prices = model_prices(config)
+        amount, unknown, priced = _price_evidence(
+            self.evidence,
+            prices,
+            unpriced_as_zero=self.completed,
+            settled_prices=self.old_prices,
+        )
+        if unknown or amount is None:
+            return 0.0 if self.completed and not unknown else None
+        if not counted or self.session_id is None:
+            return amount
+
+        counted_spend = self._counted_attempt_spend(counted, prices, priced)
+        counted_residual = self._counted_residual_spend(counted, prices)
+        if counted_spend is None or counted_residual is None:
+            return None
+        return max(0.0, float(Decimal(str(amount)) - counted_spend - counted_residual))
+
+    def _counted_attempt_spend(
+        self,
+        counted: CountedUsage,
+        prices: _Prices,
+        priced: tuple[ProviderCall, ...],
+    ) -> Decimal | None:
+        assert self.session_id is not None
+        total = Decimal(0)
+        for attempt, call in zip(self.evidence.attempts, priced, strict=True):
+            root_id = call.parent_run_id or call.run_id
+            if root_id is None or root_id not in self.run_ids or call.cost_usd is None:
+                continue
+            if not (pieces := counted.get((self.session_id, root_id, call.provider_attempt_id))):
+                continue
+            settled = Decimal(str(call.cost_usd))
+            if pieces == attempt.pieces:
+                total += settled
+                continue
+            # Same dispatch, revised counters or boundaries. Never offset the cost of another dispatch.
+            values, partial = _quote(pieces, prices, unpriced_as_zero=self.completed)
+            if partial or any(piece.model != usage_model_key(call.provider, call.model_id) for piece in pieces):
+                return None
+            total += min(settled, sum(values, Decimal(0)))
+        return total
+
+    def _counted_residual_spend(self, counted: CountedUsage, prices: _Prices) -> Decimal | None:
+        assert self.session_id is not None
+        # Retries carry residual logical counters by root run, and members share their root's usage.
+        covered = model_totals(
+            (piece.model, piece.tokens)
+            for piece in chain.from_iterable(
+                counted.get((self.session_id, run_id, None), ()) for run_id in self.run_ids
+            )
+            if piece.model in prices
+        )
+        total = Decimal(0)
+        for piece in self.evidence.residual:
+            if (tokens := covered.pop(piece.model, None)) is None:
+                continue
+            remaining = piece.tokens - tokens
+            if any(n < 0 for n in billable_components(remaining)):
+                return None
+            full, _, _ = revalue_piece(piece, prices)
+            uncovered, _, exact = revalue_piece(replace(piece, tokens=remaining), prices)
+            if not exact:
+                return None
+            total += Decimal(str(full or 0.0)) - Decimal(str(uncovered or 0.0))
+        # If retained residuals cannot be reconciled with live usage, recount rather than invent a partial debit.
+        return None if covered else total
+
+
 def budget_evidence_quote(
     evidence: BillableEvidence,
     generation: Config,
     *,
     completed: bool,
-) -> Callable[[Config], float | None]:
+    session_id: str | None,
+    run_ids: frozenset[str],
+) -> BudgetQuote:
     """Keep only interpreted usage and the old tariffs of attempts that already have a quote."""
     prices = model_prices(generation)
     settled = {
@@ -158,14 +251,4 @@ def budget_evidence_quote(
         for attempt in evidence.attempts
         if (call := attempt.call).cost_usd is not None
     }
-    return partial(_budget_cost, evidence, {key: prices[key] for key in settled if key in prices}, completed=completed)
-
-
-def _budget_cost(evidence: BillableEvidence, old_prices: _Prices, config: Config, *, completed: bool) -> float | None:
-    amount, unknown, _ = _price_evidence(
-        evidence,
-        model_prices(config),
-        unpriced_as_zero=completed,
-        settled_prices=old_prices,
-    )
-    return None if unknown else (0.0 if amount is None and completed else amount)
+    return BudgetQuote(evidence, {key: prices[key] for key in settled if key in prices}, completed, session_id, run_ids)

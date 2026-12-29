@@ -50,6 +50,7 @@ from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.delegation_helpers import default_delegation_executor
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.identity_helpers import persist_entity_accounts
+from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
 from tests.scripted_agent_helpers import raising
@@ -220,15 +221,23 @@ async def test_a_completed_reply_adds_its_cost_for_its_requester(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("used_rate_changes", [False, True], ids=["unused-rate", "used-rate"])
-async def test_matrix_dispatch_enforces_live_rates_after_reload_before_usage(
+@pytest.mark.parametrize(
+    ("scan_after_save", "streaming", "with_attempts"),
+    [(False, False, True), (True, False, True), (True, True, True), (True, False, False)],
+    ids=["before-save", "after-save", "after-save-streaming", "after-save-counters-only"],
+)
+async def test_matrix_dispatch_after_price_reload_and_scan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     used_rate_changes: bool,
+    scan_after_save: bool,
+    streaming: bool,
+    with_attempts: bool,
 ) -> None:
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     config = bot.orchestrator.config
-    _budget(config, monthly_limit_usd=0.01)
+    _budget(config, monthly_limit_usd=0.10 if scan_after_save else 0.01)
     if not used_rate_changes:
         config.models["default"].pricing = ModelPricing(input=50, output=30)
     repriced = config.model_copy(deep=True)
@@ -250,16 +259,30 @@ async def test_matrix_dispatch_enforces_live_rates_after_reload_before_usage(
         dispatched.set()
         await release.wait()
 
+    steps = answer("Metered.", usage(1_000, 100))
+    if scan_after_save:
+
+        async def hold_after_response(**_kwargs: object) -> None:
+            await hold_usage()
+
+        monkeypatch.setattr(
+            coordinator.deps.delivery_gateway.deps.response_hooks,
+            "_emit_after_response",
+            hold_after_response,
+        )
+    else:
+        steps.insert(0, Await(hold_usage))
     primary = ScriptedModel(
-        [[Await(hold_usage), *answer("Metered.", usage(1_000, 100))], answer("Wrong primary.", usage(1, 0))],
+        [steps, answer("Primary.", usage(1, 0))],
         identity=model_identity(config.models["default"]),
     )
     fallback = ScriptedModel([answer("Fallback.", usage(1, 0))], identity=model_identity(config.models["luna"]))
-    install_model_providers(monkeypatch, {"default": primary, "luna": fallback})
+    providers = {"default": pipeline_provider(primary) if with_attempts else primary, "luna": fallback}
+    install_model_providers(monkeypatch, providers)
     await monitor._scan(requested=True)
     with patch_response_runner_module(
         typing_indicator=_noop_typing,
-        should_use_streaming=AsyncMock(return_value=False),
+        should_use_streaming=AsyncMock(return_value=streaming),
     ):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(coordinator.generate_response(_plain_request(_target())))
@@ -267,7 +290,7 @@ async def test_matrix_dispatch_enforces_live_rates_after_reload_before_usage(
             monkeypatch.setattr(bot.orchestrator, "config", repriced)
             await monitor._scan(requested=True)
             assert monitor.spend_ready_for(repriced)
-            assert monitor._spend_usd("@user:localhost") == 0.0
+            assert monitor._spend_usd("@user:localhost") == pytest.approx(0.053 if scan_after_save else 0.0)
             release.set()
         immediate_spend = monitor._spend_usd("@user:localhost")
         public = [
@@ -279,8 +302,11 @@ async def test_matrix_dispatch_enforces_live_rates_after_reload_before_usage(
         next_request = _plain_request(_target(reply_to_event_id="$next"), source_event_id="$next")
         await coordinator.generate_response(next_request)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=coordinator.deps.runtime)
+    immediate_with_next = monitor._spend_usd("@user:localhost")
+    await monitor._scan(requested=True)
+    assert monitor._spend_usd("@user:localhost") == pytest.approx(immediate_with_next)
 
-    assert (len(primary.requests), len(fallback.requests)) == (1, 1)
+    assert (len(primary.requests), len(fallback.requests)) == ((2, 0) if scan_after_save else (1, 1))
     assert immediate_spend == pytest.approx(0.053)
     assert not monitor._wake.is_set()
 

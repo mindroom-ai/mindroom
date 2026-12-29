@@ -3,7 +3,7 @@
 A full scan of retained usage runs in a worker thread at start, after a config reload that changes what it counts, when
 the UTC month changes, and on a slow reconciliation interval, which also picks up usage no reply reports, such as
 helper calls, voice calls, and summaries.
-Between scans each completed reply adds the cost it priced to its requester's running total, so it costs no scan.
+Between scans each completed reply adds any cost not yet counted to its requester's running total.
 A reply whose cost is unknown, such as a stopped or failed run or one resumed after an approval, requests a scan.
 Spend is checked when a reply starts, so the reply that crosses a cap still finishes on its model, and the requester's
 next reply uses the fallback model.
@@ -31,6 +31,7 @@ from mindroom.logging_config import get_logger
 from mindroom.providers.identity import model_identity
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 from mindroom.session_storage.agent_storage import session_database_settings
+from mindroom.usage.settlement import BudgetQuote
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -338,6 +339,9 @@ class BudgetMonitor:
             return
         if started_at is None or month_bounds(started_at)[0] != month_bounds(self.clock())[0]:
             cost_usd = None
+        elif isinstance(cost_usd, BudgetQuote):
+            snapshot = self._current_snapshot()
+            cost_usd = cost_usd(config, snapshot.counted_usage.get(user_id) if snapshot is not None else None)
         elif callable(cost_usd):
             cost_usd = cost_usd(config)
         if cost_usd is None:

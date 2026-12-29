@@ -17568,6 +17568,7 @@ depends_on = [
     "mindroom.providers.identity",
     "mindroom.requester_identity",
     "mindroom.session_storage.agent_storage",
+    "mindroom.usage.settlement",
 ]
 
 [[modules]]
@@ -17665,7 +17666,6 @@ depends_on = ["mindroom.llm", "mindroom.logging_config", "mindroom.session_stora
 [[modules]]
 path = "mindroom.usage.stats"
 depends_on = [
-    "mindroom.budgets.pricing",
     "mindroom.llm",
     "mindroom.usage.evidence",
     "mindroom.usage.settlement",

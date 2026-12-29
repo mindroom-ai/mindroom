@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRecord
     from mindroom.llm.usage import ProviderCall
+    from mindroom.usage.settlement import BudgetQuote
 
 __all__ = [
     "TurnUsage",
@@ -182,7 +183,7 @@ def turn_budget_quote(
     generation: Config,
     *,
     completed: bool,
-) -> Callable[[Config], float | None] | None:
+) -> BudgetQuote | None:
     """Project only own usage, pinning its identity before the monitor quotes it with live rates."""
     if record is None:
         return None
@@ -195,7 +196,13 @@ def turn_budget_quote(
         model_id=model_id,
         attempts_complete=calls.complete,
     )
-    return budget_evidence_quote(evidence, generation, completed=completed)
+    return budget_evidence_quote(
+        evidence,
+        generation,
+        completed=completed,
+        session_id=record.session_id,
+        run_ids=frozenset({record.run_id, *predecessor_run_ids(record.metadata)}),
+    )
 
 
 def dispatch_order(call: ProviderCall) -> tuple[float, str]:
