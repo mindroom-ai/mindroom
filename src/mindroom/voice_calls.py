@@ -37,10 +37,11 @@ from mindroom.room_agent_access import admission_room_members, admit_room_agent,
 if TYPE_CHECKING:
     from mindroom.matrix_rtc.call_manager import ActiveWsCall, CallManager
 
-__all__ = ["discover_voice_agents", "router", "stream_voice_call"]
+__all__ = ["direct_router", "discover_voice_agents", "router", "stream_voice_call"]
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api/calls/v1/rooms/{room_id}/agents")
+direct_router = APIRouter(prefix=router.prefix)
 _START_TIMEOUT_S = 10
 _MAX_CONTROL_BYTES = 16_384
 # Cap server-side buffering before WebSocket transport handoff; clients filter stale playout by segment_id.
@@ -322,7 +323,7 @@ class _VoiceSocket:
         await agent_streams.close(self._socket, 1011 if reason == "error" else 1000, reason)
 
 
-@router.websocket("/{agent_user_id}")
+@direct_router.websocket("/{agent_user_id}")
 async def stream_voice_call(websocket: WebSocket, room_id: str, agent_user_id: str) -> None:
     """Authenticate a native or browser session before opening call media."""
     selected: CallManager | None = None
