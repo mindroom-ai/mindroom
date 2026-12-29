@@ -7,6 +7,8 @@ import pytest
 from backend.services.instance_lifecycle import DELETION_BILLING_MARKER
 from fastapi.testclient import TestClient
 
+from tests.fake_supabase import FakeQuery, FakeResult, FakeSupabase
+
 
 class TestSubscriptionsEndpoints:
     """Test subscriptions endpoints via HTTP API."""
@@ -277,40 +279,55 @@ class TestSubscriptionsEndpoints:
         assert data["can_run_instances"] is True
         assert data["trial_days_remaining"] == 7
 
-    def test_expired_trial_is_paused_when_subscription_is_read(
-        self, client: TestClient, mock_supabase: MagicMock, mock_verify_user: Mock
-    ):
-        """An expired trial should stop looking usable immediately, not only after nightly cleanup."""
+    @pytest.mark.parametrize(
+        "status", ["paused", "active", "trialing", None], ids=["unchanged", "paid", "extended", "gone"]
+    )
+    def test_expired_trial_read_respects_concurrent_changes(
+        self, client: TestClient, mock_verify_user: Mock, status: str | None
+    ) -> None:
+        now = datetime.now(UTC)
         expired_trial = {
             "id": "sub_123",
             "account_id": "acc_test_123",
             "tier": "pro",
             "status": "trialing",
-            "trial_ends_at": (datetime.now(UTC) - timedelta(days=1)).isoformat(),
-            "stripe_subscription_id": "stripe_sub_123",
-            "created_at": datetime.now(UTC).isoformat(),
-            "updated_at": datetime.now(UTC).isoformat(),
+            "trial_ends_at": (now - timedelta(days=1)).isoformat(),
+            "stripe_subscription_id": None,
+            "updated_at": (now - timedelta(days=2)).isoformat(),
         }
+        db = FakeSupabase({"subscriptions": [expired_trial]})
+        execute = FakeQuery.execute
+        attempts = 0
 
-        subscription_query = MagicMock()
-        subscription_query.select.return_value = subscription_query
-        subscription_query.eq.return_value = subscription_query
-        subscription_query.limit.return_value = subscription_query
-        subscription_query.execute.return_value = Mock(data=[expired_trial])
+        def update_after_read(query: FakeQuery) -> FakeResult:
+            nonlocal attempts
+            if query.action == "update":
+                attempts += 1
+                if status == "active":
+                    expired_trial.update(status=status, stripe_subscription_id="sub_paid", updated_at=now.isoformat())
+                elif status == "trialing":
+                    expired_trial.update(
+                        trial_ends_at=(now + timedelta(days=2)).isoformat(), updated_at=now.isoformat()
+                    )
+                elif status is None:
+                    db.tables["subscriptions"].clear()
+            return execute(query)
 
-        subscription_update = MagicMock()
-        subscription_update.update.return_value = subscription_update
-        subscription_update.eq.return_value = subscription_update
-        subscription_update.execute.return_value = Mock(data=[])
+        with (
+            patch("backend.routes.subscriptions.ensure_supabase", return_value=db),
+            patch.object(FakeQuery, "execute", update_after_read),
+        ):
+            response = client.get("/my/subscription")
 
-        mock_supabase.table.side_effect = [subscription_query, subscription_update]
-
-        response = client.get("/my/subscription")
-
+        assert attempts == 1
+        if status is None:
+            assert response.status_code == 404
+            return
         assert response.status_code == 200
         data = response.json()
-        assert data["status"] == "paused"
-        assert data["can_run_instances"] is False
-        assert data["trial_days_remaining"] == 0
-        subscription_update.update.assert_called_once()
-        assert subscription_update.update.call_args[0][0]["status"] == "paused"
+        assert data["status"] == expired_trial["status"] == status
+        assert data["updated_at"] == expired_trial["updated_at"]
+        assert data["stripe_subscription_id"] == expired_trial["stripe_subscription_id"]
+        assert data["can_run_instances"] is (status != "paused")
+        if status == "paused":
+            assert data["trial_days_remaining"] == 0

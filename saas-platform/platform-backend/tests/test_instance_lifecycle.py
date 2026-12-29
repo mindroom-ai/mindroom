@@ -1228,8 +1228,41 @@ async def test_expired_trial_stops_instance_and_pauses_subscription(platform: Pl
     )
     assert platform.instance()["status"] == "stopped"
     assert platform.subscription()["status"] == "paused"
-    assert summary.instances_stopped == 1
-    assert summary.subscriptions_paused == 1
+    assert summary == LifecycleSummary(subscriptions_checked=1, instances_stopped=1, subscriptions_paused=1)
+    assert await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now) == LifecycleSummary(subscriptions_checked=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stripe_id", [None, "sub_stripe_1"], ids=["platform-trial", "stripe-trial"])
+async def test_trial_conversion_during_hold_is_not_overwritten(platform: Platform, stripe_id: str | None) -> None:
+    now = datetime.now(UTC)
+    platform.db.tables["subscriptions"].append(
+        _subscription("trialing", stripe_subscription_id=stripe_id, trial_ends_at=(now - timedelta(days=1)).isoformat())
+    )
+    platform.db.tables["instances"].append(_instance("running"))
+
+    async def convert_while_holding(_instance: dict[str, Any], *, disabled: bool) -> None:
+        if disabled:
+            # The webhook writes before its follow-up reconciliation can acquire the lifecycle lock.
+            platform.subscription().update(
+                status="active", stripe_subscription_id="sub_stripe_1", updated_at=now.isoformat()
+            )
+
+    platform.set_key_disabled.side_effect = convert_while_holding
+    summary = await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)
+
+    assert platform.subscription()["status"] == "active"
+    assert platform.subscription()["stripe_subscription_id"] == "sub_stripe_1"
+    assert platform.instance()["status"] == "stopped"
+    assert summary == LifecycleSummary(subscriptions_checked=1, instances_stopped=1)
+
+    assert await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now) == LifecycleSummary(
+        subscriptions_checked=1, instances_resumed=1
+    )
+    assert platform.instance()["status"] == "running"
+    assert platform.instance()["lifecycle_stopped_at"] is None
+    assert platform.instance()["teardown_after"] is None
+    assert platform.set_key_disabled.await_args_list == [call(ANY, disabled=True), call(ANY, disabled=False)]
 
 
 @pytest.mark.asyncio
