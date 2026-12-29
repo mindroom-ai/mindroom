@@ -5,13 +5,15 @@ from __future__ import annotations
 import errno
 import json
 import os
-from contextlib import contextmanager, suppress
+import stat
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.attachments.ids import normalize_attachment_id
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import (
+    open_directory_within_root,
     open_regular_file_within_root,
     read_regular_file_within_root,
     write_file_within_root,
@@ -40,6 +42,9 @@ logger = get_logger(__name__)
 # tests/test_startup_convergence.py::test_startup_adopts_attachments_without_loading_current_records,
 # tests/test_startup_convergence.py::test_startup_scans_attachments_once_per_storage_location,
 # tests/test_startup_convergence.py::test_failed_attachment_repair_is_retried_at_the_next_start,
+# tests/test_startup_convergence.py::test_attachment_scan_retries_failed_record_removal,
+# tests/test_startup_convergence.py::test_startup_repairs_attachments_after_a_failed_move_and_return,
+# tests/test_startup_convergence.py::test_attachment_scan_waits_until_the_stale_receipt_is_removed,
 # tests/test_startup_convergence.py::test_unreadable_attachment_metadata_is_scanned_again.
 
 
@@ -66,10 +71,14 @@ def _open_legacy_attachment_source(source_path: Path) -> Iterator[int]:
         yield fd
 
 
-def _discard_unadoptable_legacy_record(record_path: Path) -> None:
+def _discard_unadoptable_legacy_record(record_path: Path, *, blockers: list[str] | None = None) -> None:
     """Remove a legacy record that can never verify, so retention sweeps and later turns stop retrying it."""
-    with suppress(OSError):
+    try:
         record_path.unlink(missing_ok=True)
+    except OSError as exc:
+        if blockers is not None:
+            blockers.append(f"attachments: could not remove {record_path}")
+            logger.warning("Could not remove unadoptable attachment record", path=str(record_path), error=str(exc))
 
 
 def adopt_legacy_attachment(
@@ -85,7 +94,7 @@ def adopt_legacy_attachment(
     source = _legacy_attachment_source(raw_payload)
     if source is None:
         logger.warning("Legacy attachment record has no verifiable source", attachment_id=attachment_id)
-        _discard_unadoptable_legacy_record(record_path)
+        _discard_unadoptable_legacy_record(record_path, blockers=blockers)
         return None
     source_path, content_sha256 = source
     mime_type = raw_payload.get("mime_type")
@@ -106,7 +115,7 @@ def adopt_legacy_attachment(
         if isinstance(exc, ValueError) or (
             not source_opened and exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
         ):
-            _discard_unadoptable_legacy_record(record_path)
+            _discard_unadoptable_legacy_record(record_path, blockers=blockers)
         elif blockers is not None:
             blockers.append(f"attachments: could not adopt {record_path}")
         return None
@@ -138,6 +147,26 @@ def attachment_records_checked(storage_root: Path, incoming_media: Path) -> bool
     return payload == _receipt_payload(incoming_media)
 
 
+def _clear_stale_receipt(storage_root: Path, *, pending: list[str]) -> bool:
+    """Invalidate a stale receipt before rewriting records that could move back to its original root."""
+    try:
+        with open_directory_within_root(storage_root, _RECEIPT.parent) as directory:
+            try:
+                if stat.S_ISREG(os.stat(_RECEIPT.name, dir_fd=directory, follow_symlinks=False).st_mode):
+                    os.unlink(_RECEIPT.name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                receipt = storage_root / _RECEIPT
+                pending.append(f"attachments: could not clear stale receipt {receipt}")
+                logger.warning("Could not clear stale attachment scan receipt", path=str(receipt), error=str(exc))
+                return False
+    except OSError as exc:
+        if not isinstance(exc, (FileNotFoundError, NotADirectoryError)) and exc.errno != errno.ELOOP:
+            raise
+    return True
+
+
 def mark_attachment_records_checked(storage_root: Path, incoming_media: Path) -> None:
     """Let later starts skip the scan; without the receipt the next start repeats it."""
     try:
@@ -158,7 +187,7 @@ def migrate_legacy_attachment_records(
     """
     migrated = 0
     try:
-        if not directory.is_dir(follow_symlinks=False):
+        if not directory.is_dir(follow_symlinks=False) or not _clear_stale_receipt(directory.parent, pending=pending):
             return False
         with os.scandir(directory) as entries:
             for entry in entries:

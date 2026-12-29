@@ -24,7 +24,7 @@ When multiple configured agents share a workspace, startup leaves history-depend
 Startup can still remove stale cursor metadata that does not depend on conversation history.
 Corrupt or unresolvable state is not replaced with a guess.
 Startup also adopts verified local attachments, Slack watches, Git checkouts and Docker worker records without starting their feature services.
-Once an attachment scan leaves nothing to retry, `tracking/attachment_records_checked.json` names the retained media directory it checked, and later starts skip the scan until that directory's path changes.
+Attachment adoption keeps a path-keyed receipt in `tracking/attachment_records_checked.json` because the storage format stamp cannot detect a moved storage root and rereading every record on network storage slows restarts.
 The script runtime opens and migrates both script store tables during construction, before it can accept calls.
 Chroma conversion is scheduled from existing publications for configured shared bases, verified private bases and file-memory overlays; publication must succeed before legacy vectors are removed. Older private indexes in worker-writable storage are detected without reading their contents and rebuilt from source into primary-owned storage.
 

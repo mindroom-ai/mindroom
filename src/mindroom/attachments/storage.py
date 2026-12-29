@@ -1359,7 +1359,7 @@ def migrate_legacy_attachments(storage_path: Path, *, blockers: list[str] | None
             _recover_attachment_record(storage_path, path.stem, payload, incoming_media, blockers=pending) is not None
         )
 
-    scanned = migrate_legacy_attachment_records(_attachments_dir(storage_path), migrate=migrate, pending=pending)
+    scanned = migrate_legacy_attachment_records(_attachments_dir(storage_root), migrate=migrate, pending=pending)
     if scanned and not pending:
         mark_attachment_records_checked(storage_root, incoming_media)
     if blockers is not None:
