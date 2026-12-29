@@ -40,6 +40,7 @@ __all__ = [
     "setup_logging",
     "setup_subprocess_logging",
     "subprocess_logging_env",
+    "text_shape",
     "use_library_logging",
     "uses_default_logging",
 ]
@@ -589,6 +590,16 @@ def _configure_logging(*, level: str, log_file: Path | None) -> str:
         # Once is enough: Typer installs its own hook before running the command that sets up logging.
         _previous_excepthook, sys.excepthook = sys.excepthook, _flush_logs_before_excepthook
     return renderer_name
+
+
+def text_shape(text: str) -> dict[str, int | bool]:
+    """Describe text without retaining it: empty text has zero lines; each LF adds a line, even at the end."""
+    return {
+        "chars": len(text),
+        "lines": text.count("\n") + 1 if text else 0,
+        "triple_backticks": text.count("```"),
+        "ascii": text.isascii(),
+    }
 
 
 def exception_frames(error: BaseException) -> list[str]:

@@ -9,7 +9,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from mindroom.llm.media import Image
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -141,14 +141,14 @@ class _BrightDataTools(Toolkit):
     def _make_request(self, payload: dict[str, Any]) -> str:
         import requests
 
-        if self.verbose:
-            logger.info("brightdata_request", url=payload["url"])
         response = requests.post(
             self.endpoint,
             headers=self.headers,
             data=json.dumps(payload),
             timeout=self.timeout,
         )
+        if self.verbose:
+            logger.info("brightdata_request", status_code=response.status_code)
         if response.status_code != 200:
             msg = f"Failed to scrape: {response.status_code} - {response.text}"
             raise RuntimeError(msg)
@@ -299,7 +299,7 @@ class _BrightDataTools(Toolkit):
                 search_url += "&" + "&".join(params)
 
         try:
-            logger.info("brightdata_search_engine", engine=engine, query=query)
+            logger.info("brightdata_search_engine", engine=engine, query_shape=text_shape(query))
             payload = {
                 "url": search_url,
                 "zone": self.serp_zone,

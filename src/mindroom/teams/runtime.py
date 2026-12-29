@@ -332,7 +332,7 @@ class _MemberRuns:
                 team_id=self.record.team_id,
                 member_id=member.id,
                 run_id=ctx.run_id,
-                exc_info=True,
+                error_type=type(error).__name__,
             )
             failed = await fail_unbuilt_run(
                 ctx,
@@ -411,7 +411,7 @@ class _MemberRuns:
                 team_id=self.record.team_id,
                 member_id=member.id,
                 run_id=run_id,
-                error=str(error),
+                error_type=type(error).__name__,
             )
         return next(run for run in self.record.ended_member_runs if run.run_id == run_id)
 
@@ -447,8 +447,12 @@ async def _drive_team(
             active_messages = messages if leader_messages is None else leader_messages
             try:
                 on_usage_updated(active_leader, active_messages)
-            except Exception:
-                logger.warning("team_usage_progress_hook_failed", team_id=record.team_id, exc_info=True)
+            except Exception as error:
+                logger.warning(
+                    "team_usage_progress_hook_failed",
+                    team_id=record.team_id,
+                    error_type=type(error).__name__,
+                )
 
         def note_leader_usage(state: LoopState) -> None:
             if isinstance(state.record, TeamRunRecord):

@@ -371,12 +371,13 @@ Count it grouped by `model_id` and alert when one model is retried far more ofte
 ### `agent_error`
 
 Logged each time an agent's or team's reply fails and the user gets an error message instead.
+A team reply failure has `error_shape` instead of `error`: character, line, and triple-backtick counts and an ASCII flag.
 
 | Field | Meaning |
 |-------|---------|
 | `agent` | Agent or team name |
 | `error_type` | Class name of the error that ended the reply |
-| `error` | The error's repr, with credentials redacted |
+| `error` | The error's repr, with credentials redacted, for individual agent replies |
 | `error_code` | MindRoom's code for a provider error that its type alone does not tell apart, such as `quota_exhausted` or `missing_api_key`, otherwise `null` |
 | `status_code` | HTTP status of a provider error, `401` for a credential failure MindRoom found before sending a request, or `null` when there is none or the error is not a provider error |
 | `provider` | Provider name of the model route for a provider error, otherwise `null` |

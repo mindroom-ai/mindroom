@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.authorization import get_available_responders_in_room
 from mindroom.config.agent import AgentConfig
@@ -173,16 +174,26 @@ class TestSelectAdHocTeamMode:
     @pytest.mark.asyncio
     async def test_select_team_mode_coordinate(self, mock_config, monkeypatch: pytest.MonkeyPatch):
         """Test AI correctly identifies coordination tasks (different subtasks)."""
-        model = _mode_model("coordinate", "Different agents handle different subtasks")
+        reasoning = "Invented mode explanation: 猫"
+        model = _mode_model("coordinate", reasoning)
         install_model_providers(monkeypatch, {"default": model})
-        result = await _select_team_mode_for_test(
-            "Send me an email then call me",
-            ["email", "phone"],
-            mock_config,
-        )
+        with capture_logs() as logs:
+            result = await _select_team_mode_for_test(
+                "Send me an email then call me",
+                ["email", "phone"],
+                mock_config,
+            )
 
         assert result == TeamMode.COORDINATE
         assert len(model.requests) == 1
+        assert [log for log in logs if log["event"] == "team_mode_decided"] == [
+            {
+                "event": "team_mode_decided",
+                "log_level": "info",
+                "mode": "coordinate",
+                "reasoning_shape": {"chars": len(reasoning), "lines": 1, "triple_backticks": 0, "ascii": False},
+            },
+        ]
 
     @pytest.mark.asyncio
     async def test_select_team_mode_collaborate(self, mock_config, monkeypatch: pytest.MonkeyPatch):

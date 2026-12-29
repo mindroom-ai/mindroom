@@ -227,7 +227,10 @@ def test_search_tools_skip_the_sdk_for_nonpositive_limits(
     assert baidu.baidu_search("coffee", max_results=requested_limit) == "[]"
 
 
-@pytest.mark.parametrize("error", [DDGSException("No results found."), TimeoutException("Backend timed out")])
+@pytest.mark.parametrize(
+    "error",
+    [DDGSException("Backend echoed invented-ddgs-query"), TimeoutException("Backend timed out")],
+)
 def test_ddgs_search_returns_structured_backend_errors(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
     """Backend errors keep the same JSON shape and effective query for both tools."""
     sdk = MagicMock()
@@ -235,10 +238,25 @@ def test_ddgs_search_returns_structured_backend_errors(monkeypatch: pytest.Monke
     sdk.__enter__.return_value.news.side_effect = error
     monkeypatch.setattr(ddgs_search_module, "DDGS", lambda **_kwargs: sdk)
     ddg = duckduckgo_tools()(modifier="site:example.com")
-    expected = {"error": type(error).__name__, "message": str(error), "query": "site:example.com coffee", "results": []}
+    query = "invented-ddgs-query"
+    effective = f"site:example.com {query}"
+    expected = {"error": type(error).__name__, "message": str(error), "query": effective, "results": []}
 
-    assert json.loads(ddg.duckduckgo_search("coffee", "web")) == expected
-    assert json.loads(ddg.duckduckgo_search("coffee", "news")) == expected
+    with capture_logs() as logs:
+        assert json.loads(ddg.duckduckgo_search(query, "web")) == expected
+        assert json.loads(ddg.duckduckgo_search(query, "news")) == expected
+
+    assert query not in repr(logs)
+    assert [log for log in logs if log["log_level"] == "error"] == [
+        {
+            "event": "DDGS search failed",
+            "log_level": "error",
+            "category": category,
+            "backend": "duckduckgo",
+            "error_type": type(error).__name__,
+        }
+        for category in ("text", "news")
+    ]
 
 
 def test_ddgs_search_tools_validation_and_toggles(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -497,7 +515,7 @@ def test_serper_error_paths_and_toggles(monkeypatch: pytest.MonkeyPatch) -> None
             httpx.Response(200, text="<html>not json</html>"),
             "Serper request failed: JSONDecodeError",
             "error",
-            {"exc_info": True},
+            {"error_type": "JSONDecodeError"},
             id="invalid-success-body",
         ),
     ],
@@ -509,9 +527,11 @@ def test_serper_http_error_logging(
     level: str,
     log_fields: dict[str, object],
 ) -> None:
-    """Serper surfaces safe error details and only logs tracebacks for unexpected errors."""
+    """Serper logs the request shape and safe error details, not the payload or traceback."""
+    query = "invented-serper-query"
 
-    def respond(_request: httpx.Request) -> httpx.Response:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["q"] == query
         if isinstance(outcome, httpx.ConnectError):
             raise outcome
         return outcome
@@ -519,10 +539,16 @@ def test_serper_http_error_logging(
     toolkit = serper_tools()(api_key="serper-test-key")
     with httpx.Client(transport=httpx.MockTransport(respond)) as client, capture_logs() as logs:
         monkeypatch.setattr(httpx, "post", client.post)
-        result = json.loads(toolkit.serper("web", query="python"))
+        result = json.loads(toolkit.serper("web", query=query))
 
     assert result == {"error": expected_error}
-    assert [log for log in logs if log["log_level"] != "debug"] == [
+    assert logs == [
+        {
+            "event": "Searching via Serper",
+            "log_level": "debug",
+            "endpoint": "search",
+            "query_shape": {"chars": len(query), "lines": 1, "triple_backticks": 0, "ascii": True},
+        },
         {"event": "Serper API error", "log_level": level, "endpoint": "search", **log_fields},
     ]
 

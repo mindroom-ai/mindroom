@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from pydantic import BaseModel, Field, HttpUrl
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -105,7 +105,11 @@ class _JinaReaderTools(Toolkit):
             content = response.json()
         except Exception as exc:
             error_msg = f"Error performing search: {exc}"
-            logger.exception("jina_search_query_failed", query=query, error=str(exc))
+            logger.error(  # noqa: TRY400
+                "jina_search_query_failed",
+                query_shape=text_shape(query),
+                error_type=type(exc).__name__,
+            )
             return error_msg
         else:
             return self._truncate_content(str(content))

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import interactive
 from mindroom.interactive_models import InteractiveSelection, interactive_prompt_from_content
@@ -548,17 +549,22 @@ Second question:
 
     def test_parse_and_format_interactive_ignores_invalid_options_shape(self) -> None:
         """Malformed option containers should not crash the interactive parser."""
-        response_text = """```interactive
-{
-    "question": "Which option?",
-    "options": "approve"
-}
-```"""
+        payload = '{"options": "invented-options-秘密"}'
+        response_text = f"```interactive\n{payload}\n```"
 
-        response = interactive.parse_and_format_interactive(response_text, extract_mapping=True)
+        with capture_logs() as logs:
+            response = interactive.parse_and_format_interactive(response_text, extract_mapping=True)
 
         assert response.formatted_text == response_text
         assert response.interactive_metadata is None
+        assert logs == [
+            {
+                "event": "Interactive JSON options must be a list",
+                "log_level": "warning",
+                "options_type": "str",
+                "json_shape": {"chars": len(payload), "lines": 1, "triple_backticks": 0, "ascii": False},
+            },
+        ]
 
     def test_parse_and_format_interactive_defaults_null_option_fields(self) -> None:
         """Explicit null option fields should use the same defaults as missing fields."""
@@ -717,7 +723,8 @@ Last question:
 
 Broken extra: ```interactive {"question": "Bad extra"}```"""
 
-        response = interactive.parse_and_format_interactive(response_text, extract_mapping=True)
+        with capture_logs() as logs:
+            response = interactive.parse_and_format_interactive(response_text, extract_mapping=True)
 
         assert "```interactive" not in response.formatted_text
         assert '"question": "Bad extra"' not in response.formatted_text
@@ -732,6 +739,18 @@ Broken extra: ```interactive {"question": "Bad extra"}```"""
             "\n"
             "Broken extra:"
         )
+        assert logs == [
+            {
+                "event": "Interactive block not parsed",
+                "log_level": "warning",
+                "response_shape": {
+                    "chars": len(response.formatted_text) + len(' ```interactive {"question": "Bad extra"}```'),
+                    "lines": 9,
+                    "triple_backticks": 2,
+                    "ascii": False,
+                },
+            },
+        ]
 
     def test_parse_and_format_interactive_defaults_null_question_text(self) -> None:
         """Explicit JSON null question text should use the default prompt."""
@@ -752,16 +771,42 @@ Broken extra: ```interactive {"question": "Bad extra"}```"""
 
     def test_parse_and_format_interactive_logs_warning_when_block_does_not_match(self) -> None:
         """Malformed interactive-looking blocks should log a warning."""
-        response_text = 'Malformed block: ```interactive {"question": "test"}```'
+        response_text = 'Malformed block: ```interactive {"question": "invented-marker-秘密"}```'
 
-        with patch.object(interactive.logger, "warning") as mock_warning:
+        with capture_logs() as logs:
             response = interactive.parse_and_format_interactive(response_text, extract_mapping=True)
 
         assert response.formatted_text == response_text
         assert response.interactive_metadata is None
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args == ("Interactive block not parsed",)
-        assert "interactive" in mock_warning.call_args.kwargs["preview"].lower()
+        assert logs == [
+            {
+                "event": "Interactive block not parsed",
+                "log_level": "warning",
+                "response_shape": {"chars": len(response_text), "lines": 1, "triple_backticks": 2, "ascii": False},
+            },
+        ]
+
+    def test_parse_and_format_interactive_logs_json_error_position_without_text(self) -> None:
+        """An invalid document keeps its formatting, and the log identifies only the syntax error's position."""
+        payload = '{"question": "invented-json-秘密",\n"options": ]}'
+        response_text = f"```interactive\n{payload}\n```"
+
+        with capture_logs() as logs:
+            response = interactive.parse_and_format_interactive(response_text, extract_mapping=True)
+
+        assert response.formatted_text == response_text
+        assert response.interactive_metadata is None
+        assert logs == [
+            {
+                "event": "Interactive JSON parse failed",
+                "log_level": "warning",
+                "error_type": "JSONDecodeError",
+                "line": 2,
+                "column": 12,
+                "position": payload.index("]"),
+                "json_shape": {"chars": len(payload), "lines": 2, "triple_backticks": 0, "ascii": False},
+            },
+        ]
 
     @pytest.mark.parametrize(
         "response_text",
@@ -805,18 +850,31 @@ interactive"""
         assert response.interactive_metadata is None
         mock_warning.assert_not_called()
 
-    @pytest.mark.parametrize("payload", ["[]", "true", "42"])
-    def test_parse_and_format_interactive_rejects_non_object_json_payloads(self, payload: str) -> None:
+    @pytest.mark.parametrize(
+        ("payload", "payload_type"),
+        [('["invented-list"]', "list"), ("true", "bool"), ("42", "int")],
+    )
+    def test_parse_and_format_interactive_rejects_non_object_json_payloads(
+        self,
+        payload: str,
+        payload_type: str,
+    ) -> None:
         """Interactive payloads must decode to objects."""
         response_text = f"```Interactive\n{payload}\n```"
 
-        with patch.object(interactive.logger, "warning") as mock_warning:
+        with capture_logs() as logs:
             response = interactive.parse_and_format_interactive(response_text, extract_mapping=True)
 
         assert response.formatted_text == response_text
         assert response.interactive_metadata is None
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args == ("Interactive JSON payload must be an object",)
+        assert logs == [
+            {
+                "event": "Interactive JSON payload must be an object",
+                "log_level": "warning",
+                "payload_type": payload_type,
+                "json_shape": {"chars": len(payload), "lines": 1, "triple_backticks": 0, "ascii": True},
+            },
+        ]
 
     @pytest.mark.asyncio
     async def test_add_reaction_buttons_uses_each_option_emoji(self, mock_client: AsyncMock) -> None:

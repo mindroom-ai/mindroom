@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agents import create_agent
 from mindroom.ai_runtime import queued_message_signal_context
@@ -1293,15 +1294,27 @@ async def test_a_failed_leader_request_answers_with_the_friendly_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    team = _team(
-        tmp_path,
-        monkeypatch,
-        leader=[_raises(ProviderError("validation failed in team", provider="Synthetic"))],
-    )
+    reason = "validation failed for invented-team-failure-猫"
+    error = ProviderError(reason, provider="Synthetic", status_code=400)
+    team = _team(tmp_path, monkeypatch, leader=[_raises(error)])
 
-    text = await team.respond()
+    with capture_logs() as logs:
+        text = await team.respond()
 
-    assert text == "[Team (GeneralAgent)] ⚠️ validation failed in team"
+    assert text == f"[Team (GeneralAgent)] ⚠️ {reason}"
+    assert "invented-team-failure" not in repr(logs)
+    assert [log for log in logs if log["event"] == "agent_error"] == [
+        {
+            "event": "agent_error",
+            "log_level": "error",
+            "agent": "Team (GeneralAgent)",
+            "error_type": "ProviderError",
+            "error_shape": {"chars": len(reason), "lines": 1, "triple_backticks": 0, "ascii": False},
+            "error_code": None,
+            "status_code": 400,
+            "provider": "Synthetic",
+        },
+    ]
     record, _members = team.stored_runs()
     # The turn driver stores the failed turn as its interrupted record, in the failed run's place.
     assert record.status is RunStatus.completed
@@ -1499,6 +1512,42 @@ async def test_a_denied_resume_shows_the_saved_document_before_the_member_answer
     assert published[0] == (0, paused.response_text)
     assert published[-1][1] == result.response_text
     assert "I did not touch it." in result.response_text
+
+
+@pytest.mark.asyncio
+async def test_ordinary_team_logs_keep_the_prompt_and_reply_shapes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = "invented-team-input-猫\n```\n" + "η" * 520 + "\n```"
+    answer_text = "invented-team-output-雪\n```\n" + "λ" * 540 + "\n```"
+    team = _team(tmp_path, monkeypatch, leader=[answer(answer_text)])
+
+    with capture_logs() as logs:
+        reply = await team.respond(message=prompt)
+
+    sent = render_prepared_messages_text([m for m in _leader(team).requests[0].messages if m.role != "system"])
+    assert prompt in sent
+    assert reply == f"{HEADER}\n**Team Consensus**:\n\n{answer_text}"
+    assert "invented-team-input" not in repr(logs)
+    assert "invented-team-output" not in repr(logs)
+    assert [
+        log for log in logs if log["event"].startswith(("executing_team_response", "team_prompt", "team_response"))
+    ] == [
+        {
+            "event": "executing_team_response",
+            "log_level": "info",
+            "agent_count": 1,
+            "mode": "coordinate",
+            "prompt_shape": {"chars": len(sent), "lines": sent.count("\n") + 1, "triple_backticks": 2, "ascii": False},
+        },
+        {
+            "event": "team_response_completed",
+            "log_level": "info",
+            "agents": ["GeneralAgent"],
+            "response_shape": {"chars": len(reply), "lines": 9, "triple_backticks": 2, "ascii": False},
+        },
+    ]
 
 
 @pytest.mark.asyncio

@@ -38,6 +38,7 @@ from mindroom.logging_config import (
     setup_logging,
     setup_subprocess_logging,
     subprocess_logging_env,
+    text_shape,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.redaction import REDACTED
@@ -47,6 +48,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
     from typing import TextIO
+
+
+@pytest.mark.parametrize(("text", "lines"), [("", 0), ("abc", 1), ("\n", 2), ("a\r\nb\n", 3), ("a\rb", 1)])
+def test_text_shape_line_convention(text: str, lines: int) -> None:
+    """Empty input has no lines, and LF counts even when trailing or part of CRLF."""
+    assert text_shape(text) == {"chars": len(text), "lines": lines, "triple_backticks": 0, "ascii": True}
 
 
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:

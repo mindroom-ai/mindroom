@@ -41,7 +41,7 @@ from mindroom.llm.messages import Message, render_transient_context, wake_prompt
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.model_usage import context_input_tokens_from_counts
@@ -125,7 +125,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_MAX_LOG_MESSAGE_LENGTH = 500  # Maximum length for messages in team response logs
 _MATRIX_TEAM_THREAD_HISTORY_RENDER_LIMITS = ThreadHistoryRenderLimits(
     max_messages=30,
     max_message_length=200,
@@ -688,13 +687,9 @@ class _TeamTurn:
             "executing_team_response",
             agent_count=len(members.requested_agent_names),
             mode=self.spec.mode.value,
+            prompt_shape=text_shape(prepared.prompt_text),
         )
         run_input = prepared.run_input()
-        logger.info(
-            "team_prompt_preview",
-            agents=members.display_names,
-            prompt_preview=prepared.prompt_text[:_MAX_LOG_MESSAGE_LENGTH],
-        )
         storage = bind_turn_session(run, replays=partial(self.replays, budget=run.model_call_budget))
         if run.model_call_budget is not None and run.model_call_budget.limit is not None:
             storage = replace(storage, before_persist=partial(self._before_persist_attempt, run))
@@ -768,7 +763,11 @@ class _TeamTurn:
                         shown = chunk.content
                         yield chunk
         except Exception as error:
-            logger.exception("team_response_failed", agents=attempt.members.display_names)
+            logger.error(  # noqa: TRY400
+                "team_response_failed",
+                agents=attempt.members.display_names,
+                error_type=type(error).__name__,
+            )
             text, error_info = self.failure_reply(error, attempt=attempt)
             yield AttemptResolved(
                 HandledAttempt(
@@ -880,12 +879,10 @@ class _TeamTurn:
         elif self.ctx.owner_run is not None:
             replayable_text = attempt.presentation.without_no_report_labels(replayable_text)
         logger.info(
-            "team_response_preview",
+            "team_response_completed",
             agents=attempt.members.display_names,
-            response_preview=rendered[:_MAX_LOG_MESSAGE_LENGTH],
+            response_shape=text_shape(rendered),
         )
-        if len(rendered) > _MAX_LOG_MESSAGE_LENGTH:
-            logger.debug("team_response_full", agents=attempt.members.display_names, response=rendered)
         return CompletedAttempt(
             response_text=terminal if terminal and terminal != shown else ("" if shown is not None else rendered),
             replayable_text=replayable_text,
@@ -954,6 +951,7 @@ class _TeamTurn:
             runtime_paths=self.runtime_paths,
             model_label=model_label,
             provider=provider,
+            shape_only=True,
         )
         text = f"[{self.ctx.entity_label}] {info.plain_text}" if self.ctx.entity_label else info.plain_text
         return text, info.to_wire(fallback=text)

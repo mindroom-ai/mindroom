@@ -3089,7 +3089,7 @@ A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the accoun
 Neither a proxy's HTTP `400` budget refusal nor an HTTP `402 Payment Required` response is retried.
 If no eligible fallback answers, the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again."
 The reply may also include redacted provider details, such as which spending budget was exhausted.
-The `agent_error` log line records the redacted error `repr` and carries `error_code` `quota_exhausted`.
+The `agent_error` log line carries `error_code` `quota_exhausted`.
 
 ## Stalled Streams
 
@@ -32056,12 +32056,13 @@ Count it grouped by `model_id` and alert when one model is retried far more ofte
 ### `agent_error`
 
 Logged each time an agent's or team's reply fails and the user gets an error message instead.
+A team reply failure has `error_shape` instead of `error`: character, line, and triple-backtick counts and an ASCII flag.
 
 | Field | Meaning |
 |-------|---------|
 | `agent` | Agent or team name |
 | `error_type` | Class name of the error that ended the reply |
-| `error` | The error's repr, with credentials redacted |
+| `error` | The error's repr, with credentials redacted, for individual agent replies |
 | `error_code` | MindRoom's code for a provider error that its type alone does not tell apart, such as `quota_exhausted` or `missing_api_key`, otherwise `null` |
 | `status_code` | HTTP status of a provider error, `401` for a credential failure MindRoom found before sending a request, or `null` when there is none or the error is not a provider error |
 | `provider` | Provider name of the model route for a provider error, otherwise `null` |

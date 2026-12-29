@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 from exa_py import ExaTimeoutError
 from exa_py.agent.types import AgentError, AgentGroundingCitation, AgentGroundingEntry, AgentOutput, AgentRun
+from structlog.testing import capture_logs
 
 from mindroom.tools import exa as exa_module
 
@@ -269,3 +271,37 @@ def test_exa_lookup_actions_option_whitelists_and_toggle_narrowing(monkeypatch: 
         enable_answer=False,
     )
     assert list(none_enabled.functions) == []
+
+
+def test_exa_verbose_search_does_not_log_result_text_or_exception_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even when Exa echoes the query in results or errors, only the tool output keeps that text."""
+    query = "invented-exa-query"
+    result = SimpleNamespace(url="https://example.com", title=None, author=None, published_date=None, text=query)
+    search = Mock(side_effect=[SimpleNamespace(results=[result]), ExaTimeoutError(query), RuntimeError(query)])
+    client = Mock(search_and_contents=search)
+    monkeypatch.setattr(
+        exa_module,
+        "_require_exa",
+        lambda: exa_module._ExaImports(exa_cls=Mock(return_value=client), timeout_error_cls=ExaTimeoutError),
+    )
+    toolkit = exa_module.exa_tools()(api_key="test-key", show_results=True, timeout=30)
+
+    with capture_logs() as logs:
+        output, timeout, failure = (toolkit.exa_lookup("search", query=query) for _ in range(3))
+
+    assert json.loads(output) == [{"url": "https://example.com", "text": query}]
+    assert timeout == failure == f"Error: {query}"
+    assert [call.args for call in search.call_args_list] == [(query,)] * 3
+    start = {
+        "event": "exa_search",
+        "log_level": "info",
+        "query_shape": {"chars": len(query), "lines": 1, "triple_backticks": 0, "ascii": True},
+    }
+    assert logs == [
+        start,
+        {"event": "exa_search_results", "log_level": "info", "result_chars": len(output)},
+        start,
+        {"event": "exa_search_timeout", "log_level": "error", "timeout": 30, "error_type": "ExaTimeoutError"},
+        start,
+        {"event": "exa_search_failed", "log_level": "error", "error_type": "RuntimeError"},
+    ]
