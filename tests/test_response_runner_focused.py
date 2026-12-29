@@ -98,7 +98,7 @@ from mindroom.hooks.types import (
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
 )
-from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -4178,9 +4178,13 @@ async def test_team_approval_resume_failure_logs_respect_reload(tmp_path: Path) 
 
     async def fail_resume(**kwargs: object) -> CompletedApprovalRun:
         inspect.signature(continue_paused_team_run).bind(**kwargs)
-        raise ProviderUnavailable(detail, provider="openai", status_code=503) from RuntimeError(
-            "Synthetic upstream failure",
-        )
+        raise ProviderUnavailable(
+            detail,
+            provider="openai",
+            status_code=503,
+            code=STREAM_STALLED,
+            provider_code="Synthetic upstream code",
+        ) from RuntimeError("Synthetic upstream failure")
 
     async with _resumed_streamable_approval(bot, requester_online=False, entity_kind="team") as claimed:
         live = bot.config.model_copy(deep=True)
@@ -4207,6 +4211,9 @@ async def test_team_approval_resume_failure_logs_respect_reload(tmp_path: Path) 
         assert entry.get("error") is None
         assert entry.get("failure_reason") is None
         assert not entry.get("exc_info")
+        assert "Synthetic upstream code" not in str(entry)
+        if event == "agent_error":
+            assert entry["error_code"] == STREAM_STALLED
 
 
 @pytest.mark.asyncio

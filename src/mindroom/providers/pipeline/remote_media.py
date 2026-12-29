@@ -111,15 +111,7 @@ async def _download(
             ssl_context_factory=httpx2.create_ssl_context,
         )
     except PublicFetchError as error:
-        if payload_vetoed():
-            logger.warning(
-                "remote_media_unavailable",
-                kind=kind,
-                status_code=error.status_code,
-                error_type=type(error).__name__,
-            )
-        else:
-            _log_unavailable(url, kind, error)
+        _log_unavailable(None if payload_vetoed() else url, kind, error)
         msg = f"The {kind} at a remote URL could not be downloaded for the model"
         raise InvalidRequest(msg, provider=provider, rejected_media=frozenset({media_id})) from error
     if not fetched.content:
@@ -128,13 +120,18 @@ async def _download(
     return fetched.content, canonical_mime_type(fetched.content_type)
 
 
-def _log_unavailable(url: str, kind: MediaKind, error: PublicFetchError) -> None:
-    """Log a failed download without repeating URL credentials, query, or fragment."""
-    logged_url = redact_url_credentials(url)
-    parsed = urlsplit(logged_url)
-    if not parsed.scheme or not parsed.netloc:
-        logged_url = None  # Relative URLs are not redacted by redact_url_credentials.
-    if error.status_code is not None:
-        logger.warning("remote_media_unavailable", kind=kind, url=logged_url, status_code=error.status_code)
+def _log_unavailable(url: str | None, kind: MediaKind, error: PublicFetchError) -> None:
+    """Log a failed download, omitting payload details if ``url`` is None."""
+    fields: dict[str, str | int | None]
+    if url is None:
+        fields = {"status_code": error.status_code, "error_type": type(error).__name__}
     else:
-        logger.warning("remote_media_unavailable", kind=kind, url=logged_url, error=str(error))
+        logged_url = redact_url_credentials(url)
+        parsed = urlsplit(logged_url)
+        # Relative URLs are not redacted by redact_url_credentials.
+        fields = {"url": logged_url if parsed.scheme and parsed.netloc else None}
+        if error.status_code is None:
+            fields["error"] = str(error)
+        else:
+            fields["status_code"] = error.status_code
+    logger.warning("remote_media_unavailable", kind=kind, **fields)

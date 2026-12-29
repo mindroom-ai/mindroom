@@ -7463,7 +7463,6 @@ visibility = ["mindroom.teams.runtime"]
 [[modules]]
 path = "mindroom.teams.runtime"
 depends_on = [
-    "mindroom.tool_system.runtime_context",
     "mindroom.agent_loop",
     "mindroom.history.request_messages",
     "mindroom.history.tool_output_lookup",

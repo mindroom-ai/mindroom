@@ -89,7 +89,7 @@ from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
-from mindroom.providers.registry import _fallback_chain, build_model_provider, build_single_model_provider
+from mindroom.providers.registry import build_model_provider, build_single_model_provider
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.usage.settlement import price_run_usage
@@ -1244,12 +1244,14 @@ def test_a_fallback_brings_its_own_chain_right_after_it(runtime_paths: RuntimePa
         },
     )
 
-    assert [model.name for model in _fallback_chain(config, runtime_paths, "merlin", binding=None)] == [
+    stage = _find_fallback_stage(build_model_provider(config, runtime_paths, "merlin"))
+    assert stage is not None
+    assert [model.name for model in stage.keywords["chain"]] == [
         "codex",
         "kimi",
         "bedrock",
     ]
-    assert _fallback_chain(config, runtime_paths, "kimi", binding=None) == ()
+    assert _find_fallback_stage(build_model_provider(config, runtime_paths, "kimi")) is None
 
 
 def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: RuntimePaths) -> None:
@@ -1261,14 +1263,15 @@ def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: Runt
 
     assert isinstance(chained, WrappedProvider)
     assert cast("partial[object]", chained.stage).func is connectivity_retry_stream
-    assert _find_fallback_stage(chained) is not None
+    stage = _find_fallback_stage(chained)
+    assert stage is not None
     assert isinstance(plain, WrappedProvider)
     assert cast("partial[object]", plain.stage).func is connectivity_retry_stream
     assert _find_fallback_stage(plain) is None
     assert isinstance(pinned, WrappedProvider)
     assert cast("partial[object]", pinned.stage).func is connectivity_retry_stream
     assert _find_fallback_stage(pinned) is None
-    [codex] = _fallback_chain(config, runtime_paths, "merlin", binding=None)
+    [codex] = stage.keywords["chain"]
     assert codex.build() is codex.build()
 
 
@@ -1277,10 +1280,12 @@ def test_a_fallback_keeps_the_reasoning_level_only_when_it_offers_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     built: list[str] = []
-    monkeypatch.setattr(
-        "mindroom.providers.registry._build_single_provider",
-        lambda _config, _paths, reference, **_kwargs: built.append(reference),
-    )
+
+    def build(_config: Config, _paths: RuntimePaths, reference: str, **_kwargs: object) -> _Model:
+        built.append(reference)
+        return _Model(reference, [])
+
+    monkeypatch.setattr("mindroom.providers.registry._build_single_provider", build)
     config = Config(
         models={
             "merlin": _synthetic(fallbacks=["codex", "bedrock"], levels=["medium", "high"]),
@@ -1289,10 +1294,13 @@ def test_a_fallback_keeps_the_reasoning_level_only_when_it_offers_it(
         },
     )
 
-    for model in _fallback_chain(config, runtime_paths, "merlin@high", binding=None):
+    stage = _find_fallback_stage(build_model_provider(config, runtime_paths, "merlin@high"))
+    assert stage is not None
+    assert built == ["merlin@high"]
+    for model in stage.keywords["chain"]:
         model.build()
 
-    assert built == ["codex@high", "bedrock"]
+    assert built == ["merlin@high", "codex@high", "bedrock"]
 
 
 @pytest.mark.parametrize(

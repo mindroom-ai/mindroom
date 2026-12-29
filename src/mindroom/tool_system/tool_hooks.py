@@ -715,6 +715,8 @@ def _record_answer(
     """Record a call that answered: a failed outcome always, as a failure; a success when LLM requests are logged."""
     config = resolved_context.current_config
     failed = _answered_failure(result)
+    if not failed and not config.debug.log_llm_requests:
+        return
     summary = _debug_summary(config, resolved_context.agent_name, failed=failed)
     arguments = {} if summary is not None else args
     if failed:
@@ -725,8 +727,6 @@ def _record_answer(
             timing=timing,
             **resolved_context.record_kwargs(),
         )
-        return
-    if not config.debug.log_llm_requests:
         return
     record_tool_success(
         tool_name=tool_name,

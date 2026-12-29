@@ -507,7 +507,7 @@ def log_reply_error(
         agent=agent_name or "agent",
         error_type=type(error).__name__,
         error=None if vetoed else repr(error),
-        error_code=provider_error.code if provider_error and not vetoed else None,
+        error_code=provider_error.code if provider_error else None,
         status_code=provider_error.status_code if provider_error else None,
         provider=provider_error.provider if provider_error else None,
     )

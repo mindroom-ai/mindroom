@@ -394,35 +394,37 @@ def _build_model_provider(
         msg = "The configured model stage does not match the publication"
         raise ModelStageError(msg)
     bound_scope = current_ai_policy_scope()
-    provider = _build_single_provider(
+    payload_vetoed = partial(
+        payload_logging_vetoed,
+        config,
+        execution_identity.agent_name if execution_identity is not None else None,
+        bound_scope=bound_scope,
+    )
+    build = partial(
+        _build_single_provider,
         config,
         runtime_paths,
-        model_name,
         execution_identity=execution_identity,
         purpose=purpose,
         bound_scope=bound_scope,
         binding=binding,
+        payload_vetoed=payload_vetoed,
     )
+    provider = build(model_name)
     chain = _fallback_chain(
         config,
         runtime_paths,
         model_name,
         execution_identity=execution_identity,
-        purpose=purpose,
         references=fallback_models,
-        binding=binding,
+        build_fallback=partial(build, fallback=True),
     )
     if chain:
         stage = partial(
             fallback_stream,
             model_name=model_name,
             chain=chain,
-            payload_vetoed=partial(
-                payload_logging_vetoed,
-                config,
-                execution_identity.agent_name if execution_identity else None,
-                bound_scope=bound_scope,
-            ),
+            payload_vetoed=payload_vetoed,
             cooldown_key=_cooldown_key(
                 config,
                 model_name,
@@ -517,37 +519,21 @@ def _fallback_chain(
     model_name: str,
     *,
     execution_identity: ToolExecutionIdentity | None = None,
-    purpose: AIPurpose = "chat",
     references: Sequence[str] | None = None,
-    binding: StageBinding | None,
+    build_fallback: Callable[[str], ModelProvider],
 ) -> tuple[ChainModel, ...]:
     """Return the models ``model_name`` falls back to, in configured order, each built only when first tried.
 
     A fallback runs at the reasoning level of a ``name@level`` reference when it offers that level, else at its default.
     """
-    bound_scope = current_ai_policy_scope()
     chain: list[ChainModel] = []
     for reference in fallback_references(config.models, model_name) if references is None else references:
         candidate = config.models[reference]
-        # Built once per chain, on its first failover, and logged at debug since that happens per request.
-        build = cache(
-            partial(
-                _build_single_provider,
-                config,
-                runtime_paths,
-                reference,
-                execution_identity=execution_identity,
-                fallback=True,
-                purpose=purpose,
-                bound_scope=bound_scope,
-                binding=binding,
-            ),
-        )
         chain.append(
             ChainModel(
                 reference,
                 candidate.context_window,
-                build,
+                cache(partial(build_fallback, reference)),
                 cooldown_key=_cooldown_key(
                     config,
                     reference,
@@ -629,6 +615,7 @@ def _build_single_provider(
     purpose: AIPurpose,
     bound_scope: AIPolicyScope | None,
     binding: StageBinding | None,
+    payload_vetoed: Callable[[], bool],
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
@@ -664,12 +651,7 @@ def _build_single_provider(
         model_name=model_name,
         configured_provider=model_config.provider,
         debug=lambda: (live_runtime_config() or config).debug,
-        payload_vetoed=partial(
-            payload_logging_vetoed,
-            config,
-            execution_identity.agent_name if execution_identity is not None else None,
-            bound_scope=bound_scope,
-        ),
+        payload_vetoed=payload_vetoed,
         storage_root=runtime_paths.storage_root,
         codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,
         claude_explicit_profile=(
