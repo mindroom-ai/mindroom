@@ -337,20 +337,18 @@ describe("Knowledge", () => {
 
     render(<Knowledge />);
 
-    await screen.findByText("Knowledge Bases");
+    await screen.findByText("Total Size: 123 B");
 
-    await waitFor(() => {
-      expect(vi.mocked(global.fetch)).toHaveBeenNthCalledWith(
-        1,
-        API_ENDPOINTS.knowledge.status("docs"),
-        undefined,
-      );
-      expect(vi.mocked(global.fetch)).toHaveBeenNthCalledWith(
-        2,
-        API_ENDPOINTS.knowledge.files("docs"),
-        undefined,
-      );
-    });
+    expect(vi.mocked(global.fetch)).toHaveBeenNthCalledWith(
+      1,
+      API_ENDPOINTS.knowledge.status("docs"),
+      undefined,
+    );
+    expect(vi.mocked(global.fetch)).toHaveBeenNthCalledWith(
+      2,
+      API_ENDPOINTS.knowledge.files("docs"),
+      undefined,
+    );
     expect(screen.getByText("Active: docs")).toBeInTheDocument();
   });
 
@@ -399,18 +397,18 @@ describe("Knowledge", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /beta/i }));
 
-    await waitFor(() => {
-      expect(vi.mocked(global.fetch)).toHaveBeenNthCalledWith(
-        1,
-        API_ENDPOINTS.knowledge.status("beta"),
-        undefined,
-      );
-      expect(vi.mocked(global.fetch)).toHaveBeenNthCalledWith(
-        2,
-        API_ENDPOINTS.knowledge.files("beta"),
-        undefined,
-      );
-    });
+    await screen.findByText("Total Size: 30 B");
+
+    expect(vi.mocked(global.fetch)).toHaveBeenNthCalledWith(
+      1,
+      API_ENDPOINTS.knowledge.status("beta"),
+      undefined,
+    );
+    expect(vi.mocked(global.fetch)).toHaveBeenNthCalledWith(
+      2,
+      API_ENDPOINTS.knowledge.files("beta"),
+      undefined,
+    );
     expect(screen.getByText("Active: beta")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Delete Active Base" }),
@@ -699,11 +697,12 @@ describe("Knowledge", () => {
       beta: { path: "./knowledge_docs/beta", watch: false },
       gamma: { path: "./knowledge_docs/gamma", watch: false },
     });
-    setKnowledgeApiMock({
+    const payloads = {
       alpha: sharedFilePayloads("alpha", 17),
       beta: sharedFilePayloads("beta", 29),
       gamma: sharedFilePayloads("gamma", 43),
-    });
+    };
+    setKnowledgeApiMock(payloads);
     const rejectedSave = deferredJsonResponse(
       { detail: "Cannot save the configuration now" },
       503,
@@ -760,8 +759,11 @@ describe("Knowledge", () => {
       );
       expect(screen.getByText("Active: gamma")).toBeInTheDocument();
 
+      // A different listing proves the post-save reload has finished.
+      payloads.gamma = sharedFilePayloads("gamma", 57);
       fireEvent.click(screen.getByRole("button", { name: "Save Settings" }));
-      await waitFor(() => expect(store.getState().isDirty).toBe(false));
+      await screen.findByText("Total Size: 57 B");
+      expect(store.getState().isDirty).toBe(false);
       expect(submittedConfigs).toHaveLength(2);
       expect(submittedConfigs[1]?.knowledge_bases).not.toHaveProperty("alpha");
       expect(store.getState().loadedConfig?.knowledge_bases).not.toHaveProperty(
