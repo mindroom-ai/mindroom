@@ -1269,6 +1269,105 @@ def test_access_logs_scrub_only_the_report_view_link(*, rendered: bool) -> None:
         assert output == f'127.0.0.1:8000 - "GET {safe} HTTP/1.1" 206 Partial Content'
 
 
+def test_outbound_httpx_get_logs_request_without_its_query(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The app's log sinks retain request diagnostics without changing the provider's input."""
+    monkeypatch.setenv("MINDROOM_LOG_FORMAT", "json")
+    setup_logging(level="INFO", runtime_paths=_runtime_paths(tmp_path))
+    query = "invented search 雪"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["term"] == query
+        return httpx.Response(200)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        response = client.get("https://search.example/esearch.fcgi", params={"term": query})
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+
+    assert response.status_code == 200
+    assert response.request.url.params["term"] == query
+    log_file = current_log_file()
+    assert log_file is not None
+    for output in (capsys.readouterr().err, log_file.read_text(encoding="utf-8")):
+        assert response.request.url.query.decode() not in output
+        assert query not in output
+        [event] = [record["event"] for line in output.splitlines() if (record := json.loads(line))["logger"] == "httpx"]
+        assert event == 'HTTP Request: GET https://search.example/esearch.fcgi "HTTP/1.1 200 OK"'
+
+
+@pytest.mark.parametrize(
+    ("logger_name", "template", "args", "expected"),
+    [
+        (
+            "urllib3.connectionpool",
+            '%s://%s:%s "%s %s %s" %s %s',
+            ("https", "search.example", 443, "GET", "/find?q=invented+search", "HTTP/1.1", 200, 0),
+            'https://search.example:443 "GET /find HTTP/1.1" 200 0',
+        ),
+        (
+            "urllib3.connectionpool",
+            "Retrying (%r) after connection broken by '%r': %s",
+            (0, OSError("invented search"), "/find?q=invented+search"),
+            "Retrying (0) after connection broken by ''OSError'': /find",
+        ),
+        (
+            "urllib3.connectionpool",
+            "Retry: %s",
+            ("/find?q=invented+search",),
+            "Retry: /find",
+        ),
+        *[
+            (
+                name,
+                "Redirecting %s -> %s",
+                ("/find?q=invented+search", "/next?q=invented+search"),
+                "Redirecting /find -> /next",
+            )
+            for name in ("urllib3.connectionpool", "urllib3.poolmanager")
+        ],
+        (
+            "urllib3.util.retry",
+            "Incremented Retry for (url='%s'): %r",
+            ("/find?q=invented+search", 1),
+            "Incremented Retry for (url='/find'): 1",
+        ),
+        (
+            "arxiv",
+            "Requesting page (first: %r, try: %d): %s",
+            (True, 0, "https://search.example/query?search_query=invented+search"),
+            "Requesting page (first: True, try: 0): https://search.example/query",
+        ),
+        (
+            "arxiv",
+            "Giving up (try %d): %s",
+            (1, ValueError("invented search")),
+            "Giving up (try 1): ValueError",
+        ),
+        (
+            "ddgs.ddgs",
+            "Error in engine %s: %r",
+            ("duckduckgo", ValueError("invented search")),
+            "Error in engine duckduckgo: 'ValueError'",
+        ),
+    ],
+)
+def test_outbound_sdk_log_records_keep_only_safe_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+    logger_name: str,
+    template: str,
+    args: tuple[object, ...],
+    expected: str,
+) -> None:
+    """Pinned SDKs can emit each of these records before control returns to the search tool."""
+    with caplog.at_level(logging.DEBUG, logger=logger_name):
+        logging.getLogger(logger_name).log(logging.DEBUG, template, *args)
+    assert caplog.messages == [expected]
+
+
 @pytest.mark.asyncio
 async def test_api_request_logs_record_paths_without_their_query(
     tmp_path: Path,

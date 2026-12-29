@@ -710,7 +710,9 @@ Last question:
 
     def test_parse_and_format_interactive_removes_unmatched_malformed_extra_blocks(self) -> None:
         """Malformed extra fences that do not match the parser regex should not leak after a valid block."""
-        response_text = """First question:
+        extra_fence = ' ```interactive {"question": "Bad extra"}```'
+        response_text = (
+            """First question:
 
 ```interactive
 {
@@ -721,7 +723,9 @@ Last question:
 }
 ```
 
-Broken extra: ```interactive {"question": "Bad extra"}```"""
+Broken extra:"""
+            + extra_fence
+        )
 
         with capture_logs() as logs:
             response = interactive.parse_and_format_interactive(response_text, extract_mapping=True)
@@ -744,7 +748,7 @@ Broken extra: ```interactive {"question": "Bad extra"}```"""
                 "event": "Interactive block not parsed",
                 "log_level": "warning",
                 "response_shape": {
-                    "chars": len(response.formatted_text) + len(' ```interactive {"question": "Bad extra"}```'),
+                    "chars": len(response.formatted_text) + len(extra_fence),
                     "lines": 9,
                     "triple_backticks": 2,
                     "ascii": False,

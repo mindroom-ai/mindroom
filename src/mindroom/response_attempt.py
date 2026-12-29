@@ -13,7 +13,7 @@ from mindroom.cancellation import (
     task_cancel_source_from_message,
 )
 from mindroom.final_delivery import Cancelled
-from mindroom.logging_config import bound_log_context
+from mindroom.logging_config import bound_log_context, exception_frames, text_shape
 from mindroom.matrix.presence import is_user_online
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.tool_system.events import StreamingLifecycleSuspensionError
@@ -206,7 +206,7 @@ class ResponseAttemptRunner:
 
     deps: ResponseAttemptDeps
 
-    async def run[T](self, request: ResponseAttemptRequest[T]) -> T | Cancelled:
+    async def run[T](self, request: ResponseAttemptRequest[T], *, shape_only_errors: bool = False) -> T | Cancelled:
         """Run one response coroutine as its reply span's attempt; return its result, or how a cancellation ended it.
 
         A process shutdown's cancellation raises instead: the successor runtime replays the turn.
@@ -258,12 +258,23 @@ class ResponseAttemptRunner:
             except StreamingLifecycleSuspensionError:
                 raise
             except Exception as error:
-                self.deps.logger.exception("Error during response generation", error=str(error))
+                self._log_generation_failure(error, shape_only=shape_only_errors)
                 # What failed around the attempt, such as recording its Stop button, must not leave the attempt
                 # running after its span ends, where a Stop no longer reaches it.
                 if not task.done():
                     await _forward_cancel_to_attempt_task(task, asyncio.CancelledError(), logger=self.deps.logger)
                 raise
+
+    def _log_generation_failure(self, error: Exception, *, shape_only: bool) -> None:
+        if shape_only:
+            self.deps.logger.error(
+                "Error during response generation",
+                error_type=type(error).__name__,
+                error_shape=text_shape(str(error)),
+                error_frames=exception_frames(error),
+            )
+        else:
+            self.deps.logger.exception("Error during response generation", error=str(error))
 
     async def _reply_event_while_running(
         self,

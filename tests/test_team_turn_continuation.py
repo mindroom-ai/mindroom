@@ -14,13 +14,16 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.final_delivery import Failed, FailureCause
 from mindroom.hooks.types import EnrichmentItem
+from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, TeamRunRecord
@@ -58,6 +61,8 @@ from tests.turn_model_helpers import turn_model
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from pathlib import Path
+
+    from mindroom.final_delivery import TurnEnding
 
 PROMPT = "Switch to the large model and finish the task."
 CONTINUATION_MARK = "MODEL SWITCH TOOL CALL COMPLETED"
@@ -271,19 +276,49 @@ async def test_an_after_call_switch_rebuilds_the_leader_and_members_on_the_new_m
     assert len(team.models["large"].requests) == 4
 
 
+def _assert_team_resume_error(failed: TurnEnding, logs: list[dict[str, Any]], *, message: str) -> None:
+    assert isinstance(failed, Failed)
+    assert failed.cause is FailureCause.ERROR
+    assert failed.detail is not None
+    assert message.splitlines()[0] in failed.detail
+    assert failed.error_info is not None
+    assert failed.error_info["status_code"] == 400
+    assert message.splitlines()[0] not in repr(logs)
+    shape = {"chars": len(message), "lines": 2, "triple_backticks": 0, "ascii": False}
+    events = {event["event"]: event for event in logs}
+    generation = events["Error during response generation"]
+    assert generation["error_shape"] == shape
+    assert generation["error_frames"]
+    assert "exc_info" not in generation
+    assert events["Error in response delivery"]["failure_reason_shape"] == shape
+    assert events["agent_error"]["error_shape"] == shape
+    assert events["agent_error"]["provider"] == "Synthetic"
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("leader_fails", [False, True], ids=["finishes", "provider-error"])
 async def test_a_switch_after_an_approval_applies_from_the_next_message_and_says_so(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probe: type[ProbeToolkit],
+    *,
+    leader_fails: bool,
 ) -> None:
     """A resumed team reply cannot continue on another model, so the switch must neither stop it nor promise that."""
+    message = "Invented provider echo \n秘密"
+
+    async def fail_leader() -> None:
+        raise InvalidRequest(message, provider="Synthetic", status_code=400)
+
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     team = _team(
         tmp_path,
         monkeypatch,
-        default=[delegate("call-team", "general", "Touch it"), answer("Finished the task.")],
+        default=[
+            delegate("call-team", "general", "Touch it"),
+            [Await(fail_leader)] if leader_fails else answer("Finished the task."),
+        ],
         general=[
             calls(tool_call("touch", "call-touch", label="approved")),
             calls(_switch("after-toolcall")),
@@ -347,6 +382,12 @@ async def test_a_switch_after_an_approval_applies_from_the_next_message_and_says
         patch("mindroom.reply_turn.request.typing_indicator", _noop_typing),
     ):
         async with resumed_approval(bot, continuation) as claimed:
+            if leader_fails:
+                with capture_logs() as logs:
+                    failed = await runner.approvals._run_claimed_approval_lifecycle(claimed, target=team.runtime.target)
+                _assert_team_resume_error(failed, logs, message=message)
+                assert probe.calls == ["approved"]
+                return
             result = await runner.approvals._continue_entity_call(
                 claimed,
                 request=_plain_request(team.runtime.target, source_event_id="$source"),

@@ -7094,6 +7094,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.cancellation",
     "mindroom.memory.functions",
+    "mindroom.logging_config",
 ]
 visibility = [
     "mindroom.bot",

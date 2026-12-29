@@ -290,15 +290,23 @@ def test_telegram_uploads_media_as_multipart(
 
 
 @pytest.mark.parametrize("status", [200, 429])
-def test_telegram_redacts_api_error_description(telegram_http: _TelegramHTTP, status: int) -> None:
-    """Telegram error envelopes get the same sanitized result regardless of HTTP status."""
+def test_telegram_redacts_api_error_description(
+    telegram_http: _TelegramHTTP,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+) -> None:
+    """Telegram masks the token in both its error result and HTTP request log."""
     error = {"ok": False, "error_code": 429, "description": f"Retry {_TELEGRAM_KEY}"}
     telegram_http[1].append(httpx.Response(status, json=error))
     tools = telegram_tools()(token=_TELEGRAM_KEY, chat_id="1234")
-    assert json.loads(tools.telegram_send("message", message="Hello")) == {
-        "status": "error",
-        "message": "Telegram API error (429): Retry [REDACTED]",
-    }
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        assert json.loads(tools.telegram_send("message", message="Hello")) == {
+            "status": "error",
+            "message": "Telegram API error (429): Retry [REDACTED]",
+        }
+    [request_log] = [record.getMessage() for record in caplog.records if record.name == "httpx"]
+    assert _TELEGRAM_KEY not in request_log
+    assert request_log.startswith("HTTP Request: POST https://api.telegram.org/bot[REDACTED]/sendMessage ")
 
 
 @pytest.mark.parametrize(

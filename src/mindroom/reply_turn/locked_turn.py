@@ -42,6 +42,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.goal_admission import finish_goal_turn
 from mindroom.judgment.conversation import conversation_context_before_sources
+from mindroom.logging_config import text_shape
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
@@ -261,15 +262,6 @@ class LockedTurns:
                 orchestrator.budgets.response_finished(requester_id, cost_usd, started_at)
 
         return notify
-
-    def _log_delivery_failure(self, *, response_kind: str, error: Exception) -> None:
-        """Log one response delivery failure with its raw error text; the attempt runner logged its traceback."""
-        self.deps.logger.error(
-            "Error in response delivery",
-            response_kind=response_kind,
-            failure_reason=str(error),
-            error_type=error.__class__.__name__,
-        )
 
     def thread_summary_message_count_hint(self, request: ResponseRequest) -> int:
         """Return the thread's size after this reply, counted from the request's visible history; it can over-count."""
@@ -565,6 +557,7 @@ class LockedTurns:
         A process shutdown raises, and so does a cancellation of this task, after which the caller still settles the
         turn as cancelled.
         """
+        shape_only_errors = response_kind == "team"
         try:
             # The attempt runs against the event the turn already adopted.
             attempt = await self._run_cancellable_response(
@@ -573,6 +566,7 @@ class LockedTurns:
                 existing_event_id=existing_event_id(request),
                 user_id=request.progress_requester_id,
                 show_stop_button=request.contact is None,
+                shape_only_errors=shape_only_errors,
             )
         except ResponsePausedForApproval as error:
             if approval_suspension_handler is None:
@@ -594,14 +588,23 @@ class LockedTurns:
                 # A failure before the participation decision stays quiet.
                 self.deps.logger.exception("Response skipped before participation", error=str(error))
                 return participation_silence(participation)
-            self._log_delivery_failure(response_kind=response_kind, error=error)
+            self._log_delivery_failure(response_kind=response_kind, error=error, shape_only=shape_only_errors)
             if isinstance(error, PausePresentationError):
                 # The run paused, but its reply could not show the pause: no approval exists for it.
                 return FinalDeliveryOutcome(ending=Failed(FailureCause.APPROVAL_NOT_STARTED))
-            return self._failed_attempt_outcome(error)
+            return self._failed_attempt_outcome(error, shape_only_errors=shape_only_errors)
         return FinalDeliveryOutcome(ending=attempt) if isinstance(attempt, Cancelled) else attempt
 
-    def _failed_attempt_outcome(self, error: Exception) -> FinalDeliveryOutcome:
+    def _log_delivery_failure(self, *, response_kind: str, error: Exception, shape_only: bool) -> None:
+        """Record the delivery failure without a second traceback or raw text for a team."""
+        self.deps.logger.error(
+            "Error in response delivery",
+            response_kind=response_kind,
+            error_type=type(error).__name__,
+            **({"failure_reason_shape": text_shape(str(error))} if shape_only else {"failure_reason": str(error)}),
+        )
+
+    def _failed_attempt_outcome(self, error: Exception, *, shape_only_errors: bool) -> FinalDeliveryOutcome:
         """Classify a delivery or resumed-run exception into a failed outcome with structured ``error_info``."""
         # A stream's failure wraps the error the reader should see.
         shown = error.error if isinstance(error, StreamingDeliveryError) else error
@@ -620,6 +623,7 @@ class LockedTurns:
             runtime_paths=self.deps.runtime_paths,
             model_label=model_label,
             provider=provider,
+            shape_only=shape_only_errors,
         )
         detail = info.plain_text if is_approval_resume else failure_text(shown)
         return FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR, detail, error_info=info.to_wire()))
@@ -912,6 +916,7 @@ class LockedTurns:
         existing_event_id: str | None,
         user_id: str | None,
         show_stop_button: bool,
+        shape_only_errors: bool,
     ) -> FinalDeliveryOutcome | Cancelled:
         """Run one response-generation attempt with cancellation support; return what it delivered, or its cancellation."""
         handle = current_span()
@@ -935,6 +940,7 @@ class LockedTurns:
                 user_id=user_id,
                 span=self._span_attempt(handle),
             ),
+            shape_only_errors=shape_only_errors,
         )
 
     def _span_attempt(self, handle: SpanHandle) -> SpanAttempt:

@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import TextIO
 
+    import httpx
+    import httpx2
     from structlog.typing import ExceptionRenderer, ExcInfo, Processor
 
     from mindroom.constants import RuntimePaths
@@ -141,6 +143,62 @@ def _scrub_request_record(record: logging.LogRecord) -> bool:
             start, end = request.span("target")
             record.msg = message[:start] + _scrub_request_target(request["target"]) + message[end:]
             record.args = ()
+    return True
+
+
+def _scrub_httpx_request_record(record: logging.LogRecord) -> bool:
+    """Remove the query without changing the URL type used by existing path-token filters."""
+    if record.msg == 'HTTP Request: %s %s "%s %d %s"' and isinstance(record.args, tuple) and len(record.args) == 5:
+        method, url, version, status, reason = record.args
+        target = cast("httpx.URL | httpx2.URL", url).copy_with(query=None)
+        record.args = (method, target, version, status, reason)
+    return True
+
+
+# Pinned urllib3, arxiv and DDGS emit these templates with query-bearing URL/target or exception arguments.
+# Each rule lists only the URL positions; exception arguments are recognized by type.
+_SDK_LOG_TARGETS: dict[str, dict[str, tuple[int, ...]]] = {
+    "urllib3.connectionpool": {
+        '%s://%s:%s "%s %s %s" %s %s': (4,),
+        "Retrying (%r) after connection broken by '%r': %s": (2,),
+        "Retry: %s": (0,),
+        "Redirecting %s -> %s": (0, 1),
+    },
+    "urllib3.poolmanager": {"Redirecting %s -> %s": (0, 1)},
+    "urllib3.util.retry": {"Incremented Retry for (url='%s'): %r": (0,)},
+    "arxiv": {
+        "Requesting page (first: %r, try: %d): %s": (2,),
+        "Got error (try %d): %s": (),
+        "Giving up (try %d): %s": (),
+        "Malformed feed; consider handling: %s": (),
+    },
+    "ddgs.ddgs": {"Error in engine %s: %r": ()},
+}
+
+
+def _sdk_error_label(error: BaseException, logger_name: str) -> str:
+    error_type = type(error).__name__
+    if logger_name == "arxiv":
+        from arxiv import HTTPError  # noqa: PLC0415 - keep the optional SDK out of logging startup
+
+        if isinstance(error, HTTPError):
+            return f"{error_type} (HTTP {error.status})"
+    return error_type
+
+
+def _scrub_sdk_request_record(record: logging.LogRecord) -> bool:
+    """Scrub only the query and error arguments of known outbound request records."""
+    if isinstance(record.msg, str) and isinstance(record.args, tuple):
+        targets = _SDK_LOG_TARGETS[record.name].get(record.msg)
+        if targets is not None:
+            record.args = tuple(
+                str(arg).partition("?")[0]
+                if index in targets
+                else _sdk_error_label(arg, record.name)
+                if isinstance(arg, BaseException)
+                else arg
+                for index, arg in enumerate(record.args)
+            )
     return True
 
 
@@ -654,3 +712,7 @@ if not structlog.is_configured():
 logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
 logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
 logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)
+for _httpx_logger in ("httpx", "httpx2"):
+    logging.getLogger(_httpx_logger).addFilter(_scrub_httpx_request_record)
+for _sdk_logger in _SDK_LOG_TARGETS:
+    logging.getLogger(_sdk_logger).addFilter(_scrub_sdk_request_record)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import tempfile
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -149,6 +150,33 @@ def test_search_and_page_bounds(
 
     zero_pages = json.loads(toolkit.arxiv_read_papers(["math/0211159v1"], pages_to_read=0))
     assert zero_pages[0]["content"] == []
+
+
+def test_arxiv_retry_logs_keep_http_status_without_the_query(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Exercise the SDK's actual page and retry logs without sending a request externally."""
+    query = "invented search 雪"
+
+    def send(_session: requests.Session, request: requests.PreparedRequest, **_kwargs: object) -> requests.Response:
+        assert request.url is not None
+        assert parse_qs(urlparse(request.url).query)["search_query"] == [query]
+        response = requests.Response()
+        response.status_code = 429
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    client = arxiv.Client(delay_seconds=0, num_retries=1)
+    with caplog.at_level(logging.DEBUG, logger="arxiv"), pytest.raises(arxiv.HTTPError, match="HTTP 429"):
+        list(client.results(arxiv.Search(query=query)))
+
+    assert caplog.messages == [
+        "Requesting page (first: True, try: 0): https://export.arxiv.org/api/query",
+        "Got error (try 0): HTTPError (HTTP 429)",
+        "Requesting page (first: True, try: 1): https://export.arxiv.org/api/query",
+        "Giving up (try 1): HTTPError (HTTP 429)",
+    ]
 
 
 @pytest.mark.usefixtures("arxiv_http")
