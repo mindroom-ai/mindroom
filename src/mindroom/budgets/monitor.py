@@ -41,7 +41,14 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["BudgetMonitor", "budget_allows_model_fallback", "budget_fallback_model", "budget_model", "budget_user_id"]
+__all__ = [
+    "BudgetCost",
+    "BudgetMonitor",
+    "budget_allows_model_fallback",
+    "budget_fallback_model",
+    "budget_model",
+    "budget_user_id",
+]
 
 # A fresh quote is evaluated synchronously and is never retained by the monitor.
 type BudgetCost = float | Callable[[Config], float | None] | None
@@ -372,7 +379,7 @@ class BudgetMonitor:
             self._request_scan()
             return
         amount = cost_usd(config) if callable(cost_usd) else cost_usd
-        if amount is None or (quote is not None and quote.session_id is None):
+        if not isinstance(amount, (int, float)) or (quote is not None and quote.session_id is None):
             self._request_scan()
             return
         if self._adjustment_month != month:
