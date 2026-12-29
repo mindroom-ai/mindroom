@@ -78,7 +78,7 @@ class MediaRoute:
     model_id: str
     endpoint: str | None
     protocol: str | None
-    azure_route: tuple[str | None, str | None] | None
+    media_azure_route: tuple[str | None, str | None] | None
 
 
 # Learned WebP limits live for the process only; a provider may add support at any time.

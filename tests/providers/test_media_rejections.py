@@ -1013,6 +1013,32 @@ async def test_learned_azure_media_rejection_stays_on_the_effective_route(tmp_pa
     assert [sends(wire.body(i), b"RIFF clip") for i in range(4)] == [True, False, True, False]
 
 
+@pytest.mark.asyncio
+async def test_learned_azure_media_rejection_stays_on_the_effective_proxy(tmp_path: Path) -> None:
+    """A null resource override lets different proxy endpoints serve the same Azure model body."""
+    reply = FAMILIES["openai_chat"].reply
+    wire = Wire(_rejected({"message": "This model does not support video input"}), reply(), reply(), reply())
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, videos=[Video(content=b"clip")])])
+
+    for index, host in enumerate(("first.test", "second.test", "first.test")):
+        root = tmp_path / str(index)
+        root.mkdir()
+        config = {
+            "provider": "azure",
+            "id": "same-model",
+            "api_key": "test-key",
+            "extra_kwargs": {
+                "azure_endpoint": "https://resource.openai.azure.com",
+                "client_params": {"azure_endpoint": None, "base_url": f"https://{host}/v1"},
+            },
+        }
+        adapter = openai_family_adapter(config, root, wire.respond)
+        assert (await complete(pipeline_provider(adapter), request)).content == "ok"
+
+    assert [sent.url.host for sent in wire.requests] == ["first.test", "first.test", "second.test", "first.test"]
+    assert [sends(wire.body(i), b"clip") for i in range(4)] == [True, False, True, False]
+
+
 def _webp_photo(*, animated: bool = False) -> Image:
     from PIL import Image as PILImage  # noqa: PLC0415
 

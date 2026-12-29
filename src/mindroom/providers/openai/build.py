@@ -512,11 +512,9 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     if route_key in {"openrouter", "zai"} and not api_key:
         logger.warning("No API key found in environment or CredentialsManager", provider=route_key)
     base_url = _route_base_url(route_key, settings.client_params, settings.base_url, runtime.runtime_paths)
-    endpoint = (
-        (settings.client_params or {}).get("azure_endpoint") or settings.azure_endpoint or base_url
-        if route_key == "azure"
-        else base_url
-    )
+    endpoint = base_url
+    if route_key == "azure" and not endpoint:
+        endpoint = (settings.client_params or {}).get("azure_endpoint", settings.azure_endpoint)
     identity = model_identity(model_config, endpoint=endpoint.rstrip("/") if endpoint else None)
     sent_model_id = settings.sent_model_id(
         identity.id,
