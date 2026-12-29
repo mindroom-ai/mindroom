@@ -24,21 +24,24 @@ from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.llm.errors import RateLimited
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, RateLimited
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted
+from mindroom.llm.provider import ModelIdentity, TextDelta, ToolCallReady, TurnCompleted
+from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.redaction import REDACTION_FAILED
 from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import openai_compat_app
-from tests.scripted_agent_helpers import registered_probe_tools
+from tests.scripted_agent_helpers import raising, registered_probe_tools
 from tests.support.turn_mocks import install_model_providers
 from tests.test_api_run_service import PERSON, api_run_runtime, gated_run_config, run_config, wait_approvals, wait_ended
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.config.main import Config
 
 
 @pytest.mark.asyncio
@@ -118,9 +121,70 @@ async def test_run_http_settles_known_usage_without_recount(
         assert monitor._spend_usd(PERSON) == pytest.approx(0.12 if priced else 0.0)
 
 
+def _waiting_cancel_models(
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    dispatched: asyncio.Event,
+    *,
+    mode: str,
+) -> dict[str, ScriptedModel]:
+    """Build tracked dispatches with optional quota failover before the saved approval pause."""
+    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
+    mixed = mode.startswith("mixed") or mode == "missing"
+    missing = mode == "missing"
+    if mixed:
+        config.models["default"].fallbacks = ["quota-fallback"]
+        config.models["quota-fallback"] = ModelConfig(
+            provider="ollama",
+            id="quota-fallback",
+            pricing=config.models["default"].pricing if missing else None,
+        )
+    config.budgets = BudgetsConfig(monthly_limit_usd=0.10, fallback_model="fallback")
+
+    async def hold() -> None:
+        dispatched.set()
+        await asyncio.Future()
+
+    read = tool_call("read_file", "read", path="note")
+    first = tool_call("inspect", "inspect", path="note") if mixed else read
+    next_answer = answer("Under cap.", usage(0, 0))
+    turns = [calls(first, metrics=usage(120_000, 0))]
+    if mixed:
+        quota = ProviderError("quota", provider="Ollama", status_code=429, code=QUOTA_EXHAUSTED)
+        turns.append([raising(quota)])
+    turns.append([Await(hold)] if mode == "running" else next_answer)
+    primary = ScriptedModel(turns, identity=ModelIdentity(id="test-model", provider="Ollama"))
+    models = {
+        "default": primary,
+        "fallback": ScriptedModel(
+            [answer("Fallback.", usage(0, 0)) for _ in range(2)],
+            identity=ModelIdentity(id="fallback", provider="Ollama"),
+        ),
+    }
+    if mixed:
+        paused = (
+            [
+                ToolCallReady(read),
+                TurnCompleted(message=Message(role="assistant", tool_calls=[read]), stop_reason="tool_use"),
+            ]
+            if missing
+            else calls(read, metrics=usage(1_000, 100))
+        )
+        models["quota-fallback"] = ScriptedModel(
+            [paused, answer("Under cap.", usage(0, 0))],
+            identity=ModelIdentity(id="quota-fallback", provider="Ollama"),
+        )
+    monkeypatch.setattr(
+        provider_registry,
+        "_build_single_provider",
+        lambda _config, _paths, model, **_kwargs: pipeline_provider(models[model]),
+    )
+    return models
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("mode", ["waiting", "waiting-scanned", "running"])
+@pytest.mark.parametrize("mode", ["waiting", "waiting-scanned", "running", "mixed", "mixed-scanned", "missing"])
 async def test_run_http_cancel_settles_only_the_waiting_pause(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -137,37 +201,13 @@ async def test_run_http_cancel_settles_only_the_waiting_pause(
     )
     config = gated_run_config()
     config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
-    config.models["fallback"] = ModelConfig(provider="ollama", id="fallback")
-    config.budgets = BudgetsConfig(monthly_limit_usd=0.10, fallback_model="fallback")
+    dispatched = asyncio.Event()
+    models = _waiting_cancel_models(config, monkeypatch, dispatched, mode=mode)
+    mixed = "quota-fallback" in models
     monitor = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
     await monitor._scan(requested=True)
     app = openai_compat_app(paths, budget_monitor=monitor)
     app.include_router(router)
-    dispatched = asyncio.Event()
-
-    async def hold() -> None:
-        dispatched.set()
-        await asyncio.Future()
-
-    primary = ScriptedModel(
-        [
-            calls(tool_call("read_file", "a", path="note"), metrics=usage(120_000, 0)),
-            [Await(hold)] if mode == "running" else answer("Unexpected primary.", usage(0, 0)),
-        ],
-        identity=ModelIdentity(id="test-model", provider="Ollama"),
-    )
-    install_model_providers(
-        monkeypatch,
-        {
-            "default": pipeline_provider(primary),
-            "fallback": pipeline_provider(
-                ScriptedModel(
-                    [answer("Fallback.", usage(0, 0)) for _ in range(2)],
-                    identity=ModelIdentity(id="fallback", provider="Ollama"),
-                ),
-            ),
-        },
-    )
     async with (
         api_run_runtime(tmp_path, paths, app=app, config=config) as (_, _, service),
         httpx.AsyncClient(
@@ -191,27 +231,37 @@ async def test_run_http_cancel_settles_only_the_waiting_pause(
                     await client.post(f"{path}/approvals/{approval['approval_id']}", json={"decision": "approved"})
                 ).raise_for_status()
                 await asyncio.wait_for(dispatched.wait(), 8)
-            if mode == "waiting-scanned":
+            if mode.endswith("-scanned"):
                 await monitor._scan(requested=True)
-            assert monitor._spend_usd(PERSON) == pytest.approx(0.12 if mode == "waiting-scanned" else 0.0)
+            assert monitor._spend_usd(PERSON) == pytest.approx(0.12 if mode.endswith("-scanned") else 0.0)
             response = await client.post(f"{path}/cancel")
             assert response.status_code == 200, response.text
             cancelled = response.json()
             assert cancelled["state"] == "cancelled"
             if mode == "running":
-                assert (len(primary.requests), monitor._spend_usd(PERSON), monitor._wake.is_set()) == (2, 0.0, True)
+                assert (len(models["default"].requests), monitor._spend_usd(PERSON), monitor._wake.is_set()) == (
+                    2,
+                    0.0,
+                    True,
+                )
                 return
-            assert cancelled["cost_usd"] == pytest.approx(0.12)
+            assert cancelled["cost_usd"] == (None if mixed else pytest.approx(0.12))
+            assert len(models["default"].requests) == (2 if mixed else 1)
+            if mixed:
+                assert len(models["quota-fallback"].requests) == 1
             assert (await client.post(f"{path}/cancel")).json() == cancelled
             for scanned in (False, True):
                 if scanned:
+                    monitor._wake.clear()
                     await monitor._scan(requested=True)
                 next_run = await client.post("/v1/runs", json=request)
                 assert next_run.status_code == 202, next_run.text
                 ended = await client.get(f"/v1/runs/{next_run.json()['id']}/events")
-                assert 'event: message\ndata: {"text": "Fallback."}' in ended.text, ended.text
-                assert (monitor._spend_usd(PERSON), monitor._wake.is_set()) == (pytest.approx(0.12), False)
-            assert len(primary.requests) == 1
+                unknown = mode == "missing" and not scanned
+                output = "Under cap." if unknown else "Fallback."
+                assert f"event: message\ndata: {json.dumps({'text': output})}" in ended.text, ended.text
+                assert monitor._spend_usd(PERSON) == pytest.approx(0.0 if unknown else 0.12)
+                assert monitor._wake.is_set() is unknown
 
 
 @pytest.mark.asyncio
