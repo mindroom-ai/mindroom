@@ -12,7 +12,6 @@ import pytest
 
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
@@ -34,7 +33,6 @@ from mindroom.reply_lifecycle import ReplyState, SpanKind
 from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
 from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
-from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_jobs.instances import tool_job_instance
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.turn_record import SourceDisposition
@@ -481,16 +479,13 @@ async def test_approval_matches_the_exact_saved_workflow_call(
         assert "requires tool approval" in turn.homeserver.bodies[-1]
 
 
-@pytest.mark.parametrize("fenced", [None, "thread", "budget"], ids=["unchanged", "thread-fence", "budget-fence"])
 async def test_bot_replacement_replays_the_running_workflow_without_relaunching_it(
     direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
-    fenced: str | None,
 ) -> None:
     """A bot replacement hands off the reply without stopping the orchestrator or the script."""
     turn, stack = direct
     plans, _ = _planner(turn)
-    thread_id = "$event" if fenced == "thread" else None
-    task = await _start(turn, stack, thread_id=thread_id)
+    task = await _start(turn, stack)
     run = stack.store.get_run(stack.run_id)
     assert turn.bot.orchestrator.running
 
@@ -501,26 +496,9 @@ async def test_bot_replacement_replays_the_running_workflow_without_relaunching_
     assert stack.store.get_run(run.run_id).state is WorkflowRunState.RUNNING
     assert await turn.pending()
 
-    config = turn.bot.config
-    if fenced is not None:
-        config.models["excluded"] = ModelConfig(provider="openai", id="excluded")
-        config.agents[turn.bot.agent_name].allowed_models = [config.agents[turn.bot.agent_name].model]
-    if fenced == "thread":
-        assert thread_id is not None
-        set_thread_model_override(
-            turn.runner.deps.runtime_paths,
-            thread_id=thread_id,
-            model_name="excluded",
-            entity_names=(turn.bot.agent_name,),
-            config=config,
-        )
-    elif fenced == "budget":
-        config.models[config.agents[turn.bot.agent_name].model].pricing = ModelPricing(input=1, output=1)
-        config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="excluded")
-
     turn.bot._reply_runtime.generation += "-replacement"
     await turn.bot._reply_runtime.start()
-    replay = asyncio.create_task(turn.runner.generate_response(_plain_request(_target(thread_id=thread_id))))
+    replay = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
     await stack.until(lambda: stack.engine.attended(run.owner))
     await stack.finish_attempt("Saved answer")
     await asyncio.wait_for(replay, SETTLE_TIMEOUT_SECONDS)

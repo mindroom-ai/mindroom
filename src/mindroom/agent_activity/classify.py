@@ -303,6 +303,7 @@ _TEXT_ERROR_PREFIXES = {
     "serpapi": ("Error searching for the query ",),
     "sleep": ("Sleep duration must be between ",),
     "spider": ("Error: ", "Error fetching results from spider: ", "Error fetching content from spider: "),
+    "tinyfish": ("Error: ",),
     "todo": ("Error: ", "Invalid status '", "Invalid priority '"),
     "twilio": ("Twilio rejected the SMS (HTTP ",),
     "unsplash": ("Error: ", "Error executing Unsplash "),
@@ -346,7 +347,7 @@ _JSON_ERROR_TOOLKITS = (
     | _TAGGED_STATUS_TOOLKITS
     | _STATUS_MESSAGE_TOOLKITS
     | _EXTENDED_ERROR_OBJECT_KEYS.keys()
-    | {"notion", "visualization"}
+    | {"notion", "tinyfish", "visualization"}
 )
 
 
@@ -404,9 +405,16 @@ def _native_error_object(tool: tuple[str, str], result: dict[str, object]) -> bo
             # GraphQL errors can be a list of provider objects rather than one message.
             return keys == {"error"} and isinstance(error, list) and bool(error)
         case "spotify":
-            if keys == {"error"} and isinstance(error, dict):
-                return isinstance(error.get("message"), str) and isinstance(error.get("status"), int)
-            return name == "spotify_playlist_write" and isinstance(result.get("track_add_error"), (str, dict))
+            return (
+                keys == {"error"}
+                and isinstance(error, dict)
+                and isinstance(error.get("message"), str)
+                and isinstance(error.get("status"), int)
+            ) or (name == "spotify_playlist_write" and isinstance(result.get("track_add_error"), (str, dict)))
+        case "tinyfish":
+            # Every fetched URL failed; a partial batch still counts as success.
+            errors = result.get("errors")
+            return result.get("pages") == [] and isinstance(errors, list) and bool(errors)
         case _:
             return False
 

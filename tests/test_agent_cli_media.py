@@ -13,7 +13,6 @@ import pytest
 
 from mindroom.agent_cli import turn
 from mindroom.agent_cli.bash import minimal_bash_toolkit
-from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json
 from mindroom.agent_cli.lifetime import response_cli_lifetime
 from mindroom.agent_cli.protocol import ContextReadOperation, ToolCallOperation, ToolDescribeOperation
@@ -31,6 +30,7 @@ from mindroom.llm.messages import Message
 from mindroom.response_turn import collect_streamed_response_content
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.events import CollectedStreamPresentation, deserialize_tool_trace, serialize_tool_trace
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.tool_access import ToolKey

@@ -36,6 +36,10 @@ class Transaction(Protocol):
         """Run one query and return every row."""
         ...
 
+    def fetchset(self, sql: str, params: _Params = ()) -> frozenset[tuple[Any, ...]]:
+        """Return distinct result tuples in SELECT column order, without named row wrappers."""
+        ...
+
     def signal(self, value: object) -> None:
         """Record what this operation's commit tells in-process listeners; an operation that rolls back tells nothing.
 

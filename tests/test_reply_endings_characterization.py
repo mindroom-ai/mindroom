@@ -142,7 +142,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrict
 from mindroom.workers.models import WorkerReadyProgress
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
-from tests.bot_helpers import make_test_agent_bot, seed_joined_room
+from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
@@ -512,8 +512,6 @@ def _new_bot(
     if direct_response_admission:
         install_direct_response_admission(bot)
     bot.client = make_matrix_client_mock(user_id=agent_user.user_id)
-    if direct_response_admission:
-        seed_joined_room(bot, _ROOM, _REQUESTER, *_MEMBERS)
     install_runtime_journal_support(bot)
     wrap_extracted_collaborators(bot)
     return bot

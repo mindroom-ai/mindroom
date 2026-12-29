@@ -29,7 +29,6 @@ from mindroom.background_tasks import run_blocking_until_complete, run_coroutine
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import cold_cache
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
 from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
@@ -120,7 +119,7 @@ from mindroom.reply_turn.request import (
     requester_remains_authorized,
     response_typing_indicator,
 )
-from mindroom.reply_turn.workflow import saved_workflow_reply, stream_workflow_reply
+from mindroom.reply_turn.workflow import stream_workflow_reply
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import (
@@ -209,7 +208,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
-    from mindroom.workflow_runs.models import WorkflowRun
 
     from .response_lifecycle import (
         ResponseLifecycleCoordinator,
@@ -568,11 +566,7 @@ class ResponseRunner:
         """
         if self.deps.agent_name not in self.deps.runtime.config.teams and has_turn_planners(self.deps.tool_runtime):
             return {}
-        try:
-            model_name = self._placeholder_model_name(target, requester_id=requester_id, explicit=None)
-        except ModelPolicyError:
-            # The actual turn owns the visible refusal and its settlement, not this metadata preview.
-            return {}
+        model_name = self._placeholder_model_name(target, requester_id=requester_id, explicit=None)
         return build_streaming_ai_run_metadata_content(self.deps.runtime.config, model_name)
 
     @property
@@ -773,11 +767,7 @@ class ResponseRunner:
                 await run_coroutine_until_complete(
                     self._exit_span_on_error(handle, error, target=target, contact_turn=request.contact is not None),
                 )
-            if (
-                isinstance(error, (_PostLockRequestPreparationError, ModelPolicyError))
-                and handle is not None
-                and handle.exited
-            ):
+            if isinstance(error, _PostLockRequestPreparationError) and handle is not None and handle.exited:
                 return Owned()
             raise
 
@@ -834,12 +824,8 @@ class ResponseRunner:
         if isinstance(error, (ReplyMembershipPendingError, RevisionSnapshotChangedError)):
             await gateway.end_reply_span(handle, release_decision(handle, outcome=rl.SpanOutcome.SUPERSEDED))
             return
-        if isinstance(error, (_PostLockRequestPreparationError, ModelPolicyError)):
-            cause = (
-                error.__cause__
-                if isinstance(error, _PostLockRequestPreparationError) and isinstance(error.__cause__, Exception)
-                else error
-            )
+        if isinstance(error, _PostLockRequestPreparationError):
+            cause = error.__cause__ if isinstance(error.__cause__, Exception) else error
             if contact_turn:
                 # A contact turn shows nothing in its contact room, not even its failure.
                 self.deps.logger.warning("contact_turn_preparation_failed", error=str(cause), **target.log_context)
@@ -2149,41 +2135,27 @@ class ResponseRunner:
             self.lifecycle_coordinator.install_mid_turn_gate(target, self._mid_turn_gate(request))
         team = await self._select_model_path(request, team)
         request, participation = await _normalize_late_stopped_reply(request, participation)
-        replay = handle is not None and handle.span.kind is rl.SpanKind.REPLAY
-        saved = (
-            await saved_workflow_reply(
-                self.deps.runtime.orchestrator.workflow_engine.store,
-                f"turn:{handle.reply_id}:{handle.span.delivery_id}",
-            )
-            if team is None and handle is not None and replay and not request.requires_model_loop
-            else None
-        )
         runtime_model: TurnModel | None = None
         team_models: TeamTurnModelSelection | None = None
-        placeholder_model_name: str | None = None
-        # A planner (or resumed workflow) may answer without a model.
-        has_planner = has_turn_planners(self.deps.tool_runtime)
         if team is None:
             _approve_continued_reply(participation, request)
-            if saved is None:
-                # The cold-cache judge sees the model before the budget, which the response runtime applies after it.
-                runtime_model = resolve_turn_model(
-                    self.deps.runtime.config,
-                    self.deps.runtime_paths,
-                    ModelScope(
-                        entity=self.deps.agent_name,
-                        room_id=target.room_id,
-                        thread_id=target.resolved_thread_id,
-                        explicit=request.scheduled_model,
-                    ),
-                    None,
-                )
-                if not has_planner and (request.requires_model_loop or not replay):
-                    placeholder_model_name = self._placeholder_model_name(
-                        target,
-                        requester_id=request.response_envelope.requester_id,
-                        explicit=runtime_model.model_name,
-                    )
+            # The cold-cache judge sees the model before the budget, which the response runtime applies after it.
+            runtime_model = resolve_turn_model(
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                ModelScope(
+                    entity=self.deps.agent_name,
+                    room_id=target.room_id,
+                    thread_id=target.resolved_thread_id,
+                    explicit=request.scheduled_model,
+                ),
+                None,
+            )
+            placeholder_model_name: str | None = self._placeholder_model_name(
+                target,
+                requester_id=request.response_envelope.requester_id,
+                explicit=runtime_model.model_name,
+            )
         else:
             team_models = resolve_team_turn_models(
                 self.deps.runtime.config,
@@ -2198,7 +2170,14 @@ class ResponseRunner:
                 self._turn_budget(request),
             )
             placeholder_model_name = team_models.team_model_name
-        self._set_span_reply_model(placeholder_model_name)
+        # A planner (or resumed workflow) may answer without a model.
+        replay = handle is not None and handle.span.kind is rl.SpanKind.REPLAY
+        has_planner = has_turn_planners(self.deps.tool_runtime)
+        self._set_span_reply_model(
+            placeholder_model_name
+            if team is not None or request.requires_model_loop or not (has_planner or replay)
+            else None,
+        )
         activate_run(participation)
         may_show_placeholder = request.contact is None and request.participation is None
         new_placeholder_event_id = await self._send_placeholder(
@@ -2240,10 +2219,10 @@ class ResponseRunner:
                     target_member_names=member_names or None,
                 )
                 if team is None:
+                    assert runtime_model is not None
                     return await self._prepare_agent_turn(
                         prepared,
                         runtime_model=runtime_model,
-                        saved=saved,
                         history_scope=history_scope,
                         execution_identity=execution_identity,
                         participation=participation,
@@ -2978,29 +2957,24 @@ class ResponseRunner:
         active_model_name: str | None = None,
         planned_model_name: str | None = None,
         participation: ParticipationGate | None = None,
-        model_free: bool = False,
     ) -> PreparedResponseRuntime:
         """Resolve shared runtime context for one streaming or non-streaming response."""
         resolved_target = request.response_envelope.target
         media_inputs = request.media or MediaInputs()
         resolved_model_prompt = request.model_prompt or request.prompt
-        turn_model = (
-            None
-            if model_free
-            else resolve_turn_model(
-                self.deps.runtime.config,
-                self.deps.runtime_paths,
-                ModelScope(
-                    entity=self.deps.agent_name,
-                    room_id=resolved_target.room_id,
-                    thread_id=resolved_target.resolved_thread_id,
-                    explicit=active_model_name if active_model_name is not None else request.scheduled_model,
-                    planned=planned_model_name,
-                ),
-                self._turn_budget(request),
-            )
+        turn_model = resolve_turn_model(
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+            ModelScope(
+                entity=self.deps.agent_name,
+                room_id=resolved_target.room_id,
+                thread_id=resolved_target.resolved_thread_id,
+                explicit=active_model_name if active_model_name is not None else request.scheduled_model,
+                planned=planned_model_name,
+            ),
+            self._turn_budget(request),
         )
-        active_model_name = turn_model.model_name if turn_model is not None else None
+        active_model_name = turn_model.model_name
         tool_context = self.deps.tool_runtime.build_turn_context(
             resolved_target,
             user_id=request.user_id,
@@ -3018,7 +2992,7 @@ class ResponseRunner:
             show_tool_calls=show_tool_calls,
             tool_context=self._reply_tool_context(tool_context, request, show_tool_calls=show_tool_calls),
             participation=participation,
-            budget_fallback_from=turn_model.budget_fallback_from if turn_model is not None else None,
+            budget_fallback_from=turn_model.budget_fallback_from,
         )
 
     async def generate_response(self, request: ResponseRequest) -> SourceFate:
@@ -3111,12 +3085,6 @@ class ResponseRunner:
         if selected == resolved_model:
             return selected
         try:
-            resolve_turn_model(
-                config,
-                self.deps.runtime_paths,
-                ModelScope(entity=self.deps.agent_name, explicit=selected),
-                replace(self._turn_budget(request), log_fallback=False),
-            )
             # The thread stays on the cheap model, like a `!model` choice, until someone changes it.
             set_thread_model_override(
                 self.deps.runtime_paths,
@@ -3125,22 +3093,17 @@ class ResponseRunner:
                 entity_names=(self.deps.agent_name,),
                 config=config,
             )
-        except ModelPolicyError as error:
-            # A refused optimization leaves the ordinary reply and the saved thread choice alone.
-            self.deps.logger.info("cold_cache_model_refused", entity=error.entity, site=error.site)
         except OSError:
             # The switch is an optimization, so a failed save must not fail the reply.
             self.deps.logger.warning("cold_cache_switch_save_failed", thread_id=thread_id, exc_info=True)
-        else:
-            return selected
-        return resolved_model
+            return resolved_model
+        return selected
 
-    async def _prepare_agent_turn(  # noqa: C901 - Shared preparation for model and workflow replies.
+    async def _prepare_agent_turn(
         self,
         request: ResponseRequest,
         *,
-        runtime_model: TurnModel | None,
-        saved: WorkflowRun | None,
+        runtime_model: TurnModel,
         history_scope: HistoryScope,
         execution_identity: ToolExecutionIdentity,
         participation: ParticipationGate | None,
@@ -3168,26 +3131,19 @@ class ResponseRunner:
         handle = current_span()
         assert handle is not None
         origin = f"turn:{handle.reply_id}:{handle.span.delivery_id}"
-        plan = None
-        if saved is None:
-            assert runtime_model is not None
-            plan = await resolve_turn_plan(
-                self.deps.tool_runtime,
-                request,
-                runtime_model,
-                execution_identity,
-                participation=participation,
-                replay=handle.span.kind is rl.SpanKind.REPLAY,
-            )
+        replay = handle.span.kind is rl.SpanKind.REPLAY
+        store = (
+            self.deps.runtime.orchestrator.workflow_engine.store if replay and not request.requires_model_loop else None
+        )
+        saved = await asyncio.to_thread(store.run_at_origin, origin) if store is not None else None
+        resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
+        plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
         selection = None if request.requires_model_loop else saved or (plan.workflow if plan else None)
-        active_model_name = None
-        if selection is None and not (plan and plan.model_name):
-            assert runtime_model is not None
-            active_model_name = await self._cold_cache_model(
-                request,
-                runtime_model=runtime_model,
-                thread_id=request.thread_id,
-            )
+        active_model_name = (
+            None
+            if selection or (plan and plan.model_name)
+            else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
+        )
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_start")
         runtime = await self.prepare_response_runtime(
@@ -3196,11 +3152,10 @@ class ResponseRunner:
             active_model_name=active_model_name,
             planned_model_name=plan.model_name if plan else None,
             participation=participation,
-            model_free=selection is not None,
         )
         if plan is not None:
             runtime = replace(runtime, planned_agent_mode=plan.agent_mode, routing_metadata=plan.routing_metadata)
-        self._set_span_reply_model(runtime.active_model_name)
+        self._set_span_reply_model(runtime.active_model_name if selection is None else None)
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_ready")
         # The other side drives a contact turn, so it writes no long-term memory.

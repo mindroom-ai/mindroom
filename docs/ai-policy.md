@@ -203,10 +203,10 @@ Duplicates are rejected, and `"any"` is reserved for allowlists, not a tag.
 A `model@level` [reasoning variant](configuration/models.md#reasoning-levels) inherits its base model's tags.
 If the primary model is allowed, its `fallbacks` chain skips disallowed models; a policy denial on the primary does not trigger the chain.
 
-These 20 built-in toolkits are governed by `ai_tool`:
+These 21 built-in toolkits are governed by `ai_tool`:
 
 - `openai`, `gemini`, `groq`, `cartesia`, `eleven_labs`, `fal`, `replicate`, `modelslabs`, `lumalabs`, `claude_agent`, `mem0`, `zep`
-- `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`
+- `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`, `tinyfish`
 
 [Plugins](plugins.md#decorator-fields) can declare `ai_service_tool=True` to opt a toolkit into the same policy.
 Avatar generation also uses `ai_tool`, with tags from `ai_policy.tool_tags.avatar_generation`.
@@ -260,7 +260,7 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 - **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
   Inbound attachments are never inlined automatically into the model request.
   The child does not inherit files the caller's turn registered if, under the live instance policy, its zone allows a tag for any purpose that the caller's run does not, even if no destination has that tag.
-  A shared worker or workspace can still expose those files.
+  A shared worker, shared workspace, or explicit [local directory mount](tools/execution-and-coding.md#local-directory-sandboxed-subagents) can still expose those files.
 - **Containment:** `delegate_to` limits direct delegation only; children can delegate through their own lists.
   The [`workflow` tool](tools/workflows.md) can also run agents whose bots are in the run's room and that may answer the requester there.
   Check zones along delegation chains and which agents workflows can reach given room membership and requester access.

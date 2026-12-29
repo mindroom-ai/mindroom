@@ -651,12 +651,10 @@ async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compac
 def _configure_idle_budget(case: _Environment, case_kind: str) -> None:
     pricing = ModelPricing(input=1, output=1)
     case.config.models["default"].pricing = pricing
-    cold_route = case_kind in {"fallback", "per-user-fallback", "no-caps", "fenced-fallback"}
+    cold_route = case_kind in {"fallback", "per-user-fallback", "no-caps"}
     if cold_route:
         case.config.models["cold"] = ModelConfig(provider="openai", id="cold", pricing=pricing)
         case.config.agents["agent"].model = "cold"
-    if case_kind == "fenced-fallback":
-        case.config.agents["agent"].allowed_models = ["cold"]
     case.config.budgets = BudgetsConfig(
         fallback_model="default" if cold_route else "summary",
         monthly_limit_usd=None if case_kind in {"per-user-fallback", "no-caps"} else 1,
@@ -680,17 +678,7 @@ def _script_idle_budget_summary(case: _Environment, *, check_requester: bool) ->
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case_kind",
-    [
-        "under-cap",
-        "over-cap",
-        "unattributed",
-        "fallback",
-        "per-user-fallback",
-        "no-caps",
-        "team",
-        "private",
-        "fenced-fallback",
-    ],
+    ["under-cap", "over-cap", "unattributed", "fallback", "per-user-fallback", "no-caps", "team", "private"],
 )
 async def test_idle_worker_compacts_a_frame_from_reply_preparation(
     idle_compaction_env: _Environment,
@@ -754,7 +742,7 @@ async def test_idle_worker_compacts_a_frame_from_reply_preparation(
 
     if case_kind == "no-caps":
         assert (probe.call_count, load.call_count) == (0, 0)
-    eligible = case_kind not in {"over-cap", "no-caps", "fenced-fallback"}
+    eligible = case_kind not in {"over-cap", "no-caps"}
     assert len(case.model.requests) == int(eligible)
     assert (_stored(context.storage).summary is not None) is eligible
     assert not case.xml.requests

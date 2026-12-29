@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.ai_policy import AIPolicyError
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.failure_text import failure_text
 from mindroom.llm.errors import (
     CONNECTION_ERROR,
@@ -387,20 +386,6 @@ def _classify_provider_error(  # noqa: C901, PLR0911 - one return per provider e
     return ("runtime_error", "Reply failed", safe_summary, False, None)
 
 
-def _policy_reply_error(
-    error: AIPolicyError | ModelOutputLimitError | ModelPolicyError,
-    summary: str,
-) -> _ReplyErrorInfo:
-    if isinstance(error, ModelPolicyError):
-        title, code = "Blocked by model policy", "model_policy_blocked"
-        summary = f"Model `{error.model}` is not allowed for this reply."
-    elif isinstance(error, AIPolicyError):
-        title, code = "Blocked by AI policy", "ai_policy_blocked"
-    else:
-        title, code = "Output token limit reached", "output_limit"
-    return _ReplyErrorInfo(kind="runtime_error", title=title, summary=summary, code=code)
-
-
 def describe_reply_error(
     error: Exception,
     *,
@@ -421,8 +406,13 @@ def describe_reply_error(
     else:
         safe_error = _redact_user_error_text(raw_error := failure_text(error), max_length=_MAX_ERROR_DETAIL_CHARS)
         safe_summary = _truncate_error_text(safe_error, _MAX_ERROR_SUMMARY_CHARS)
-    if isinstance(error, (AIPolicyError, ModelOutputLimitError, ModelPolicyError)):
-        return _policy_reply_error(error, safe_summary)
+    if isinstance(error, AIPolicyError | ModelOutputLimitError):
+        title, code = (
+            ("Blocked by AI policy", "ai_policy_blocked")
+            if isinstance(error, AIPolicyError)
+            else ("Output token limit reached", "output_limit")
+        )
+        return _ReplyErrorInfo(kind="runtime_error", title=title, summary=safe_summary, code=code)
     resolved_model = model_label.strip() if model_label and model_label.strip() else None
     model_text = resolved_model or "The model"
     raw_provider = (provider_error.provider or provider) if provider_error is not None else None
@@ -507,15 +497,13 @@ def log_reply_error(
     if isinstance(error, AIPolicyError):
         return describe_reply_error(error)  # The gate already logged the block.
     provider_error = error if isinstance(error, ProviderError) else None
-    log = logger.warning if isinstance(error, (ModelPolicyError, ModelSafeguardRefusal)) else logger.error
+    log = logger.warning if isinstance(error, ModelSafeguardRefusal) else logger.error
 
     log(
         "agent_error",
         agent=agent_name or "agent",
         error_type=type(error).__name__,
         error=repr(error),
-        entity=error.entity if isinstance(error, ModelPolicyError) else None,
-        site=error.site if isinstance(error, ModelPolicyError) else None,
         error_code=provider_error.code if provider_error else None,
         status_code=provider_error.status_code if provider_error else None,
         provider=provider_error.provider if provider_error else None,

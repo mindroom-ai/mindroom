@@ -155,12 +155,16 @@ def test_stored_select_and_effective_combination(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["workspace_write", "read_only"])
 async def test_tool_ignores_every_untrusted_environment_overlay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: local_sandbox.LocalSandboxMode,
 ) -> None:
     """Exercise environment selection at the toolkit entrypoint, not just the pure helper."""
     policy = _policy(tmp_path)
+    build = policy.workspace / "build"
+    build.mkdir()
     (policy.config_dir / ".env").write_text("EXTRA_DOTENV=not-exported\n")
     bin_dir = tmp_path / "canonical-bin"
     bin_dir.mkdir()
@@ -185,23 +189,31 @@ async def test_tool_ignores_every_untrusted_environment_overlay(
     monkeypatch.setattr(shell, "run_foreground", run)
     toolkit = shell.shell_tools()(
         base_dir=policy.workspace,
-        local_sandbox="workspace_write",
+        local_sandbox=mode,
         runtime_paths=paths,
         extra_env_passthrough="EXTRA_*, MINDROOM_*, HTTP_PROXY",
         allow_without_worker=True,
     )
     function = toolkit_function(toolkit, "run_shell_command")
     assert function is not None
+    with structured_tool_result() as metadata:
+        refused = await function.entrypoint(args="true", workdir="~/missing")
+    assert isinstance(refused, ToolOutcome)
+    assert refused.is_error
+    assert metadata == {"not_started": True}
+    run.assert_not_awaited()
     with (
         collected_tool_environment(ToolEnvironment(values={"PLUGIN": "secret", "GIVEN": "secret"})),
         collected_primary_shell_broker_environment(
             ToolEnvironment(values={"HTTPS_PROXY": "broker", "SSL_CERT_FILE": "private"}),
         ),
     ):
-        assert await function.entrypoint(args="true") == "ok"
+        assert await function.entrypoint(args="true", workdir="~/build") == "ok"
     called = run.await_args.kwargs
     child = called["env"]
-    assert child["HOME"] == child["MINDROOM_AGENT_WORKSPACE"] == str(policy.workspace)
+    assert called["cwd"] == str(build.resolve())
+    assert child["MINDROOM_AGENT_WORKSPACE"] == str(policy.workspace)
+    assert child.get("HOME") == (str(policy.workspace) if mode == "workspace_write" else None)
     assert child["PATH"] == str(bin_dir)
     assert child["EXTRA_URL"] == child["EXTRA_CA"] == "allowed"
     assert not child.keys() & {

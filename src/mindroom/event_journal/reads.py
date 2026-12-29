@@ -822,7 +822,7 @@ def thread_fingerprint(
     marker = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
     if marker is None:
         return None
-    rows = transaction.fetchall(
+    rows = transaction.fetchset(
         """
         SELECT logical_event_id, revision_event_id, refresh_token FROM visible_messages
         WHERE principal_id = ? AND room_id = ? AND thread_id = ?
@@ -834,7 +834,7 @@ def thread_fingerprint(
     )
     return (
         tuple(marker[column] for column in ("hydrated_epoch", "complete", "attempted_policy_rank", "recovery_state")),
-        frozenset((row["logical_event_id"], row["revision_event_id"], row["refresh_token"]) for row in rows),
+        rows,
     )
 
 

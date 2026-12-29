@@ -19,8 +19,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
     from pathlib import Path
 
-    from mindroom.delegation.policy import DispatchRouteSnapshot
-    from mindroom.llm.messages import Message
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -35,7 +33,6 @@ __all__ = [
     "find_owned_steering_channel",
     "find_steering_channel",
     "format_steering_message",
-    "retained_parent_steering",
     "steering_channel",
     "valid_steering_id",
 ]
@@ -45,9 +42,7 @@ MAX_PENDING_STEERS = 5
 MAX_TOTAL_STEERS_PER_TURN = 20
 STEERING_UNAVAILABLE = "Subagent ID is not available in this conversation."
 _STEERING_ID_PATTERN = re.compile(r"[a-f0-9]{8,32}")
-_PARENT_HEADER = "[PARENT STEERING UPDATE from "
 
-type _DelegationGrant = Literal["delegate", "workflow"]
 type _ChildStatus = Literal["running", "awaiting_approval"]
 
 
@@ -63,11 +58,7 @@ def valid_steering_id(value: str) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class SteeringNote:
-    """A redacted message addressed to one live turn.
-
-    The approved model pair and destination record what dispatch policy saw when the note was queued.
-    Destination settings are only kept in the live mailbox, never serialized.
-    """
+    """A redacted message addressed to one live turn."""
 
     seq: int
     message: str
@@ -75,10 +66,6 @@ class SteeringNote:
     created_at: str
     sender_id: str = ""
     sender_title: str = ""
-    approved_requested_model: str | None = None
-    approved_resolved_model: str | None = None
-    approved_destination: tuple[object, ...] | None = field(default=None, repr=False)
-    caller_depth: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,20 +91,6 @@ class SteeringMailbox[Note]:
     _closed: bool = field(default=False, init=False)
     _lock: Lock = field(default_factory=Lock, init=False)
 
-    def rejection(self, sender: str = "") -> _Rejection | None:
-        """Check current admission limits without changing the mailbox."""
-        with self._lock:
-            return self._rejection(sender)
-
-    def _rejection(self, sender: str) -> _Rejection | None:
-        if self._closed:
-            return "closed"
-        if sum(key == sender for key, _ in self._pending) >= MAX_PENDING_STEERS:
-            return "full"
-        if self._sent[sender] >= MAX_TOTAL_STEERS_PER_TURN:
-            return "limit"
-        return None
-
     def enqueue_note(
         self,
         message: str,
@@ -126,8 +99,12 @@ class SteeringMailbox[Note]:
     ) -> tuple[int, int] | _Rejection:
         """Queue a redacted note and return its sequence and pending count, or the refusal."""
         with self._lock:
-            if (rejection := self._rejection(sender)) is not None:
-                return rejection
+            if self._closed:
+                return "closed"
+            if sum(key == sender for key, _ in self._pending) >= MAX_PENDING_STEERS:
+                return "full"
+            if self._sent[sender] >= MAX_TOTAL_STEERS_PER_TURN:
+                return "limit"
             seq = self._next_seq
             self._pending.append((sender, make_note(seq, redact_sensitive_text(message.strip()))))
             self._sent[sender] += 1
@@ -195,47 +172,16 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     peers: Callable[[str], Iterable[SteeringChannel]]
     status_provider: Callable[[], _ChildStatus] | None = None
     model_provider: Callable[[], str | None] | None = None
-    resolved_model_provider: Callable[[], str | None] | None = None
-    dispatch_snapshot: DispatchRouteSnapshot | None = field(default=None, repr=False)
-    # The child's authoring facts, so a steer dispatch policy sees what the child it steers actually runs under.
-    has_persona_override: bool = False
-    dedicated_worker: bool = False
-    has_fork: bool = False
-    has_tool_override: bool = False
-    session_id: str | None = None
-    grant: _DelegationGrant = "delegate"
     released: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
-    def enqueue(
-        self,
-        message: str,
-        *,
-        sender: SteeringChannel | None = None,
-        approved_requested_model: str | None = None,
-        approved_resolved_model: str | None = None,
-        approved_destination: tuple[object, ...] | None = None,
-        caller_depth: int | None = None,
-    ) -> SteeringReceipt | _Rejection:
-        """Queue a note with the exact model and caller-depth facts its dispatch policy checked."""
+    def enqueue(self, message: str, *, sender: SteeringChannel | None = None) -> SteeringReceipt | _Rejection:
+        """Queue a note and return its receipt to the sender."""
         agent, sender_id, title = (
             (sender.child_agent_name, sender.subagent_id, sender.title) if sender else (self.caller_agent_name, "", "")
         )
-        if caller_depth is None:
-            caller_depth = self.depth
         admitted = self.enqueue_note(
             message,
-            lambda seq, text: SteeringNote(
-                seq,
-                text,
-                agent,
-                datetime.now(UTC).isoformat(),
-                sender_id,
-                title,
-                approved_requested_model=approved_requested_model,
-                approved_resolved_model=approved_resolved_model,
-                approved_destination=approved_destination,
-                caller_depth=caller_depth,
-            ),
+            lambda seq, text: SteeringNote(seq, text, agent, datetime.now(UTC).isoformat(), sender_id, title),
             sender_id,
         )
         if isinstance(admitted, str):
@@ -253,11 +199,6 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     def requested_model_name(self) -> str | None:
         """Read the child's current requested model, which can change between requests."""
         return self.model_provider() if self.model_provider is not None else None
-
-    @property
-    def resolved_model_name(self) -> str | None:
-        """Read the child's current budget-resolved model, which can change between requests."""
-        return self.resolved_model_provider() if self.resolved_model_provider is not None else None
 
 
 _channels: dict[tuple[Path, str], SteeringChannel] = {}
@@ -279,14 +220,6 @@ def steering_channel(
     peers: Callable[[str], Iterable[SteeringChannel]],
     status_provider: Callable[[], _ChildStatus] | None = None,
     model_provider: Callable[[], str | None] | None = None,
-    resolved_model_provider: Callable[[], str | None] | None = None,
-    dispatch_snapshot: DispatchRouteSnapshot | None = None,
-    has_persona_override: bool = False,
-    dedicated_worker: bool = False,
-    has_fork: bool = False,
-    has_tool_override: bool = False,
-    session_id: str | None = None,
-    grant: _DelegationGrant = "delegate",
 ) -> Iterator[SteeringChannel]:
     """Expose the mailbox for precisely the lifetime of its managed child job."""
     key = (storage_root.resolve(), subagent_id)
@@ -303,14 +236,6 @@ def steering_channel(
         peers,
         status_provider,
         model_provider,
-        resolved_model_provider,
-        dispatch_snapshot=dispatch_snapshot,
-        has_persona_override=has_persona_override,
-        dedicated_worker=dedicated_worker,
-        has_fork=has_fork,
-        has_tool_override=has_tool_override,
-        session_id=session_id,
-        grant=grant,
     )
     with _registry_lock:
         _channels[key] = channel
@@ -359,29 +284,8 @@ def format_steering_message(notes: Sequence[SteeringNote]) -> str:
         (
             f"[MESSAGE from {note.caller_agent_name} {note.sender_id}, {json.dumps(note.sender_title, ensure_ascii=False)}]"
             if note.sender_id
-            else f"{_PARENT_HEADER}{note.caller_agent_name}]"
+            else f"[PARENT STEERING UPDATE from {note.caller_agent_name}]"
         )
         + f"\n{note.message}"
         for note in notes
     )
-
-
-def retained_parent_steering(messages: Sequence[Message], caller_name: str) -> tuple[str, ...]:
-    """Read the original parent tasks that a paused request will replay, excluding peers and runtime notices."""
-    tasks: list[str] = []
-    header = f"{_PARENT_HEADER}{caller_name}]\n"
-    for message in messages:
-        if message.role != "user" or not message.meta.parent_steering:
-            continue
-        if message.meta.parent_steering_tasks is not None:
-            tasks.extend(message.meta.parent_steering_tasks)
-            continue
-        # Older paused requests joined notes as plain text; only a single, unambiguous parent task can be recovered.
-        text = message.content
-        if not isinstance(text, str) or _PARENT_HEADER not in text:
-            continue
-        if not text.startswith(header) or "\n\n[" in text[len(header) :]:
-            msg = "Cannot verify the parent steering retained by this paused delegation."
-            raise ValueError(msg)
-        tasks.append(text[len(header) :])
-    return tuple(tasks)

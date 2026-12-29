@@ -55,6 +55,7 @@ from mindroom.runtime_env_policy import (
 )
 from mindroom.script_runs.models import script_worker_key_for_run
 from mindroom.shared_directories.store import add_shared_directory_member, create_shared_directory
+from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     agent_scope_root_path,
@@ -3917,9 +3918,63 @@ async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
     assert sum("Skipping unreadable Docker control record" in msg for msg in caplog.messages) == 1
 
 
+def test_docker_backend_checks_the_stamp_of_its_rebased_storage_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A standalone backend only rewrites existing control records at construction on an unstamped root."""
+    paths = test_runtime_paths(tmp_path)
+    finalize_storage_format(paths)
+    other_root = tmp_path / "rebased"
+    for root in (paths.storage_root, other_root):
+        control = _control_metadata_path(root, _TEST_UNSCOPED_WORKER_KEY)
+        control.parent.mkdir(parents=True)
+        control.write_text(json.dumps({"worker_key": _TEST_UNSCOPED_WORKER_KEY, "endpoint": "retired"}))
+        _backend(monkeypatch, tmp_path, runtime_paths=paths, storage_root=root)
+        assert ("endpoint" in json.loads(control.read_bytes())) == (root == paths.storage_root)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("mounted", [False, True], ids=["control", "mounted"])
+async def test_startup_withholds_stamp_for_inaccessible_docker_records(tmp_path: Path, *, mounted: bool) -> None:
+    """A record hidden by permissions must be retried before certifying an older volume."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    key = _TEST_UNSCOPED_WORKER_KEY
+    control_record = _control_metadata_path(root, key)
+    record = worker_root_path(root, key) / "metadata" / "worker.json" if mounted else control_record
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"worker_key": key, "container_name": "legacy", "endpoint": "retired"}))
+    record.parent.chmod(0)
+    try:
+        blockers = await prepare_runtime_storage(paths)
+        assert any(blocker.startswith("docker_worker_metadata:") for blocker in blockers)
+        assert not finalize_storage_format(paths, blockers=blockers)[0].v2_converged
+    finally:
+        record.parent.chmod(0o700)
+
+    assert not await prepare_runtime_storage(paths)
+    assert "endpoint" not in json.loads(control_record.read_bytes())
+    assert finalize_storage_format(paths)[0].v2_converged
+
+
+@pytest.mark.parametrize(
+    "previously_stamped",
+    [
+        pytest.param(False, id="upgrade"),
+        pytest.param(
+            True,
+            id="previously-stamped",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions"),
+        ),
+    ],
+)
 def test_docker_backend_adopts_legacy_mounted_worker_records(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    previously_stamped: bool,
 ) -> None:
     """Workers recorded inside their mount before the upgrade stay managed, trusting only their digest-bound key."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
@@ -3932,6 +3987,16 @@ def test_docker_backend_adopts_legacy_mounted_worker_records(
         {"container_name": "synapse", "worker_id": "synapse", "status": "failed", "last_used_at": 1e12},
     )
     assert backend.list_workers() == []
+    if previously_stamped:
+        paths = runtime_paths_with_storage_root(test_runtime_paths(tmp_path), tmp_path)
+        mounted_record = worker_root_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY) / "metadata" / "worker.json"
+        mounted_record.parent.chmod(0)
+        try:
+            # The old adoption scan used lexists(), so it saw no record and let startup stamp the volume.
+            assert not os.path.lexists(mounted_record)
+            assert finalize_storage_format(paths)[0].v2_converged
+        finally:
+            mounted_record.parent.chmod(0o700)
 
     upgraded = _restart_backend(backend, tmp_path)
 
@@ -3956,12 +4021,16 @@ def test_docker_backend_adopts_legacy_mounted_worker_records(
     assert _control_metadata_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY).exists() is False
 
 
+@pytest.mark.parametrize("already_stamped", [False, True], ids=["upgrade", "previously-stamped"])
 def test_docker_backend_drops_retired_keys_from_old_control_records(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    already_stamped: bool,
 ) -> None:
     """A control record from the last release keeps its worker and history, and its old container is replaced once."""
-    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
+    paths = runtime_paths_with_storage_root(test_runtime_paths(tmp_path), tmp_path)
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, runtime_paths=paths)
     handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
     container = fake_client.containers.by_name[handle.worker_id]
     record_path = _control_metadata_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY)
@@ -3984,16 +4053,20 @@ def test_docker_backend_drops_retired_keys_from_old_control_records(
     unreadable_path = _control_metadata_path(tmp_path, "v1:default:unscoped:broken")
     unreadable_path.parent.mkdir(parents=True)
     unreadable_path.write_text("{malformed", encoding="utf-8")
+    if already_stamped:
+        # An older startup could overlook this record while its directory was inaccessible.
+        finalize_storage_format(paths)
 
     upgraded = _restart_backend(backend, tmp_path)
 
-    assert json.loads(record_path.read_text(encoding="utf-8")) == current_record
+    assert json.loads(record_path.read_text(encoding="utf-8")) == (old_record if already_stamped else current_record)
     assert unreadable_path.read_text(encoding="utf-8") == "{malformed"
     [listed] = upgraded.list_workers(now=20.0)
     assert (listed.worker_key, listed.created_at, listed.startup_count) == (_TEST_UNSCOPED_WORKER_KEY, 10.0, 3)
     monkeypatch.setattr(upgraded, "_wait_for_ready", lambda _container, **_kwargs: None)
     upgraded.ensure_worker(_spec(upgraded, _TEST_UNSCOPED_WORKER_KEY), now=30.0)
     upgraded.ensure_worker(_spec(upgraded, _TEST_UNSCOPED_WORKER_KEY), now=40.0)
+    assert "endpoint" not in json.loads(record_path.read_bytes())
     assert container.removed == 1
     assert len(fake_client.containers.run_calls) == 2
 
@@ -5293,6 +5366,39 @@ def test_docker_worker_restarts_when_its_agent_knowledge_changes(
     projection_root = _projection_root(_volumes_by_source(fake_client.containers.run_calls[-1]["volumes"]))
     projected = yaml.safe_load((projection_root / "config.yaml").read_text(encoding="utf-8"))
     assert set(projected["knowledge_bases"]) == {"a", "b"}
+
+
+def test_docker_projection_rechecks_nested_assets_without_repeated_classification(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A ready check needs at most a walk and a fingerprint stat per leaf, even for a deep source."""
+    config_text, sources = _projected_config_fixture(tmp_path)
+    guide = sources["knowledge_root"] / "guide" / "nested" / "intro.md"
+    guide.parent.mkdir(parents=True)
+    guide.write_bytes(b"intro")
+    backend, _, _ = _backend(monkeypatch, tmp_path, config_text=config_text)
+    manager = backend._projection_manager
+    launch = _launch(backend._runtime_paths)
+    paths = local_worker_state_paths_for_root(tmp_path / "workers" / "worker")
+
+    initial = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
+    original_stat = Path.stat
+    checks = 0
+
+    def count_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        nonlocal checks
+        if path == guide:
+            checks += 1
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", count_stat)
+    reused = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY, materialize=False)
+    assert reused == initial
+    assert 1 <= checks <= 2
+    guide.write_bytes(b"second version")
+    rotated = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
+    assert rotated.root != initial.root
 
 
 def test_docker_projection_leaves_the_shared_launch_config_data_unchanged(

@@ -30,6 +30,7 @@ Only an exact, explicitly approved foreground call may use the local shell's uns
 An approved host command can execute code planted in a writable workspace, such as `.git/hooks`, so review its executable inputs as well as its text.
 
 A [directory-sandboxed subagent](../tools/execution-and-coding.md#local-directory-sandboxed-subagents) on Linux shares the host kernel and gets only a confined shell, not the parent's tools or broker credentials.
+Both caller and target must already have unrestricted local shell access, and only the caller's workspace is exempt from the hidden-storage block for the selected mount.
 Its Git metadata is read-only, commits are left to the parent, and SSH Git is unsupported.
 Anything granted in the mount can be sent out while internet access is on, and the parent should review child-written files before running them.
 
@@ -161,8 +162,7 @@ The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instance
 The sidecar can create an unreserved root for a configured private agent under an already recorded requester scope, making the instance discoverable even without session state.
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
-Paused subagents' attachment grants, pending handoffs, and delivered parent steering are stored in primary-only `subagent_sessions/`.
-Worker-writable run metadata cannot grant access to an attachment or change which steering must be rechecked before switching models.
+Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
 Another agent's subagent runs under that agent's own trust zone, so operators must check [agents reachable through delegation and workflows](../ai-policy.md#agent-trust-zones-allow_ai_tags), not just `delegate_to`.
 Only the instance `ai_policy` caps governed AI calls for every agent.
 The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but a shared worker still exposes the caller's workspace files.

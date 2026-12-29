@@ -17,13 +17,9 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
-from mindroom.config.budgets import BudgetsConfig
-from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
-from mindroom.hooks.decorators import hook
-from mindroom.hooks.types import EVENT_DELEGATION_BEFORE_DISPATCH
 from mindroom.llm.messages import is_context_gauge_message
 from mindroom.llm.usage import Decoded
 from mindroom.script_runs import manager as manager_module
@@ -41,7 +37,6 @@ from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.structured import schema_prompt
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.support.plugins import publish_hook_plugin
 from tests.tool_job_helpers import JobApprovalCards, wait_for_status
 from tests.workflow_helpers import HeldWrite, NodeFailed, WorkflowStack, tool_args, workflow_stack
 
@@ -51,7 +46,6 @@ if TYPE_CHECKING:
 
     from mindroom.budgets.run_budget import RunCostBudget
     from mindroom.config.database import ResolvedStoreDatabase
-    from mindroom.hooks.context import DelegationBeforeDispatchContext
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
@@ -1226,38 +1220,3 @@ async def test_restart_before_first_tool_call_keeps_schema_instruction(stack: Wo
     assert await stack.result("@0", "agent", request) == {"verdict": "ok"}
     assert schema_prompt("Classify this item.", schema) in _sent(stack)
     assert "verdict" not in json.dumps(stack.node_job("@0").adapter)
-
-
-@pytest.mark.asyncio
-async def test_restart_policy_sees_workflow_grant_and_live_budgeted_model(stack: WorkflowStack) -> None:
-    """The restart sends no new prompt until policy has seen the prepared follow-up, not the old model."""
-    model = stack.child_script([Await(asyncio.Event().wait), *answer("never")])
-    await stack.submit("@0", "agent", _PROMPT)
-    await stack.until(lambda: len(model.requests) == 1)
-    await stack.restart()
-    config, paths = stack.context.config, stack.context.runtime_paths
-    config.models["cheap"] = ModelConfig(provider="openai", id="cheap")
-    config.models["default"].pricing = ModelPricing(input=1, output=1)
-    config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="cheap")
-    seen: list[DelegationBeforeDispatchContext] = []
-
-    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
-    async def refuse(ctx: DelegationBeforeDispatchContext) -> None:
-        seen.append(ctx)
-        ctx.deny("Do not restart this child.")
-
-    publish_hook_plugin(config, paths, "continuation-policy", [refuse])
-    await stack.continue_agents()
-    failed = stack.node_job("@0")
-    assert (failed.status, failed.result) == ("failed", "Do not restart this child.")
-    assert not stack.jobs.awaiting_continuation()
-
-    [dispatch] = seen
-    assert (dispatch.operation, dispatch.grant, dispatch.requested_model, dispatch.resolved_model) == (
-        "continue",
-        "workflow",
-        "default",
-        "cheap",
-    )
-    assert "Do the long task" in dispatch.task
-    assert len(model.requests) == 1

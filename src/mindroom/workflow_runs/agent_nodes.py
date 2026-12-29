@@ -11,7 +11,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from math import inf
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import entity_ai_policy_scope
@@ -19,7 +19,6 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding, run_cost_budget_scope
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
@@ -36,7 +35,6 @@ from mindroom.delegation.lifecycle import (
     reload_stopped_child_result,
     reported_context_peak,
 )
-from mindroom.delegation.policy import check_child_dispatch_policy
 from mindroom.delegation.recovery import read_child_checkpoint, read_child_evidence
 from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,
@@ -502,7 +500,7 @@ def _node_delegation_arguments(
     return arguments, cap
 
 
-async def _prepare_turn_child(
+def _prepare_turn_child(
     context: ToolExecutionContext,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -563,42 +561,40 @@ async def _prepare_turn_child(
             saved_model=previous.requested_model_name if previous is not None else None,
             grant="workflow",
         )
-        if isinstance(authorized, str):
-            raise AgentNodeError(authorized)
-        _validate_workflow_sandbox_turn(
-            caller=caller,
-            target=target,
-            previous=previous,
-            correction=correction,
-            owner=owner,
-            config=authorized,
-            runtime_paths=paths,
-            depth=run.depth,
-        )
-        child = prepare_child_turn(
-            caller,
-            target.agent_name,
-            node.label,
-            owner=owner,
-            config=authorized,
-            runtime_paths=paths,
-            depth=run.depth,
-            budget_monitor=(
-                context.budget_monitor if isinstance(context, ToolRuntimeContext) else context.authority.budget_monitor
-            ),
-            model=target.model if previous is None else None,
-            agent_mode=target.agent_mode,
-            previous=previous,
-            persona=target.persona,
-            dedicated_worker=target.dedicated_worker,
-            worker_resource_profile=target.resource_profile,
-            worker_sandbox=target.sandbox,
-            max_cost_usd=max_cost_usd,
-        )
     except DelegationPendingError as exc:
         raise ScriptRuntimeUnavailableError(str(exc)) from exc
-    except ModelPolicyError as exc:
-        raise AgentNodeError(str(exc)) from exc
+    if isinstance(authorized, str):
+        raise AgentNodeError(authorized)
+    _validate_workflow_sandbox_turn(
+        caller=caller,
+        target=target,
+        previous=previous,
+        correction=correction,
+        owner=owner,
+        config=authorized,
+        runtime_paths=paths,
+        depth=run.depth,
+    )
+    child = prepare_child_turn(
+        caller,
+        target.agent_name,
+        node.label,
+        owner=owner,
+        config=authorized,
+        runtime_paths=paths,
+        depth=run.depth,
+        budget_monitor=(
+            context.budget_monitor if isinstance(context, ToolRuntimeContext) else context.authority.budget_monitor
+        ),
+        model=target.model if previous is None else None,
+        agent_mode=target.agent_mode,
+        previous=previous,
+        persona=target.persona,
+        dedicated_worker=target.dedicated_worker,
+        worker_resource_profile=target.resource_profile,
+        worker_sandbox=target.sandbox,
+        max_cost_usd=max_cost_usd,
+    )
     return child, authorized, tool_name, call_args
 
 
@@ -619,7 +615,7 @@ async def register_fork(
     fork = replace(node, request=options | {"name": node.name})
     owner = parse_tool_execution_identity_payload(run.execution_identity)
     with entity_ai_policy_scope(context.current_config, run.agent_name), tool_execution_scope(context):
-        child, config, _, _ = await _prepare_turn_child(
+        child, config, _, _ = _prepare_turn_child(
             context,
             run,
             fork,
@@ -718,27 +714,6 @@ async def _admit_node_budget(
     return admission.budget, admission.parent
 
 
-async def _admit_workflow_child(
-    child: DelegationChild,
-    *,
-    task: str,
-    operation: Literal["start", "continue"],
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity,
-) -> None:
-    denial = await check_child_dispatch_policy(
-        child,
-        task=task,
-        operation=operation,
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=execution_identity,
-    )
-    if denial is not None:
-        raise AgentNodeError(denial)
-
-
 async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and authorization path
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -781,6 +756,8 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
     source = session.request if session is not None else node.request
     raw_turn = node.request.get("turn", 1)
     first_turn = node.kind != "turn" or (isinstance(raw_turn, int) and not isinstance(raw_turn, bool) and raw_turn == 1)
+    if turn == 1 and first_turn and not source.get("agent") and node.name in context.current_config.agents:
+        await asyncio.to_thread(store.append_log, run.run_id, epoch, _NAME_LABELS.format(name=node.name))
 
     owner = parse_tool_execution_identity_payload(run.execution_identity)
     earlier = node.handle.ref if turn > 1 and node.handle is not None else None
@@ -804,7 +781,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
         runtime.node_scope(run, node),
         tool_execution_scope(context),
     ):
-        child, authorized, tool_name, call_args = await _prepare_turn_child(
+        child, authorized, tool_name, call_args = _prepare_turn_child(
             context,
             run,
             node,
@@ -842,17 +819,6 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
             node.key,
             node.generation,
         )
-        await _admit_workflow_child(
-            child,
-            task=prompt,
-            operation="continue" if child.previous_delegation_id is not None else "start",
-            config=authorized,
-            runtime_paths=context.runtime_paths,
-            execution_identity=owner,
-        )
-        if turn == 1 and first_turn and not source.get("agent") and node.name in context.current_config.agents:
-            await asyncio.to_thread(store.append_log, run.run_id, epoch, _NAME_LABELS.format(name=node.name))
-
         child.node_timeout_seconds = timeout
         spec = _turn_job_spec(context, child, authorized, job_runtime, owner, job_id, prompt, tool_name, call_args)
         handle = DispatchHandle(

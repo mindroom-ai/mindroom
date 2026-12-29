@@ -16,8 +16,6 @@ from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
-import nio
-
 from mindroom import agents, ai
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_OUTPUT_FORMAT
@@ -64,7 +62,6 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.session_continuation import SessionContinuation
@@ -164,21 +161,9 @@ def _delegate_runtime_context(
     resolved_thread_id = execution_identity.resolved_thread_id if execution_identity is not None else None
     session_id = execution_identity.session_id if execution_identity is not None else room_id
     requester_id = execution_identity.requester_id if execution_identity is not None else "@alice:example.org"
-    recipient = agent_name if execution_identity is None else execution_identity.recipient
-    room = None
-    if room_id is not None:
-        accounts = entity_ids(config, runtime_paths)
-        own_account = accounts.get(recipient)
-        room = nio.MatrixRoom(room_id, own_account.full_id if own_account is not None else "")
-        for name in config.agents:
-            account = accounts[name].full_id
-            room.add_member(account, account, None)
-        if requester_id is not None:
-            room.add_member(requester_id, requester_id, None)
-        room.members_synced = True
     context = make_test_tool_runtime_context(
         agent_name=agent_name,
-        transport_agent_name=recipient,
+        transport_agent_name=agent_name if execution_identity is None else execution_identity.recipient,
         target=MessageTarget(
             room_id=room_id,
             source_thread_id=source_thread_id,
@@ -188,7 +173,6 @@ def _delegate_runtime_context(
         ),
         requester_id=requester_id,
         client=MagicMock(),
-        room=room,
         config=config,
         runtime_paths=runtime_paths,
         relations=make_relation_lookup(),

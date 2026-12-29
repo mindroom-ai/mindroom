@@ -32,7 +32,7 @@ from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.agent_tools import resolve_agent_tools, room_turn_offers, turn_keeps_room_tools
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, defer_toolkit
+from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, defer_toolkit, search_definition_projection
 from mindroom.tool_system.invocation import ToolCallContext, parse_tool_arguments, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -1430,8 +1430,30 @@ async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_scre
         names = [m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, noisy_word))["matches"])]
         assert "show_canvas" not in names
 
+    help_matches = (await _search(agent, "how does MindRoom Chat work"))["matches"]
+    assert help_matches[0]["name"] == "find_ui"
+
     assert _CANVAS_EXAMPLE_BULLET not in _build_prompt(agent)
     assert (await _search(agent, "show_canvas"))["instructions"]["chat_ui"].count(_CANVAS_EXAMPLE_BULLET) == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_search_distinguishes_nearby_intents(tmp_path: Path) -> None:
+    """Natural-language queries find the intended tool against real read and control siblings."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{name: {"defer": True}} for name in ("browser", "desktop", "triggers")]  # type: ignore[index]
+    agent = _code_agent(_validated_config(tmp_path, raw), tmp_path)
+    queries = {
+        "List the tabs and console logs in the worker browser": "browser_read",
+        "Inspect the active app window on my paired desktop": "desktop_read",
+        "List my configured triggers and recent firings": "triggers_read",
+        "Watch for new messages in this room": "triggers_write",
+    }
+    assert set(queries.values()) | {"browser_control", "desktop_control"} <= _portable_deferred_names(agent)
+    for query, expected in queries.items():
+        matches = cast("list[dict[str, str]]", (await _search(agent, query))["matches"])
+        assert matches, query
+        assert matches[0]["name"] == expected, query
 
 
 @pytest.mark.parametrize(
@@ -1600,7 +1622,7 @@ def test_chat_ui_instructions_name_only_the_functions_a_narrowed_agent_is_offere
     assert [function.name for function in chat_ui.functions] == expected
     for text in (_build_prompt(agent), chat_ui.guidance or ""):
         assert "chat_ui only affects MindRoom Chat" in text
-        assert ("Use find_ui to include copyable in-app links" in text) == ("find_ui" in expected)
+        assert ("Use find_ui before answering how MindRoom Chat works" in text) == ("find_ui" in expected)
         assert "a canvas cannot." not in text
         assert "https://cdn.jsdelivr.net/npm/" not in text
         assert _CANVAS_EXAMPLE_BULLET not in text
@@ -1761,6 +1783,7 @@ async def test_browser_catalog_points_at_the_deferred_chat_ui_panel(tmp_path: Pa
 
     catalog = next(block for block in agent.prompt.instructions if block.startswith("## Deferred Tools\n"))
     assert "chat_ui.open_ui" not in catalog
+    assert "before explaining how MindRoom Chat works" in catalog
     assert "Computer/Members panels, Settings, Connections" in catalog
     assert (await _search(agent, "browser"))["matches"][0]["toolkit"] == "browser"
     for query in ("computer", "members", "settings", "connections"):
@@ -1814,7 +1837,7 @@ def test_tool_search_returns_definitions_and_toolkit_instructions() -> None:
     """Search results carry each function's full definition and its toolkit's rendered instructions."""
     toolkit = _search_toolkit(_deferred(_CrmTools(), "Customer records"))
 
-    payload = _tool_payload(toolkit.tool_search("crm_lookup"))
+    payload = _tool_payload(toolkit.tool_search("crm_lookup", max_results=1))
 
     match = payload["matches"][0]
     assert match["name"] == "crm_lookup"
@@ -1823,6 +1846,7 @@ def test_tool_search_returns_definitions_and_toolkit_instructions() -> None:
     assert set(match["parameters"]["properties"]) == {"customer_id"}
     assert payload["instructions"] == {"crm": "Prefer exact customer IDs."}
     assert "call_tool(name, arguments)" in payload["usage"]
+    assert "message" not in payload
 
 
 def test_tool_search_ranks_name_hits_over_description_hits() -> None:
@@ -1842,6 +1866,50 @@ def test_tool_search_matches_toolkit_names_and_omits_unrelated_toolkits() -> Non
 
     assert [match["name"] for match in payload["matches"]] == ["forecast"]
     assert "instructions" not in payload
+
+
+def test_tool_search_keeps_toolkit_browsing_for_a_bare_same_name_query() -> None:
+    """A bare dispatcher name also browses its toolkit while another function is offered there."""
+
+    def weather() -> str:
+        return "Current conditions"
+
+    def historical_weather() -> str:
+        return "Past conditions"
+
+    toolkit = _search_toolkit(
+        _deferred(Toolkit(name="weather", tools=[weather, _WeatherTools().forecast]), "Forecasts"),
+        _deferred(Toolkit(name="archive", tools=[historical_weather]), "Weather archive"),
+    )
+
+    def names(query: str) -> list[str]:
+        return [match["name"] for match in _tool_payload(toolkit.tool_search(query))["matches"]]
+
+    assert "forecast" in names("WEATHER")
+    assert names("weather.weather") == ["weather"]
+    with search_definition_projection(lambda definitions: tuple(d for d in definitions if d.name != "forecast")):
+        assert names("WEATHER") == ["weather"]
+
+
+@pytest.mark.parametrize("domain", ["file", "filesystem"])
+def test_tool_search_keeps_toolkit_browsing_for_alias_collisions(domain: str) -> None:
+    """An exact bare name can also browse a toolkit by its literal name or its alias."""
+
+    @tool(name="file")
+    def document_details() -> str:
+        return "Document metadata"
+
+    def read_text() -> str:
+        return "Workspace text"
+
+    toolkit = _search_toolkit(
+        _deferred(Toolkit(name="documents", tools=[document_details]), "Document index"),
+        _deferred(Toolkit(name=domain, tools=[read_text]), "Workspace contents"),
+    )
+
+    for query, expected in (("FILE", ["file", "read_text"]), ("documents.file", ["file"])):
+        matches = _tool_payload(toolkit.tool_search(query))["matches"]
+        assert [match["name"] for match in matches] == expected
 
 
 def test_tool_search_clamps_max_results() -> None:
@@ -2139,7 +2207,7 @@ def test_request_estimate_leaves_out_hidden_deferred_definitions(
 
 
 def test_tool_search_exact_name_match_ignores_case() -> None:
-    """MCP functions often use camelCase, and an exact name query must outrank a function sharing its word."""
+    """An exact query for an MCP function returns just its schema, retaining its original casing."""
 
     def getIssue_v2(number: int) -> str:  # noqa: N802
         return str(number)
@@ -2153,12 +2221,31 @@ def test_tool_search_exact_name_match_ignores_case() -> None:
     )
     toolkit = _search_toolkit(_deferred(camel, "Camel"))
 
-    matches = _tool_payload(toolkit.tool_search("getIssue"))["matches"]
+    matches = _tool_payload(toolkit.tool_search("  GETISSUE  "))["matches"]
 
-    assert matches[0]["name"] == "getIssue"
+    assert [match["name"] for match in matches] == ["getIssue"]
 
 
-def test_tool_search_joins_instructions_of_toolkits_sharing_one_entry() -> None:
+def test_tool_search_keeps_case_colliding_exact_names() -> None:
+    """A case-insensitive exact query may name two different MCP functions in one toolkit."""
+
+    @tool(name="getIssue")
+    def get_issue() -> str:
+        return "Current issue"
+
+    @tool(name="getissue")
+    def legacy_get_issue() -> str:
+        return "Legacy issue"
+
+    toolkit = _search_toolkit(_deferred(Toolkit(name="issues", tools=[get_issue, legacy_get_issue]), "Issue tracker"))
+
+    matches = _tool_payload(toolkit.tool_search("issues.GETISSUE"))["matches"]
+
+    assert {match["name"] for match in matches} == {"getIssue", "getissue"}
+
+
+@pytest.mark.parametrize("query", ["shared", "shared.alpha_tool"])
+def test_tool_search_joins_instructions_of_toolkits_sharing_one_entry(query: str) -> None:
     """One authored entry can expand to several toolkits; none of their instructions may be dropped."""
 
     def alpha_tool() -> str:
@@ -2179,7 +2266,7 @@ def test_tool_search_joins_instructions_of_toolkits_sharing_one_entry() -> None:
     )
     toolkit = _search_toolkit(_deferred(first, "Shared", "shared"), _deferred(second, "Shared", "shared"))
 
-    payload = _tool_payload(toolkit.tool_search("shared"))
+    payload = _tool_payload(toolkit.tool_search(query))
 
     assert payload["instructions"] == {"shared": "Use alpha.\n\nUse beta."}
 
@@ -2308,20 +2395,19 @@ def test_tool_search_within_turn_dedup_stubs_repeats_and_omits_repeated_instruct
 
 
 def test_tool_search_exact_name_query_bypasses_dedup_and_returns_instructions() -> None:
-    """Exact bare or dotted function-name queries always re-emit the full schema and domain instructions."""
+    """Exact bare or dotted queries re-emit only the requested schema and its domain instructions."""
     toolkit = _search_toolkit(_deferred(_CrmTools(), "Customer records"))
     _tool_payload(toolkit.tool_search("crm"))
 
-    for exact_query in ("crm_lookup", "crm.crm_lookup"):
+    for exact_query in ("crm_lookup", "CRM.CRM_LOOKUP"):
         payload = _tool_payload(toolkit.tool_search(exact_query))
+        assert [match["name"] for match in payload["matches"]] == ["crm_lookup"]
         exact_match = payload["matches"][0]
-        assert exact_match["name"] == "crm_lookup"
         assert exact_match["description"] == "Look up one customer record by ID."
         assert set(exact_match["parameters"]["properties"]) == {"customer_id"}
         assert "already_returned" not in exact_match
         assert payload["instructions"] == {"crm": "Prefer exact customer IDs."}
-        if len(payload["matches"]) > 1:
-            assert payload["matches"][1] == {"name": "crm_notes", "toolkit": "crm", "already_returned": True}
+        assert "already_returned" not in payload["usage"]
 
 
 def test_tool_search_fresh_toolkit_instance_has_no_cross_turn_dedup() -> None:

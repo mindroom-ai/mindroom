@@ -17,7 +17,7 @@ from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits, toolkit_instructions
 from mindroom.agents import create_agent, team_background_jobs
 from mindroom.ai import run_delegated_child_response
-from mindroom.ai_policy import agent_ai_policy_scope, team_ai_policy_scope, with_ai_policy_scope
+from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
@@ -301,16 +301,8 @@ def _member_build(
 
             return call
 
-        def with_member_policy[**P, T](hook: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
-            async def call(*args: P.args, **kwargs: P.kwargs) -> T:
-                with agent_ai_policy_scope(config, agent_name):
-                    return await hook(*args, **kwargs)
-
-            return call
-
         return replace(
             hooks,
-            before_request=tuple(with_member_policy(hook) for hook in hooks.before_request),
             plan_tool_batch=as_member_hook(hooks.plan_tool_batch) if hooks.plan_tool_batch is not None else None,
             rewrite_request=as_member_hook(hooks.rewrite_request) if hooks.rewrite_request is not None else None,
             continue_after_text=tuple(as_member_hook(hook) for hook in hooks.continue_after_text),

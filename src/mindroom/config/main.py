@@ -62,7 +62,6 @@ from mindroom.config.matrix import (
     ServerEmojiConfig,
 )
 from mindroom.config.memory import MemoryConfig
-from mindroom.config.model_policy import member_allowed_models, transitive_fallback_refusal
 from mindroom.config.models import (
     TOOL_PRESETS,
     BackgroundToolJobsConfig,
@@ -87,20 +86,16 @@ from mindroom.config.recall import RecallConfig
 from mindroom.config.resolution import (
     ResolvedAgent,
     ResolvedScope,
-    agent_model_references,
     agent_policy,
     agent_tool_facts,
     authored_tool_entries,
     automation_block_reason,
     configured_entity,
-    effective_compaction_model,
     expand_tool_names,
     memory_backend,
     memory_plugin_selectors,
-    personal_agent_model_references,
     resolve_agent,
     resolve_scope,
-    room_model_references,
     team_memory_backend,
     uses_knowledge_graph,
 )
@@ -109,7 +104,7 @@ from mindroom.config.schema_hints import DashboardJsonSchema, dashboard_hint, re
 from mindroom.config.slack import SlackConfig, validate_slack_agents
 from mindroom.config.tailnet_ssh import TailnetSshConfig
 from mindroom.config.triggers import TriggersConfig
-from mindroom.config.validation import TimezoneName, validate_unique_entries
+from mindroom.config.validation import TimezoneName  # noqa: TC001
 from mindroom.config.voice import VoiceConfig
 from mindroom.config.yaml_includes import ConfigIncludeError, source_files_fingerprint
 from mindroom.constants import (
@@ -151,7 +146,7 @@ from mindroom.tool_system.worker_routing import unsupported_shared_only_integrat
 from mindroom.workspaces import runs_in_sandbox_runner, validate_workspace_template_dir
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable
+    from collections.abc import Collection
 
     from pydantic_core import ErrorDetails
 
@@ -1877,92 +1872,6 @@ class Config(BaseModel):
     def _validate_cheap_model(self, agent_name: str, cheap_model: str) -> None:
         if issue := cold_cache_cheap_model_issue(self, agent_name, cheap_model):
             raise ValueError(issue)
-
-    def _validate_allowed_models_entries(self) -> None:
-        """Reject malformed ``allowed_models`` entries before any fence is read."""
-        for base, agent in (
-            *((f"agents.{name}", agent) for name, agent in self.agents.items()),
-            *((f"personal_agents.{name}.agent", template.agent) for name, template in self.personal_agents.items()),
-        ):
-            allowed = agent.allowed_models
-            if allowed is None:
-                continue
-            field = f"{base}.allowed_models"
-            if not allowed:
-                msg = f"{field} must not be empty; omit it to allow every configured model"
-                raise ValueError(msg)
-            for entry in allowed:
-                if "@" in entry:
-                    msg = f"{field}: {entry!r} must be a configured model alias without '@<level>'"
-                    raise ValueError(msg)
-                if entry not in self.models:
-                    raise ValueError(self._unknown_model_message(field, entry))
-            validate_unique_entries(allowed, field_name=field)
-
-    def _validate_allowed_model_references(
-        self,
-        field: str,
-        allowed: Collection[str],
-        references: Iterable[tuple[str, str]],
-    ) -> None:
-        for label, reference in references:
-            if split_model_reference(reference)[0] not in allowed:
-                msg = f"{label} ({reference!r}) is not in {field} ({sorted(allowed)!r})"
-                raise ValueError(msg)
-
-    @model_validator(mode="after")
-    def validate_allowed_models(self, info: ValidationInfo) -> Config:
-        """Validate entity fences, including team coordinators and personal agent templates."""
-        runtime_paths = _context_runtime_paths(info)
-        self._validate_allowed_models_entries()
-        for name, agent in self.agents.items():
-            if agent.allowed_models is not None:
-                self._validate_agent_model_fence(
-                    f"agents.{name}",
-                    agent.allowed_models,
-                    agent_model_references(self, name, runtime_paths),
-                )
-        for name, template in self.personal_agents.items():
-            if template.agent.allowed_models is not None:
-                self._validate_agent_model_fence(
-                    f"personal_agents.{name}.agent",
-                    template.agent.allowed_models,
-                    personal_agent_model_references(self, name, runtime_paths),
-                )
-        self._validate_team_model_fences(runtime_paths)
-        return self
-
-    def _validate_team_model_fences(self, runtime_paths: RuntimePaths | None) -> None:
-        for name, team in self.teams.items():
-            allowed = member_allowed_models(self, team.agents)
-            if allowed is None:
-                continue
-            field = f"teams.{name} member allowed_models intersection"
-            if not allowed:
-                msg = f"{field} is empty; each member must allow at least one common model"
-                raise ValueError(msg)
-            references = [(f"teams.{name}.model", team.model)]
-            references.extend(room_model_references(self, team.rooms, runtime_paths))
-            if summary := effective_compaction_model(self, team):
-                references.append((f"teams.{name}.compaction.model", summary))
-            self._validate_allowed_model_references(field, allowed, references)
-            for label, reference in references:
-                if issue := transitive_fallback_refusal(self, field, reference, allowed=allowed):
-                    msg = f"{label}: {issue}"
-                    raise ValueError(msg)
-
-    def _validate_agent_model_fence(
-        self,
-        field: str,
-        allowed: list[str],
-        references: Iterable[tuple[str, str]],
-    ) -> None:
-        self._validate_allowed_model_references(f"{field}.allowed_models", allowed, references)
-        # Also validate aliases selectable at runtime that do not occur in an authored field.
-        for alias in allowed:
-            if issue := transitive_fallback_refusal(self, field, alias, allowed=allowed):
-                msg = f"{field}.allowed_models: {issue}"
-                raise ValueError(msg)
 
     @model_validator(mode="after")
     def validate_knowledge_chunk_context_models(self) -> Config:

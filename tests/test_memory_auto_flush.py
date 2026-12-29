@@ -19,7 +19,6 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import TURN_RESTRICTIONS_KEY, resolve_runtime_paths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
@@ -2401,22 +2400,3 @@ async def test_startup_never_guesses_a_removed_agents_custom_session_path(tmp_pa
     progress.symlink_to(outside)
     assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 0
     assert progress.is_symlink()
-
-
-@pytest.mark.asyncio
-async def test_extractor_cannot_send_memory_to_an_alias_outside_the_agent_fence(tmp_path: Path) -> None:
-    """Changing a helper model must not widen destinations for a private transcript."""
-    config = _config(tmp_path)
-    config.agents["general"].allowed_models = ["default"]
-    config.memory.auto_flush.extractor.model = "review"
-    with pytest.raises(ModelPolicyError) as raised:
-        await auto_flush._extract_memory_summary(
-            config=config,
-            runtime_paths=runtime_paths_for(config),
-            agent_name="general",
-            session_id=_thread("t1"),
-            lines=_lines("r1"),
-            existing_context="",
-            execution_identity=None,
-        )
-    assert raised.value.site == "memory auto-flush"

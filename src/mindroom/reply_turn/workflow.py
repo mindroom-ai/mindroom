@@ -39,12 +39,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.store import WorkflowRunStore
 
-__all__ = ["saved_workflow_reply", "stream_workflow_reply"]
-
-
-async def saved_workflow_reply(store: WorkflowRunStore, origin: str) -> WorkflowRun | None:
-    """Look up a replay's workflow before resolving any reply model."""
-    return await asyncio.to_thread(store.run_at_origin, origin)
+__all__ = ["stream_workflow_reply"]
 
 
 @contextmanager

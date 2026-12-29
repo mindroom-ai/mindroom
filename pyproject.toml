@@ -466,6 +466,9 @@ thread_resolution = []
 thread_snooze = []
 thread_summary = []
 thread_tags = []
+tinyfish = [
+  "httpx>=0.27",
+]
 todo = []
 todoist = [
   "todoist-api-python",
@@ -695,6 +698,8 @@ ignore_decorators = [
   "@app.get",
   "@app.post",
   "@app.put",
+  "@direct_router.api_route",
+  "@direct_router.websocket",
   "@register_tool_with_metadata",
   "@router.api_route",
   "@router.delete",
@@ -770,7 +775,6 @@ exclude_lines = [
 exclude_also = [ '^\s*\.\.\.$' ]
 
 [tool.privata.allow-reexports]
-"mindroom.ai_policy" = [ "ModelPolicyError" ]
 "mindroom.api.client_sessions" = [
   "AUTHENTICATED_USER_SCOPE_KEY",
   "AuthenticatedMatrixUser",

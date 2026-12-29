@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.replies import PostCommitEffect, ReplyStore
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.final_delivery import TurnEnding
+    from mindroom.llm.events import ToolCompleted
     from mindroom.message_target import ResponseLifecycleKey
     from mindroom.turn_restrictions import TurnRestrictions
 
@@ -136,6 +137,33 @@ class SpanHandle:
         self.note_reply(self.reply)
         if self.reply_model is not None:
             self.ai_run_progress.set_model(self.reply_model)
+
+    async def record_shell_handoffs(self, handoffs: Sequence[ToolCompleted]) -> None:
+        """Save presentation-only closures before a shell's foreground call returns its handle."""
+        # The pending snapshot owns the arguments and position. Older readers must see an interrupted call,
+        # not a successful execution, so only this journal record carries the handoff on a started entry.
+        entries = tuple(
+            ToolTraceEntry(
+                "tool_call_started",
+                event.call.tool_name,
+                tool_call_id=event.call.tool_call_id,
+                background_job_id=event.call.background_job_id,
+                parent_bash_call_id=None if event.origin is None else event.origin.parent_bash_call_id,
+                toolkit_name=None if event.origin is None else event.origin.toolkit_name,
+            )
+            for event in handoffs
+        )
+        try:
+            await self.runtime.store.replies.record_tool_calls(
+                span_id=self.span_id,
+                calls=tuple(
+                    (_new_id(), json.dumps(entry)) for entry in serialize_tool_trace(entries, include_internal=True)
+                ),
+                now_ns=time.time_ns(),
+            )
+        except Exception:
+            # A journal failure must not turn a live shell job into an apparent execution failure.
+            logger.warning("shell_handoff_not_recorded", span_id=self.span_id, exc_info=True)
 
     def with_goal(self, decide: Decide, ending: TurnEnding) -> Decide:
         """Snapshot the turn before crossing into the journal worker, and settle only on a winning exit."""
@@ -285,6 +313,15 @@ def _entry_json(entry: ToolTraceEntry) -> str:
     return json.dumps(encoded)
 
 
+def _deserialize_recorded_calls(entries: Sequence[str]) -> list[ToolTraceEntry]:
+    """Restore journal-only handoffs as neutral closures without relaxing the public trace format."""
+    events = [json.loads(entry) for entry in entries]
+    for event in events:
+        if event.get("type") == "tool_call_started" and event.get("background_job_id") is not None:
+            event["type"] = "tool_call_completed"
+    return deserialize_tool_trace(events)
+
+
 async def recorded_pending_tool_calls(
     store: ReplyStore,
     reply_id: str,
@@ -309,7 +346,7 @@ async def recorded_pending_tool_calls(
     pending_groups = {span_id: tuple(groups[span_id]) if span_id in groups else (span_id,) for span_id in span_ids}
     query_span_ids = tuple(dict.fromkeys(member for group_ids in pending_groups.values() for member in group_ids))
     recorded = {
-        span_id: deserialize_tool_trace([json.loads(entry) for entry in entries])
+        span_id: _deserialize_recorded_calls(entries)
         for span_id, entries in (await store.tool_calls_by_span(query_span_ids)).items()
     }
     refusals = tuple(
@@ -454,7 +491,7 @@ class ReplyRuntime:
     async def _span_tool_calls(self, span_ids: tuple[str, ...]) -> tuple[ToolTraceEntry, ...]:
         """Return the tool calls these spans recorded, in the order they started."""
         stored = await self.store.replies.tool_calls(span_ids)
-        return tuple(deserialize_tool_trace([json.loads(entry) for entry in stored]))
+        return tuple(_deserialize_recorded_calls(stored))
 
     async def reply_tool_calls(self, reply_id: str) -> tuple[ToolTraceEntry, ...]:
         """Read what this reply actually executed, including earlier attempts and approvals."""

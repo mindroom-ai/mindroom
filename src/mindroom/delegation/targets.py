@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.forking import verify_subagent_fork_history
+from mindroom.delegation.lifecycle import live_delegation_config
 from mindroom.delegation.personas import (
     caller_knowledge_names,
     caller_skill_names,
@@ -16,7 +17,6 @@ from mindroom.delegation.personas import (
     resolve_persona_request,
     workflow_participant_refusal,
 )
-from mindroom.delegation.policy import live_delegation_config
 from mindroom.delegation.recovery import load_settled_subagent
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,
@@ -25,6 +25,7 @@ from mindroom.delegation.sessions import (
 )
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, display_title
 from mindroom.delegation.workers import (
+    LOCAL_SANDBOX_ACCESS_REQUIRED,
     dedicated_worker_refusal,
     local_sandbox_eligible,
     local_sandbox_request,
@@ -276,11 +277,9 @@ def resolve_fresh_target(
         return parsed
     dedicated_worker, resource_profile, sandbox = parsed
     if local and (
-        owner is None
-        or child_name != caller_name
-        or not local_sandbox_eligible(caller_name, config, runtime_paths, owner, cap)
+        owner is None or not local_sandbox_eligible(caller_name, child_name, config, runtime_paths, owner, cap)
     ):
-        return "Local directory sandbox requires unrestricted self-copy shell access in the Linux primary."
+        return LOCAL_SANDBOX_ACCESS_REQUIRED
     if dedicated_worker and (
         refusal := dedicated_worker_refusal(
             caller_name,

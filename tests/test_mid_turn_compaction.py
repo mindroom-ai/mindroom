@@ -27,7 +27,6 @@ from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX
 from mindroom.config.models import CompactionConfig, ModelConfig, ToolConfigEntry
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
@@ -134,7 +133,6 @@ from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_sn
 from tests.agent_loop.helpers import collect, gated, spec
 from tests.agent_loop.helpers import context as loop_context
 from tests.approval_continuation_helpers import RECEIPT_CALLS, RECEIPT_TEXT
-from tests.bot_helpers import _matrix_room
 from tests.fakes.scripted_model import (
     Await,
     ScriptedModel,
@@ -1097,17 +1095,6 @@ async def test_reload_skips_warm_fork_on_pinned_reply_provider(
     )
 
 
-def _model_switch_runtime_context(config: Config, paths: RuntimePaths) -> ToolRuntimeContext:
-    runtime = _hook_runtime_context(
-        config=config,
-        runtime_paths=paths,
-        registry=HookRegistry.empty(),
-        session_id="session-1",
-    )
-    account = entity_identity_registry(config, paths).current_id(runtime.agent_name).full_id
-    return replace(runtime, room=_matrix_room(runtime.room_id, account, user_ids=(account, runtime.requester_id)))
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scoped", [True, False], ids=["scope", "run-local"])
 async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replayed_by_history(
@@ -1134,7 +1121,12 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
         return [handoff]
 
     monkeypatch.setattr("mindroom.tool_jobs.notices._unnoticed_notice", unseen_notes)
-    runtime = _model_switch_runtime_context(config, paths)
+    runtime = _hook_runtime_context(
+        config=config,
+        runtime_paths=paths,
+        registry=HookRegistry.empty(),
+        session_id="session-1",
+    )
     recorder = TurnRecorder()
     ctx = replace(
         make_turn_context("test_agent", session_id=runtime.session_id),
@@ -1187,7 +1179,12 @@ async def test_interrupted_switch_attempt_keeps_its_own_compacted_prompt(
 
     alternate = ScriptedModel([calls(tool_call("compact_context", "compact-again")), [Await(stop)]])
     install_model_providers(monkeypatch, {"default": original, "alternate": alternate})
-    runtime = _model_switch_runtime_context(config, paths)
+    runtime = _hook_runtime_context(
+        config=config,
+        runtime_paths=paths,
+        registry=HookRegistry.empty(),
+        session_id="session-1",
+    )
     recorder = TurnRecorder()
     ctx = replace(
         make_turn_context("test_agent", session_id=runtime.session_id),
@@ -1465,12 +1462,21 @@ async def test_the_first_request_anchors_on_the_previous_reply_s_answer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "summary_text"),
+    [("p" * 16_000, "Short handoff"), ("Do the task", "x" * 20_000)],
+    ids=["oversized-prompt", "oversized-summary"],
+)
 async def test_rewritten_request_over_the_limit_raises_the_summary_budget_error(
     tmp_path: Path,
-    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt: str,
+    summary_text: str,
 ) -> None:
-    """A run-local fold, which stores no summary, fails the turn when its rewritten request exceeds the model's window."""
+    """A run-local fold that cannot fit the rewritten request fails the turn without a corrective retry."""
     config, paths = _config(tmp_path)
+    summary = summary_model(summary_text, default=None)
+    install_model_providers(monkeypatch, {"summary": summary})
     model = ToolLoopModel(tool_rounds=5)
     agent = _Agent(model, config, paths)
 
@@ -1478,9 +1484,10 @@ async def test_rewritten_request_over_the_limit_raises_the_summary_budget_error(
         HistorySummaryBudgetError,
         match="Saved conversation summary exceeds the available history budget",
     ):
-        await _run(agent, [Message(role="user", content="p" * 16_000)])
+        await _run(agent, prompt)
 
-    assert summary_calls.inputs
+    assert len(summary.requests) == 1
+    assert not any(is_compaction_summary(message) for request in model.requests for message in request.messages)
     assert [record.status for record in agent.records] == [RunStatus.error]
 
 
@@ -1569,7 +1576,8 @@ async def test_a_fold_whose_summary_the_next_reply_cannot_replay_is_not_stored(
 
     output = await _run(agent, f"Do the task. {context}" if context_in == "prompt" else "Do the task")
     # The active model can try the same fold if it has a larger input window than the summary model's usable budget.
-    attempts_per_fold = 2 if replay_window_tokens is not None else 1
+    # Each eligible route also retries once when its completed summary exceeds the destination budget.
+    attempts_per_fold = 4 if replay_window_tokens is not None else 2
     assert len(summary_calls.inputs) == attempts_per_fold
     # The next reply's static prompt carries the same context, here in its prompt.
     next_reply = await prepare_history_for_run_for_test(
@@ -3026,7 +3034,8 @@ async def test_manual_run_local_compaction_reports_a_rewrite_that_does_not_fit(
 ) -> None:
     config, paths = _config(tmp_path, enabled=False)
     model = ScriptedModel([calls(tool_call("compact_context", "fold")), answer("Done")])
-    summary = summary_model("x" * 20_000)
+    oversized = "x" * 20_000
+    summary = summary_model(oversized, default=None)
     install_model_providers(monkeypatch, {"summary": summary})
     hook_context, _ = _observed_compaction_hooks(config, paths)
 
@@ -3051,7 +3060,8 @@ async def test_run_local_oversized_rewrite_falls_back_to_active_model(
     manual: bool,
 ) -> None:
     config, paths = _config(tmp_path, enabled=not manual, context_window=8000, replay_window_tokens=4000)
-    primary = summary_model("x" * 32_000)
+    oversized = "x" * 32_000
+    primary = summary_model(oversized, default=None)
     install_model_providers(monkeypatch, {"summary": primary})
     # Larger than the replay window, but small enough for the active model's window.
     recovered = "fact " * 3600

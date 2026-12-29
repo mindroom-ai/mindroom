@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from mindroom.api.openai_streaming_protocol import error_response
 from mindroom.config.resolution import agent_policy
+from mindroom.constants import TEAM_MODEL_PREFIX
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 if TYPE_CHECKING:
@@ -28,7 +29,6 @@ if TYPE_CHECKING:
 __all__ = [
     "AUTO_MODEL_NAME",
     "RESERVED_MODEL_NAMES",
-    "TEAM_MODEL_PREFIX",
     "ChatCompletionRequest",
     "ChatMessage",
     "convert_messages",
@@ -40,7 +40,6 @@ __all__ = [
 ]
 
 AUTO_MODEL_NAME = "auto"
-TEAM_MODEL_PREFIX = "team/"
 RESERVED_MODEL_NAMES = {AUTO_MODEL_NAME}
 
 _OPENAI_COMPAT_SUPPORTED_WORKER_SCOPES: frozenset[WorkerScope | None] = frozenset({None, "shared"})

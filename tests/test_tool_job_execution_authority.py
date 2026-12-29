@@ -15,6 +15,7 @@ from mindroom.agents import create_agent
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.models import ToolConfigEntry
 from mindroom.config.plugin import PluginEntryConfig
+from mindroom.delegation.lifecycle import requester_access
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
@@ -168,7 +169,7 @@ def _assert_refused(
 def test_unbound_tool_authority_does_not_access_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An ordinary call needs no managed runtime lookup or storage filesystem access."""
     paths = test_runtime_paths(tmp_path)
-    context = _delegate_runtime_context(managed_team_config(tmp_path), paths, agent_name="lead")
+    context = _delegate_runtime_context(managed_team_config(tmp_path), paths)
 
     def unavailable(_path: Path, *_args: object, **_kwargs: object) -> Path:
         msg = "Unbound calls must not resolve job storage"
@@ -448,7 +449,17 @@ def test_simultaneous_revocation_and_plugin_load_failure_keeps_generic_denial(
         config.agents["lead"].access = ResponderAccessConfig(current_room_members=True)
         coordinator.agent_reply_memberships = ResolvingMembership()
         assert owner.requester_id is not None
-        assert coordinator._requester_access(config, owner.requester_id, owner.room_id, {"lead"}) == "pending"
+        assert (
+            requester_access(
+                config,
+                owner.requester_id,
+                owner.room_id,
+                {"lead"},
+                coordinator.runtime_paths,
+                coordinator.agent_reply_memberships,
+            )
+            == "pending"
+        )
     elif revocation == "scope_changed":
         config.agents["lead"].worker_scope = "user"
     elif revocation == "file_access_changed":
@@ -530,7 +541,17 @@ def test_pending_requester_membership_still_allows_live_tool_execution(tmp_path:
     config_box[0].agents["lead"].access = ResponderAccessConfig(current_room_members=True)
     coordinator.agent_reply_memberships = ResolvingMembership()
     assert owner.requester_id is not None
-    assert coordinator._requester_access(config_box[0], owner.requester_id, owner.room_id, {"lead"}) == "pending"
+    assert (
+        requester_access(
+            config_box[0],
+            owner.requester_id,
+            owner.room_id,
+            {"lead"},
+            coordinator.runtime_paths,
+            coordinator.agent_reply_memberships,
+        )
+        == "pending"
+    )
 
     with tool_runtime_context(context), capture_logs() as logs:
         coordinator._authorize_execution(owner, tool)

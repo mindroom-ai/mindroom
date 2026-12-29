@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlparse
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
 
 import nio
@@ -14,14 +15,16 @@ import pytest_asyncio
 from nio.crypto import InboundGroupSession, OlmAccount, OutboundGroupSession
 from nio.durable import DurableSyncConfig
 
+from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix._owned_session import MatrixCredentials, OwnedMatrixSession, open_owned_matrix_session
 from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_edit_content, build_poll_start_content
+from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.polls.conftest import wire_event
-from tests.support.delivery import serve_conversation_reader
+from tests.support.delivery import delivered_matrix_side_effect, serve_conversation_reader
 from tests.support.turn_mocks import make_visible_message
 from tests.test_matrix_message_tool import _make_context
 
@@ -55,6 +58,7 @@ class _RoomHistory:
         content: dict[str, Any],
         *,
         with_key: bool = True,
+        sender: str = "@alice:localhost",
     ) -> dict[str, Any]:
         """Build real Megolm ciphertext and optionally retain its decryption key."""
         peer = OlmAccount()
@@ -81,7 +85,7 @@ class _RoomHistory:
             "type": "m.room.encrypted",
             "room_id": self.context.room_id,
             "event_id": event_id,
-            "sender": "@alice:localhost",
+            "sender": sender,
             "origin_server_ts": timestamp,
             "content": {
                 "algorithm": "m.megolm.v1.aes-sha2",
@@ -118,6 +122,9 @@ async def history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
         assert method == "GET"
         if parsed.path.endswith("/state"):
             return _HttpResponse([])
+        if "/event/" in parsed.path:
+            event_id = unquote(parsed.path.rsplit("/", 1)[-1])
+            return _HttpResponse(next(event for event in state.wire if event["event_id"] == event_id))
         assert parsed.path.endswith("/messages")
         query = parse_qs(parsed.query)
         assert query["dir"] == ["b"]
@@ -147,6 +154,86 @@ def _plaintext() -> dict[str, Any]:
         "origin_server_ts": 1,
         "content": {"msgtype": "m.text", "body": "older plaintext"},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plaintext", "encrypted"])
+@pytest.mark.parametrize("marked", [False, True], ids=["notice", "approval"])
+async def test_matrix_message_edit_distinguishes_approval_cards_from_notices(
+    history: _RoomHistory,
+    *,
+    encrypted: bool,
+    marked: bool,
+) -> None:
+    """Only the approval manager may edit an approval notice, even if this agent sent it."""
+    content: dict[str, Any] = {"msgtype": "m.notice", "body": "Original notice"}
+    if marked:
+        content[TOOL_APPROVAL_CONTENT_KEY] = True
+    sender = history.context.client.user_id
+    event = (
+        history.encrypted("$notice", 2, content, sender=sender)
+        if encrypted
+        else wire_event("$notice", content, event_type="m.room.message", sender=sender, ts=2)
+    )
+    history.wire = [event]
+    send = AsyncMock(side_effect=delivered_matrix_side_effect("$edit"))
+
+    with patch("mindroom.matrix.client_delivery.send_message_outcome", send), tool_runtime_context(history.context):
+        response = await MatrixMessageTools().matrix_message(action="edit", event_id="$notice", message="Revised")
+
+    payload = json.loads(response)
+    if marked:
+        assert payload["status"] == "error"
+        assert payload["message"] == "Target event is unavailable."
+        send.assert_not_awaited()
+    else:
+        assert payload["status"] == "ok"
+        send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["marked", "encrypted", "legacy", "unmarked", "unreadable"])
+@pytest.mark.parametrize("dry_run", [False, True], ids=["send", "dry-run"])
+async def test_matrix_api_edit_cannot_replace_an_approval_card(
+    history: _RoomHistory,
+    target: str,
+    *,
+    dry_run: bool,
+) -> None:
+    """The raw API cannot replace a card, or a target it cannot read and so cannot rule out."""
+    card_content: dict[str, Any] = {"msgtype": "m.notice", "body": "Review the arguments"}
+    if target != "unmarked":
+        card_content[TOOL_APPROVAL_CONTENT_KEY] = True
+    sender = history.context.client.user_id
+    event_type = TOOL_APPROVAL_CONTENT_KEY if target == "legacy" else "m.room.message"
+    history.wire = [
+        history.encrypted("$notice", 2, card_content, sender=sender, with_key=target != "unreadable")
+        if target in {"encrypted", "unreadable"}
+        else wire_event("$notice", card_content, event_type=event_type, sender=sender, ts=2),
+    ]
+    # Even custom event types (which skip the room-message thread check) cannot replace cards.
+    content = {
+        "msgtype": "m.notice",
+        "body": "* Revised",
+        "m.new_content": {"msgtype": "m.notice", "body": "Revised"},
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$notice"},
+    }
+    send = AsyncMock(return_value=nio.RoomSendResponse("$edit", history.context.room_id))
+    with patch("mindroom.custom_tools.matrix_api.send_room_event_result", send), tool_runtime_context(history.context):
+        payload = json.loads(
+            await MatrixApiTools().matrix_api_write(
+                action="send_event",
+                event_type="com.example.event" if target in {"legacy", "unreadable"} else "m.room.message",
+                content=content,
+                dry_run=dry_run,
+            ),
+        )
+
+    allowed = target == "unmarked"
+    assert payload["status"] == ("ok" if allowed else "error")
+    if not allowed:
+        assert payload["message"] == "A related event is unavailable."
+    assert send.await_count == int(allowed and not dry_run)
 
 
 @pytest.mark.asyncio

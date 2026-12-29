@@ -81,7 +81,6 @@ _AGENT_LIVE_FIELDS = frozenset(
         "dedicated_subagent_workers",
         "desktop_pairing_users",
         "default_subagent_model",
-        "allowed_models",
         "allowed_subagent_models",
         "delegate_to",
         "named_workers",

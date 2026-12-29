@@ -23,7 +23,6 @@ from uuid import uuid4
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
-from mindroom.config.model_policy import ModelPolicyError, check_model_allowed
 from mindroom.config.resolution import entity_model_name, memory_backend
 from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_session_check
@@ -406,8 +405,6 @@ async def _extract_memory_summary(
     )
 
     model_name = extractor.model or entity_model_name(config, agent_name)
-    if denial := check_model_allowed(config, agent_name, model_name, site="memory auto-flush"):
-        raise denial
     provider = await provider_registry.abuild_model_provider(config, runtime_paths, model_name, purpose="memory")
     response = await complete_prompt(
         provider,
@@ -754,7 +751,7 @@ class _MemoryAutoFlushWorker:
                 agent=scope.agent_name,
                 session_id=session_id,
             )
-        except (AIPolicyError, ModelPolicyError):
+        except AIPolicyError:
             return 0
         except Exception as exc:
             if isinstance(exc, TimeoutError):

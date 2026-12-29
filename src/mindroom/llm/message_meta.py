@@ -85,7 +85,6 @@ class MessageMeta:
     queued_message_notice: bool | Literal["persisted"] = False
     queued_notice_turn_id: str | None = None
     parent_steering: bool = False
-    parent_steering_tasks: tuple[str, ...] | None = None
     runtime_event: _RuntimeEvent | None = None
     prompt_update: bool = False
     native_compaction: dict[str, Any] | InvalidStamp | None | Unset = UNSET
@@ -124,12 +123,6 @@ class MessageMeta:
         if "mindroom_native_compaction" in pd:
             raw_native = pd.pop("mindroom_native_compaction")
             native = raw_native if raw_native is None or isinstance(raw_native, dict) else InvalidStamp(raw_native)
-        raw_steering = pd.pop("mindroom_parent_steering_tasks", None)
-        steering_tasks = (
-            tuple(raw_steering)
-            if isinstance(raw_steering, list | tuple) and all(isinstance(task, str) for task in raw_steering)
-            else None
-        )
         meta = cls(
             model=model,
             aggregate_usage=_pop_true(pd, "mindroom_aggregate_usage"),
@@ -140,7 +133,6 @@ class MessageMeta:
             queued_message_notice=queued_message_notice,
             queued_notice_turn_id=_pop_str(pd, "mindroom_queued_message_notice_response_turn_id"),
             parent_steering=_pop_true(pd, "mindroom_parent_steering"),
-            parent_steering_tasks=steering_tasks,
             runtime_event=runtime_event,
             prompt_update=_pop_true(pd, "mindroom_prompt_update"),
             native_compaction=native,
@@ -171,10 +163,6 @@ class MessageMeta:
                 ("mindroom_queued_message_notice", notice if notice is True or notice == "persisted" else None),
                 ("mindroom_queued_message_notice_response_turn_id", self.queued_notice_turn_id),
                 ("mindroom_parent_steering", True if self.parent_steering else None),
-                (
-                    "mindroom_parent_steering_tasks",
-                    list(self.parent_steering_tasks) if self.parent_steering_tasks is not None else None,
-                ),
                 ("mindroom_runtime_event", self.runtime_event),
                 ("mindroom_prompt_update", True if self.prompt_update else None),
                 ("mindroom_encrypted_replay_reset", self.encrypted_replay_reset),

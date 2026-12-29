@@ -25,10 +25,9 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval.resume import ResumeDecisions, resume_from_session
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionOverrideConfig, ModelConfig
+from mindroom.config.models import ModelConfig
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.replay import configured_replay_plan
-from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import is_compaction_summary
@@ -78,8 +77,6 @@ from tests.team_turn_helpers import (
     TEAM_SCOPE,
     ProbeToolkit,
     TeamTurn,
-    authored_team_config,
-    build_team_turn,
     member_approval,
     squad_turn,
 )
@@ -1140,58 +1137,10 @@ async def test_the_team_s_call_budget_caps_a_request_before_compacting_it(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("squad_probe")
-async def test_adhoc_team_compaction_failure_does_not_expose_member_fences(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A valid ad-hoc team can inherit a summary model that its coordinator is not allowed to use."""
-    authored = authored_team_config(
-        {
-            "writer": {
-                "display_name": "Writer",
-                "model": "writer-model",
-                "allowed_models": ["default", "writer-model", "private_model"],
-            },
-            "checker": {"display_name": "Checker", "allowed_models": ["default"]},
-        },
-        models=("default", "summary", "writer-model", "private_model"),
-    )
-    authored["defaults"]["compaction"] = {"model": "summary", "reserve_tokens": 500}
-    for agent in authored["agents"].values():
-        agent["compaction"] = {"model": "default"}
-    authored["models"]["default"]["context_window"] = 4000
-    authored["models"]["summary"]["context_window"] = 100_000
-    team = build_team_turn(
-        tmp_path,
-        monkeypatch,
-        authored,
-        members=("writer", "checker"),
-        scripts={
-            "default": [
-                *(_delegation(f"call-{n}", "writer", f"Part {n}", usage(1200 * n, 1)) for n in range(1, 6)),
-                answer("Done"),
-            ],
-            "writer-model": _big_answers(5),
-        },
-    )
-    recorder = ReplyCompactions()
-    lifecycle = ReplyCompactionLifecycle(recorder, RecordingCompactionLifecycle())
-    await team.stream(compaction_lifecycle=lifecycle)
-
-    [failure] = recorder.content() or []
-    assert failure["status"] == "failed"
-    assert failure["failure_reason"] == "Compaction was blocked by model policy."
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("squad_probe")
-@pytest.mark.parametrize("resume", [False, True], ids=["initial", "resumed"])
 async def test_team_member_loop_compacts_run_locally(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
-    *,
-    resume: bool,
 ) -> None:
     """A member's own tool loop compacts within its run; the summary is the run's own, not replayed history.
 
@@ -1202,35 +1151,15 @@ async def test_team_member_loop_compacts_run_locally(
         monkeypatch,
         leader=[_delegation("call-team", "writer", "Dig it up"), answer("The writer dug.")],
         writer=[
-            *([calls(tool_call("touch", "call-touch", label="check"))] if resume else []),
             *(calls(tool_call("dig", f"dig-{number}")) for number in range(1, 6)),
             answer("Dug."),
         ],
-        approval_rules=[ApprovalRuleConfig(match="touch", action="require_approval")] if resume else [],
         context_window=4000,
     )
 
-    # The configured team may summarize with the common alias, but the writer may use its own summary model.
-    assert team.config.defaults.compaction is not None
-    team.config.defaults.compaction.model = "default"
-    team.config.agents["writer"].compaction = CompactionOverrideConfig(model="summary")
-    team.config.agents["writer"].allowed_models = ["default", "writer-model", "summary"]
-    team.config.agents["checker"].allowed_models = ["default", "checker-model"]
+    chunks = await team.stream()
 
-    if resume:
-        with pytest.raises(ResponsePausedForApproval) as raised:
-            await team.stream()
-        assert not summary_calls.inputs
-        result = await team.resume(
-            raised.value.paused,
-            approved=True,
-            approvals=(member_approval("call-touch", "check", agent="writer"),),
-        )
-        assert isinstance(result, CompletedApprovalRun)
-    else:
-        chunks = await team.stream()
-        assert chunks[-1].content.endswith("The writer dug.")
-
+    assert chunks[-1].content.endswith("The writer dug.")
     assert summary_calls.inputs
     assert not any("<run_metadata>" in summary_input for summary_input in summary_calls.inputs)
     compacted = _first_compacted(team.models["writer-model"])

@@ -700,7 +700,6 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
                 thread_id=effective_thread_id,
                 requester_user_id=event.sender,
                 command_event_id=event.event_id,
-                budget_monitor=context.budget_monitor,
             )
         else:
             response_text, result_extra_content = handle_model_command(
@@ -710,11 +709,9 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
                 runtime_paths=context.runtime_paths,
                 membership_index=context.agent_reply_memberships,
                 room_id=room.room_id,
-                room=room,
                 thread_id=effective_thread_id,
                 requester_user_id=requester_user_id,
                 command_event_id=event.event_id,
-                budget_monitor=context.budget_monitor,
             )
 
     elif command.type == CommandType.ROOM_MODEL:
@@ -724,7 +721,6 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
             config=context.config,
             runtime_paths=context.runtime_paths,
             room_id=room.room_id,
-            room=room,
             requester_user_id=requester_user_id,
             sender_user_id=_room_admin_sender(context, event, requester_user_id),
             put_state=context.room_state_response,

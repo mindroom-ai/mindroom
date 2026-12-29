@@ -20,7 +20,6 @@ from mindroom.model_defaults import CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.thread_models import resolve_thread_model_override, set_thread_model_override
 from mindroom.tool_jobs.instances import background_runtime_scope
-from mindroom.tool_system.events import format_tool_combined, serialize_tool_trace
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
@@ -183,7 +182,7 @@ async def test_delegate_checks_explicit_profile_and_inherited_models(
     profiles = tmp_path / "subagents"
     profiles.mkdir()
     (profiles / "critic.md").write_text("---\ndescription: Review a draft\nmodel: default\n---\nReview it.")
-    denied = "Cannot delegate: model is not allowed."
+    denied = "Cannot delegate: model is not allowed. Allowed models: fast."
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
         for model in ("default", "default@high", "default@low", "missing", "missing@high"):
             refusal = direct_failure_text(await tools.run_subagent("Review", model=model))
@@ -303,46 +302,13 @@ async def test_running_child_can_switch_only_to_allowed_models(
             "tool": "thread_model",
             "status": "error",
             "action": "switch",
-            "message": "Model is not allowed.",
+            "message": "Model is not allowed. Allowed models: fast, plain.",
+            "available_models": ["fast", "plain"],
         }
     )
     assert "unsupported level 'low' for fast; supported: high" in payloads["bad-level"]["message"]
     assert resolve_thread_model_override(paths, "$thread", config=config).active["worker"] == allowed_ref
     assert providers.built_models == (["plain", allowed_ref] if when == "after-toolcall" else ["plain"])
-
-
-@pytest.mark.asyncio
-async def test_denied_delegation_trace_does_not_expose_the_target_fence(tmp_path: Path) -> None:
-    """An implicit model refusal names neither the child nor the aliases it can use."""
-    config = inline_delegation_config(
-        {
-            "leader": AgentConfig(display_name="Leader", delegate_to=["private_worker"]),
-            "private_worker": AgentConfig(
-                display_name="Worker",
-                model="private_model",
-                allowed_models=["private_model"],
-            ),
-        },
-        models={name: ModelConfig(provider="openai", id=name) for name in ("default", "private_model")},
-    )
-    paths, identity = _runtime_paths(tmp_path), _identity()
-    assert identity.room_id is not None
-    set_room_model_override(paths, room_id=identity.room_id, model_name="default")
-    tools = DelegateTools(
-        "leader",
-        paths,
-        config,
-        tmp_path,
-        identity,
-        delegation_executor=default_delegation_executor(),
-    )
-    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
-        refusal = direct_failure_text(await tools.run_subagent("Report", agent_name="private_worker"))
-
-    # The requested target is already in the tool arguments; the refusal must not reveal it or its fence.
-    _, trace = format_tool_combined("run_subagent", {"task": "Report"}, refusal, is_error=True)
-    [event] = serialize_tool_trace([trace])
-    assert event["result_preview"] == "Model `default` is not allowed."
 
 
 @pytest.mark.asyncio
@@ -456,7 +422,7 @@ async def test_follow_up_reauthorizes_the_saved_model(
         live = config.model_copy(deep=True)
         live.agents["leader"].default_subagent_model, live.agents["leader"].allowed_subagent_models = "plain", ["plain"]
         live.agents["worker"].model = "plain"
-        refusal = "Cannot delegate: model is not allowed."
+        refusal = "Cannot delegate: model is not allowed. Allowed models: plain."
         result = await follow(subagent_id, "denied")
         assert refusal in result
         assert "fast" not in result
@@ -557,7 +523,7 @@ async def test_follow_up_does_not_disclose_a_removed_reasoning_level(
         live = config.model_copy(deep=True)
         live.models["fast"].reasoning = ReasoningConfig(levels=["low"], default="low")
         assert direct_failure_text(await tools.continue_subagent(subagent_id, "Next")) == (
-            "Cannot delegate: model is not allowed."
+            "Cannot delegate: model is not allowed. Allowed models: fast."
         )
         assert direct_failure_text(await tools.run_subagent("Report", agent_name="worker", model="fast@bogus")) == (
             "Cannot delegate: unsupported level 'bogus' for fast; supported: low."
@@ -702,8 +668,8 @@ async def test_subagent_model_selection(
         assert not handles
     else:
         assert "Unknown model" in result
-        assert "alternate" not in result
-        assert "default" not in result
+        assert "alternate" in result
+        assert "default" in result
         assert built_models == []
         assert not records
         assert not handles
@@ -827,24 +793,3 @@ async def test_run_subagent_description_fits_when_all_options_are_offered(tmp_pa
     )
     for name in reasoning_models:
         assert f"{name}[*low|high] (gpt-6.2-sol)" in model_description
-
-
-@pytest.mark.asyncio
-async def test_fenced_default_does_not_hide_delegation_tools(tmp_path: Path, restricted_config: Config) -> None:
-    """A turn explicitly using an allowed alias keeps both toolkits when its room default is fenced."""
-    config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
-    caller = config.agents["leader"]
-    caller.allowed_models = ["default"]
-    caller.default_subagent_model = None
-    set_room_model_override(paths, room_id="!room:example.org", model_name="plain")
-    context = replace(
-        _delegate_runtime_context(config, paths, execution_identity=identity),
-        active_model_name="default",
-    )
-    with tool_runtime_context(context):
-        delegate = DelegateTools("leader", paths, config, tmp_path, execution_identity=identity)
-        workflow = WorkflowTools(config, "leader", identity.room_id, paths)
-        run = toolkit_offers(delegate, "run_subagent").parameters["properties"]["model"]["description"]
-        write = toolkit_offers(workflow, "workflow_write").parameters["properties"]["source"]["description"]
-        help_text = await workflow.workflow_read(action="help")
-    assert all("[self-copy default" not in text for text in (run, write, help_text))

@@ -12,7 +12,6 @@ import nio
 import pytest
 from PIL import Image
 
-from mindroom.ai_policy import selectable_models
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.model_catalog import ModelCatalog
@@ -253,26 +252,3 @@ async def test_local_icon_resolved_target_stays_inside_config_directory(
     entries, _ = await ModelCatalog(client=client, runtime_paths=paths).snapshot(config)
     assert (entries[0].get("icon_url") == "mxc://example.org/contained") is published
     assert client.upload.await_count == int(published)
-
-
-@pytest.mark.asyncio
-async def test_catalog_publishes_only_models_every_picker_entity_may_run(tmp_path: Path) -> None:
-    """A fenced entity's disallowed models never reach a client that could select them for it."""
-    catalog = ModelCatalog(client=AsyncMock(spec=nio.AsyncClient), runtime_paths=test_runtime_paths(tmp_path))
-    config = Config.model_validate(
-        {
-            "models": {
-                "local": {"provider": "ollama", "id": "local-model"},
-                "cloud": {"provider": "openai", "id": "cloud-model"},
-            },
-            "agents": {
-                "coder": {"display_name": "C", "role": "R", "model": "local", "allowed_models": ["local"]},
-            },
-        },
-    )
-    # The receiver computes the filter from the addressable entities; verify it passes the intersection.
-    entities = ("coder",)
-    entries, _ = await catalog.snapshot(config, only=selectable_models(config, entities))
-    assert [entry["key"] for entry in entries] == ["local"]
-    # Without a restriction the whole table publishes, so an unfenced deployment is unchanged.
-    assert len((await catalog.snapshot(config))[0]) == 2

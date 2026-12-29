@@ -7,7 +7,6 @@ import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -46,7 +45,6 @@ from mindroom.thread_models import (
     resolve_thread_model_override,
     set_thread_model_override,
 )
-from mindroom.tool_system.events import format_tool_combined, serialize_tool_trace
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -77,7 +75,7 @@ from tests.support.delivery import parsed_route
 from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.test_hook_sender import _agent_bot, _dispatch_context
-from tests.test_model_selection_commands import OTHER, fenced_config, resolved_thread_models, restricted_config
+from tests.test_model_selection_commands import OTHER, resolved_thread_models, restricted_config
 from tests.test_model_selection_scope import ROOM, USER
 from tests.threading_helpers import seed_hydrated_conversation
 from tests.turn_dispatch_helpers import dispatch_test_turn, make_test_turn
@@ -91,18 +89,7 @@ if TYPE_CHECKING:
 THREAD_ID = "$thread-root:localhost"
 ROOM_ID = "!room:localhost"
 # The router's own client, whose account and device a typed command's result names.
-_ROUTER_CLIENT = MagicMock(
-    spec=nio.AsyncClient,
-    user_id="@mindroom_router:localhost",
-    device_id="DEVICE",
-    rooms={
-        ROOM_ID: _matrix_room(
-            ROOM_ID,
-            "@mindroom_router:localhost",
-            user_ids=("@mindroom_test_agent:localhost", "@user:localhost"),
-        ),
-    },
-)
+_ROUTER_CLIENT = MagicMock(spec=nio.AsyncClient, user_id="@mindroom_router:localhost", device_id="DEVICE")
 
 
 def _stored_model(runtime_paths: RuntimePaths, thread_id: str | None) -> str | None:
@@ -445,7 +432,7 @@ async def _dispatch_fork_turn(
     source_room_id: str | None = None,
 ) -> PreparedDispatch | None:
     """Prepare one turn of the fork ``_FORK_ID`` of ``THREAD_ID`` whose sources are ``source_event_ids``."""
-    room = _matrix_room(ROOM_ID, bot.matrix_id.full_id, user_ids=(bot.matrix_id.full_id, "@user:localhost"))
+    room = nio.MatrixRoom(room_id=ROOM_ID, own_user_id="@mindroom_code:localhost")
     event = nio.RoomMessageText.from_dict(
         {
             "event_id": source_event_ids[-1],
@@ -848,21 +835,6 @@ async def test_route_and_first_reply_use_the_opening_model(
     await drain_coalescing(responder)
     assert (len(picked.requests), len(inherited.requests)) == (2, 0)
     assert any("Picked response" in send.kwargs["content"].get("body", "") for send in client.room_send.await_args_list)
-
-    assert resolve_thread_model_override(paths, root.event_id, config=config).active[ROUTER_AGENT_NAME] == "large"
-    text, _ = handle_model_command(
-        "reset",
-        client=router_client,
-        config=config,
-        runtime_paths=paths,
-        membership_index=runtime.agent_reply_memberships,
-        room_id=ROOM_ID,
-        thread_id=root.event_id,
-        requester_user_id=sender,
-        command_event_id="$reset",
-    )
-    assert text.startswith("✅")
-    assert resolve_thread_model_override(paths, root.event_id, config=config).active == {}
 
 
 @pytest.mark.asyncio
@@ -1329,7 +1301,7 @@ def test_model_command_show(tmp_path: Path) -> None:
         client=_ROUTER_CLIENT,
         command_event_id="$command",
     )
-    assert "This thread has a shared override: `large`." in response
+    assert "- `large` (openai large-model) for `test_agent`" in response
 
 
 @pytest.mark.parametrize("write_args", ["reset", "default"])
@@ -1499,8 +1471,6 @@ def test_store_drops_records_with_corrupt_set_at(tmp_path: Path) -> None:
 
 def _make_tool_context(tmp_path: Path, *, thread_id: str | None = THREAD_ID) -> ToolRuntimeContext:
     config = _config_with_models(tmp_path)
-    paths = runtime_paths_for(config)
-    account = entity_identity_registry(config, paths).current_id("test_agent").full_id
     return make_test_tool_runtime_context(
         agent_name="test_agent",
         target=MessageTarget.resolve(
@@ -1514,7 +1484,7 @@ def _make_tool_context(tmp_path: Path, *, thread_id: str | None = THREAD_ID) -> 
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
         conversation_reader=make_conversation_reader_mock(),
-        room=_matrix_room(ROOM_ID, account, user_ids=(account, "@user:localhost")),
+        room=None,
         storage_path=None,
     )
 
@@ -1779,7 +1749,7 @@ async def test_thread_model_tool_rejects_unknown_model(tmp_path: Path) -> None:
         payload = json.loads(await ThreadModelTools().thread_model("switch", "nonexistent"))
 
     assert payload["status"] == "error"
-    assert "available_models" not in payload
+    assert payload["available_models"] == ["default", "large"]
     assert _stored_model(context.runtime_paths, THREAD_ID) is None
 
 
@@ -1797,7 +1767,7 @@ async def test_thread_model_tool_rejects_a_model_removed_since_the_turn_started(
         payload = json.loads(await tool.thread_model("switch", "large"))
 
     assert payload["status"] == "error"
-    assert "available_models" not in payload
+    assert payload["available_models"] == ["default"]
     assert _stored_model(context.runtime_paths, THREAD_ID) == "default"
 
 
@@ -1890,8 +1860,6 @@ async def test_thread_model_tool_reports_stale_override_as_inactive(tmp_path: Pa
 
 def _restricted_tool_context(tmp_path: Path, requester_id: str) -> ToolRuntimeContext:
     config = restricted_config(tmp_path)
-    registry = entity_identity_registry(config, runtime_paths_for(config))
-    helper, restricted = (registry.current_id(name).full_id for name in ("helper", "restricted"))
     return make_test_tool_runtime_context(
         agent_name="helper",
         target=MessageTarget.resolve(room_id=ROOM, thread_id="$root", reply_to_event_id=None),
@@ -1901,7 +1869,7 @@ def _restricted_tool_context(tmp_path: Path, requester_id: str) -> ToolRuntimeCo
         runtime_paths=runtime_paths_for(config),
         relations=make_relation_lookup(),
         conversation_reader=make_conversation_reader_mock(),
-        room=_matrix_room(ROOM, helper, user_ids=(helper, restricted, USER, OTHER)),
+        room=None,
         storage_path=None,
     )
 
@@ -1925,7 +1893,7 @@ async def test_thread_model_tool_switch_leaves_entities_the_requester_cannot_add
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_thread_model_tool_reports_and_resets_only_the_entities_each_override_governs(tmp_path: Path) -> None:
-    """Get must not disclose restricted entities, and reset must keep another setter's restricted selection."""
+    """Get must name each override's entities, and reset must keep another setter's restricted selection."""
     other_context = _restricted_tool_context(tmp_path, OTHER)
     context = replace(other_context, requester_id=USER)
     tool = ThreadModelTools()
@@ -1937,38 +1905,12 @@ async def test_thread_model_tool_reports_and_resets_only_the_entities_each_overr
         get_payload = json.loads(await tool.thread_model("get"))
         reset_payload = json.loads(await tool.thread_model("reset"))
 
-    assert get_payload["overrides"] == {"helper": "cheap"}
+    assert get_payload["overrides"] == {"helper": "cheap", "restricted": "expensive"}
     assert reset_payload["cleared"] is True
     assert resolved_thread_models(context.config, context.runtime_paths) == {
         "helper": "default",
         "restricted": "expensive",
     }
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_thread_model_tool_resets_overrides_for_a_responder_that_left(tmp_path: Path) -> None:
-    """Reset also clears the saved choice for an authorized, temporarily absent agent."""
-    context = _restricted_tool_context(tmp_path, OTHER)
-    restricted = entity_identity_registry(context.config, context.runtime_paths).current_id("restricted").full_id
-    room = context.room
-    assert room is not None
-    tool = ThreadModelTools()
-
-    with tool_runtime_context(context):
-        assert json.loads(await tool.thread_model("switch", "expensive"))["status"] == "ok"
-        assert resolved_thread_models(context.config, context.runtime_paths) == {
-            "helper": "expensive",
-            "restricted": "expensive",
-        }
-        room.remove_member(restricted)
-        assert "restricted" not in json.loads(await tool.thread_model("get"))["overrides"]
-        with tool_runtime_context(replace(context, requester_id="@outsider:localhost")):
-            denied = json.loads(await tool.thread_model("reset"))
-        assert denied["status"] == "error"
-        assert json.loads(await tool.thread_model("reset"))["cleared"] is True
-        room.add_member(restricted, None, None)
-        assert json.loads(await tool.thread_model("get"))["overrides"] == {}
 
 
 @pytest.mark.parametrize("display_name", [None, "Default Model"])
@@ -2121,172 +2063,3 @@ async def test_thread_model_validation_errors_and_get_without_thread(tmp_path: P
     assert "'model_name'" in reset_with_model["message"]
     assert reset_with_when["status"] == "error"
     assert "'when'" in reset_with_when["message"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("when", ["after-toolcall", "next-turn"])
-async def test_refused_budget_swap_does_not_change_the_thread(tmp_path: Path, when: str) -> None:
-    """Even a valid requested alias cannot be saved if the budget would send the thread outside its fence."""
-    context = _make_tool_context(tmp_path)
-    context.config.agents["test_agent"].allowed_models = ["default", "large"]
-    context.config.models["large"].pricing = ModelPricing(input=1, output=1)
-    context.config.models["cheap"] = ModelConfig(provider="openai", id="cheap")
-    context.config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="cheap")
-    with tool_runtime_context(context):
-        await ThreadModelTools().thread_model("switch", "default")
-        result = await ThreadModelTools().thread_model("switch", "large", when=when)
-
-    payload = json.loads(result)
-    assert payload["status"] == "error"
-    assert payload["message"] == "`cheap` is not allowed here."
-    _, trace = format_tool_combined("thread_model", {"action": "switch", "model_name": "large"}, result)
-    [event] = serialize_tool_trace([trace])
-    assert "available_models" not in str(event)
-    assert "default" not in str(event)
-    assert "test_agent" not in str(event)
-    assert _stored_model(context.runtime_paths, THREAD_ID) == "default"
-
-
-@pytest.mark.asyncio
-async def test_immediate_switch_cannot_use_a_model_added_after_turn_start(tmp_path: Path) -> None:
-    """An immediate switch requires the alias in both catalogs; a future switch can use the new alias."""
-    context = _make_tool_context(tmp_path)
-    current = context.config.model_copy(deep=True)
-    current.models["added"] = ModelConfig(provider="openai", id="added-model")
-    with tool_runtime_context(replace(context, config_provider=lambda: current)):
-        result = await ThreadModelTools().thread_model("switch", "added", when="after-toolcall")
-        assert json.loads(result)["status"] == "error"
-        assert _stored_model(context.runtime_paths, THREAD_ID) is None
-        result = await ThreadModelTools().thread_model("switch", "added")
-        assert json.loads(result)["status"] == "ok"
-    assert _stored_model(context.runtime_paths, THREAD_ID) == "added"
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_thread_model_tool_does_not_use_the_fence_of_an_unjoined_responder(tmp_path: Path) -> None:
-    """A configurable but unjoined agent neither blocks a model nor receives the override."""
-    context = _restricted_tool_context(tmp_path, OTHER)
-    context.config.agents["restricted"].allowed_models = ["default"]
-    helper = entity_identity_registry(context.config, context.runtime_paths).current_id("helper").full_id
-    context = replace(context, room=_matrix_room(ROOM, helper, user_ids=(helper, OTHER)))
-    tool = ThreadModelTools()
-    with tool_runtime_context(context):
-        listed = json.loads(await tool.thread_model("list"))
-        payload = json.loads(await tool.thread_model("switch", "expensive"))
-
-    assert "expensive" in {model["name"] for model in listed["models"]}
-    assert payload["status"] == "ok"
-    assert resolved_thread_models(context.config, context.runtime_paths) == {
-        "helper": "expensive",
-        "restricted": "default",
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_thread_model_tool_without_room_intersects_only_authorized_fences(tmp_path: Path) -> None:
-    """Detached turns without a room or client cache keep both responder access checks and model fences."""
-    config = fenced_config(tmp_path)
-    paths = runtime_paths_for(config)
-    context = make_test_tool_runtime_context(
-        agent_name="coder",
-        target=MessageTarget.resolve(room_id=ROOM, thread_id="$root", reply_to_event_id=None),
-        requester_id=USER,
-        client=SimpleNamespace(user_id=entity_identity_registry(config, paths).current_id("coder").full_id),
-        config=config,
-        runtime_paths=paths,
-        relations=make_relation_lookup(),
-        conversation_reader=make_conversation_reader_mock(),
-    )
-    tool = ThreadModelTools()
-
-    with tool_runtime_context(context):
-        listed = json.loads(await tool.thread_model("list"))
-        denied = json.loads(await tool.thread_model("switch", "local"))
-        assert listed["models"] == []
-        assert denied["message"] == "`local` is not allowed here."
-        assert not resolve_thread_model_override(paths, "$root", config=config).active
-
-        config.agents["planner"].access = ResponderAccessConfig(users=[OTHER])
-        switched = json.loads(await tool.thread_model("switch", "local"))
-        current = json.loads(await tool.thread_model("get"))
-        reset = json.loads(await tool.thread_model("reset"))
-
-    assert switched["status"] == "ok"
-    assert current["overrides"] == {"coder": "local"}
-    assert reset["cleared"] is True
-
-    with tool_runtime_context(replace(context, requester_id="@outsider:localhost")):
-        denied = json.loads(await tool.thread_model("switch", "local"))
-    assert denied["message"] == "This thread is unavailable for model selection."
-    assert not resolve_thread_model_override(paths, "$root", config=config).active
-
-
-@pytest.mark.asyncio
-async def test_opening_model_pick_checks_live_budget_before_writing(tmp_path: Path) -> None:
-    """An opening pick that would trigger a forbidden budget fallback never creates an override."""
-    bot = _fork_bot(tmp_path)
-    sender = "@user:localhost"
-    bot.config.agents["code"].access = ResponderAccessConfig(users=[sender])
-    bot.config.agents["code"].allowed_models = ["default", "large"]
-    bot.config.models["large"].pricing = ModelPricing(input=1, output=1)
-    bot.config.models["cheap"] = ModelConfig(provider="openai", id="cheap")
-    bot.config.budgets = BudgetsConfig(fallback_model="cheap", monthly_limit_usd=100)
-    dispatcher = bot._turn_dispatcher
-    monitor = dispatcher.deps.runtime.orchestrator.budgets
-    monitor.caps.set(sender, 0, updated_by=sender, now=datetime.now(UTC))
-    room = _matrix_room(ROOM_ID, bot.matrix_id.full_id, user_ids=(bot.matrix_id.full_id, sender))
-    _join_model_test_bot(bot, room)
-    event = _conversation_event(
-        bot,
-        "$opening",
-        "A prompt",
-        **{
-            THREAD_MODEL_CONTENT_KEY: {
-                "version": 1,
-                "runtime_user_id": bot.matrix_id.full_id,
-                "runtime_device_id": "TESTDEVICE",
-                "model": "large",
-            },
-        },
-    )
-    await dispatcher._prepare_dispatch(make_test_turn(room, event, sender))
-
-    assert not _store_path(dispatcher.deps.runtime_paths).exists()
-
-
-def test_model_command_list_filters_models_to_every_addressable_entity_fence(tmp_path: Path) -> None:
-    """The text listing must not advertise a model that setting the shared override would refuse."""
-    config = fenced_config(tmp_path)
-    response, _ = handle_model_command(
-        "list",
-        config=config,
-        runtime_paths=runtime_paths_for(config),
-        membership_index=isolated_membership_index(),
-        room_id=ROOM_ID,
-        thread_id=THREAD_ID,
-        requester_user_id="@user:localhost",
-        client=_ROUTER_CLIENT,
-        command_event_id="$command",
-    )
-
-    available = response.split("**Available models:**", 1)[1]
-    assert "`local`" not in available
-    assert "`cloud`" not in available
-    assert "`default`" not in available
-
-
-@pytest.mark.asyncio
-async def test_thread_model_tool_list_and_get_filter_entity_fences(tmp_path: Path) -> None:
-    """Tool discovery must offer only aliases every addressed entity may run."""
-    context = _make_tool_context(tmp_path)
-    context.config.agents["test_agent"].allowed_models = ["default"]
-    tool = ThreadModelTools()
-
-    with tool_runtime_context(context):
-        listed = json.loads(await tool.thread_model("list"))
-        current = json.loads(await tool.thread_model("get"))
-
-    assert [model["name"] for model in listed["models"]] == ["default"]
-    assert current["available_models"] == ["default"]

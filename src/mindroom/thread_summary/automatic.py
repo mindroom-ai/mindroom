@@ -15,7 +15,6 @@ from mindroom.ai_policy import (
     entity_ai_policy_scope,
     with_ai_policy_scope,
 )
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.contacts.turns import is_active_remote_agent_in_room
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
@@ -226,7 +225,7 @@ async def _provisional_title(
                 tag_vocabulary=None,
                 room_instructions=room_instructions,
             )
-        except (AIPolicyError, ModelPolicyError):
+        except AIPolicyError:
             return None  # The model gate already reported the denial.
         if generated is None:
             return None
@@ -857,7 +856,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
                 allow_fallback=state.summary is None,
             )
         except Exception as exc:
-            if not isinstance(exc, (AIPolicyError, ModelPolicyError)):
+            if not isinstance(exc, AIPolicyError):
                 logger.exception("Thread summary generation failed", room_id=room_id, thread_id=thread_id)
             _record_generation_failure(room_id, thread_id, state)
             return

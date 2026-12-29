@@ -631,6 +631,23 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 cwd=launch_cwd,
             )
 
+        def _assemble_command_launch(
+            self,
+            command_args: list[str],
+            workdir: str | None,
+            env: dict[str, str],
+            *,
+            local_policy: LocalSandboxPolicy | None = None,
+        ) -> tuple[list[str], dict[str, str], str | None]:
+            """Assemble the subprocess argv, environment and cwd from prepared command inputs."""
+            # A sandboxed tilde selects the workspace without changing the child's HOME.
+            cwd = self._resolve_workdir(workdir, {"HOME": str(local_policy.workspace)} if local_policy else env)
+            launcher_root = (
+                self._runtime_paths.storage_root if self._in_sandbox_request and local_policy is None else None
+            )
+            env = _launch_env(env, cwd, launcher_storage_root=launcher_root)
+            return shell_subprocess_args(command_args, env), env, cwd
+
         def command_launch(
             self,
             *args: object,
@@ -653,13 +670,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             if workdir is not None and not isinstance(workdir, str):
                 msg = "workdir must be a string path."
                 raise ValueError(msg)
-            env = self._command_env(process_environ)
-            cwd = self._resolve_workdir(workdir, env)
-            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
-            env = _launch_env(env, cwd, launcher_storage_root=launcher_storage_root)
-            argv = shell_subprocess_args(normalize_shell_args(call["args"]), env)
-            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd)
-            return launch, shell_call_timeout(kill_after)
+            command_args = normalize_shell_args(call["args"])
+            argv, env, cwd = self._assemble_command_launch(command_args, workdir, self._command_env(process_environ))
+            return TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd), shell_call_timeout(kill_after)
 
         def primary_shell_environment(self) -> Mapping[str, str]:
             """Use the ordinary command launch environment as the source for scratch exports."""
@@ -877,18 +890,12 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             try:
                 command_args = normalize_shell_args(args)
                 _validate_kill_after(kill_after)
-                # A sandboxed tilde never selects the host HOME as cwd.
-                cwd_env = {"HOME": str(local_policy.workspace)} if local_policy else subprocess_env
-                cwd = self._resolve_workdir(workdir, cwd_env)
-                subprocess_env = (
-                    await asyncio.to_thread(
-                        _launch_env,
-                        subprocess_env,
-                        cwd,
-                        launcher_storage_root=self._runtime_paths.storage_root,
-                    )
-                    if self._in_sandbox_request and local_policy is None and "PATH" in subprocess_env
-                    else _launch_env(subprocess_env, cwd)
+                argv, subprocess_env, cwd = await asyncio.to_thread(
+                    self._assemble_command_launch,
+                    command_args,
+                    workdir,
+                    subprocess_env,
+                    local_policy=local_policy,
                 )
             except (OSError, ValueError) as exc:
                 refused = _not_started(f"Error: {exc}")
@@ -896,7 +903,6 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 if isinstance(exc, ValueError) and named_worker and not structured_result_requested():
                     raise
                 return refused
-            argv = shell_subprocess_args(command_args, subprocess_env)
             log_root = self._resolved_workspace_dir or self._resolved_base_dir
             read_only = (
                 (local_policy is not None and local_policy.mode == "read_only")

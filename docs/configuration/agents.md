@@ -65,7 +65,6 @@ agents:
 | `role` | string | `""` | System prompt describing the agent's purpose and expertise |
 | `model` | string | `"default"` | Key of an entry under `models:` |
 | `allow_ai_tags` | list of tags, `"any"`, or `null` | `null` | Restrict AI destinations for this agent; see [Agent Trust Zones](../ai-policy.md#agent-trust-zones-allow_ai_tags) |
-| `allowed_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) this agent may run; `null` imposes no alias restriction |
 | `cheap_model` | string or null | `null` | Cheaper model key this agent may switch to; used by `cold_cache`. Inherits `defaults.cheap_model`. See [Cold-Cache Model](models.md#cold-cache-model) |
 | `default_subagent_model` | string or null | `null` | Alias under `models:` (optionally `name@level`) for new self-copies started by `run_subagent` (when the agent lists itself in `delegate_to`) or workflow `agent()` when neither the call nor its profile specifies a model. Delegations to other named agents are unaffected, `continue_subagent` keeps the child's saved model, and changes apply only to new self-copies |
 | `allowed_subagent_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) that this agent may select for subagents and workflow `agent()` calls, including follow-ups; `null` allows all configured models. If this agent can run self-copies, include its own model alias or set `default_subagent_model` to an allowed model. To delegate to a named agent whose own model is outside the list, pass an allowed `model` explicitly |
@@ -116,13 +115,6 @@ agents:
 | `named_workers` | int, >= 0 | `0` | Maximum [named shell workers](../tools/execution-and-coding.md#named-workers) per requester; `0` disables named workers |
 | `thread_workers` | bool | `false` | Opt in to [per-thread compute](../deployment/sandbox-proxy.md#thread-workers) on dedicated backends without changing workspace or credential scope. |
 | `thread_exports` | bool or object | `null` | Keep YAML exports of the agent's threads under `<workspace>/thread_exports/`; `true` uses the defaults. See [Thread Exports](../thread-exports.md#thread-exports) |
-
-`allowed_models` applies to replies, cheap-model switches, compaction, listening, memory extraction, skill review, and their provider fallbacks.
-Automatic thread titles are skipped if the agent's `allowed_models` excludes the room model or the configured `defaults.thread_summary_model` used to generate them.
-A `name@level` variant is allowed when its base alias is allowed.
-A saved override, explicit choice, or budget swap outside the fence refuses the turn rather than silently choosing another model.
-A configured team uses the intersection of its fenced members' aliases for the coordinator.
-Mem0 `memory.llm` and embedders are not `models:` aliases and are gated by [`allow_ai_tags`](../ai-policy.md#agent-trust-zones-allow_ai_tags) instead.
 
 Primary Kubernetes requires `worker_scope: user_agent` or `private.per: user_agent` for named shell workers.
 [Auxiliary scratch beside Docker](../deployment/kubernetes.md#explicit-scratch-shells-beside-a-docker-primary) keeps the agent's existing worker and Agent Keys scopes and requires an explicitly trusted local shell.

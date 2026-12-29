@@ -19,6 +19,7 @@ from mindroom.llm.image_encoding import (
     encode_png_or_jpeg,
 )
 from mindroom.llm.media import IMAGE_HEADER_BYTES, image_format
+from mindroom.llm.request_context import has_bound_request_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -32,7 +33,9 @@ __all__ = [
     "LEARNED_WEBP_UNSUPPORTED",
     "MAX_SCANNED_ERROR_CHARS",
     "PAYLOAD_TOO_LARGE_STATUS",
+    "UNSUPPORTED_MEDIA_TYPE_STATUS",
     "MediaRoute",
+    "is_combination_rejection",
     "is_webp_transcode_candidate",
     "local_image_ids",
     "media_route",
@@ -41,7 +44,7 @@ __all__ = [
 ]
 
 PAYLOAD_TOO_LARGE_STATUS = 413
-_UNSUPPORTED_MEDIA_TYPE_STATUS = 415
+UNSUPPORTED_MEDIA_TYPE_STATUS = 415
 # Provider errors naming a capability or format are short; capping the scan keeps regexes cheap on huge errors.
 MAX_SCANNED_ERROR_CHARS = 2000
 _MAX_WEBP_OUTPUT_BYTES = MAX_INLINE_IMAGE_BYTES
@@ -55,6 +58,7 @@ _REJECTED_WEBP_ERROR = re.compile(
     rf"(?:unsupported|invalid|not supported|disallowed|unrecognized|got|received)[^.;\n]{{0,60}}{_WEBP_PATTERN}"
     rf"|{_WEBP_PATTERN}[^.;\n]{{0,40}}(?:is |are )?(?:not supported|unsupported|invalid|disallowed)",
 )
+_COMBINATION_QUALIFIER = re.compile(r"\b(?:with|together|in the same request)\b")
 _FORMAT_MARKERS = ("mime", "media_type", "media type", "format")
 _FORMAT_LIST_CONTEXT_MARKERS = (*_FORMAT_MARKERS, "supported", "only", "expected", "allowed")
 _IMAGE_FORMAT_ERROR_MARKERS = (
@@ -74,16 +78,27 @@ class MediaRoute:
     model_id: str
     endpoint: str | None
     protocol: str | None
+    media_azure_route: tuple[str | None, str | None] | None
 
 
 # Learned WebP limits live for the process only; a provider may add support at any time.
 LEARNED_WEBP_UNSUPPORTED: set[MediaRoute] = set()
 
 
-def media_route(inner: ModelProvider) -> MediaRoute:
-    """Return the process-local route key for ``inner``."""
+def media_route(inner: ModelProvider) -> MediaRoute | None:
+    """Return a process-local route key only when the destination and model are pinned."""
     identity = inner.identity
-    return MediaRoute(identity.provider.lower(), identity.id, identity.endpoint, inner.capabilities.media_protocol)
+    capabilities = inner.capabilities
+    if not capabilities.media_learning or has_bound_request_headers():
+        return None
+    model_id = identity.id if capabilities.media_model_id is None else capabilities.media_model_id
+    return MediaRoute(
+        identity.provider.lower(),
+        model_id,
+        identity.endpoint,
+        capabilities.media_protocol,
+        capabilities.media_azure_route,
+    )
 
 
 def local_image_ids(messages: Sequence[Message]) -> frozenset[str]:
@@ -143,7 +158,10 @@ def _transcode_webp_bytes(data: bytes) -> tuple[bytes, str] | None:
         return None
 
 
-def _transcode_webp_messages(messages: Sequence[Message]) -> list[Message] | None:
+def _transcode_webp_messages(
+    messages: Sequence[Message],
+    image_ids: frozenset[str] | None = None,
+) -> list[Message] | None:
     """Transcode local WebP images in ``messages`` to PNG/JPEG; return None when no image was transcoded."""
     rewritten: list[Message] = []
     changed = False
@@ -153,7 +171,8 @@ def _transcode_webp_messages(messages: Sequence[Message]) -> list[Message] | Non
             continue
         replaced = [
             replace(image, content=encoded[0], filepath=None, url=None, mime_type=encoded[1], format=None)
-            if (raw := _read_local_webp_bytes(image)) is not None
+            if (image_ids is None or image.id in image_ids)
+            and (raw := _read_local_webp_bytes(image)) is not None
             and (encoded := _transcode_webp_bytes(raw)) is not None
             else image
             for image in message.images
@@ -166,9 +185,14 @@ def _transcode_webp_messages(messages: Sequence[Message]) -> list[Message] | Non
     return rewritten if changed else None
 
 
-async def transcode_webp_if(should_check: bool, base: Sequence[Message]) -> tuple[Sequence[Message], bool]:
+async def transcode_webp_if(
+    should_check: bool,
+    base: Sequence[Message],
+    *,
+    image_ids: frozenset[str] | None = None,
+) -> tuple[Sequence[Message], bool]:
     """Transcode local WebP images off the event loop when ``should_check`` is True."""
-    if not should_check or (transcoded := await asyncio.to_thread(_transcode_webp_messages, base)) is None:
+    if not should_check or (transcoded := await asyncio.to_thread(_transcode_webp_messages, base, image_ids)) is None:
         return base, False
     return transcoded, True
 
@@ -181,7 +205,6 @@ def _names_png_jpeg_allowlist(text: str) -> bool:
 
 def is_webp_transcode_candidate(
     error: ProviderError,
-    remaining: frozenset[MediaKind],
     sent: dict[str, MediaKind],
     local_images: frozenset[str],
     *,
@@ -190,9 +213,8 @@ def is_webp_transcode_candidate(
 ) -> bool:
     """Return whether ``error`` looks like an image format/MIME rejection worth retrying with transcoded WebP."""
     if (
-        "image" not in remaining
-        or not local_images
-        or not (isinstance(error, InvalidRequest) or error.status_code == _UNSUPPORTED_MEDIA_TYPE_STATUS)
+        not local_images
+        or not (isinstance(error, InvalidRequest) or error.status_code == UNSUPPORTED_MEDIA_TYPE_STATUS)
         or (isinstance(error, InvalidRequest) and error.inline_file_rejection is not None)
         or error.status_code == PAYLOAD_TOO_LARGE_STATUS
         or is_image_capability_gap
@@ -213,9 +235,16 @@ def is_webp_transcode_candidate(
     return implicates_image and any(marker in text for marker in _IMAGE_FORMAT_ERROR_MARKERS)
 
 
+def is_combination_rejection(text: str) -> bool:
+    """Treat combination qualifiers on either side of the claim as unsuitable for learning."""
+    return bool(_COMBINATION_QUALIFIER.search(text))
+
+
 def should_learn_webp_unsupported(error: ProviderError) -> bool:
-    """Return whether ``error`` proves the route rejects WebP, rather than one malformed or animated image."""
+    """Return whether ``error`` proves the route rejects WebP, rather than one image or media combination."""
     text = str(error).lower()[:MAX_SCANNED_ERROR_CHARS]
-    if _REJECTED_WEBP_ERROR.search(text):
-        return True
-    return not _STANDALONE_WEBP_FORMAT.search(text) and _names_png_jpeg_allowlist(text)
+    if is_combination_rejection(text):
+        return False
+    return bool(_REJECTED_WEBP_ERROR.search(text)) or (
+        not _STANDALONE_WEBP_FORMAT.search(text) and _names_png_jpeg_allowlist(text)
+    )

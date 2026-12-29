@@ -796,8 +796,8 @@ Inside a room, the header's **Compact view** toggle switches between **Compact**
 Rooms and direct messages with an agent open in **Compact** by default (or **Threads** when the room's agents answer in the main timeline), rooms without agents default to **Threads**, and human-only direct messages stay in **Threads** with no view switcher.
 Selecting a thread opens its dedicated thread view; press `Option+Right` (`Alt+Right` on Linux and Windows) to enter the focused thread and `Option+Left` (`Alt+Left`) to return to the room view.
 
-Press `Cmd+K` (`Ctrl+K`) to open **Search and commands** and jump to rooms, threads, people, messages, spaces, or actions such as toggling light/dark theme or resolving the active thread.
-Press `Cmd+Shift+F` (`Ctrl+Shift+F`) to open **Search and commands** on its **Messages** tab, then select **See all results** after typing a query to open **Message Search** with room and sort filters; Matrix homeservers cannot search encrypted rooms.
+Press `Cmd+K` (`Ctrl+K`) to open the command palette and jump to rooms, threads, people, messages, spaces, or actions such as toggling light/dark theme or resolving the active thread.
+Press `Cmd+Shift+F` (`Ctrl+Shift+F`) to open the command palette on its **Messages** tab, then select **See all results** after typing a query to open **Message Search** with room and sort filters; Matrix homeservers cannot search encrypted rooms.
 
 On desktop, rooms display one resizable right-hand side panel at a time beside the conversation; **Computer**, **Canvas**, **Sub-agents**, and a docked **Call** (or its live transcript) can fold to the edge or expand to fill the room, while **Members** toggles from the room header without that fold/fill frame.
 On phones, side panels cover the conversation instead of sitting beside it, and calls stay in the room panel rather than floating.
@@ -827,14 +827,16 @@ On phones and tablets with a hardware keyboard, `Enter` inserts a new line and `
 
 ## Working with Conversations and Replies
 
-<video controls playsinline preload="metadata" aria-label="The Reply details panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
+<video controls playsinline preload="metadata" aria-label="The Reply stats panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
   <source src="https://github.com/user-attachments/assets/f0eb0ba5-78cc-46c8-a3b6-c2534fdcbb9d" type="video/mp4">
 </video>
 
 - **Thread forks:** Inside an open thread, choose **Fork from here** on a message or **Fork thread** in **Thread options**, then send the first message in the draft to create a new thread inheriting history up to that point; see [Forked Threads](https://docs.mindroom.chat/configuration/threads/#forked-threads).
 - **Thread organization:** From **Thread options**, use **Edit tags**, **Resolve** or **Reopen thread** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), **Snooze** or **Unsnooze**, **Pin thread**, and **Edit summary** or **Regenerate summary**; see [Thread Exports](https://docs.mindroom.chat/thread-exports/) for exporting thread history.
-- **Streaming and stopping:** Active replies stream live with a stop button to cancel mid-turn; reasoning and tool calls stay collapsed by default and can be expanded in place (**Show tool calls** in **Settings** > **Chats** or the room/thread menu shows tool calls automatically). When a completed reply has text or media before its last tool call and an answer after it, everything up through the last tool call (reasoning, tool calls, and earlier output) folds into a **Worked for …** toggle above the final answer; see [Streaming Responses](https://docs.mindroom.chat/streaming/) and [Stop Button](https://docs.mindroom.chat/chat-commands/#stop-button).
-- **Reply details:** Open **Reply details** on an agent reply to inspect the model, token counts (input, cached, output), context window usage, time to first token, cost for that reply and the conversation so far, and technical IDs; see [Usage Tracking](https://docs.mindroom.chat/usage/).
+- **Streaming and stopping:** Active replies stream live with a stop button to cancel mid-turn; reasoning and tool calls stay collapsed by default and can be expanded in place.
+  Turn on **Show Tool Calls** in **Settings** > **Agents & servers** to show tool calls automatically, or change it in the room or thread menu.
+  When a completed reply has text or media before its last tool call and an answer after it, everything up through the last tool call (reasoning, tool calls, and earlier output) folds into a **Worked for …** toggle above the final answer; see [Streaming Responses](https://docs.mindroom.chat/streaming/) and [Stop Button](https://docs.mindroom.chat/chat-commands/#stop-button).
+- **Reply stats:** Open **Reply stats** on an agent reply to inspect the model, token counts (input, cached, output), context window usage, time to first token, cost for that reply and the conversation so far, and technical IDs; see [Usage Tracking](https://docs.mindroom.chat/usage/).
 - **Interactive questions:** When an agent asks a multiple-choice question, click an emoji reaction or type the option number to answer; see [Interactive Q&A](https://docs.mindroom.chat/interactive/).
 - **Tool approvals:** Pending tool calls appear as approval cards with **Approve** and **Deny** actions (eligible cards offer **Approve once** alongside timed auto-approval durations); see [Tool Approval](https://docs.mindroom.chat/tool-approval/).
 - **Bug reports:** When bug report admins are configured, **Report a bug** in a message's menu opens a consent dialog and leaves encrypted-room message text out unless you opt in to **Include message text**; without configured admins, **Download bug report** (shown when **Developer Tools** is enabled) saves the full bundle locally without that dialog or redaction — see [Bug Reports](https://docs.mindroom.chat/bug-reports/).
@@ -858,6 +860,7 @@ On Apple devices, `Cmd` is `⌘` and `Option` is `⌥`.
 | Focus previous / next thread | `Cmd+Option+Up` / `Cmd+Option+Down` | `Ctrl+Alt+Up` / `Ctrl+Alt+Down` |
 | Enter / leave thread | `Option+Right` / `Option+Left` | `Alt+Right` / `Alt+Left` |
 | Resolve or reopen thread | `Cmd+Shift+Enter` | `Ctrl+Shift+Enter` |
+| Undo thread resolve | `Cmd+Z` | `Ctrl+Z` |
 | Mark as read and go to composer | `Esc` | `Esc` |
 | Send / new line (desktop) | `Enter` / `Shift+Enter` | `Enter` / `Shift+Enter` |
 | Send / new line (phone / tablet hardware keyboard) | `Cmd+Enter` / `Enter` | `Ctrl+Enter` / `Enter` |
@@ -1835,7 +1838,6 @@ agents:
 | `role` | string | `""` | System prompt describing the agent's purpose and expertise |
 | `model` | string | `"default"` | Key of an entry under `models:` |
 | `allow_ai_tags` | list of tags, `"any"`, or `null` | `null` | Restrict AI destinations for this agent; see [Agent Trust Zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) |
-| `allowed_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) this agent may run; `null` imposes no alias restriction |
 | `cheap_model` | string or null | `null` | Cheaper model key this agent may switch to; used by `cold_cache`. Inherits `defaults.cheap_model`. See [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
 | `default_subagent_model` | string or null | `null` | Alias under `models:` (optionally `name@level`) for new self-copies started by `run_subagent` (when the agent lists itself in `delegate_to`) or workflow `agent()` when neither the call nor its profile specifies a model. Delegations to other named agents are unaffected, `continue_subagent` keeps the child's saved model, and changes apply only to new self-copies |
 | `allowed_subagent_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) that this agent may select for subagents and workflow `agent()` calls, including follow-ups; `null` allows all configured models. If this agent can run self-copies, include its own model alias or set `default_subagent_model` to an allowed model. To delegate to a named agent whose own model is outside the list, pass an allowed `model` explicitly |
@@ -1886,13 +1888,6 @@ agents:
 | `named_workers` | int, >= 0 | `0` | Maximum [named shell workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) per requester; `0` disables named workers |
 | `thread_workers` | bool | `false` | Opt in to [per-thread compute](https://docs.mindroom.chat/deployment/sandbox-proxy/#thread-workers) on dedicated backends without changing workspace or credential scope. |
 | `thread_exports` | bool or object | `null` | Keep YAML exports of the agent's threads under `<workspace>/thread_exports/`; `true` uses the defaults. See [Thread Exports](https://docs.mindroom.chat/thread-exports/#thread-exports) |
-
-`allowed_models` applies to replies, cheap-model switches, compaction, listening, memory extraction, skill review, and their provider fallbacks.
-Automatic thread titles are skipped if the agent's `allowed_models` excludes the room model or the configured `defaults.thread_summary_model` used to generate them.
-A `name@level` variant is allowed when its base alias is allowed.
-A saved override, explicit choice, or budget swap outside the fence refuses the turn rather than silently choosing another model.
-A configured team uses the intersection of its fenced members' aliases for the coordinator.
-Mem0 `memory.llm` and embedders are not `models:` aliases and are gated by [`allow_ai_tags`](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) instead.
 
 Primary Kubernetes requires `worker_scope: user_agent` or `private.per: user_agent` for named shell workers.
 [Auxiliary scratch beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary) keeps the agent's existing worker and Agent Keys scopes and requires an explicitly trusted local shell.
@@ -2719,7 +2714,8 @@ Set `cli_path` manually when a service's `PATH` does not include it.
 MindRoom's storage directory must allow executing files for this provider.
 MindRoom never reads Claude Code's credentials, ignores an authored `api_key`, and does not accept a token, endpoint, or headers for this provider.
 MindRoom removes inherited `ANTHROPIC_*`, `CLAUDE_CODE_*`, `CLAUDE_BG_AUTH_SNAPSHOT_PATH`, and `CLAUDE_AUTO_BACKGROUND_TASKS` variables from Claude Code's environment (except settings MindRoom explicitly allows), so Claude Code never uses an `ANTHROPIC_API_KEY` exported for other models.
-The provider supports text and image input; the model is told when an audio, video, or file attachment was left out.
+The provider supports text, images, and inline PDF and text documents.
+The model is told when an audio, video, or unsupported file attachment was left out.
 Use [reasoning levels](#reasoning-levels) to select effort with a model reference like `opus@high`.
 These conversations do not appear in Claude Code's own session history.
 MindRoom runs at most 8 Claude Code processes at a time; while all 8 are answering, another reply is retried and fails if none finishes meanwhile.
@@ -2788,7 +2784,9 @@ If `COPILOT_GITHUB_TOKEN` or `COPILOT_GITHUB_TOKEN_FILE` is configured but suppl
 A blank model `api_key` is treated as unset, as it is for other MindRoom models.
 A signed-in `gh` may work if its token has Copilot access. MindRoom does not read `GH_TOKEN` or `GITHUB_TOKEN` unless configured explicitly, for example with `api_key: ${GH_TOKEN}`.
 
-The route sends text and images. Tools and approvals stay with MindRoom; Copilot's own tools are not available. All requests count against the selected Copilot account's plan.
+The route sends text and images and tries [native documents](https://docs.mindroom.chat/attachments/) when the runtime supports their formats.
+Tools and approvals stay with MindRoom; Copilot's own tools are not available.
+All requests count against the selected Copilot account's plan.
 `extra_kwargs.reasoning_effort` defaults to the selected model's setting. You can set `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when the model supports it.
 Leave `extra_kwargs.reasoning_effort` unset with `id: auto`.
 [`mindroom config init --provider github_copilot`](https://docs.mindroom.chat/cli/#config-init) (alias `copilot`) generates a starter config with `id: auto` for Copilot Free and paid plans.
@@ -7193,12 +7191,14 @@ Other image formats are sent with the client's declared MIME type, and the provi
 
 ## Media Fallback
 
-When a provider rejects a request containing inline media (images, audio, video, or documents), MindRoom retries it without that media.
-The retry adds `[Inline media unavailable for this model]` to the message that carried the media and tells the agent the content was not inspected, so the agent can still open the file through the [`attachments` tool](https://docs.mindroom.chat/attachments/#the-attachments-tool) or explain the limitation.
-When the error names the attachments it rejected, the retry leaves out only those, or every attachment of the same type, and the note lists them by file name, with the attachment ID of a stored attachment.
-Otherwise, or if the provider rejects that retry too, all of the request's media is left out.
-If the provider error says the model does not support that kind of input, such as `does not support image input` or `is not a multimodal model`, later requests to the same model leave that media kind out from the start until MindRoom restarts.
-Other rejections, such as an image the provider could not decode, drop the media from that one request only.
+When a provider rejects inline media (images, audio, video, or documents), MindRoom retries without the attachments or media kinds it can identify as rejected, keeping the rest.
+It narrows the request again if the provider identifies another rejection, and leaves out all remaining inline media only when it cannot tell what to remove.
+The retry adds `[Inline media unavailable for this model]` to the message that carried the media, so the agent can still open the originals through the [`attachments` tool](https://docs.mindroom.chat/attachments/#the-attachments-tool) or explain the limitation.
+When a retry keeps other inline media, the note identifies individually rejected attachments by file name and stored attachment ID when available.
+When a retry leaves out all inline media, the note may be generic.
+If the provider says the model does not support a kind of input at all, later requests on the same fixed model route leave out that kind until MindRoom restarts.
+Rejections of a specific attachment, format, or combination do not teach a media-kind limit.
+Routes with explicit upstream selection do not remember route-wide limits, including OpenAI-compatible and Ollama connections with routing headers or query parameters.
 The same note replaces only that attachment when an attachment file no longer exists or cannot be read, or when MindRoom cannot download media a tool returned as a URL, including media larger than 20 MiB.
 Once a reply has produced text, tool calls, or reasoning, a later provider error is reported instead of retried without media, and provider safeguard refusals and the billing refusals listed under [Retries](https://docs.mindroom.chat/configuration/models/#retries) are never retried without media.
 
@@ -7225,11 +7225,14 @@ The responder's model receives the media directly, so it must support that input
 Models without that support can still work with the file through the [`attachments` tool](#the-attachments-tool).
 When a provider rejects inline media, MindRoom retries without it and tells the agent the content was not inspected; see [Media Fallback](https://docs.mindroom.chat/images/#media-fallback).
 Some provider integrations never send certain media kinds, so MindRoom leaves those out from the start with the same note.
-Video can go directly to models using `google`, `llama_cpp`, or `openrouter`, including OpenRouter's Responses endpoint, when the model supports video input.
-GPT-6.3 Astra receives audio on the official OpenAI Responses API and can receive it on Codex if the subscription endpoint accepts it.
-Other models and endpoints using the Responses API, including OpenRouter, omit inline audio.
-The direct OpenAI and Codex Responses routes omit inline video; the agent can still use the attachment ID to save the original file.
-Claude models do not receive inline audio, Ollama and Groq models receive only images, and Cerebras models receive no media.
+MindRoom tries native media wherever the configured endpoint's protocol can carry it alongside tools; the model may still reject an input.
+OpenRouter Responses and compatible Responses endpoints can receive audio and video, while official OpenAI and Codex Responses receive audio but not inline video.
+Chat Completions endpoints such as OpenRouter, llama.cpp, Z.ai, and Kimi can be tried with video, but official OpenAI, Azure OpenAI, and DeepSeek Chat omit it.
+Official Groq and Cerebras Chat accept images, but not inline audio, files, or video; Cerebras receives images as inline data rather than remote URLs.
+Native Ollama chat can receive images and original WAV or MP3 audio alongside tools, but not inline video or files.
+Claude Messages, Claude Code, and Copilot sessions do not receive inline audio or video.
+Claude Code takes inline PDF and text documents; Copilot tries inline documents such as PDF and DOCX and falls back when the runtime cannot deliver them natively.
+Whether native input succeeds or falls back, the original remains available under the same attachment ID.
 Claude models (the `anthropic`, `vertexai_claude`, and `bedrock_claude` providers) and models using the `google` provider read documents only as PDF or text; other file types, such as Office files and archives, reach them as a note naming the file type.
 
 ## Files Sent with Text
@@ -8326,12 +8329,12 @@ Totals support cost estimates, but provider-specific charging rules and calls ou
 
 ## Reply Cost
 
-<video controls playsinline preload="metadata" aria-label="The Reply details panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
+<video controls playsinline preload="metadata" aria-label="The Reply stats panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
   <source src="https://github.com/user-attachments/assets/f0eb0ba5-78cc-46c8-a3b6-c2534fdcbb9d" type="video/mp4">
 </video>
 
 With [prices](https://docs.mindroom.chat/configuration/models/#model-config-fields) set on a model, each agent or team reply that uses it records its cost in USD, priced the same way as [budget spend](https://docs.mindroom.chat/budgets/#how-spend-is-counted).
-In MindRoom Chat, open **Reply details** from a reply's ⓘ button or message menu to see its cost and the conversation's cost up to that reply.
+In MindRoom Chat, open **Reply stats** from a reply's ⓘ button or message menu to see its cost and the conversation's cost up to that reply.
 A reply's cost covers every model call made within the reply, including team members on other models and [native compaction](https://docs.mindroom.chat/configuration/history/#native-compaction).
 Separate helper work, such as text compaction summaries, memory-backend extraction, and thread titles, is left out of it but still counts toward budgets.
 The subagents whose results the reply received, including the subagents those ran, have their cost recorded beside the reply's own; a background subagent counts on the reply that waited for or collected its result, and one whose result is never read counts on no reply.
@@ -10469,7 +10472,8 @@ On every other model, an agent with a tool deferred to search (`defer: true`) ge
 Voice calls and turns with an explicit tool list can load `defer: true` toolkits up front instead; `defer: "code_mode"` toolkits stay out of direct calls.
 The system prompt lists the deferred toolkits with their descriptions.
 `tool_search` ranks function names, toolkit names, descriptions, and parameter names with BM25, and returns the full definitions of up to `max_results` functions (default 5, at most 20) with the instructions they and their toolkit would otherwise add to the system prompt.
-Within a single model run, repeat keyword searches return compact `already_returned: true` stubs for functions already shown earlier in that run and omit duplicate toolkit instructions; searching by a function's exact bare or `toolkit.function` name always re-fetches its full definition and instructions.
+Within a single model run, repeat keyword searches return compact `already_returned: true` stubs for functions already shown earlier in that run and omit duplicate toolkit instructions.
+A search by exact function name re-fetches its full definition and instructions, usually without other matches; use `toolkit.function` when the bare name is also the name or alias of a toolkit with other functions.
 Without a query, `tool_search` lists each deferred function's name, toolkit, and description, without definitions; when they do not fit in one result it leaves out the descriptions, and if the names still do not fit it says how many functions it left out.
 The agent then calls a function with `call_tool`, passing its arguments as a JSON object; approval rules, hooks, and the chat display treat the call as a call of that function.
 Discovering and calling deferred tools never changes the tool list or the system prompt, so it does not invalidate the provider's prompt cache.
@@ -13314,7 +13318,14 @@ Review any executable inputs from a writable workspace, such as `.git/hooks`, be
 
 ### Local directory-sandboxed subagents
 
-On a non-Kubernetes Linux primary with Bubblewrap, an agent with `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off` can delegate to a shell-only copy using `run_subagent(task="…", title="…", mount_dir="~/repos/worktrees/project")`.
+On a non-Kubernetes Linux primary with Bubblewrap, share one directory with a shell-only subagent using `run_subagent(agent_name="helper", task="…", title="…", mount_dir="project")`.
+Omit `agent_name` to start a shell-only copy of the caller, which does not get the caller's configured role or instructions.
+Naming the caller itself as `agent_name` starts the same copy with the same prompt.
+The caller must be allowed to delegate to the target, and both agents must have `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off`.
+A different target agent uses its own configured model by default and runs in its own [AI trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
+That agent keeps its own identity, configured role, and instructions.
+The role and instructions go to the model, including text loaded by `!include_text`, so do not put secrets in them.
+Either kind of child gets only the confined shell, with no preloaded workspace context, skills, knowledge, or memory.
 This mode requires Bubblewrap with `--bind-fd` and `--ro-bind-fd` support.
 Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
 The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.
@@ -13330,16 +13341,22 @@ When unmatched hosts are allowed, HTTPS to those hosts is tunnelled without insp
 Use `network=false` to disable internet access or when the broker is unavailable.
 A filesystem Unix socket in the mounted directory can still reach its host peer even with `network=false`.
 Give the child only the files it needs and review its changes before executing them on the host.
-Follow-ups reuse the mount and recheck the caller's permissions.
+Follow-ups reuse the mount and recheck permissions.
 Forks, workflow script calls, and workflow follow-ups cannot use this mode, but an agent running in a workflow can start an ordinary directory-sandboxed child.
 
 ### Workers vs. Local OS Sandbox
 
-| Choose | When to use it | What it isolates |
+Use Docker or Kubernetes workers for multi-user deployments or untrusted workloads: worker-routed tools and terminals run in containers, away from the MindRoom runtime.
+Use the local OS sandbox on a trusted, single-user Mac or Linux host without containers: it confines only shell commands, using Bubblewrap on Linux and Seatbelt on macOS.
+With neither, an allowed local shell runs with MindRoom's host permissions, which suits only a trusted agent that needs host access.
+
+| What to sandbox | Local OS sandbox | Worker containers |
 | --- | --- | --- |
-| [Docker or Kubernetes workers](https://docs.mindroom.chat/deployment/sandbox-proxy/) | Multi-user deployments or untrusted workloads. | Worker-routed tools and terminals run in containers, away from the MindRoom runtime. |
-| Local OS Sandbox | A trusted, single-user Mac or Linux host without Docker or Kubernetes. | Only `shell` commands are sandboxed; an exact host command can run once after you approve its card. |
-| Off | A trusted local development or power-user agent that needs host access. | No local OS sandbox; an allowed local shell runs with MindRoom's host permissions. |
+| An agent's own shell | Set [`local_sandbox`](#shell); IP networking is off unless `local_sandbox_network` allows it. | Run `shell` in a [Docker or Kubernetes worker](https://docs.mindroom.chat/deployment/sandbox-proxy/). |
+| One subagent | Linux only: [`run_subagent(mount_dir="…")`](#local-directory-sandboxed-subagents) from an agent whose own `local_sandbox` is off; public internet is on unless `network=false`. | Kubernetes only: a [dedicated worker](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) with `sandbox=true` or `mount_dir`; in [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), `dedicated_worker=true` alone is enough. |
+| One command | Not available. | Kubernetes only: [`run_worker_command`](#named-workers) with `sandbox=true` or `mount_dir`; scratch workers are always sandboxed and accept neither. |
+
+[`python_sandbox`](#python_sandbox), [`e2b`](https://docs.mindroom.chat/tools/automation-and-platforms/#e2b), and [`daytona`](https://docs.mindroom.chat/tools/automation-and-platforms/#daytona) are separate tools that run code in their own sandboxes and do not change where `shell` runs.
 
 ### Example
 
@@ -14298,6 +14315,7 @@ Use these tools to give agents general web search, news search, answer-style sea
 | [`serper`] | API key | Paid Google web, news, and Scholar results plus a webpage scrape call. |
 | [`searxng`] | Your SearXNG `host` | Self-hosted search, including image, IT, map, music, science, news, and video categories. |
 | [`linkup`] | API key | Raw results or a sourced answer from one call. |
+| [`tinyfish`] | API key | Ranked web results from TinySearch and pages read as Markdown with TinyFetch. |
 
 ## Setup
 
@@ -14314,6 +14332,7 @@ Each API-backed tool also reads its key from the environment when no `api_key` i
 | `serpapi` | `SERP_API_KEY` |
 | `serper` | `SERPER_API_KEY` |
 | `linkup` | `LINKUP_API_KEY` |
+| `tinyfish` | `TINYFISH_API_KEY` |
 
 Missing Python dependencies install on first use; see [Automatic Dependency Installation](https://docs.mindroom.chat/tools/#automatic-dependency-installation).
 Every toolkit that has an `all` option enables all of its functions when `all: true`, regardless of the individual `enable_*` flags, except that [`tavily`] still provides only one search function.
@@ -14583,6 +14602,33 @@ agents:
       - linkup:
           depth: deep
           output_type: sourcedAnswer
+```
+
+## [`tinyfish`]
+
+`tinyfish` provides `tinyfish(action, query=None, location=None, language=None, urls=None)` (`search`, `fetch`) on one TinyFish API key.
+`tinyfish(action="search", query=...)` uses TinySearch and returns JSON results with `position`, `title`, `url`, `snippet`, `site_name`, and `date` when known.
+A call that passes `location` or `language` uses only its own values; with neither set anywhere, results are for the US in English.
+`tinyfish(action="fetch", urls=[...])` uses TinyFetch to read 1 to 10 URLs per call as Markdown and returns JSON `pages` plus `errors` for URLs it could not read, with TinyFetch's reason (such as `page_not_found` or `bot_blocked`).
+Queries and fetched URLs are sent to TinyFish's API and are subject to TinyFish's terms, so do not pass private URLs or URLs that carry credentials or tokens.
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `api_key` | `password` | `null` | TinyFish API key; required unless `TINYFISH_API_KEY` is set. |
+| `location` | `text` | `null` | Default two-letter country code for searches, such as `US`. |
+| `language` | `text` | `null` | Default two-letter language code for searches, such as `en`. |
+| `max_content_length` | `number` | `20000` | Characters kept per fetched page; values below 1 count as 1. |
+| `timeout` | `number` | `60` | Request timeout in seconds; values below 5 count as 5. |
+| `enable_search` | `boolean` | `true` | Enable `tinyfish(action="search")`. |
+| `enable_fetch` | `boolean` | `true` | Enable `tinyfish(action="fetch")`. |
+| `all` | `boolean` | `false` | Enable all functions. |
+
+```yaml
+agents:
+  researcher:
+    tools:
+      - tinyfish:
+          location: GB
 ```
 
 ## Related Docs
@@ -16437,7 +16483,7 @@ polls(action="get", event_id="$poll-start")
 
 # Agent Chat UI Actions
 
-The `chat_ui` toolkit lets an agent find and link to views in MindRoom Chat, request that Chat open a view, or show an interactive canvas.
+The `chat_ui` toolkit lets an agent explain how MindRoom Chat works, find and open views, or show an interactive canvas.
 Opening a view does not change settings or take actions on the user's behalf.
 
 ## Enable the tool
@@ -16461,12 +16507,19 @@ A subagent running as a different agent cannot use it; the replying agent must m
 Canvases need a separate opt-in; see [Turn canvases on](https://docs.mindroom.chat/canvases/#turn-canvases-on).
 The agent cannot choose the recipient, room, thread, or an external URL for an open request: every request goes to the current conversation and is addressed to the user the agent is answering.
 
-## Link to a view or open it now
+## Answer a question or open a view
 
-Use `find_ui(query="message spacing")` to look up a supported destination ID, its parameters, and a ready-to-paste Markdown link.
+Before answering how MindRoom Chat works or where something is, pass the question to `find_ui`, for example `find_ui(query="How do I hide a thread until later?")`.
+Use the matching guides for the steps and paste their Markdown links when helpful.
+Unless the query exactly matches a guide question, `topics` groups all guide questions by subject and destination titles by type, with settings under their page titles.
+If the guides and results do not answer the question, pass the closest guide question, page title, or destination title back to `find_ui` verbatim.
+If nothing fits, say you don't know rather than guessing button names.
+`find_ui` also returns matching destination IDs, parameters, and ready-to-paste Markdown links, plus any matching plugin destination templates.
+`limit` and `kind` apply to destinations, not guides.
 `find_ui` sends no notice, and a link in an ordinary reply opens nothing until someone chooses it.
 A link is usually enough, for example when explaining where to find a setting or the **Usage** page to check AI spend.
 Use `open_ui(destination, params=None)` when the user wants the view opened now, passing the ID from `find_ui` rather than its URL.
+If a result says `auto_openable: false`, share its link instead.
 For example, `open_ui("settings/appearance", {"setting": "messageSpacing"})` focuses Message Spacing without changing it.
 `open_ui("settings")` opens the default Appearance section (called General in older clients), while a passive Settings link can restore the most recently viewed section.
 Success means Chat was asked to open the view, not that the user saw it.
@@ -18527,13 +18580,6 @@ For a personal agent template, see [Personal Agents](https://docs.mindroom.chat/
 Subagents may delegate further through their own `delegate_to`, up to a maximum depth of 3.
 The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can also run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.
 
-`allowed_models` on the calling agent limits the models its own turns and internal calls may run, which is how an agent whose private history must stay local keeps a cloud model away from it; see [Agent Configuration](https://docs.mindroom.chat/configuration/agents/).
-Mem0 `memory.llm` and embedders are not `models:` aliases and are gated by [`allow_ai_tags`](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
-A named child is checked against the child's own `allowed_models`, while the caller's `allowed_subagent_models` separately limits which models it may ask for.
-A `delegation:before_dispatch` [policy hook](https://docs.mindroom.chat/hooks/#policy) can inspect and deny the task text before dispatch.
-A denial reaches the model as the tool result and does not start a child turn.
-Forks can also carry copied history, which is not part of the task text; a hook can deny forked dispatches using `ctx.has_fork`.
-
 ```yaml
 agents:
   lead:
@@ -18685,7 +18731,7 @@ Common errors:
 - `Cannot delegate to '<name>'. Allowed subagents: ...` - the target is not in the caller's `delegate_to`.
 - `Cannot delegate to '<name>': that agent is not allowed to reply to you.` - the requester is not allowed to use the target agent under its [access settings](https://docs.mindroom.chat/authorization/).
 - `at_turn` requires `fork_of` and a positive number no higher than the number of completed turns.
-- `Cannot delegate: Unknown model '<model>'.` means `model` is not an alias in `models:`.
+- `Cannot delegate: Unknown model '<model>'. Available models: ...` - `model` is not an alias in `models:`.
 - `Cannot delegate: the maximum delegation depth was reached.` - the chain of subagents is already 3 deep.
 - `Subagent ID prefix "<prefix>" matches several subagents in this conversation: <id1>, <id2>. Pass the full ID.` - the prefix matched more than one of this caller's subagents in the conversation.
 - `Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up.` - the child's previous turn has not finished.
@@ -20188,10 +20234,10 @@ Duplicates are rejected, and `"any"` is reserved for allowlists, not a tag.
 A `model@level` [reasoning variant](https://docs.mindroom.chat/configuration/models/#reasoning-levels) inherits its base model's tags.
 If the primary model is allowed, its `fallbacks` chain skips disallowed models; a policy denial on the primary does not trigger the chain.
 
-These 20 built-in toolkits are governed by `ai_tool`:
+These 21 built-in toolkits are governed by `ai_tool`:
 
 - `openai`, `gemini`, `groq`, `cartesia`, `eleven_labs`, `fal`, `replicate`, `modelslabs`, `lumalabs`, `claude_agent`, `mem0`, `zep`
-- `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`
+- `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`, `tinyfish`
 
 [Plugins](https://docs.mindroom.chat/plugins/#decorator-fields) can declare `ai_service_tool=True` to opt a toolkit into the same policy.
 Avatar generation also uses `ai_tool`, with tags from `ai_policy.tool_tags.avatar_generation`.
@@ -20245,7 +20291,7 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 - **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
   Inbound attachments are never inlined automatically into the model request.
   The child does not inherit files the caller's turn registered if, under the live instance policy, its zone allows a tag for any purpose that the caller's run does not, even if no destination has that tag.
-  A shared worker or workspace can still expose those files.
+  A shared worker, shared workspace, or explicit [local directory mount](https://docs.mindroom.chat/tools/execution-and-coding/#local-directory-sandboxed-subagents) can still expose those files.
 - **Containment:** `delegate_to` limits direct delegation only; children can delegate through their own lists.
   The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can also run agents whose bots are in the run's room and that may answer the requester there.
   Check zones along delegation chains and which agents workflows can reach given room membership and requester access.
@@ -20402,14 +20448,17 @@ The MCP gateway cannot pause for approval, so it still hides or rejects function
 In MindRoom Chat, open **Activity → Needs you** and choose **Approve** or **Deny** on the pending request, if offered.
 You can also answer the card where the request was posted:
 
-- React to the approval card with `✅` to approve the tool call.
-- Reply to the card to deny the call; the start of the reply is recorded as the denial reason.
+- React to the approval card with `✅` to approve the tool call or `❌` to deny it.
+- Reply to the card to deny the call with a reason; the start of the reply is recorded as the denial reason.
 - Only the original human requester can approve or deny their pending call.
   A plugin can let them answer elsewhere, such as from a chat message; see [Deciding approvals from a plugin](https://docs.mindroom.chat/plugins/#deciding-approvals-from-a-plugin).
   When an agent acts on a request relayed by another agent's reply, the original human is asked.
 - Tool calls requested by agents, the system, or configured bridge bots are denied instead of waiting for approval.
 - An unanswered card expires after its `timeout_days` and the call is denied.
 - A gated call can also be approved once, ahead of time, when an agent schedules it; see [Pre-Approved Tool Calls](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls).
+
+In Element X, a reply only denies the call from inside the thread view, so use `❌` to deny reliably.
+If the card says the full arguments are too long to show, use MindRoom Chat to review them before approving.
 
 With background jobs on, the default, most gated calls ask from their job instead; see [Background job approvals](https://docs.mindroom.chat/tools/agent-orchestration/#approvals) for how long the reply waits and what Stop does.
 A call that pauses its reply instead, such as a tool that asks for confirmation itself, a subagent call, or any gated call with background jobs off, works as follows.
@@ -21310,6 +21359,7 @@ Only an exact, explicitly approved foreground call may use the local shell's uns
 An approved host command can execute code planted in a writable workspace, such as `.git/hooks`, so review its executable inputs as well as its text.
 
 A [directory-sandboxed subagent](https://docs.mindroom.chat/tools/execution-and-coding/#local-directory-sandboxed-subagents) on Linux shares the host kernel and gets only a confined shell, not the parent's tools or broker credentials.
+Both caller and target must already have unrestricted local shell access, and only the caller's workspace is exempt from the hidden-storage block for the selected mount.
 Its Git metadata is read-only, commits are left to the parent, and SSH Git is unsupported.
 Anything granted in the mount can be sent out while internet access is on, and the parent should review child-written files before running them.
 
@@ -21441,8 +21491,7 @@ The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instance
 The sidecar can create an unreserved root for a configured private agent under an already recorded requester scope, making the instance discoverable even without session state.
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
-Paused subagents' attachment grants, pending handoffs, and delivered parent steering are stored in primary-only `subagent_sessions/`.
-Worker-writable run metadata cannot grant access to an attachment or change which steering must be rechecked before switching models.
+Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
 Another agent's subagent runs under that agent's own trust zone, so operators must check [agents reachable through delegation and workflows](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags), not just `delegate_to`.
 Only the instance `ai_policy` caps governed AI calls for every agent.
 The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but a shared worker still exposes the caller's workspace files.
@@ -22382,9 +22431,6 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.76 adds the [`delegation:before_dispatch`](https://docs.mindroom.chat/hooks/#policy) policy hook, with `DelegationBeforeDispatchContext` and `DelegationDispatch` exposing the resolved dispatch facts.
-A plugin that uses this hook declares `"mindroom_plugin_api": "1.76"` in its manifest.
-
 Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
 
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
@@ -25216,8 +25262,7 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
   Every agent and team in a room emits `message:received` and `reaction:received` for the same Matrix event, so the hook runs once for each of them.
 - `"room"` runs the hook for one MindRoom account in the room only.
   A `message:received` or `reaction:received` hook runs once per Matrix event, for the first agent or team that receives the event and may answer its sender, so the emitting entity (`ctx.envelope.agent_name` or `ctx.agent_name`, respectively) can be any of them.
-  A `delegation:before_dispatch` hook runs at each admission in a room, even when the caller is not the room steward.
-  For all other events, the hook runs only when the emitter is the MindRoom account with the highest power level in the room, the lowest Matrix ID among equals.
+  Any other event is emitted by the one agent or team it concerns, and the hook runs only when that is the MindRoom account with the highest power level in the room, the lowest Matrix ID among equals.
   In a room MindRoom created, that is MindRoom's own account, so a room-scoped `message:after_response` hook sees only that account's replies.
   Do not use this scope on `agent:started`, `agent:stopped`, or `bot:ready`, which belong to no single room.
   `agents` cannot be set with this scope.
@@ -25339,14 +25384,11 @@ After resume, the model must request any skipped calls again.
 
 ### Policy
 
-Used by `contact:before_send` and `delegation:before_dispatch`.
-Policy hooks run one after another in priority order.
-Each contact hook sees the text the previous hook left in `ctx.text`.
-A contact hook leaves the message alone, calls `ctx.rewrite(text)` to send different text, calls `ctx.revise(feedback)` to send nothing and give the agent the feedback so it can write a new message, or calls `ctx.deny(reason)` to send nothing and give the agent the reason.
+Used by `contact:before_send`.
+Hooks run one after another in priority order, and each sees the text the previous hook left in `ctx.text`.
+A hook leaves the message alone, calls `ctx.rewrite(text)` to send different text, calls `ctx.revise(feedback)` to send nothing and give the agent the feedback so it can write a new message, or calls `ctx.deny(reason)` to send nothing and give the agent the reason.
 The first `revise` or `deny` stops the chain.
-Unlike a gate, a policy fails closed: a hook that fails or times out denies the operation.
-Unlike contact hooks, `delegation:before_dispatch` is deny-only.
-It sees a resolved delegation and can refuse it with `deny()`, but cannot rewrite the task or change where it goes.
+Unlike a gate, a policy fails closed: a hook that fails or times out denies the message.
 
 ```python
 from mindroom.plugin_api import hook
@@ -25356,12 +25398,6 @@ from mindroom.plugin_api import hook
 async def keep_prices_private(ctx):
     if "price" in ctx.text.lower():
         ctx.revise(f"Do not share prices with {ctx.counterparty_name}.")
-
-
-@hook("delegation:before_dispatch", agents=["lead"], priority=10)
-async def keep_private_files_local(ctx):
-    if "/home/" in ctx.task or "PRIVATE KEY" in ctx.task:
-        ctx.deny("That brief carries private content. Send an abstract description instead.")
 ```
 
 ### Model request and answer hooks
@@ -25538,7 +25574,6 @@ async def stop_when_checked(ctx: AfterAnswerContext) -> None:
 | `tool:after_call` | Observer | `ToolAfterCallContext` | After each tool call returns, raises, or is declined | None | 300 |
 | `judgment:completed` | Observer | `JudgmentCompletedContext` | After a tool-free judgment answers, abstains, fails, or is cancelled; dispatched in the background | None | 500 |
 | `contact:before_send` | Policy | `ContactBeforeSendContext` | Before an agent's message is sent to a contact | `rewrite()`, `revise()`, `deny()` | 10000 |
-| `delegation:before_dispatch` | Policy | `DelegationBeforeDispatchContext` | After the child, model, and task are resolved, before starting or resuming the turn or enqueuing a steer | `deny()` | 10000 |
 | `turn:started` | Observer | `TurnLifecycleContext` | When an agent or team turn starts running, after its enrichment hooks | None | 2000 |
 | `turn:paused` | Observer | `TurnLifecycleContext` | When the turn's reply pauses for a tool approval | None | 3000 |
 | `turn:resumed` | Observer | `TurnLifecycleContext` | When the decided approval resumes the paused turn | None | 2000 |
@@ -25640,13 +25675,6 @@ Custom events default to 1000 ms.
   Either event can be delivered more than once for the same join or leave after a restart, so handlers that create rooms, send invites, or write state must be idempotent.
 - **`contact:before_send`**: `ctx.text` is the message the agent wants to send, and `ctx.rules` holds the rules that apply to it.
   `agents` matches the sending agent, and `rooms` matches the room the message goes to.
-- **`delegation:before_dispatch`**: `ctx.task` is the text going to the child, `ctx.caller_agent_name` the agent whose content crosses, and `ctx.target_agent_name` the agent that will run it.
-  `ctx.operation` is `"start"`, `"continue"`, or `"steer"`, `ctx.resolved_model` the model the child runs, and `ctx.grant` `"delegate"` or `"workflow"`.
-  `ctx.has_persona_override`, `ctx.has_tool_override`, `ctx.dedicated_worker`, and `ctx.has_fork` say whether the resolved dispatch authors or isolates the child beyond its configured target.
-  `agents` matches the caller, not the target.
-  A denial reaches the model as the tool result, and a follow-up or steering note is refused without being queued.
-  Provider failover and same-turn model switches check the delegated task and any already delivered parent steering before sending them to a new model.
-  This hook does not cover `subagent.send_peer_message` or `workflow_peers.send_peer_message`, which exchange messages among peers already admitted to the conversation or workflow.
 
 ## Message enrichment (`message:enrich`)
 
@@ -25854,7 +25882,7 @@ await emit_custom_event("my-plugin", "todo:item_completed", {"item_id": "123"})
 
 Each hook runs under its timeout.
 A timeout cannot interrupt blocking code such as a CPU-bound loop, so a hook stuck in one stalls MindRoom until it returns.
-An exception or timeout is logged with the plugin and hook name and affects only that hook for that event, as described per mode under [Execution modes](#execution-modes), except for a required `agent:started` hook, a policy hook, whose failure denies what it guards, and a `tool:result_transform` hook, whose failure withholds the tool result from the model.
+An exception or timeout is logged with the plugin and hook name and affects only that hook for that event, as described per mode under [Execution modes](#execution-modes), except for a required `agent:started` hook, a `contact:before_send` hook, whose failure denies the message, and a `tool:result_transform` hook, whose failure withholds the tool result from the model.
 A failed or invalid request rewrite leaves the previous messages in place; a failed or invalid after-answer hook loses its decision; the next hook still runs.
 At the nesting limit, neither model-loop hook runs, and a required before-call gate declines the call.
 A user Stop ends the reply even if a model-loop hook catches the cancellation.
@@ -32208,6 +32236,7 @@ MindRoom migrates storage automatically when it starts. There is no migration co
 When a future release declares a higher supported upgrade floor, it will direct older deployments to the designated bridge release. Start MindRoom once on that bridge release and let startup finish before upgrading further. Follow the same hop when restoring a backup from before the floor.
 
 Startup adopts eligible local attachments, Slack watches, Git checkouts, and Docker worker records without requiring those features to run.
+If you restore `attachments/` from a backup without restoring `tracking/`, restored records are repaired on first load; delete `tracking/attachment_records_checked.json` to check them at the next start instead.
 Legacy knowledge indexes, including verified private knowledge and file-memory indexes, are queued for conversion at startup and can finish in the background.
 Private knowledge bases created before v2026.10.53 lack the primary's owner mirror; MindRoom adopts them on the requester's next verified turn rather than trusting worker-writable storage at startup.
 Per-room overrides from v2026.11.511 or earlier (`tracking/room_*.json`) move to Matrix room state on each room's first turn.

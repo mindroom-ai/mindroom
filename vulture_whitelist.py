@@ -491,7 +491,3 @@ _.pts  # aiortc's encoder reads the PyAV media clock.
 _.time_base  # aiortc's encoder reads the PyAV media clock.
 _.is_context  # Public RequestMessage field (src/mindroom/hooks/context.py)
 _.continue_with  # Public AfterAnswerContext method (src/mindroom/hooks/context.py)
-_.has_persona_override  # Public delegation policy hook field (src/mindroom/hooks/context.py)
-_.has_tool_override  # Public delegation policy hook field (src/mindroom/hooks/context.py)
-_.available_models  # Public turn planning hook field (src/mindroom/hooks/context.py)
-_.validate_allowed_models  # Pydantic model validator (src/mindroom/config/main.py)

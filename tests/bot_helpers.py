@@ -27,7 +27,6 @@ from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.final_delivery import (
     AwaitingApproval,
@@ -340,15 +339,6 @@ def _matrix_room(
     for user_id in invited_user_ids:
         room.add_member(user_id, None, None, invited=True)
     return room
-
-
-def seed_joined_room(bot: AgentBot, room_id: str, requester_id: str, *responders: str) -> None:
-    """Give a direct-turn fixture the exact room roster it would have received from Matrix sync."""
-    assert bot.client is not None
-    own_id = bot.matrix_id.full_id
-    registry = entity_identity_registry(bot.config, bot.runtime_paths)
-    member_ids = (registry.current_id(name).full_id for name in responders)
-    bot.client.rooms[room_id] = _matrix_room(room_id, own_id, user_ids=(own_id, requester_id, *member_ids))
 
 
 def _policy_dispatch(

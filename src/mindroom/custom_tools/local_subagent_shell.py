@@ -16,9 +16,10 @@ from mindroom.tool_system.tool_function import ToolOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from mindroom.constants import RuntimePaths
-    from mindroom.runtime_resolution import ResolvedAgentRuntime
+    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
     from mindroom.workers.models import WorkerSandboxConfig
 
 __all__ = ["LocalSubagentShell"]
@@ -31,10 +32,9 @@ class LocalSubagentShell(Toolkit):
         self,
         paths: RuntimePaths,
         sandbox: WorkerSandboxConfig,
-        runtime: ResolvedAgentRuntime,
-        eligible: Callable[[], bool],
+        authorize_launch: Callable[[], tuple[Path, ResolvedWorkerTarget] | None],
     ) -> None:
-        self._paths, self._sandbox, self._runtime, self._eligible = paths, sandbox, runtime, eligible
+        self._paths, self._sandbox, self._authorize_launch = paths, sandbox, authorize_launch
         super().__init__(name="shell", tools=[self.run_shell_command])
 
     allow_output_files = False
@@ -51,13 +51,13 @@ class LocalSubagentShell(Toolkit):
         if not 1 <= kill_after <= 120:
             return ToolOutcome(content="kill_after must be between 1 and 120 seconds.", is_error=True)
         try:
-            if not self._eligible():
+            launch = self._authorize_launch()
+            if launch is None:
                 return ToolOutcome(content="Local directory sandbox shell access was revoked.", is_error=True)
-            root = self._runtime.workspace.root.resolve()
-            policy, env = local_child_launch_settings(self._paths, self._sandbox, root)
+            caller_root, worker_target = launch
+            policy, env = local_child_launch_settings(self._paths, self._sandbox, caller_root)
             if self._sandbox.network:
-                target = self._runtime.execution.worker_target
-                policy = replace(policy, broker_env=execution_env_for_local_child(target))
+                policy = replace(policy, broker_env=execution_env_for_local_child(worker_target))
             argv = normalize_shell_args(args)
             result = await run_foreground(
                 argv=argv,

@@ -728,38 +728,62 @@ async def test_run_shell_command_workdir_uses_final_home(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("workdir", "reason"),
+    ("workdir", "args", "reason"),
     [
-        ("", "non-blank"),
-        (" \t", "non-blank"),
-        ("path\0suffix", "NUL"),
-        ("missing", "cannot use workdir 'missing'"),
-        ("regular-file", "not a directory"),
-        ("unsearchable", "not searchable"),
+        ("", "pwd", "non-blank"),
+        (" \t", "pwd", "non-blank"),
+        ("path\0suffix", "pwd", "NUL"),
+        ("missing", "pwd", "cannot use workdir 'missing'"),
+        ("regular-file", "pwd", "not a directory"),
+        ("unsearchable", "pwd", "not searchable"),
+        (None, '["pwd", 42]', "must be a shell command string or a flat list"),
     ],
 )
-async def test_run_shell_command_refuses_invalid_workdir_before_spawn(
+async def test_invalid_command_launch_does_not_install_launchers_or_spawn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    workdir: str,
+    workdir: str | None,
+    args: str,
     reason: str,
 ) -> None:
-    """Invalid directories produce a not-started tool error, including a directory lacking search permission."""
+    """Neither launch path prepares runner CLI launchers while refusing a call."""
     (tmp_path / "regular-file").touch()
     blocked = tmp_path.resolve() / "unsearchable"
     blocked.mkdir()
     access = os.access
     monkeypatch.setattr(os, "access", lambda path, mode: (path, mode) != (blocked, os.X_OK) and access(path, mode))
-    tool = shell_tools()(base_dir=tmp_path, runtime_paths=_make_runtime_paths(tmp_path), allow_without_worker=True)
+    paths = _make_runtime_paths(tmp_path, process_env={"PATH": os.defpath})
+    tool = shell_tools()(base_dir=tmp_path, runtime_paths=paths, allow_without_worker=True, in_sandbox_request=True)
+    launcher_dir = paths.storage_root / "agent_cli_bin"
 
     with patch.object(type(tool), "_command_runner") as runner, structured_tool_result() as metadata:
-        result = await tool.functions["run_shell_command"](["pwd"], kill_after=5, workdir=workdir)
+        result = await tool.functions["run_shell_command"](args, kill_after=5, workdir=workdir)
 
     assert isinstance(result, ToolOutcome)
     assert result.is_error
     assert result.content.startswith("Error:")
     assert reason in result.content
     assert metadata == {"not_started": True}
+    runner.assert_not_called()
+    assert not launcher_dir.exists()
+    with pytest.raises(ValueError, match=reason):
+        tool.command_launch(args, kill_after=5, workdir=workdir, process_environ=None)
+    assert not launcher_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_worker_shell_reports_launcher_failure(tmp_path: Path) -> None:
+    """A storage path blocked by a regular file prevents spawn and reports not_started."""
+    paths = _make_runtime_paths(tmp_path, process_env={"PATH": os.defpath})
+    paths.storage_root.touch()
+    tool = shell_tools()(base_dir=tmp_path, runtime_paths=paths, allow_without_worker=True, in_sandbox_request=True)
+    with patch.object(type(tool), "_command_runner") as runner, structured_tool_result() as metadata:
+        result = await tool.functions["run_shell_command"]("pwd")
+
+    assert isinstance(result, ToolOutcome)
+    assert result.is_error
+    assert metadata == {"not_started": True}
+    assert "agent_cli_bin" in result.content
     runner.assert_not_called()
 
 

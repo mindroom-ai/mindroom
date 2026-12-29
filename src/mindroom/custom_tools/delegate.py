@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.minimal_mode_preflight import minimal_subagent_candidates
 from mindroom.agent_descriptions import describe_agent
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.cost import receive_subagent_cost
@@ -28,7 +27,6 @@ from mindroom.delegation.lifecycle import (
     prepare_child_turn,
 )
 from mindroom.delegation.personas import list_profiles, render_profile_listing
-from mindroom.delegation.policy import check_child_dispatch_policy, check_dispatch_policy, delegation_route_destination
 from mindroom.delegation.sessions import SubagentSessionError, load_subagent, resolve_subagent_id
 from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT
 from mindroom.delegation.steering import (
@@ -36,14 +34,15 @@ from mindroom.delegation.steering import (
     MAX_STEERING_CHARS,
     MAX_TOTAL_STEERS_PER_TURN,
     STEERING_UNAVAILABLE,
-    SteeringChannel,
     SteeringReceipt,
     find_owned_steering_channel,
 )
 from mindroom.delegation.storage import delegation_storage_matches
 from mindroom.delegation.targets import lookup_follow_up_target, minimal_mode_refusal, resolve_run_subagent_target
 from mindroom.delegation.workers import (
+    LOCAL_SANDBOX_ACCESS_REQUIRED,
     dedicated_worker_refusal,
+    local_sandbox_caller_root,
     local_sandbox_eligible,
     resource_profiles_available,
     sandbox_workers_available,
@@ -70,6 +69,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.state import DelegationChild, DelegationExecutor, SubagentPersona
+    from mindroom.delegation.steering import SteeringChannel
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
@@ -77,30 +77,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["DelegateTools"]
-
-
-def _steering_receipt(channel: SteeringChannel, outcome: object) -> str | None:
-    """Return what a queued steering note hands its caller, or why the mailbox would not take it.
-
-    None means the turn is closing, so the caller falls through to its finished-child path.
-    """
-    if isinstance(outcome, SteeringReceipt):
-        receipt = {"status": "queued", **asdict(outcome)}
-        if outcome.child_status == "awaiting_approval":
-            receipt["note"] = (
-                'Delivered when the child resumes after approval. Use job(action="cancel") to abort instead.'
-            )
-        return json.dumps(receipt)
-    if outcome == "full":
-        return (
-            f"Cannot steer: subagent {channel.subagent_id} already has {MAX_PENDING_STEERS} pending steering messages."
-        )
-    if outcome == "limit":
-        return (
-            f"Cannot steer: subagent {channel.subagent_id} reached the limit of "
-            f"{MAX_TOTAL_STEERS_PER_TURN} steering messages for this turn."
-        )
-    return None
 
 
 class DelegateTools(Toolkit, ManagedJobToolkit):
@@ -146,7 +122,12 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         self._resource_profiles = self._dedicated_workers and resource_profiles_available(runtime_paths)
         self._scratch_workers = scratch_workers_enabled(runtime_paths)
-        self._local_sandbox = local_sandbox_eligible(agent_name, config, runtime_paths, execution_identity, persona)
+        self._local_sandbox_targets = tuple(
+            name
+            for name in self._delegate_to
+            if local_sandbox_eligible(agent_name, name, config, runtime_paths, execution_identity, persona)
+        )
+        self._local_sandbox = bool(self._local_sandbox_targets)
         self._sandbox_workers = sandbox_workers_available(agent_name, config, runtime_paths)
         self._minimal_sandbox = (
             self._sandbox_workers and execution_identity is not None and execution_identity.channel == "matrix"
@@ -184,7 +165,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
         if self._local_sandbox:
-            properties["mount_dir"] = {**properties["mount_dir"], "description": "Mount in a shell-only self-copy."}
+            properties["mount_dir"] = {**properties["mount_dir"], "description": self._local_mount_description()}
         if self._scratch_workers and "dedicated_worker" in properties:
             properties["dedicated_worker"] = {
                 **properties["dedicated_worker"],
@@ -248,6 +229,16 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             strict_boolean_arguments=function.strict_boolean_arguments + flags,
         )
 
+    def _local_mount_description(self) -> str:
+        targets = self._local_sandbox_targets
+        relative = "Relative paths start in your workspace."
+        if targets == (self._agent_name,):
+            return f"Directory to share with a shell-only self-copy. {relative}"
+        description = f"Directory to share with a shell-only child. {relative}"
+        if set(targets) != set(self._delegate_to):
+            description += f" Supported targets: {', '.join(targets)}."
+        return description
+
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""
         # The caller's own entry never repeats its configured role, which an authored copy must not see.
@@ -289,7 +280,11 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
         if as_job:
             mode += "Subagents that run at the same time can message each other. "
-        workspace = " except in dedicated scratch" if self._scratch_workers and self._dedicated_workers else ""
+        workspace = ""
+        if self._local_sandbox:
+            workspace = " except with mount_dir"
+        elif self._scratch_workers and self._dedicated_workers:
+            workspace = " except in dedicated scratch"
         return (
             f"New child; allowed: {available_targets}. "
             f"Keeps configured tools/workspace/memory{workspace}, not this conversation. "
@@ -343,7 +338,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             mount_dir: Workspace-relative directory to mount (self-copy only; implies sandbox=true).
             mount_read_only: Read-only mount (requires mount_dir).
             title: 3-6 word title shown to observers.
-            network: Allow public HTTP/HTTPS in a local directory sandbox (default true).
+            network: Omit without mount_dir. With it, allow public HTTP/HTTPS (default true).
             max_cost_usd: Optional USD limit for this child turn, checked between model requests.
             fork_of: Settled subagent ID or prefix. Copies completed turns; keeps model, mode, and persona unless overridden.
             at_turn: Last completed turn to copy (1-based; omit for all).
@@ -438,7 +433,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 f'Subagent ID prefix "{subagent_id}" matches several active subagents in this conversation: '
                 f"{', '.join(match)}. Pass the full ID."
             )
-        if match is not None and (receipt := await self._enqueue_steering(match, message)) is not None:
+        if match is not None and (receipt := self._enqueue_steering(match, message)) is not None:
             return receipt
         return await self._finished_steering(
             match.subagent_id if match else subagent_id,
@@ -446,9 +441,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             finishing=match is not None,
         )
 
-    async def _enqueue_steering(self, channel: SteeringChannel, message: str) -> str | None:
+    def _enqueue_steering(self, channel: SteeringChannel, message: str) -> str | None:
         """Recheck live permissions and return a receipt or refusal; None means the turn is closing."""
-        requested_model, resolved_model = channel.requested_model_name, channel.resolved_model_name
         auth = authorize_delegation(
             self._agent_name,
             channel.child_agent_name,
@@ -457,54 +451,28 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             runtime_paths=self._runtime_paths,
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
-            saved_model=requested_model,
-            grant=channel.grant,
+            saved_model=channel.requested_model_name,
         )
         if isinstance(auth, str):
             return auth
         if not delegation_storage_matches(auth, channel.storage_bindings):
             return "Subagent storage scope changed; cannot steer this subagent."
-        if (rejection := channel.rejection()) is not None:
-            return _steering_receipt(channel, rejection)
-        snapshot = channel.dispatch_snapshot
-        if (
-            resolved_model is not None
-            and snapshot is not None
-            and snapshot.drifted(auth, resolved_model, self._runtime_paths)
-        ):
-            return f"Cannot steer: model `{resolved_model}` changed during this delegated turn."
-        destination = delegation_route_destination(auth, resolved_model) if resolved_model is not None else None
-        denial = await check_dispatch_policy(
-            caller_name=self._agent_name,
-            agent_name=channel.child_agent_name,
-            task=message,
-            config=auth,
-            runtime_paths=self._runtime_paths,
-            execution_identity=self._execution_identity,
-            depth=self._delegation_depth,
-            operation="steer",
-            requested_model=requested_model,
-            resolved_model=resolved_model,
-            subagent_id=channel.subagent_id,
-            session_id=channel.session_id,
-            grant=channel.grant,
-            has_persona_override=channel.has_persona_override,
-            has_tool_override=channel.has_tool_override,
-            dedicated_worker=channel.dedicated_worker,
-            has_fork=channel.has_fork,
-        )
-        if denial is not None:
-            return denial
-        return _steering_receipt(
-            channel,
-            channel.enqueue(
-                message,
-                approved_requested_model=requested_model,
-                approved_resolved_model=resolved_model,
-                approved_destination=destination,
-                caller_depth=self._delegation_depth,
-            ),
-        )
+        outcome = channel.enqueue(message)
+        if isinstance(outcome, SteeringReceipt):
+            receipt = {"status": "queued", **asdict(outcome)}
+            if outcome.child_status == "awaiting_approval":
+                receipt["note"] = (
+                    'Delivered when the child resumes after approval. Use job(action="cancel") to abort instead.'
+                )
+            return json.dumps(receipt)
+        if outcome == "full":
+            return f"Cannot steer: subagent {channel.subagent_id} already has {MAX_PENDING_STEERS} pending steering messages."
+        if outcome == "limit":
+            return (
+                f"Cannot steer: subagent {channel.subagent_id} reached the limit of "
+                f"{MAX_TOTAL_STEERS_PER_TURN} steering messages for this turn."
+            )
+        return None
 
     async def _finished_steering(
         self,
@@ -608,18 +576,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             cap=self._persona,
         )
 
-    def _resolve_local_sandbox_mount(self, target: DelegationTarget) -> DelegationTarget | str:
-        """Resolve a fresh local mount against the caller's workspace, or return why it failed."""
-        sandbox = target.sandbox
-        if sandbox is None or sandbox.network is None or target.previous_child is not None:
-            return target
-        try:
-            mount = (self._workspace_root / Path(sandbox.mount_dir or "").expanduser()).resolve(strict=True)
-        except (OSError, RuntimeError, ValueError) as exc:
-            return f"Cannot resolve local sandbox mount_dir: {exc}"
-        return replace(target, sandbox=replace(sandbox, mount_dir=str(mount)))
-
-    async def _prepare(  # noqa: PLR0911
+    async def _prepare(  # noqa: C901, PLR0911 - sequence authorization before placement and child preparation
         self,
         function_name: str,
         arguments: Mapping[str, object],
@@ -657,9 +614,23 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         if minimal_refusal is not None:
             return minimal_refusal
-        target = self._resolve_local_sandbox_mount(target)
-        if isinstance(target, str):
-            return target
+        if (sandbox := target.sandbox) is not None and sandbox.network is not None:
+            if not local_sandbox_eligible(
+                self._agent_name,
+                target.agent_name,
+                config,
+                self._runtime_paths,
+                owner,
+                self._persona,
+            ):
+                return LOCAL_SANDBOX_ACCESS_REQUIRED
+            if target.previous_child is None:
+                try:
+                    root = local_sandbox_caller_root(self._agent_name, config, self._runtime_paths, owner)
+                    mount = (root / Path(sandbox.mount_dir or "").expanduser()).resolve(strict=True)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    return f"Cannot resolve local sandbox mount_dir: {exc}"
+                target = replace(target, sandbox=replace(sandbox, mount_dir=str(mount)))
         sandbox_refusal = validate_sandbox_target(
             caller_name=self._agent_name,
             target=target,
@@ -673,40 +644,27 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             return sandbox_refusal
         # The parent's run and tool call are the framework's, never the model's arguments.
         parent = current_tool_call()
-        try:
-            child = prepare_child_turn(
-                self._agent_name,
-                target.agent_name,
-                target.task,
-                owner=owner,
-                config=config,
-                runtime_paths=self._runtime_paths,
-                depth=self._delegation_depth,
-                budget_monitor=current_budget_monitor(),
-                model=target.model,
-                agent_mode=target.agent_mode,
-                previous=target.previous_child,
-                parent_tool_call_id=(parent.context.call_id or "") if parent is not None else "",
-                title=target.title,
-                persona=target.persona,
-                dedicated_worker=target.dedicated_worker,
-                worker_resource_profile=target.resource_profile,
-                worker_sandbox=target.sandbox,
-                max_cost_usd=max_cost_usd,
-                fork=target.fork,
-            )
-        except ModelPolicyError as error:
-            return str(error)
-        denial = await check_child_dispatch_policy(
-            child,
-            task=target.task,
+        child = prepare_child_turn(
+            self._agent_name,
+            target.agent_name,
+            target.task,
+            owner=owner,
             config=config,
             runtime_paths=self._runtime_paths,
-            execution_identity=owner,
-            operation="continue" if target.previous_child is not None else "start",
+            depth=self._delegation_depth,
+            budget_monitor=current_budget_monitor(),
+            model=target.model,
+            agent_mode=target.agent_mode,
+            previous=target.previous_child,
+            parent_tool_call_id=(parent.context.call_id or "") if parent is not None else "",
+            title=target.title,
+            persona=target.persona,
+            dedicated_worker=target.dedicated_worker,
+            worker_resource_profile=target.resource_profile,
+            worker_sandbox=target.sandbox,
+            max_cost_usd=max_cost_usd,
+            fork=target.fork,
         )
-        if denial is not None:
-            return denial
         return child, config, parent.context.run_id if parent is not None else None, target.fork
 
     async def _run_direct(

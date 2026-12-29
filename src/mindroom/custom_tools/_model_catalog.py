@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.budgets.pricing import model_prices
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.providers.identity import model_identity
 from mindroom.token_counting.counts import format_token_threshold
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -84,22 +83,20 @@ def format_model_catalog(
         return ""
     default_model = None
     if caller is not None and self_copy:
-        default_model = caller.default_subagent_model or caller.model
-        if caller.default_subagent_model is None and runtime_paths is not None:
-            try:
-                default_model = resolve_turn_model(
-                    config,
-                    runtime_paths,
-                    ModelScope(
-                        entity=agent_name,
-                        room_id=execution_identity.room_id if execution_identity is not None else room_id,
-                        thread_id=execution_identity.resolved_thread_id if execution_identity is not None else None,
-                    ),
-                    budget=None,
-                ).requested_model_name
-            except ModelPolicyError:
-                # The default can be fenced even when this turn chose an allowed model explicitly.
-                default_model = None
+        default_model = caller.default_subagent_model
+        if default_model is None and runtime_paths is not None:
+            default_model = resolve_turn_model(
+                config,
+                runtime_paths,
+                ModelScope(
+                    entity=agent_name,
+                    room_id=execution_identity.room_id if execution_identity is not None else room_id,
+                    thread_id=execution_identity.resolved_thread_id if execution_identity is not None else None,
+                ),
+                budget=None,
+            ).requested_model_name
+        if default_model is None:
+            default_model = caller.model
     if any(model.reasoning for model in filtered.values()):
         prefix += " (append @<level> for reasoning effort; * = default)"
     alias = default_model.partition("@")[0] if default_model is not None else None

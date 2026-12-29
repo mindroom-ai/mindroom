@@ -88,7 +88,6 @@ from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, 
 from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import record_room_history_recovery
-from tests.room_settings_helpers import set_room_model_override
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
@@ -1419,35 +1418,6 @@ async def test_a_provider_outage_skips_no_message_and_rests_the_agent(
     await listening.service._poll_once(T0 + 400)
 
     assert listening.turns.heard() == ["$m0", "$m1", "$m2", "$m3"]
-
-
-async def test_a_fenced_room_model_preserves_messages_until_the_route_is_fixed(
-    tmp_path: Path,
-    journal_store: EventJournalStore,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A listener inheriting a refused room model retries the full batch when the room uses an allowed model again."""
-    listening = _listening(tmp_path, journal_store, monkeypatch, {"max_runs_per_hour": 1})
-    listening.config.agents["scribe"].allowed_models = ["default"]
-    set_room_model_override(listening.runtime_paths, room_id=ROOM, model_name="cheap")
-    await listening.service._poll_once(T0)
-    await listening.say("$first", 10)
-    await listening.say("$second", 20)
-    before = listening.marker()
-
-    with capture_logs() as logs:
-        for poll in range(16):
-            await listening.service._poll_once(T0 + 100 + 25 * poll)
-
-    assert listening.marker() == before
-    assert listening.turns.contexts == []
-    assert sum(log["event"] == "Listening blocked by model policy" for log in logs) == 6
-
-    set_room_model_override(listening.runtime_paths, room_id=ROOM, model_name="default")
-    await listening.service._poll_once(T0 + 600)
-
-    assert listening.turns.heard() == ["$first", "$second"]
-    assert listening.marker_event() == "$second"
 
 
 async def test_a_turn_that_runs_too_long_is_stopped_and_counts_as_a_failure(

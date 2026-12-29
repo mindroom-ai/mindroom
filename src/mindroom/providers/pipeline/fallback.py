@@ -16,11 +16,9 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, replace
-from inspect import isawaitable
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_policy import AIPolicyError
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.llm.errors import (
     PROVIDER_LOGIN_REQUIRED,
     SAFEGUARD_REFUSAL,
@@ -55,14 +53,14 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
     from collections.abc import Set as AbstractSet
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
 __all__ = ["ChainModel", "FallbackEligibility", "clear_cooldowns_for_scope", "fallback_stream"]
 
-type FallbackEligibility = Callable[[str], bool | Awaitable[bool]]
+type FallbackEligibility = Callable[[str], bool]
 
 logger = get_logger(__name__)
 
@@ -227,7 +225,7 @@ async def _sendable(
         if not fits and sent.optional_tail_id is not None and not sent.requires_optional_tail:
             sent = sent.without_optional_tail()
             fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
-    except (ModelPolicyError, ModelStageError):
+    except ModelStageError:
         raise
     except Exception as error:
         logger.warning(
@@ -323,10 +321,8 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     saw_reasoning = False
     for member in members:
         is_fallback = member is not primary
-        if is_fallback and allow_fallback is not None:
-            eligible = allow_fallback(member.name)
-            if not (await eligible if isawaitable(eligible) else eligible):
-                continue
+        if is_fallback and allow_fallback is not None and not allow_fallback(member.name):
+            continue
         target = (
             await _sendable(member, request, primary_structured_output=inner.capabilities.structured_output)
             if is_fallback

@@ -6,8 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
-from mindroom.delegation.lifecycle import report_child_approval_wait, workflow_work_left
-from mindroom.delegation.policy import live_delegation_config
+from mindroom.delegation.lifecycle import live_delegation_config, report_child_approval_wait, workflow_work_left
 from mindroom.delegation.state import APPROVAL_TOOLKITS_KEY, child_card_id
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.response_turn import paused_attempt_from_response

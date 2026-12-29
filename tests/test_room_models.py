@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,7 +20,6 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import tracking_dir
-from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.room_settings import resolve_room_model_override
@@ -28,9 +28,7 @@ from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from tests.authorization_helpers import make_test_command_handler_context
-from tests.bot_helpers import _matrix_room
 from tests.fakes.scripted_model import ScriptedModel, answer
-from tests.identity_helpers import persist_entity_accounts
 from tests.room_settings_helpers import RoomStateHomeserver, set_room_model_override
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
@@ -132,7 +130,7 @@ async def test_room_model_command_sets_runtime_default_without_writing_config(tm
 
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@admin:localhost", "!room_model large"),
         command=command,
         requester_user_id="@admin:localhost",
@@ -159,7 +157,7 @@ async def test_room_model_command_reset_restores_configured_default(tmp_path: Pa
 
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@admin:localhost", "!room_model large"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -170,7 +168,7 @@ async def test_room_model_command_reset_restores_configured_default(tmp_path: Pa
     )
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@admin:localhost", "!room_model reset"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -203,7 +201,7 @@ async def test_room_model_command_show_lists_state_and_available_models(tmp_path
 
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@user:localhost", "!room_model"),
         command=Command(type=CommandType.ROOM_MODEL, args={"args_text": ""}, raw_text="!room_model"),
         requester_user_id="@user:localhost",
@@ -491,7 +489,7 @@ async def test_room_model_command_rejects_non_admin_without_changing_state(tmp_p
 
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@user:localhost", "!room_model large"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -515,7 +513,7 @@ async def test_room_model_command_accepts_admin_sender_for_bridged_requester(tmp
 
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@bridge-admin:localhost", "!room_model large"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -546,7 +544,7 @@ async def test_room_model_command_ignores_room_power_of_an_entity_posting_for_a_
 
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@agent:localhost", "!room_model large"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -571,7 +569,7 @@ async def test_room_model_command_reports_stale_override(tmp_path: Path) -> None
 
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@user:localhost", "!room_model status"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -600,7 +598,7 @@ async def test_room_model_command_configured_reset_name_sets_model(tmp_path: Pat
 
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@admin:localhost", "!room_model reset"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -623,7 +621,7 @@ async def test_room_model_command_unknown_name_lists_available_models(tmp_path: 
 
     await handle_command(
         context=context,
-        room=_matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event("@user:localhost", "!room_model missing"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -641,101 +639,17 @@ async def test_room_model_command_unknown_name_lists_available_models(tmp_path: 
     assert "`large` (openai large-model)" in response
 
 
-async def _run_room_model_command(
-    context: CommandHandlerContext,
-    sender: str,
-    args_text: str,
-    *,
-    room: nio.MatrixRoom | None = None,
-) -> str:
+async def _run_room_model_command(context: CommandHandlerContext, sender: str, args_text: str) -> str:
     """Run `!room_model <args_text>` as ``sender`` and return the reply."""
     body = f"!room_model {args_text}".strip()
     await handle_command(
         context=context,
-        room=room if room is not None else _matrix_room(ROOM_ID),
+        room=SimpleNamespace(room_id=ROOM_ID),
         event=_room_model_event(sender, body),
         command=Command(type=CommandType.ROOM_MODEL, args={"args_text": args_text}, raw_text=body),
         requester_user_id=sender,
     )
     return context.send_response.await_args.args[0]
-
-
-@pytest.fixture
-def fenced_room_model_context(tmp_path: Path) -> tuple[CommandHandlerContext, RoomStateHomeserver]:
-    """Set up a room whose responder can only use the local model."""
-    homeserver = _homeserver()
-    context = _room_model_context(tmp_path, homeserver.client())
-    context.config.models.update(
-        local=ModelConfig(provider="ollama", id="local-model"),
-        cloud=ModelConfig(provider="openai", id="cloud-model"),
-    )
-    context.config.agents["assistant"].model = "local"
-    context.config.agents["assistant"].allowed_models = ["local"]
-    return context, homeserver
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("presence", ["joined", "configured-id", "configured-alias"])
-async def test_room_model_command_refuses_models_outside_responder_policy(
-    fenced_room_model_context: tuple[CommandHandlerContext, RoomStateHomeserver],
-    presence: str,
-) -> None:
-    """Joined and configured responders both constrain a room-wide override."""
-    context, homeserver = fenced_room_model_context
-    registry = entity_identity_registry(context.config, context.runtime_paths)
-    agent = registry.current_id("assistant").full_id
-    alias = "#configured:localhost"
-    room = _matrix_room(ROOM_ID, user_ids=(agent,) if presence == "joined" else (), canonical_alias=alias)
-    if presence != "joined":
-        context.config.agents["assistant"].rooms = [ROOM_ID if presence == "configured-id" else alias]
-
-    refused = await _run_room_model_command(context, "@admin:localhost", "cloud", room=room)
-    assert refused == "❌ `cloud` is not allowed here. Available models:\n- `local` (ollama local-model)"
-    assert (ROOM_SETTINGS_EVENT_TYPE, "model") not in homeserver.events
-    assert await _run_room_model_command(context, "@admin:localhost", "local", room=room) == (
-        "✅ This room now uses `local` (ollama local-model) as its model default.\n"
-        "Thread model overrides still take precedence."
-    )
-    assert homeserver.events[ROOM_SETTINGS_EVENT_TYPE, "model"] == {"value": "local"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("argument", ["", "list", "missing"])
-async def test_room_model_command_only_lists_selectable_models(
-    fenced_room_model_context: tuple[CommandHandlerContext, RoomStateHomeserver],
-    argument: str,
-) -> None:
-    """The catalog intersects the policies of joined and configured-only responders."""
-    context, _ = fenced_room_model_context
-    context.config.agents["assistant"].allowed_models = ["local", "cloud"]
-    context.config.agents["configured"] = AgentConfig(
-        display_name="Configured",
-        model="local",
-        rooms=[ROOM_ID],
-        allowed_models=["local", "large"],
-    )
-    persist_entity_accounts(context.config, context.runtime_paths)
-    agent = entity_identity_registry(context.config, context.runtime_paths).current_id("assistant").full_id
-    room = _matrix_room(ROOM_ID, user_ids=(agent,))
-
-    response = await _run_room_model_command(context, "@admin:localhost", argument, room=room)
-
-    assert [line for line in response.splitlines() if line.startswith("- ")] == ["- `local` (ollama local-model)"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stored", ["cloud", "removed"])
-async def test_room_model_command_can_reset_an_unselectable_override(
-    fenced_room_model_context: tuple[CommandHandlerContext, RoomStateHomeserver],
-    stored: str,
-) -> None:
-    """Neither a responder's fence nor a missing model can prevent an admin from resetting."""
-    context, homeserver = fenced_room_model_context
-    context.config.agents["assistant"].rooms = [ROOM_ID]
-    homeserver.events[ROOM_SETTINGS_EVENT_TYPE, "model"] = {"value": stored}
-
-    assert "override removed" in await _run_room_model_command(context, "@admin:localhost", "reset")
-    assert homeserver.events[ROOM_SETTINGS_EVENT_TYPE, "model"] == {}
 
 
 @pytest.mark.asyncio

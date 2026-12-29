@@ -39,6 +39,7 @@ from mindroom.delivery_gateway import (
     StreamingDeliveryRequest,
     _reply_body,
     _segment_transaction_id,
+    _silent_run_trace,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
@@ -65,6 +66,7 @@ from mindroom.final_delivery import (
 from mindroom.history.types import CompactionLifecycleFailure, CompactionLifecycleStart, CompactionOutcome
 from mindroom.hooks.context import AfterResponseContext, HookBindings, HookContextSupport, ResponseDraft, ResponseResult
 from mindroom.hooks.registry import HookRegistry
+from mindroom.llm.events import ReportedCall, ToolCompleted
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
 from mindroom.matrix.large_messages import (
@@ -92,13 +94,18 @@ from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutc
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, note_segment
-from mindroom.reply_scope import current_span, initial_write, terminal_write
+from mindroom.reply_scope import SpanHandle, current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
-from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
+from mindroom.tool_system.events import (
+    ToolTraceEntry,
+    message_tool_trace,
+    serialize_tool_trace,
+    tool_markers_out_of_text,
+)
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.turns.interactive_answers import bind_interactive_answers
@@ -130,6 +137,80 @@ if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.runtime_protocols import OrchestratorRuntime
+
+
+async def test_silent_audit_projects_handoffs_without_moving_executions(journal_store: EventJournalStore) -> None:
+    """A displayed handoff keeps its earlier sibling; an undisplayed one stays where the journal recorded it."""
+    owner = journal_store.principal("test")
+    outer = ToolTraceEntry("tool_call_completed", "shell", tool_call_id="outer")
+    earlier = ToolTraceEntry("tool_call_completed", "demo", tool_call_id="earlier", result_preview="done")
+    handoff = ToolTraceEntry(
+        "tool_call_completed",
+        "demo",
+        tool_call_id="nested",
+        args_preview="mode=read",
+        background_job_id="a" * 16,
+    )
+    fallback = replace(handoff, tool_call_id="fallback", args_preview=None)
+    later = ToolTraceEntry("tool_call_completed", "demo", tool_call_id="nested", result_preview="ordinary result")
+    after = ToolTraceEntry("tool_call_completed", "demo", tool_call_id="after")
+    async with reply_span(owner, source_event_id="$silent", room_id=_ROOM_ID, show_tool_calls=False) as span:
+        for entry in (outer, later):
+            await owner.replies.record_tool_call(
+                span_id=span.span_id,
+                call_id=str(entry.tool_call_id),
+                entry_json=json.dumps(serialize_tool_trace((entry,))[0]),
+                now_ns=time.time_ns(),
+            )
+            if entry is outer:
+                await span.record_shell_handoffs(
+                    tuple(
+                        ToolCompleted(ReportedCall(call_id, "demo", {}, background_job_id=handoff.background_job_id))
+                        for call_id in ("nested", "fallback")
+                    ),
+                )
+        captured = (outer, earlier, handoff, later, after, handoff)
+        expected = (outer, fallback, later, earlier, handoff, after)
+        assert await _silent_run_trace(span, captured) == {
+            TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(expected))},
+        }
+
+
+@pytest.mark.parametrize("finished", [False, True], ids=["started", "success"])
+async def test_silent_audit_keeps_the_durable_retry_when_replay_cuts_its_card_short(
+    journal_store: EventJournalStore,
+    *,
+    finished: bool,
+) -> None:
+    """A refusal and its retry share an ID, so the interrupted card is not a durable outcome."""
+    owner = journal_store.principal("test")
+    retry = ToolTraceEntry("tool_call_started", "demo", tool_call_id="reused", args_preview="valid arguments")
+    refusal = ToolTraceEntry(
+        "tool_call_completed",
+        "demo",
+        tool_call_id="reused",
+        result_preview="denied",
+        is_error=True,
+    )
+    recorded = replace(retry, type="tool_call_completed", result_preview="done") if finished else retry
+    async with reply_span(owner, source_event_id="$silent", room_id=_ROOM_ID, placeholder_event_id="$progress") as span:
+        await owner.replies.record_tool_call(
+            span_id=span.span_id,
+            call_id="retry-row",
+            entry_json=json.dumps(serialize_tool_trace((recorded,))[0]),
+            now_ns=time.time_ns(),
+        )
+        shown = span.presentation("old work", (refusal, retry))
+        assert await span.runtime.write_ahead(span, shown) is ProgressPermission.SEND
+    restarted = replace(span.runtime, generation="restarted")
+    await restarted.start()
+    async with restarted.span_scope():
+        replay = await restarted.claim(sources=span.span.sources, room_id=_ROOM_ID, thread_id=None)
+        assert isinstance(replay, SpanHandle)
+        events = message_tool_trace(await _silent_run_trace(replay, ()))
+        assert events is not None
+        [outcome] = [entry for entry in events if entry.args_preview == retry.args_preview]
+        assert serialize_tool_trace((outcome,)) == serialize_tool_trace((recorded,))
 
 
 async def _empty_stream() -> AsyncIterator[str]:

@@ -9,9 +9,9 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from mindroom.ai_policy import entity_ai_policy_scope, selectable_models, with_ai_policy_scope
+from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
-from mindroom.authorization import ReplyMembershipPendingError, is_requester_joined_to_room
+from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.constants import (
@@ -68,11 +68,6 @@ from mindroom.matrix_content_keys import (
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
 )
-from mindroom.model_selection_scope import (
-    joined_model_picker_entities,
-    model_selection_targets,
-    resolve_selectable_model,
-)
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import (
@@ -102,7 +97,6 @@ from mindroom.timing import (
     get_dispatch_pipeline_timing,
 )
 from mindroom.timing import timing_scope as timing_scope_context
-from mindroom.turn_model import TurnBudget
 from mindroom.turn_origin import TurnIntent, TurnTrust
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
 from mindroom.turn_record import (
@@ -290,38 +284,16 @@ def _apply_root_thread_model(
         deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason=reason or "not_opening_turn")
         return
     # Use the same sender rule as `!model`, including reply-authorized bridge accounts.
-    names = tuple(
-        name
-        for name, _ in joined_model_picker_entities(
-            turn.room,
-            turn.facts.run_requester_id,
-            config,
-            paths,
-            deps.runtime.agent_reply_memberships,
-        )
+    names = addressable_responder_names(
+        turn.facts.run_requester_id,
+        turn.room.room_id,
+        config,
+        paths,
+        deps.runtime.agent_reply_memberships,
     )
     if not names:
         deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason="no_addressable_responder")
         return
-    try:
-        resolve_selectable_model(
-            config,
-            paths,
-            choice.model,
-            selectable_models(config, names),
-            TurnBudget(deps.runtime.orchestrator.budgets, turn.facts.run_requester_id, log_fallback=False),
-        )
-    except ValueError:
-        deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason="model_not_allowed")
-        return
-    targets = model_selection_targets(
-        names,
-        requester_id=turn.facts.run_requester_id,
-        room_id=turn.room.room_id,
-        config=config,
-        runtime_paths=paths,
-        membership_index=deps.runtime.agent_reply_memberships,
-    )
     root = (turn.handled_turn.source_event_metadata or {}).get(thread_id)
     timestamp_ms = turn.event.server_timestamp if turn.event.event_id == thread_id else None
     apply_root_thread_model(
@@ -329,7 +301,7 @@ def _apply_root_thread_model(
         thread_id=thread_id,
         root_timestamp_ms=timestamp_ms if root is None else root.timestamp_ms,
         model_name=choice.model,
-        entity_names=targets,
+        entity_names=names,
         parent_thread_id=_same_room_fork_parent_thread_id(thread_history, thread_id, room_id=turn.room.room_id),
     )
 

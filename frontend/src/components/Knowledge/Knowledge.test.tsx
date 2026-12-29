@@ -1,4 +1,10 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { Knowledge } from "./Knowledge";
 import { API_ENDPOINTS } from "@/lib/api";
@@ -76,15 +82,19 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
-function deferredJsonResponse(payload: unknown): {
-  promise: Promise<Response>;
+function deferredValue<T>(value: T): {
+  promise: Promise<T>;
   resolve: () => void;
 } {
   let resolve!: () => void;
-  const promise = new Promise<Response>((resolvePromise) => {
-    resolve = () => resolvePromise(jsonResponse(payload));
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = () => resolvePromise(value);
   });
   return { promise, resolve };
+}
+
+function deferredJsonResponse(payload: unknown, status = 200) {
+  return deferredValue(jsonResponse(payload, status));
 }
 
 function setKnowledgeApiMock(
@@ -153,15 +163,34 @@ function emptyKnowledgePayloads(
   };
 }
 
+function sharedFilePayloads(
+  baseId: string,
+  size: number,
+): KnowledgeApiPayloads {
+  const payloads = emptyKnowledgePayloads(baseId, { file_count: 1 });
+  payloads.files.files = [
+    {
+      name: "shared.md",
+      path: "shared.md",
+      size,
+      modified: "2026-02-09T00:00:00.000Z",
+      type: "md",
+    },
+  ];
+  payloads.files.total_size = size;
+  payloads.files.file_count = 1;
+  return payloads;
+}
+
 function mockStore(
   knowledgeBases: Record<string, KnowledgeBaseConfig>,
   options: { isDirty?: boolean } = {},
 ) {
   const storeMock = useConfigStore as unknown as Mock;
+  const config = { knowledge_bases: knowledgeBases } as unknown as Config;
   storeMock.mockReturnValue({
-    config: {
-      knowledge_bases: knowledgeBases,
-    } as unknown as Config,
+    config,
+    loadedConfig: config,
     agents: [],
     rooms: [],
     diagnostics: [],
@@ -393,15 +422,17 @@ describe("Knowledge", () => {
       alpha: { path: "./knowledge_docs/alpha", watch: true },
     };
     const storeMock = useConfigStore as unknown as Mock;
-    storeMock.mockImplementation(() => ({
-      config: {
-        knowledge_bases: knowledgeBases,
-      } as unknown as Config,
-      updateKnowledgeBase: mockUpdateKnowledgeBase,
-      deleteKnowledgeBase: mockDeleteKnowledgeBase,
-      saveConfig: mockSaveConfig,
-      isDirty: false,
-    }));
+    storeMock.mockImplementation(() => {
+      const config = { knowledge_bases: knowledgeBases } as unknown as Config;
+      return {
+        config,
+        loadedConfig: config,
+        updateKnowledgeBase: mockUpdateKnowledgeBase,
+        deleteKnowledgeBase: mockDeleteKnowledgeBase,
+        saveConfig: mockSaveConfig,
+        isDirty: false,
+      };
+    });
 
     const alphaStatus = deferredJsonResponse({
       base_id: "alpha",
@@ -506,6 +537,295 @@ describe("Knowledge", () => {
       expect(screen.getAllByText("beta.md")).not.toHaveLength(0);
       expect(screen.queryByText("alpha.md")).not.toBeInTheDocument();
     });
+  });
+
+  it("offers no file deletion when the newly selected base fails to load", async () => {
+    mockStore({
+      alpha: { path: "./knowledge_docs/alpha", watch: true },
+      beta: { path: "./knowledge_docs/beta", watch: false },
+    });
+    const payloads = { alpha: sharedFilePayloads("alpha", 17) };
+    setKnowledgeApiMock(payloads);
+    render(<Knowledge />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+    await screen.findByRole("button", { name: "Delete shared.md" });
+    expect(screen.getByText("Total Size: 17 B")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+    await screen.findByText("Not found");
+    expect(screen.getByText("Active: beta")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Delete shared.md" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("./knowledge_docs/alpha", { selector: "code" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Files: Unknown")).toBeInTheDocument();
+    expect(screen.getByText("Indexed: Unknown")).toBeInTheDocument();
+    expect(screen.getByText("Total Size: Unknown")).toBeInTheDocument();
+    expect(screen.getByText("File listing unavailable.")).toBeInTheDocument();
+
+    setKnowledgeApiMock({ ...payloads, beta: sharedFilePayloads("beta", 29) });
+    fireEvent.click(screen.getByRole("button", { name: /^alpha /i }));
+    await screen.findByText("Total Size: 17 B");
+    fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+    await screen.findByText("Total Size: 29 B");
+    expect(screen.getByText("Files: 1")).toBeInTheDocument();
+    expect(screen.getByText("Indexed: 0")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Delete shared.md" }),
+    ).toBeEnabled();
+  });
+
+  it("keeps beta's file, status and delete action when alpha's deletion finishes late", async () => {
+    mockStore({
+      alpha: { path: "./knowledge_docs/alpha", watch: true },
+      beta: { path: "./knowledge_docs/beta", watch: false },
+    });
+    const payloads = {
+      alpha: sharedFilePayloads("alpha", 17),
+      beta: sharedFilePayloads("beta", 29),
+    };
+    setKnowledgeApiMock(payloads);
+    const fetchMock = vi.mocked(global.fetch);
+    const listResponses = fetchMock.getMockImplementation()!;
+    const deletion = deferredJsonResponse({ success: true });
+    const deleteAlpha = API_ENDPOINTS.knowledge.deleteFile(
+      "alpha",
+      "shared.md",
+    );
+    fetchMock.mockImplementation((url, init) =>
+      url === deleteAlpha && init?.method === "DELETE"
+        ? deletion.promise
+        : listResponses(url, init),
+    );
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<Knowledge />);
+      fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Delete shared.md" }),
+      );
+      expect(fetchMock).toHaveBeenCalledWith(deleteAlpha, { method: "DELETE" });
+
+      fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+      await screen.findByText("Total Size: 29 B");
+
+      payloads.alpha = emptyKnowledgePayloads("alpha");
+      await act(async () => deletion.resolve());
+      expect(screen.getByText("Active: beta")).toBeInTheDocument();
+      expect(screen.getByText("Total Size: 29 B")).toBeInTheDocument();
+      expect(
+        screen.getByText("./knowledge_docs/beta", { selector: "code" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Delete shared.md" }),
+      ).toBeEnabled();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("preserves beta's replacement URL draft when alpha's save finishes", async () => {
+    const gitBase = {
+      path: "./knowledge_docs/alpha",
+      watch: false,
+      git: { repo_url: "https://example.com/alpha.git" },
+    };
+    await mockStatefulStore({
+      alpha: gitBase,
+      beta: { ...gitBase, path: "./knowledge_docs/beta" },
+    });
+    setKnowledgeApiMock({
+      alpha: emptyKnowledgePayloads("alpha"),
+      beta: emptyKnowledgePayloads("beta"),
+    });
+    const save = deferredValue<SaveConfigResult>({ status: "saved" });
+    mockSaveConfig.mockReturnValueOnce(save.promise);
+    render(<Knowledge />);
+    fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+    const replacement = "Replacement Repository URL";
+    fireEvent.change(await screen.findByLabelText(replacement), {
+      target: { value: "https://example.com/alpha-next.git" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Settings" }));
+    expect(mockSaveConfig).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+    await screen.findByText("Active: beta");
+    const betaDraft = "https://example.com/beta-next.git";
+    expect(screen.getByLabelText(replacement)).toHaveValue("");
+    fireEvent.change(screen.getByLabelText(replacement), {
+      target: { value: betaDraft },
+    });
+
+    await act(async () => save.resolve());
+    expect(screen.getByText("Active: beta")).toBeInTheDocument();
+    expect(screen.getByLabelText(replacement)).toHaveValue(betaDraft);
+  });
+
+  async function bindRealConfigStore(
+    knowledge_bases: Record<string, KnowledgeBaseConfig>,
+  ) {
+    const { useConfigStore: store } = await vi.importActual<
+      typeof import("@/store/configStore")
+    >("@/store/configStore");
+    const config: Config = {
+      agents: {},
+      models: { default: { provider: "test", id: "test-model" } },
+      memory: {
+        embedder: { provider: "test", config: { model: "test-embedder" } },
+      },
+      router: { model: "default" },
+      knowledge_bases,
+    };
+    store.setState({
+      ...store.getInitialState(),
+      config,
+      loadedConfig: config,
+      committedGeneration: 1,
+    });
+    (useConfigStore as unknown as Mock).mockImplementation(store);
+    return store;
+  }
+
+  it("removes the deleted base editor while a failed save remains recoverable", async () => {
+    const store = await bindRealConfigStore({
+      alpha: {
+        path: "./knowledge_docs/alpha",
+        watch: true,
+        description: "Alpha notes",
+      },
+      beta: { path: "./knowledge_docs/beta", watch: false },
+      gamma: { path: "./knowledge_docs/gamma", watch: false },
+    });
+    setKnowledgeApiMock({
+      alpha: sharedFilePayloads("alpha", 17),
+      beta: sharedFilePayloads("beta", 29),
+      gamma: sharedFilePayloads("gamma", 43),
+    });
+    const rejectedSave = deferredJsonResponse(
+      { detail: "Cannot save the configuration now" },
+      503,
+    );
+    const fetchMock = vi.mocked(global.fetch);
+    const listResponses = fetchMock.getMockImplementation()!;
+    const submittedConfigs: Config[] = [];
+    fetchMock.mockImplementation((url, init) => {
+      if (url === "/api/config/save" && init?.method === "PUT") {
+        submittedConfigs.push(JSON.parse(String(init.body)) as Config);
+        return submittedConfigs.length === 1
+          ? rejectedSave.promise
+          : Promise.resolve(jsonResponse({ success: true }));
+      }
+      return listResponses(url, init);
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<Knowledge />);
+      fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+      expect(await screen.findByLabelText("Search Description")).toHaveValue(
+        "Alpha notes",
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Delete Active Base" }),
+      );
+      expect(submittedConfigs[0]?.knowledge_bases).not.toHaveProperty("alpha");
+
+      const staleEditor = screen.queryByLabelText("Search Description");
+      if (staleEditor) {
+        fireEvent.change(staleEditor, {
+          target: { value: "Edited after deletion" },
+        });
+      }
+      expect(store.getState().config?.knowledge_bases).not.toHaveProperty(
+        "alpha",
+      );
+      expect(staleEditor).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /^gamma /i }));
+      await screen.findByText("Total Size: 43 B");
+
+      await act(async () => rejectedSave.resolve());
+      expect(mockToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Delete failed",
+          description: "Cannot save the configuration now",
+        }),
+      );
+      expect(store.getState().loadedConfig?.knowledge_bases).toHaveProperty(
+        "alpha",
+      );
+      expect(store.getState().config?.knowledge_bases).not.toHaveProperty(
+        "alpha",
+      );
+      expect(screen.getByText("Active: gamma")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Save Settings" }));
+      await waitFor(() => expect(store.getState().isDirty).toBe(false));
+      expect(submittedConfigs).toHaveLength(2);
+      expect(submittedConfigs[1]?.knowledge_bases).not.toHaveProperty("alpha");
+      expect(store.getState().loadedConfig?.knowledge_bases).not.toHaveProperty(
+        "alpha",
+      );
+      expect(screen.getByText("Active: gamma")).toBeInTheDocument();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("hides an old folder listing when another base saves the new folder", async () => {
+    const store = await bindRealConfigStore({
+      alpha: { path: "./alpha", watch: false },
+      beta: { path: "./beta-old", watch: false },
+    });
+    const alpha = emptyKnowledgePayloads("alpha");
+    const beta = sharedFilePayloads("beta", 17);
+    const payloads = { alpha, beta };
+    setKnowledgeApiMock(payloads);
+    const save = deferredJsonResponse({ success: true });
+    const fresh = deferredJsonResponse(sharedFilePayloads("beta", 29).files);
+    const fetchMock = vi.mocked(global.fetch);
+    const listResponses = fetchMock.getMockImplementation()!;
+    let committed = false;
+    fetchMock.mockImplementation((url, init) => {
+      if (url === "/api/config/save" && init?.method === "PUT") {
+        expect(JSON.parse(String(init.body)).knowledge_bases.beta.path).toBe(
+          "./beta-new",
+        );
+        return save.promise;
+      }
+      if (committed && url === API_ENDPOINTS.knowledge.files("beta"))
+        return fresh.promise;
+      return listResponses(url, init);
+    });
+    render(<Knowledge />);
+    fireEvent.click(await screen.findByRole("button", { name: /^beta /i }));
+    await screen.findByText("Total Size: 17 B");
+    fireEvent.change(screen.getByLabelText("Folder Path"), {
+      target: { value: "./beta-new" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^alpha /i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Save Settings" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^beta /i }));
+    await screen.findByText("Total Size: 17 B");
+    expect(
+      screen.getByRole("button", { name: "Delete shared.md" }),
+    ).toBeDisabled();
+
+    committed = true;
+    await act(async () => save.resolve());
+    expect(store.getState().committedGeneration).toBe(2);
+    expect(
+      screen.queryByRole("button", { name: "Delete shared.md" }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => fresh.resolve());
+    await screen.findByText("Total Size: 29 B");
+    expect(
+      screen.getByRole("button", { name: "Delete shared.md" }),
+    ).toBeEnabled();
   });
 
   async function renderCreateForm() {

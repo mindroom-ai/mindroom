@@ -11,8 +11,7 @@ import pytest
 
 from mindroom.agent_modes import resolve_agent_mode_override, set_agent_mode
 from mindroom.commands.mode_commands import handle_mode_command
-from mindroom.config.budgets import BudgetsConfig
-from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
+from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.hooks.context import TurnPlanContext, TurnPromptCacheEstimate
 from mindroom.hooks.decorators import hook
@@ -245,44 +244,6 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
     assert not resolve_thread_model_override(bot.runtime_paths, "$root", config=bot.config).active
     assert "opaque-marker" not in str(turn.homeserver.writes)
     assert "opaque-marker" not in str(turn.models["chosen"].requests)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("planner", ["local", "abstain", "none"])
-async def test_a_fenced_budget_fallback_does_not_preempt_model_planning(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    planner: str,
-) -> None:
-    """A valid local plan can avoid the fallback; an unchanged route still owns a terminal refusal."""
-    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"local": [answer("Local reply.")]})
-    config = turn.bot.config
-    config.agents["general"].model = "priced"
-    config.agents["general"].allowed_models = ["priced", "local"]
-    config.models.update(
-        priced=ModelConfig(provider="openai", id="priced", pricing=ModelPricing(input=1, output=1)),
-        local=ModelConfig(provider="ollama", id="local"),
-        excluded=ModelConfig(provider="openai", id="excluded"),
-    )
-    config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="excluded")
-    planned: list[str] = []
-
-    @hook(EVENT_TURN_RESOLVE_PLAN)
-    async def plan(ctx: TurnPlanContext) -> TurnPlan | None:
-        planned.append(ctx.default_model_name)
-        return TurnPlan(model_name="local") if planner == "local" else None
-
-    if planner != "none":
-        _publish_hooks(turn.bot, [plan])
-    await turn.runner.generate_response(_plain_request(_target()))
-
-    assert planned == ([] if planner == "none" else ["priced"])
-    if planner == "local":
-        assert len(turn.models["local"].requests) == 1
-        assert "Local reply." in turn.homeserver.bodies
-    else:
-        assert not turn.models["local"].requests
-        assert any("Model `excluded` is not allowed" in text for text in turn.homeserver.bodies)
 
 
 @pytest.mark.asyncio

@@ -693,13 +693,7 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
         active_model_name="default",
     )
     assert context is not None
-    tool_context = replace(
-        context,
-        config=config,
-        config_provider=None,
-        runtime_paths=paths,
-        room=turn_tool_context(config, paths, identity).room,
-    )
+    tool_context = replace(context, config=config, config_provider=None, runtime_paths=paths)
     run_ids: list[str] = []
 
     def stream_noting_attempts(

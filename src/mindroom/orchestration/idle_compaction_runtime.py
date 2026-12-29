@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
-from mindroom.budgets.monitor import budget_fallback_model
+from mindroom.budgets.monitor import budget_fallback_model, budget_model
 from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
@@ -36,7 +36,7 @@ from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tag_content, parse_thread_tag_record
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
+from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -212,12 +212,7 @@ class IdleCompactionService:
         assert idle is not None
         private = entity in config.agents and config.agents[entity].private is not None
         model_name = (
-            resolve_turn_model(
-                config,
-                paths,
-                ModelScope(entity, explicit=requested),
-                TurnBudget(self.budget_monitor, requester_id, log_fallback=False),
-            ).model_name
+            budget_model(config, paths, self.budget_monitor, requester_id, requested, log_fallback=False)
             if private
             else requested
         )
@@ -259,12 +254,7 @@ class IdleCompactionService:
             owner_logs.enter_context(bound_log_context(requester_id=owner))
             owner_logs.enter_context(bind_llm_request_log_context(requester_id=owner))
         if not private:
-            model_name = resolve_turn_model(
-                config,
-                paths,
-                ModelScope(entity, explicit=requested),
-                TurnBudget(self.budget_monitor, owner, log_fallback=False),
-            ).model_name
+            model_name = budget_model(config, paths, self.budget_monitor, owner, requested, log_fallback=False)
             policy = resolve_idle_prompt_cache_policy(config, model_name)
         now = self.clock()
         window = idle_compaction_window(

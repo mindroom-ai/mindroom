@@ -39,23 +39,14 @@ from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.hooks.context import (
-    DelegationBeforeDispatchContext,
-    DelegationDispatch,
     HookBindings,
     ToolAfterCallContext,
     ToolBeforeCallContext,
     ToolEnvironmentContext,
     ToolResultTransformContext,
 )
-from mindroom.hooks.execution import (
-    emit,
-    emit_collect_environment,
-    emit_gate,
-    emit_policy,
-    emit_tool_result_transform,
-)
+from mindroom.hooks.execution import emit, emit_collect_environment, emit_gate, emit_tool_result_transform
 from mindroom.hooks.types import (
-    EVENT_DELEGATION_BEFORE_DISPATCH,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_BEFORE_CALL,
@@ -81,7 +72,6 @@ from mindroom.tool_system.runtime_context import (
     current_execution_identity,
     current_plugins,
     custom_event_scope,
-    live_plugins,
     live_runtime_config,
 )
 from mindroom.tool_system.sync_entrypoint import (
@@ -107,7 +97,6 @@ from mindroom.tool_system.tool_function import (
     turn_restrictions_refusal,
 )
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
@@ -122,10 +111,10 @@ if TYPE_CHECKING:
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "build_tool_hook_middleware",
-    "check_delegation_dispatch",
     "check_external_tool_result",
     "dispatch_external_tool_hooks",
     "given_secret_masker",
@@ -1272,58 +1261,6 @@ async def check_external_tool_result(
         checked, hooks_ran = await _transform_result_with_status(masked, resolved, deepcopy(arguments), tool_name)
     assert isinstance(checked, (str, ToolOutcome))
     return checked, hooks_ran
-
-
-async def check_delegation_dispatch(
-    *,
-    execution_identity: ToolExecutionIdentity | None,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    delegation: DelegationDispatch,
-) -> str | None:
-    """Refuse one resolved delegation when a ``delegation:before_dispatch`` hook denies it, else return None.
-
-    The caller builds ``delegation`` from what MindRoom resolved rather than from the arguments a model authored, so a
-    policy sees the target, model, and text that actually run. Denial comes from a hook, or from that hook failing,
-    timing out, or the emission nesting too deeply; a config with no such hook allows the delegation unchanged.
-    """
-    resolved = _resolve_external_tool_context(
-        execution_identity
-        or ToolExecutionIdentity(
-            channel="headless",
-            agent_name=delegation.caller_agent_name,
-            requester_id=delegation.requester_id,
-            room_id=delegation.room_id,
-            thread_id=delegation.thread_id,
-            resolved_thread_id=delegation.thread_id,
-            session_id=delegation.session_id,
-        ),
-        config,
-        runtime_paths,
-    )
-    hooks = replace(resolved.hooks, registry=live_plugins(config, runtime_paths).hooks)
-    registry = hooks.registry
-    if not registry.has_hooks(EVENT_DELEGATION_BEFORE_DISPATCH):
-        return None
-    context = DelegationBeforeDispatchContext(
-        **(
-            delegation.context_kwargs(
-                config=config,
-                runtime_paths=runtime_paths,
-                correlation_id=resolved.correlation_id,
-            )
-            | hooks.context_kwargs(
-                EVENT_DELEGATION_BEFORE_DISPATCH,
-                config=config,
-                runtime_paths=runtime_paths,
-                correlation_id=resolved.correlation_id,
-            )
-        ),
-        turn_id=resolved.turn_id,
-        parent_turn_id=resolved.parent_turn_id,
-    )
-    await emit_policy(registry, EVENT_DELEGATION_BEFORE_DISPATCH, context)
-    return (context.deny_reason or "Delegation denied by policy.") if context.denied else None
 
 
 async def dispatch_external_tool_hooks(

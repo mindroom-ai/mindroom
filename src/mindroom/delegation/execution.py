@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import Counter
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.approval.tool_owners import required_approval_tool_names
-from mindroom.config.model_policy import ModelPolicyError, check_model_allowed
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
@@ -25,6 +23,7 @@ from mindroom.delegation.lifecycle import (
     child_tool_result,
     child_tool_runtime_context,
     finish_child_turn,
+    live_delegation_config,
     original_prompt,
     reauthorize_child,
     reserve_child_turn,
@@ -32,28 +31,21 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
-from mindroom.delegation.policy import (
-    DispatchRouteSnapshot,
-    check_child_dispatch_policy,
-    delegation_grant,
-    live_delegation_config,
-)
 from mindroom.delegation.recovery import (
     confirmation_call_ids,
     interrupt_child,
     interrupt_stopped_child,
     read_child_evidence,
 )
-from mindroom.delegation.sessions import load_paused_child_tools, subagent_liveness
+from mindroom.delegation.sessions import subagent_liveness
 from mindroom.delegation.state import (
     DELEGATION_VETOED_KEY,
     DelegationChild,
     child_execution_identity,
 )
-from mindroom.delegation.steering import retained_parent_steering, steering_channel
+from mindroom.delegation.steering import steering_channel
 from mindroom.delegation.storage import delegation_storage_config, open_child_storage
 from mindroom.failure_text import failure_text
-from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.summarizer import summary_config_guard
 from mindroom.llm.runs import (
     RunRecord,
@@ -133,19 +125,16 @@ async def _run_child(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
     runtime: ToolJobRuntime,
-    turn_prompt: str | None = None,
-    policy_prompt: str | None = None,
-    approved_steering: tuple[str, ...] = (),
+    prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
     job_turn: ChildJobTurn | None = None,
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
-    ``turn_prompt`` is unrendered. On approval resume, ``policy_prompt`` is the stored input that route policy
-    must recheck, not the text to render again if the model switches. ``carried_cost`` is inherited job spend.
+    ``approval_calls`` names the paused child's calls by its own IDs. When it is None, a fresh run receives
+    ``prompt`` or the child's task. ``carried_cost`` is the spend inherited from before this job started.
     """
-    assert approval_calls is None or policy_prompt is not None
     needs_slot = approval_calls is None and child.workflow_run_id is None
     async with (
         runtime.child_start_slot() if needs_slot else nullcontext() as release_start_slot,
@@ -155,8 +144,6 @@ async def _run_child(
             runtime_paths=runtime_paths,
             carried_cost=carried_cost,
             resume=approval_calls is not None,
-            approved_steering=approved_steering,
-            prompt=policy_prompt if approval_calls is not None else turn_prompt,
             steering=steering,
             job_turn=job_turn,
             release_start_slot=release_start_slot,
@@ -181,7 +168,7 @@ async def _run_child(
                 runtime_paths=runtime_paths,
                 refresh_scheduler=refresh_scheduler,
                 approval_calls=approval_calls,
-                prompt=turn_prompt,
+                prompt=prompt,
                 carried_cost=carried_cost,
             )
         # The child's latest record: the one its run's stream ended with, or, for a child that did not run, the one
@@ -302,7 +289,7 @@ async def _execute_child(
             run_child,
             config,
             runtime_paths,
-            prompt=prompt if prompt is not None else await original_prompt(child),
+            prompt=await original_prompt(child),
             refresh_scheduler=refresh_scheduler,
             paused=PausedRun(
                 record=persisted,
@@ -476,56 +463,6 @@ def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
         raise RuntimeError(msg)
 
 
-async def _reauthorize_resumed_child(
-    child: DelegationChild,
-    prompt: str,
-    paused: RunRecord,
-    live_config: Config,
-    runtime_paths: RuntimePaths,
-    owner: ToolExecutionIdentity,
-) -> tuple[Config, tuple[str, ...]] | str:
-    """Recheck a paused child's grant, prompt and every retained parent task on the resumed route."""
-    try:
-        authorized = reauthorize_child(
-            child,
-            prompt,
-            config=live_config,
-            runtime_paths=runtime_paths,
-            execution_identity=owner,
-        )
-    except ModelPolicyError as error:
-        return str(error)
-    if isinstance(authorized, str):
-        return authorized
-    for model in (child.requested_model_name, child.model_name):
-        if model is not None and (
-            refusal := check_model_allowed(
-                authorized,
-                child.child_agent_name,
-                model,
-                site="resumed subagent",
-            )
-        ):
-            return str(refusal)
-    steering = retained_parent_steering(paused.messages, child.caller_agent_name)
-    # A fold may have absorbed an earlier note into the summary that the resumed request also replays.
-    delivered = (await load_paused_child_tools(child, runtime_paths)).delivered_parent_steering
-    steering += tuple((Counter(delivered) - Counter(steering)).elements())
-    check = partial(
-        check_child_dispatch_policy,
-        child,
-        config=authorized,
-        runtime_paths=runtime_paths,
-        execution_identity=owner,
-    )
-    if (denial := await check(task=prompt, operation="continue")) is not None:
-        return denial
-    for task in steering:
-        if (denial := await check(task=task, operation="steer")) is not None:
-            return denial
-    return authorized, steering
-
-
 async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one job even when it pauses.
     child: DelegationChild,
     *,
@@ -537,7 +474,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     runtime: ToolJobRuntime,
-    turn_prompt: str | None,
+    prompt: str | None,
     paused: _ChildOutcome | None = None,
     carried_cost: SubagentCost | None = None,
 ) -> tuple[DelegationTerminalStatus, str, str]:
@@ -624,14 +561,6 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                         title=child.title,
                         peers=lambda prefix: runtime.peer_channels(job_id, runtime_paths.storage_root, prefix),
                         model_provider=lambda: child.requested_model_name,
-                        resolved_model_provider=lambda: child.model_name,
-                        dispatch_snapshot=DispatchRouteSnapshot.capture(config, runtime_paths),
-                        has_persona_override=child.persona is not None,
-                        has_tool_override=child.persona is not None and child.persona.tools is not None,
-                        dedicated_worker=child.dedicated_worker,
-                        has_fork=child.forked_from_subagent_id is not None or child.workflow_fork_policy is not None,
-                        session_id=child.session_id,
-                        grant=delegation_grant(child),
                         status_provider=lambda: (
                             "awaiting_approval"
                             if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"
@@ -642,7 +571,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
             outcome = paused or await run(
                 config=config,
                 approval_calls=None,
-                turn_prompt=turn_prompt,
+                prompt=prompt,
                 steering=steering,
                 job_turn=job_turn,
             )
@@ -660,18 +589,12 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                 )
                 # Approval does not override a delegation grant or model policy changed since the child paused.
                 live_config = live_delegation_config(config)
-                policy_prompt = stored_turn_input(outcome.response.messages).prompt_text
-                authorized = (
-                    "Cannot verify the paused delegation prompt."
-                    if policy_prompt is None
-                    else await _reauthorize_resumed_child(
-                        child,
-                        policy_prompt,
-                        outcome.response,
-                        live_config,
-                        runtime_paths,
-                        owner,
-                    )
+                authorized = reauthorize_child(
+                    child,
+                    child.task,
+                    config=live_config,
+                    runtime_paths=runtime_paths,
+                    execution_identity=owner,
                 )
                 if isinstance(authorized, str):
                     await end_paused_turn()
@@ -681,16 +604,11 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                         runtime_paths=runtime_paths,
                         reason=authorized,
                         status="failed",
-                        undispatched_call_ids=confirmation_call_ids(outcome.response),
                     )
                     break
-                config, approved_steering = authorized
                 outcome = await run(
-                    config=config,
+                    config=authorized,
                     approval_calls=calls,
-                    turn_prompt=turn_prompt,
-                    policy_prompt=policy_prompt,
-                    approved_steering=approved_steering,
                     steering=steering,
                     job_turn=job_turn,
                 )
@@ -799,7 +717,7 @@ def delegation_call_job(  # noqa: C901 - Workflow file receipts and ordinary chi
                 runtime_paths=runtime_paths,
                 refresh_scheduler=refresh_scheduler,
                 runtime=runtime,
-                turn_prompt=prompt,
+                prompt=prompt,
                 paused=resumed,
                 carried_cost=carried_cost,
             )

@@ -17,7 +17,7 @@ from mindroom.agent_loop.prompt import join_sections
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.structured import output_format_prompt
 from mindroom.agent_loop.tools import PreparedTools
-from mindroom.ai_policy import check_active_model_allowed, with_agent_ai_policy_scope
+from mindroom.ai_policy import with_agent_ai_policy_scope
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.llm.messages import Message
@@ -171,8 +171,6 @@ async def _triage(
     limit: int,
     sections: Sequence[tuple[str, str]],
 ) -> _TriageDecision | None:
-    if check_active_model_allowed(model_name, site="skill triage") is not None:
-        return None
     try:
         model = await provider_registry.abuild_model_provider(
             config,
@@ -282,9 +280,6 @@ async def review_conversation(
     ]
     settings = config.agents[agent_name].skill_learning
     owner = HelperUsageOwner(storage_factory=storage, session_id=session_id)
-    model_name = editor_model_name(config, runtime_paths, agent_name, identity)
-    if check_active_model_allowed(model_name, site="skill review") is not None:
-        return False
     if (triage_model := settings.triage_model) is not None:
         triage_limit = _input_limit(config, triage_model, settings.max_input_tokens)
         hypothesis = await _triage(config, runtime_paths, triage_model, identity, owner, triage_limit, sections)
@@ -301,6 +296,7 @@ async def review_conversation(
         )
         sections.insert(1, ("Unverified Stage 1 hypothesis", proposed))
 
+    model_name = editor_model_name(config, runtime_paths, agent_name, identity)
     model = await provider_registry.abuild_model_provider(
         config,
         runtime_paths,

@@ -54,13 +54,6 @@ For a personal agent template, see [Personal Agents](https://docs.mindroom.chat/
 Subagents may delegate further through their own `delegate_to`, up to a maximum depth of 3.
 The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can also run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.
 
-`allowed_models` on the calling agent limits the models its own turns and internal calls may run, which is how an agent whose private history must stay local keeps a cloud model away from it; see [Agent Configuration](https://docs.mindroom.chat/configuration/agents/).
-Mem0 `memory.llm` and embedders are not `models:` aliases and are gated by [`allow_ai_tags`](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
-A named child is checked against the child's own `allowed_models`, while the caller's `allowed_subagent_models` separately limits which models it may ask for.
-A `delegation:before_dispatch` [policy hook](https://docs.mindroom.chat/hooks/#policy) can inspect and deny the task text before dispatch.
-A denial reaches the model as the tool result and does not start a child turn.
-Forks can also carry copied history, which is not part of the task text; a hook can deny forked dispatches using `ctx.has_fork`.
-
 ```yaml
 agents:
   lead:
@@ -212,7 +205,7 @@ Common errors:
 - `Cannot delegate to '<name>'. Allowed subagents: ...` - the target is not in the caller's `delegate_to`.
 - `Cannot delegate to '<name>': that agent is not allowed to reply to you.` - the requester is not allowed to use the target agent under its [access settings](https://docs.mindroom.chat/authorization/).
 - `at_turn` requires `fork_of` and a positive number no higher than the number of completed turns.
-- `Cannot delegate: Unknown model '<model>'.` means `model` is not an alias in `models:`.
+- `Cannot delegate: Unknown model '<model>'. Available models: ...` - `model` is not an alias in `models:`.
 - `Cannot delegate: the maximum delegation depth was reached.` - the chain of subagents is already 3 deep.
 - `Subagent ID prefix "<prefix>" matches several subagents in this conversation: <id1>, <id2>. Pass the full ID.` - the prefix matched more than one of this caller's subagents in the conversation.
 - `Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up.` - the child's previous turn has not finished.

@@ -10,12 +10,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix import state as matrix_state
 from mindroom.matrix.identity import MatrixID, managed_account_key, matrix_account_user_id
 from mindroom.matrix.invited_rooms_store import should_persist_invited_rooms
-from mindroom.matrix_identifiers import (
-    agent_username_localpart,
-    is_managed_room_key,
-    managed_room_alias,
-    managed_room_key_for_alias,
-)
+from mindroom.matrix_identifiers import agent_username_localpart, managed_room_key_for_alias
 from mindroom.requester_identity import (
     INTERNAL_USER_ENTITY_NAME,
     IdentityMemo,
@@ -53,7 +48,6 @@ __all__ = [
     "persisted_owner_matrix_id",
     "prepared_entity_names_by_user_id",
     "resolve_agent_thread_mode",
-    "resolve_authored_room_scoped_value",
     "resolve_room_scoped_value",
     "router_agents_for_room",
 ]
@@ -514,22 +508,3 @@ def resolve_room_scoped_value[T](
         if room.room_id == room_id and room.alias in by_room:
             return by_room[room.alias]
     return None
-
-
-def resolve_authored_room_scoped_value[T](
-    by_room: Mapping[str, T],
-    room_ref: str,
-    runtime_paths: RuntimePaths,
-) -> T | None:
-    """Resolve an authored room's override even before its managed room has been recorded."""
-    room = _canonical_room_reference(room_ref, runtime_paths)
-    if room.startswith("!"):
-        return resolve_room_scoped_value(by_room, room, runtime_paths)
-    # An unrecorded alias cannot change the identity of an already recorded key.
-    if not is_managed_room_key(room) or (
-        room != room_ref and matrix_state.get_room_id(room, runtime_paths) is not None
-    ):
-        return by_room.get(room_ref)
-    # Before provisioning, anticipate the recorded key-before-alias precedence.
-    alias = managed_room_alias(room, runtime_matrix_domain(runtime_paths), runtime_paths)
-    return by_room.get(room, by_room.get(alias))

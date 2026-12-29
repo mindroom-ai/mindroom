@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.history.manual import schedule_compaction_before_next_reply, scope_has_session
 from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
@@ -75,28 +74,13 @@ async def handle_compact_command(
             if words:
                 return f"Access denied for `{name}`."
             continue
-        replies.append(await _compact_or_report(name, config, runtime_paths, target, budget, admit_compaction))
+        try:
+            reply = await _compact(name, config, runtime_paths, target, budget, admit_compaction)
+        except Exception:
+            logger.exception("Could not request compaction", entity=name, room_id=target.room_id)
+            reply = f"❌ `{name}`: its history could not be read."
+        replies.append(reply)
     return "\n".join(reply for reply in (*replies, pending_reply) if reply is not None) or empty_reply
-
-
-async def _compact_or_report(
-    name: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    target: MessageTarget,
-    budget: TurnBudget,
-    admit_compaction: AdmitCompaction | None,
-) -> str | None:
-    try:
-        return await _compact(name, config, runtime_paths, target, budget, admit_compaction)
-    except ModelPolicyError as error:
-        logger.info("Compaction blocked by model policy", entity=error.entity, site=error.site)
-        return (
-            f"❌ `{name}`: model policy blocked compaction. Try clearing the thread model override with `/model reset`."
-        )
-    except Exception:
-        logger.exception("Could not request compaction", entity=name, room_id=target.room_id)
-        return f"❌ `{name}`: its history could not be read."
 
 
 async def _compact(

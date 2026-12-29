@@ -6,7 +6,7 @@ import os
 import time
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime  # noqa: TC003 - public approval payload annotations are resolved at runtime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
@@ -43,7 +43,6 @@ from .state import (
 )
 from .types import (
     EVENT_CONTACT_BEFORE_SEND,
-    EVENT_DELEGATION_BEFORE_DISPATCH,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_BEFORE_CALL,
@@ -127,8 +126,6 @@ __all__ = [
     "ConfigReloadedContext",
     "ContactBeforeSendContext",
     "CustomEventContext",
-    "DelegationBeforeDispatchContext",
-    "DelegationDispatch",
     "FinalResponseDraft",
     "FinalResponseTransformContext",
     "HookBindings",
@@ -1201,86 +1198,6 @@ class ToolBeforeCallContext(HookContext):
         """Mark the tool call as declined with one model-facing reason."""
         self.declined = True
         self.decline_reason = reason
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class DelegationDispatch:
-    """One resolved delegation, without the hook-context fields only an emission can fill.
-
-    Callers resolve these facts from the live config and the arguments they already hold, then hand them to the
-    policy seam, which supplies ``config``, ``runtime_paths``, and ``correlation_id`` from the turn that runs.
-    """
-
-    caller_agent_name: str
-    target_agent_name: str
-    operation: Literal["start", "continue", "steer"]
-    task: str
-    requested_model: str | None = None
-    resolved_model: str | None = None
-    room_id: str | None = None
-    thread_id: str | None = None
-    requester_id: str | None = None
-    session_id: str | None = None
-    subagent_id: str | None = None
-    grant: str = "delegate"
-    depth: int = 0
-    # Authoring overrides apply only to a self-copy, so a policy can refuse a child that would inherit the caller's.
-    has_persona_override: bool = False
-    has_tool_override: bool = False
-    dedicated_worker: bool = False
-    has_fork: bool = False
-
-    def context_kwargs(
-        self,
-        *,
-        config: Config,
-        runtime_paths: RuntimePaths,
-        correlation_id: str,
-    ) -> dict[str, Any]:
-        """Return every field of a ``DelegationBeforeDispatchContext`` except the base hook fields."""
-        return {
-            "config": config,
-            "runtime_paths": runtime_paths,
-            "correlation_id": correlation_id,
-            **asdict(self),
-        }
-
-
-@dataclass(slots=True, kw_only=True)
-class DelegationBeforeDispatchContext(HookContext):
-    """Context passed to ``delegation:before_dispatch`` hook callbacks, which decide whether one delegation runs.
-
-    Unlike ``tool:before_call``, this sees the delegation after MindRoom resolved it: the target agent, the model the
-    child will run, and the task text actually dispatched, rather than the arguments a model authored. A hook may
-    ``deny()`` the dispatch or leave it alone; it cannot rewrite any field, so what a policy approves is what runs.
-    """
-
-    event_name: str = EVENT_DELEGATION_BEFORE_DISPATCH
-    caller_agent_name: str
-    target_agent_name: str
-    operation: Literal["start", "continue", "steer"]
-    task: str
-    requested_model: str | None = None
-    resolved_model: str | None = None
-    room_id: str | None = None
-    thread_id: str | None = None
-    requester_id: str | None = None
-    session_id: str | None = None
-    subagent_id: str | None = None
-    grant: str = "delegate"
-    depth: int = 0
-    # Authoring overrides apply only to a self-copy, so a policy can refuse a child that would inherit the caller's.
-    has_persona_override: bool = False
-    has_tool_override: bool = False
-    dedicated_worker: bool = False
-    has_fork: bool = False
-    denied: bool = False
-    deny_reason: str = ""
-
-    def deny(self, reason: str) -> None:
-        """Refuse this delegation with one model-facing reason, so no child is created."""
-        self.denied = True
-        self.deny_reason = reason
 
 
 @dataclass(slots=True, kw_only=True)

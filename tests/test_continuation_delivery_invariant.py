@@ -30,7 +30,6 @@ import pytest
 from mindroom.config.models import ModelConfig
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
-from tests.bot_helpers import seed_joined_room
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.response_runner_helpers import _bot, _plain_request, _target
 from tests.support.turn_deps import unwrap_extracted_collaborator
@@ -362,7 +361,6 @@ def _watch(bot: AgentBot, monkeypatch: pytest.MonkeyPatch, turns: list[list[Scri
     switch to; both models are the one scripted provider.
     """
     bot.config.agents["general"].tools = ["thread_model"]
-    seed_joined_room(bot, _target().room_id, "@user:localhost")
     bot.config.models["large"] = ModelConfig(provider="openai", id="large-model")
     runner = unwrap_extracted_collaborator(bot._response_runner)
     gateway: DeliveryGateway = runner.deps.delivery_gateway

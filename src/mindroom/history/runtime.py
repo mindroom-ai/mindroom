@@ -10,7 +10,6 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import ModelPolicyError  # privata: ignore — avoid a history → config dependency.
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.history.compaction import (
@@ -910,9 +909,6 @@ type _ScopeCompactor = Callable[
 
 def compaction_failure_reason(error: BaseException) -> str:
     """Return a short, redacted reason safe for lifecycle notices and the continuing model."""
-    if isinstance(error, ModelPolicyError):
-        logger.warning("Compaction blocked by model policy", entity=error.entity, model=error.model, site=error.site)
-        return "Compaction was blocked by model policy."
     return " ".join(redact_sensitive_text(failure_text(error), max_length=400).split()) or type(error).__name__
 
 

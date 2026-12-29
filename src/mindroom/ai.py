@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
-from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import cli_control_calls, current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_context_documents, minimal_turn, presented_build
 from mindroom.agent_cli.session import reload_stop_text
@@ -49,7 +48,6 @@ from mindroom.delegation.lifecycle import (
     running_child_job_turn,
     running_child_run,
 )
-from mindroom.delegation.policy import authorize_child_route
 from mindroom.delegation.state import DelegationExecutor, child_execution_identity
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import empty_response_error_info, log_reply_error, model_error_labels
@@ -140,6 +138,7 @@ from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
+from mindroom.tool_system.cli_events import stream_cli_events
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.context_scope import (
     detached_requester_context,
@@ -172,7 +171,6 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.delegation.state import DelegationChild
     from mindroom.execution_preparation import PreparedExecutionContext
     from mindroom.history.turn_recorder import TurnRecorder
@@ -1616,23 +1614,12 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
         nonlocal requested_model_name
         if paused is not None and run_id == paused.record.run_id:
             return
-        requested = requested_model_name or child.requested_model_name
-        if observation is not None:
-            denial = await authorize_child_route(
-                observation,
-                requested_model=requested,
-                resolved_model=model_name,
-                pinned_config=child_config,
-                runtime_paths=runtime_paths,
-            )
-            if denial is not None:
-                raise RuntimeError(denial)
         await note_child_run_id(
             child,
             run_id,
             runtime_paths,
             model_name=model_name,
-            requested_model_name=requested,
+            requested_model_name=requested_model_name,
         )
         requested_model_name = None
         if paused is not None or local_sandbox:
@@ -1665,18 +1652,11 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
                 include_folded_tool_outputs=paused is None,
             ),
         )
-    return _delegated_child_result(child, result, observation, resumed=paused is not None)
-
-
-def _delegated_child_result(
-    child: DelegationChild,
-    result: TurnResult,
-    observation: ChildRunObservation | None,
-    *,
-    resumed: bool,
-) -> str:
-    """Record a child failure and return the terminal answer or unfinished handoff."""
-    if resumed and result.failed is not None and (observation is None or observation.current_record() is None):
+    if (
+        paused is not None
+        and result.failed is not None
+        and (observation is None or observation.current_record() is None)
+    ):
         raise result.failed.reply.error
     if observation is not None:
         if result.completed is not None and result.completed.status is RunStatus.error:
