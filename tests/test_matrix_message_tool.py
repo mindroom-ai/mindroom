@@ -22,13 +22,13 @@ from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
+    ATTACHMENT_IDS_KEY,
+    AUTOMATION_ORIGIN_KEY,
     FORK_CONTENT_KEY,
+    HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_VISIBLE_BODY_KEY,
-    SUPPRESS_PUSH_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.custom_tools.attachments import AttachmentTools
@@ -37,15 +37,23 @@ from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOp
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
+    HOOK_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+)
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import trusted_visible_sender_ids
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
+from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
+from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
 from mindroom.teams.members import _as_member
@@ -66,24 +74,26 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.delivery import (
     delivered_matrix_event,
     delivered_matrix_side_effect,
     event_serving_client,
-    make_conversation_reader_mock,
     make_latest_thread_event_id_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
     make_thread_reply_lookup,
-    make_visible_message,
     patch_send_file_outcome,
-    runtime_paths_for,
     serve_conversation_reader,
-    test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
-from tests.matrix_state_helpers import save_matrix_state
+from tests.support.turn_mocks import make_visible_message
 from tests.test_background_delegation import _prepared_child
 from tests.tool_position_helpers import _case, _sent, _wire
 
@@ -1500,7 +1510,6 @@ async def test_matrix_message_read_thread_enforces_max_limit() -> None:
     assert payload["status"] == "ok"
     assert payload["limit"] == MatrixMessageTools._MAX_READ_LIMIT
     assert len(payload["messages"]) == MatrixMessageTools._MAX_READ_LIMIT
-    assert "edit_options" in payload
     ctx.conversation_reader.read_strict.assert_awaited_once_with(
         room_id=ctx.room_id,
         thread_id=ctx.thread_id,
@@ -1509,11 +1518,13 @@ async def test_matrix_message_read_thread_enforces_max_limit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_matrix_message_read_thread_includes_edit_options() -> None:
-    """Thread reads should include event IDs that can be edited."""
+@pytest.mark.parametrize("known_sender", [True, False], ids=["known-sender", "unknown-sender"])
+async def test_matrix_message_read_thread_marks_own_messages_editable(*, known_sender: bool) -> None:
+    """Only the agent's own thread rows are marked editable, and only when its sender is known."""
     tool = MatrixMessageTools()
     ctx = _make_context()
-    ctx.client.user_id = "@mindroom_general:localhost"
+    if not known_sender:
+        ctx.client.user_id = None
     thread_messages = [
         make_visible_message(event_id="$one", timestamp=1, sender="@alice:localhost", body="earlier message"),
         make_visible_message(
@@ -1531,17 +1542,16 @@ async def test_matrix_message_read_thread_includes_edit_options() -> None:
     assert payload["status"] == "ok"
     assert payload["action"] == "read"
     assert payload["thread_id"] == ctx.thread_id
-    assert payload["edit_options"][0]["event_id"] == "$two"
-    assert payload["edit_options"][0]["can_edit"] is True
-    assert payload["edit_options"][0]["edit_action"] == {"action": "edit", "event_id": "$two"}
-    assert payload["edit_options"][1]["event_id"] == "$one"
-    assert payload["edit_options"][1]["can_edit"] is False
-    assert "edit_action" not in payload["edit_options"][1]
+    assert "edit_options" not in payload
+    assert [(row["event_id"], row["can_edit"]) for row in payload["messages"]] == [
+        ("$one", False),
+        ("$two", known_sender),
+    ]
 
 
 @pytest.mark.asyncio
 async def test_matrix_message_read_returns_thread_messages() -> None:
-    """Thread reads should return thread messages and edit options."""
+    """A thread read from the room timeline still selects the latest requested rows."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id=None)
     ctx.client.user_id = "@mindroom_general:localhost"
@@ -1563,13 +1573,46 @@ async def test_matrix_message_read_returns_thread_messages() -> None:
     assert payload["status"] == "ok"
     assert payload["action"] == "read"
     assert payload["thread_id"] == "$thread-other:localhost"
-    assert payload["messages"] == [thread_messages[-1].to_dict()]
-    assert payload["edit_options"][0]["event_id"] == "$two"
+    assert [(row["event_id"], row["body"]) for row in payload["messages"]] == [("$two", "second")]
     ctx.conversation_reader.read_strict.assert_awaited_with(
         room_id=ctx.room_id,
         thread_id="$thread-other:localhost",
         limit=HYDRATED_PROMPT_WINDOW_MESSAGES,
     )
+
+
+@pytest.mark.asyncio
+async def test_matrix_message_read_thread_distinguishes_replies_from_continuations() -> None:
+    """The Matrix compatibility fallback is not an explicit reply to another post."""
+    ctx = _make_context(thread_id="$root")
+    serve_conversation_reader(
+        ctx.conversation_reader,
+        [
+            make_visible_message(event_id="$root", timestamp=1, body="Root"),
+            make_visible_message(
+                event_id="$continuation",
+                timestamp=2,
+                body="New thought",
+                thread_id="$root",
+                content={"m.relates_to": build_thread_relation("$root", latest_thread_event_id="$root")},
+            ),
+            make_visible_message(
+                event_id="$reply",
+                timestamp=3,
+                body="Reply to the new thought",
+                thread_id="$root",
+                content={"m.relates_to": build_thread_relation("$root", reply_to_event_id="$continuation")},
+            ),
+        ],
+    )
+
+    with tool_runtime_context(ctx):
+        payload = json.loads(await MatrixMessageTools().matrix_message(action="read"))
+
+    root, continuation, reply = payload["messages"]
+    assert "reply_to_event_id" not in root
+    assert "reply_to_event_id" not in continuation
+    assert reply["reply_to_event_id"] == "$continuation"
 
 
 @pytest.mark.asyncio
@@ -1602,8 +1645,8 @@ async def test_matrix_message_read_of_a_fork_starts_with_its_parent_up_to_the_fo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("authorized", [True, False], ids=["authorized", "denied-outsider"])
-async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options(*, authorized: bool) -> None:
-    """Cross-room thread reads enforce fork auth, stamp room_id on prefix rows, and omit foreign edit_options."""
+async def test_matrix_message_read_cross_room_fork_auth_room_id_and_editability(*, authorized: bool) -> None:
+    """Reads enforce fork auth and mark the source room, without offering foreign edits."""
     tool = MatrixMessageTools()
     source_room_id = "!source:localhost"
     ctx = _make_context(thread_id=None, requester_id="@user:localhost")
@@ -1616,31 +1659,7 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
     source_room.add_member(ctx.client.user_id, "General Agent", None)
     source_room.add_member("@user:localhost", "User", None)
     ctx.client.rooms[source_room_id] = source_room
-    ctx.client.room_get_state_event = AsyncMock(
-        side_effect=lambda room_id, event_type, state_key="": (
-            nio.RoomGetStateEventResponse(
-                {"history_visibility": ctx.client.rooms[room_id].history_visibility},
-                event_type,
-                state_key,
-                room_id,
-            )
-            if event_type == "m.room.history_visibility" and room_id in ctx.client.rooms
-            else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-        ),
-    )
-    ctx.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                    for user_id in ctx.client.rooms[room_id].users
-                ],
-            )
-            if room_id in ctx.client.rooms
-            else nio.RoomGetStateError("forbidden")
-        ),
-    )
+    ctx.client.room_get_state = make_room_get_state_mock(ctx.client)
 
     reference = {FORK_CONTENT_KEY: {"room_id": source_room_id, "thread_id": "$parent", "event_id": "$kept"}}
     threads = {
@@ -1668,7 +1687,7 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
     if not authorized:
         assert [message["event_id"] for message in payload["messages"]] == ["$fork", "$reply"]
         assert all("room_id" not in message for message in payload["messages"])
-        assert [option["event_id"] for option in payload["edit_options"]] == ["$reply", "$fork"]
+        assert [row["can_edit"] for row in payload["messages"]] == [False, True]
         return
 
     assert [message["event_id"] for message in payload["messages"]] == ["$parent", "$kept", "$fork", "$reply"]
@@ -1678,7 +1697,7 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
         None,
         None,
     ]
-    assert [option["event_id"] for option in payload["edit_options"]] == ["$reply", "$fork"]
+    assert [row.get("can_edit") for row in payload["messages"]] == [None, None, False, True]
 
 
 @pytest.mark.asyncio
@@ -1687,15 +1706,16 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
     [
         ("output_unencrypted", False),
         ("output_has_outsider", False),
+        ("output_world_readable", False),
         ("output_authorized", True),
     ],
 )
-async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and_audience(
+async def test_matrix_message_read_from_room_c_checks_output_room_policy(
     *,
     case: str,
     expect_prefix: bool,
 ) -> None:
-    """Reading Room B's fork of Room A from Room C enforces encryption and audience against Room C."""
+    """Reading Room B's fork of Room A from Room C enforces Room C's encryption, audience, and visibility."""
     tool = MatrixMessageTools()
     room_a_id = "!room-a:localhost"
     room_b_id = "!room-b:localhost"
@@ -1707,6 +1727,8 @@ async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and
     room_c.add_member("@user:localhost", "User", None)
     if case == "output_has_outsider":
         room_c.add_member("@outsider:localhost", "Outsider", None)
+    if case == "output_world_readable":
+        room_c.history_visibility = "world_readable"
 
     room_a = nio.MatrixRoom(room_a_id, ctx.client.user_id)
     room_a.members_synced = True
@@ -1722,31 +1744,7 @@ async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and
 
     ctx.client.rooms[room_a_id] = room_a
     ctx.client.rooms[room_b_id] = room_b
-    ctx.client.room_get_state_event = AsyncMock(
-        side_effect=lambda room_id, event_type, state_key="": (
-            nio.RoomGetStateEventResponse(
-                {"history_visibility": ctx.client.rooms[room_id].history_visibility},
-                event_type,
-                state_key,
-                room_id,
-            )
-            if event_type == "m.room.history_visibility" and room_id in ctx.client.rooms
-            else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-        ),
-    )
-    ctx.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                    for user_id in ctx.client.rooms[room_id].users
-                ],
-            )
-            if room_id in ctx.client.rooms
-            else nio.RoomGetStateError("forbidden")
-        ),
-    )
+    ctx.client.room_get_state = make_room_get_state_mock(ctx.client)
 
     reference = {FORK_CONTENT_KEY: {"room_id": room_a_id, "thread_id": "$parent-a", "event_id": "$kept-a"}}
     threads = {
@@ -1806,7 +1804,7 @@ async def test_matrix_message_read_preserves_notice_messages() -> None:
         )
 
     assert payload["status"] == "ok"
-    assert payload["messages"] == [message.to_dict() for message in thread_messages]
+    assert [row["event_id"] for row in payload["messages"]] == ["$one", "$notice"]
     assert payload["messages"][1]["msgtype"] == "m.notice"
     ctx.conversation_reader.read_strict.assert_awaited_with(
         room_id=ctx.room_id,
@@ -1848,7 +1846,7 @@ async def test_matrix_message_read_room_happy_path() -> None:
         ctx.room_id,
         limit=5,
         direction=nio.MessageDirection.back,
-        message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+        message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
     )
 
 
@@ -1890,6 +1888,9 @@ async def test_matrix_message_read_room_includes_every_msgtype_that_carries_a_bo
                             "msgtype": "m.image",
                             "body": "the corrected caption",
                             "url": "mxc://localhost/picture",
+                            "filename": "picture.png",
+                            ATTACHMENT_IDS_KEY: ["att_picture", " att_picture ", "../not-an-id", "Makefile"],
+                            "m.relates_to": {"m.in_reply_to": {"event_id": "$emote"}},
                         },
                     },
                 },
@@ -1898,7 +1899,11 @@ async def test_matrix_message_read_room_includes_every_msgtype_that_carries_a_bo
                     "event_id": "$emote",
                     "sender": "@alice:localhost",
                     "origin_server_ts": 3,
-                    "content": {"msgtype": "m.emote", "body": "waves at the bot"},
+                    "content": {
+                        "msgtype": "m.emote",
+                        "body": "waves at the bot",
+                        "m.relates_to": {"m.in_reply_to": {"event_id": "$text"}},
+                    },
                 },
                 {
                     "type": "m.room.message",
@@ -1935,6 +1940,60 @@ async def test_matrix_message_read_room_includes_every_msgtype_that_carries_a_bo
         # original's timestamp and reports the revision that is current.
         ("$image", "the corrected caption", "m.image"),
     ]
+    assert payload["messages"][-2]["reply_to_event_id"] == "$text"
+    image = payload["messages"][-1]
+    assert image["latest_event_id"] == "$caption-edit"
+    assert "reply_to_event_id" not in image
+    assert image["filename"] == "picture.png"
+    assert image["attachment_ids"] == ["att_picture"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "mxc_uri"),
+    [
+        pytest.param({"msgtype": "m.image", "url": "mxc://localhost/picture"}, "mxc://localhost/picture", id="native"),
+        pytest.param({"msgtype": "m.text", "url": "mxc://localhost/picture"}, None, id="text"),
+        pytest.param({"msgtype": "m.image", "url": "https://example.org/picture"}, None, id="web-url"),
+        pytest.param({"msgtype": "m.image", "url": "mxc://localhost/picture?x"}, None, id="invalid-mxc"),
+        pytest.param(
+            {
+                "msgtype": "m.file",
+                "url": "mxc://localhost/sidecar",
+                "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
+            },
+            None,
+            id="text-sidecar",
+        ),
+        pytest.param(
+            {
+                "msgtype": "m.image",
+                "url": "mxc://localhost/picture",
+                "file": {"url": "mxc://localhost/encrypted", "key": {"k": "not-for-models"}},
+            },
+            None,
+            id="encrypted",
+        ),
+    ],
+)
+async def test_matrix_message_read_keeps_only_the_plain_native_media_handle(
+    content: dict[str, object],
+    mxc_uri: str | None,
+) -> None:
+    """Only native, unencrypted Matrix media URLs survive without raw metadata."""
+    ctx = _make_context()
+    media = make_visible_message(
+        event_id="$media",
+        body="Picture",
+        content={**content, "info": {"thumbnail_url": "mxc://localhost/thumbnail"}},
+    )
+    serve_conversation_reader(ctx.conversation_reader, [media])
+
+    with tool_runtime_context(ctx):
+        [row] = json.loads(await MatrixMessageTools().matrix_message(action="read"))["messages"]
+
+    assert row.get("mxc_uri") == mxc_uri
+    assert row.keys().isdisjoint({"attachment_ids", "content", "url", "file", "info"})
 
 
 @pytest.mark.asyncio
@@ -1997,13 +2056,41 @@ async def test_matrix_message_read_room_folds_a_text_edit_onto_the_picture_it_co
 
 
 @pytest.mark.asyncio
-async def test_matrix_message_read_room_precomputes_trusted_sender_ids_once() -> None:
-    """Room reads should derive the trust set once and resolve every message under it."""
+@pytest.mark.parametrize(
+    ("origin_content", "automation_origin"),
+    [
+        ({SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND}, None),
+        ({SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND}, SCHEDULED_SOURCE_KIND),
+        (
+            {SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND, AUTOMATION_ORIGIN_KEY: EXTERNAL_TRIGGER_SOURCE_KIND},
+            EXTERNAL_TRIGGER_SOURCE_KIND,
+        ),
+    ],
+)
+async def test_matrix_message_read_room_preserves_only_trusted_attribution(
+    origin_content: dict[str, str],
+    automation_origin: str | None,
+) -> None:
+    """Room reads distinguish automation from ordinary relays and ignore forged attribution."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id=None)
+    user_text = "🔧 `shell` [1]\n\nExample marker syntax."
+    hook = {SOURCE_KIND_KEY: HOOK_SOURCE_KIND, HOOK_SOURCE_KEY: "build:progress"}
     response = nio.RoomMessagesResponse.from_dict(
         {
             "chunk": [
+                {
+                    "type": "m.room.message",
+                    "event_id": "$hook",
+                    "sender": "@mindroom_general:localhost",
+                    "origin_server_ts": 3,
+                    "content": {
+                        "msgtype": "m.text",
+                        "body": "Build complete",
+                        ORIGINAL_SENDER_KEY: "@sender:localhost",
+                        **hook,
+                    },
+                },
                 {
                     "type": "m.room.message",
                     "event_id": "$agent",
@@ -2013,6 +2100,8 @@ async def test_matrix_message_read_room_precomputes_trusted_sender_ids_once() ->
                         "msgtype": "m.notice",
                         "body": "Answer\n\n⏳ Preparing isolated worker...",
                         STREAM_VISIBLE_BODY_KEY: "Answer",
+                        ORIGINAL_SENDER_KEY: "@sender:localhost",
+                        **origin_content,
                     },
                 },
                 {
@@ -2020,7 +2109,12 @@ async def test_matrix_message_read_room_precomputes_trusted_sender_ids_once() ->
                     "event_id": "$text",
                     "sender": "@alice:localhost",
                     "origin_server_ts": 1,
-                    "content": {"msgtype": "m.text", "body": "hello"},
+                    "content": {
+                        "msgtype": "m.text",
+                        "body": user_text,
+                        ORIGINAL_SENDER_KEY: "@forged:localhost",
+                        **hook,
+                    },
                 },
             ],
             "start": "s",
@@ -2043,9 +2137,21 @@ async def test_matrix_message_read_room_precomputes_trusted_sender_ids_once() ->
     # The trusted sender's canonical body wins over its transport text, which is
     # only true if the derived trust set reached the resolution.
     assert [(message["event_id"], message["body"]) for message in payload["messages"]] == [
-        ("$text", "hello"),
+        ("$text", user_text),
         ("$agent", "Answer"),
+        ("$hook", "Build complete"),
     ]
+    user, agent, hook_row = payload["messages"]
+    assert "original_sender" not in user
+    assert "hook_source" not in user
+    assert "automation_origin" not in user
+    assert agent["sender"] == ctx.client.user_id
+    assert agent["original_sender"] == "@sender:localhost"
+    assert "hook_source" not in agent
+    assert "can_edit" not in agent
+    assert agent.get("automation_origin") == automation_origin
+    assert hook_row["original_sender"] == "@sender:localhost"
+    assert hook_row["hook_source"] == "build:progress"
     mock_trusted_sender_ids.assert_called_once_with(ctx.config, ctx.runtime_paths)
 
 
@@ -2187,7 +2293,7 @@ async def test_matrix_message_read_room_sentinel_uses_room_timeline() -> None:
         ctx.room_id,
         limit=5,
         direction=nio.MessageDirection.back,
-        message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+        message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
     )
     ctx.conversation_reader.read_strict.assert_not_awaited()
 
@@ -2211,7 +2317,7 @@ async def test_matrix_message_read_explicit_thread_id_still_reads_that_thread() 
     assert payload["status"] == "ok"
     assert payload["action"] == "read"
     assert payload["thread_id"] == "$thread-other:localhost"
-    assert payload["messages"] == [thread_messages[-1].to_dict()]
+    assert [(row["event_id"], row["body"]) for row in payload["messages"]] == [("$two", "second")]
     ctx.conversation_reader.read_strict.assert_awaited_with(
         room_id=ctx.room_id,
         thread_id="$thread-other:localhost",
@@ -2572,12 +2678,12 @@ async def test_matrix_message_cross_room_read_defaults_to_room_level() -> None:
 
 
 @pytest.mark.asyncio
-async def test_matrix_message_read_drops_tool_markers_from_bodies() -> None:
-    """Agents reading a thread get each reply's text, not its tool display markers."""
+async def test_matrix_message_read_keeps_a_tool_only_reply_without_its_trace() -> None:
+    """Even an edit with only tool display markers leaves a recognizable row without trace data."""
     tool = MatrixMessageTools()
     ctx = _make_context()
     trace = build_tool_trace_content([ToolTraceEntry(type="tool_call_completed", tool_name="shell")]) or {}
-    body = "Checked.\n\n🔧 `shell` [1]\n\nAll good."
+    body = "🔧 `shell` [1]"
     serve_conversation_reader(
         ctx.conversation_reader,
         [
@@ -2588,10 +2694,8 @@ async def test_matrix_message_read_drops_tool_markers_from_bodies() -> None:
                 content={
                     "msgtype": "m.text",
                     "body": body,
-                    "format": "org.matrix.custom.html",
-                    "formatted_body": "<p>Checked.</p><p>🔧 <code>shell</code> [1]</p><p>All good.</p>",
-                    STREAM_VISIBLE_BODY_KEY: body,
-                    **trace,
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$reply"},
+                    "m.new_content": {"body": body, "formatted_body": "<p>Tool marker</p>", **trace},
                 },
             ),
         ],
@@ -2600,8 +2704,10 @@ async def test_matrix_message_read_drops_tool_markers_from_bodies() -> None:
     with tool_runtime_context(ctx):
         payload = json.loads(await tool.matrix_message(action="read"))
 
-    assert "All good." in payload["messages"][0]["body"]
-    assert "🔧" not in json.dumps(payload, ensure_ascii=False)
+    [row] = payload["messages"]
+    assert row["body"] == ""
+    assert row["has_tool_trace"] is True
+    assert "content" not in row
 
 
 def _reply_with_a_separator_after_its_call() -> tuple[dict[str, object], dict[str, object]]:
@@ -2611,8 +2717,8 @@ def _reply_with_a_separator_after_its_call() -> tuple[dict[str, object], dict[st
 
 
 @pytest.mark.asyncio
-async def test_matrix_message_read_room_puts_tool_markers_back_in_an_agents_reply_and_in_no_other_message() -> None:
-    """A room read asks the homeserver, which holds a reply without its marker lines."""
+async def test_matrix_message_read_room_returns_the_same_text_for_both_trace_versions() -> None:
+    """Room reads recognize agent markers in either wire format without replaying the trace or HTML."""
     marked, wire = _reply_with_a_separator_after_its_call()
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id=None)
@@ -2640,14 +2746,15 @@ async def test_matrix_message_read_room_puts_tool_markers_back_in_an_agents_repl
 
     assert as_held[0] == as_built[0]
     assert [message["body"] for message in as_held] == ["After.", wire["body"]]
-    assert [message["content"]["io.mindroom.tool_trace"]["version"] for message in as_held] == [2, 3]
+    assert as_held[0]["has_tool_trace"] is True
+    assert all("content" not in row for row in [*as_built, *as_held])
 
 
 @pytest.mark.asyncio
 async def test_matrix_message_read_thread_is_the_same_for_a_reply_stored_as_matrix_got_it(
     journal_store: EventJournalStore,
 ) -> None:
-    """A whole thread read, edit options included, reads a reply Matrix holds without its markers as one with them."""
+    """A thread read returns the same compact row for either stored trace version."""
     marked, wire = _reply_with_a_separator_after_its_call()
     tool = MatrixMessageTools()
     ctx = _make_context()
@@ -2664,7 +2771,6 @@ async def test_matrix_message_read_thread_is_the_same_for_a_reply_stored_as_matr
                 "origin_server_ts": 1,
                 "content": content,
             },
-            self_sender="@mindroom_other:localhost",
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None
@@ -2684,8 +2790,10 @@ async def test_matrix_message_read_thread_is_the_same_for_a_reply_stored_as_matr
             payloads.append(json.loads(await tool.matrix_message(action="read")))
 
     assert payloads[0] == payloads[1]
-    assert payloads[1]["messages"][0]["body"] == "After."
-    assert payloads[1]["edit_options"][0]["body_preview"] == "After."
+    [row] = payloads[1]["messages"]
+    assert row["body"] == "After."
+    assert row["has_tool_trace"] is True
+    assert "content" not in row
 
 
 @pytest.mark.asyncio

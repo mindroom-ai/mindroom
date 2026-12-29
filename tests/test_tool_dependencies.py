@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import re
-import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,6 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from importlib import metadata as importlib_metadata
-from importlib import util as importlib_util
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -45,7 +45,8 @@ from mindroom.tool_system.dependencies import (
 from mindroom.tool_system.google_workspaces import GoogleWorkspaceConfig, register_google_workspace_tools
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry, compose_tool_registry, plugin_module_registrations
-from tests.conftest import register_test_tool
+from scripts.testing.tool_auto_install_smoke import _available_tool_extras
+from tests.support.plugins import register_test_tool
 
 _BUILTINS = builtin_tool_registry()
 
@@ -70,60 +71,12 @@ def _base_dependency_names() -> set[str]:
     return {canonicalize_name(Requirement(dependency).name) for dependency in pyproject["project"]["dependencies"]}
 
 
-_OPENBB_FIRST_CALL = textwrap.dedent(
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    from openbb_core.app.model.obbject import OBBject
-    from openbb_core.provider.abstract.data import Data
-
-    from mindroom.tools.openbb import openbb_tools
-
-    # Agents are built off the event loop, in a worker thread.
-    with ThreadPoolExecutor(1) as pool:
-        toolkit = pool.submit(lambda: openbb_tools()()).result()
-    assert hasattr(toolkit.obb, "equity"), "OpenBB command package was not built"
-    # The toolkit converts every result to polars, which needs pyarrow for text columns.
-    quotes = OBBject(results=[Data(symbol="AAPL", name="Apple"), Data(symbol="MSFT", name="Microsoft")])
-    print(quotes.to_polars().shape)
-    """,
-)
-
-
-def test_openbb_tool_builds_on_first_use_in_concurrent_processes(tmp_path: Path) -> None:
-    """Processes that load the OpenBB tool together from worker threads on a fresh install all reach its commands."""
-    installed = importlib_util.find_spec("openbb")
-    if installed is None or installed.origin is None:
-        pytest.skip("openbb extra is not installed")
-    # A copy of only the package's entry module is an OpenBB install that has never been built.
-    fresh_package = tmp_path / "openbb"
-    fresh_package.mkdir()
-    shutil.copy(installed.origin, fresh_package / "__init__.py")
-    env = {key: value for key, value in os.environ.items() if key != "OPENBB_AUTO_BUILD"}
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(tmp_path), env.get("PYTHONPATH")]))
-    # Processes sharing one install can have different temporary directories, as worker tool subprocesses do.
-    processes: list[subprocess.Popen[str]] = []
-    try:
-        for index in range(2):
-            temp_dir = tmp_path / f"tmp-{index}"
-            temp_dir.mkdir()
-            processes.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", _OPENBB_FIRST_CALL],
-                    env={**env, "TMPDIR": str(temp_dir)},
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                ),
-            )
-        outputs = [process.communicate(timeout=300)[0] for process in processes]
-    finally:
-        for process in processes:
-            process.kill()
-            process.wait()
-
-    assert [process.returncode for process in processes] == [0, 0], outputs
-    assert all(output.rstrip().endswith("(2, 2)") for output in outputs), outputs
+def test_extra_install_smoke_only_selects_registered_tools() -> None:
+    """Packaging extras without toolkits must not enter the toolkit install matrix."""
+    selected = _available_tool_extras()
+    assert "yfinance" in selected
+    unexpected = selected - _BUILTINS.entries.keys()
+    assert not unexpected
 
 
 def test_tool_extras_in_sync_with_pyproject() -> None:
@@ -488,9 +441,63 @@ def test_pip_to_import_mapping_completeness() -> None:
         )
 
 
-def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="Fallback locations and executable bits are POSIX")
+@pytest.mark.parametrize("mode", [None, 0o644, 0o755], ids=["absent", "non-executable", "executable"])
+def test_find_uv_binary_checks_user_bin_when_path_lacks_uv(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: int | None,
+) -> None:
+    """Only an executable file can serve as a fallback outside PATH."""
+    monkeypatch.setenv("PATH", str(tmp_path / "path"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    is_file = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda path: path.is_relative_to(tmp_path) and is_file(path))
+    candidate = tmp_path / ".local" / "bin" / "uv"
+    if mode is not None:
+        candidate.parent.mkdir(parents=True)
+        candidate.touch(mode=mode)
+
+    assert dependencies._find_uv_binary() == (str(candidate) if mode == 0o755 else None)
+
+
+@pytest.mark.parametrize("home_known", [True, False], ids=["inaccessible-home", "unknown-home"])
+def test_find_uv_binary_checks_system_locations_without_access_to_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    home_known: bool,
+) -> None:
+    """A failed home lookup or probe must not hide a system uv."""
+    system_uv = Path("/usr/local/bin/uv")
+
+    def home() -> Path:
+        if not home_known:
+            raise RuntimeError
+        return tmp_path
+
+    def is_file(path: Path) -> bool:
+        if path.is_relative_to(tmp_path):
+            raise PermissionError
+        return path == system_uv
+
+    monkeypatch.setenv("PATH", str(tmp_path / "path"))
+    monkeypatch.setattr(Path, "home", home)
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(os, "access", lambda path, mode: path == system_uv and mode == os.X_OK)
+
+    assert dependencies._find_uv_binary() == str(system_uv)
+
+
+@pytest.mark.parametrize("via_dispatch", [False, True], ids=["direct", "auto-install"])
+def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.MonkeyPatch, via_dispatch: bool) -> None:
     """Uv sync should target the active virtualenv when one is in use."""
     captured: dict[str, object] = {}
+    lookups = 0
+
+    def find_uv() -> str:
+        nonlocal lookups
+        lookups += 1
+        return "/custom/bin/uv"
 
     def fake_run(
         cmd: list[str],
@@ -508,11 +515,17 @@ def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.Monke
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr("mindroom.tool_system.dependencies._in_virtualenv", lambda: True)
+    monkeypatch.setattr(dependencies, "_is_uv_tool_install", lambda: False)
+    monkeypatch.setattr(dependencies, "_has_lockfile", lambda: True)
+    monkeypatch.setattr(dependencies, "_project_owns_current_environment", lambda: True)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", find_uv)
     monkeypatch.setattr("mindroom.tool_system.dependencies.subprocess.run", fake_run)
 
-    assert _install_via_uv_sync(["wikipedia"])
+    install = _install_optional_extras if via_dispatch else _install_via_uv_sync
+    assert install(["wikipedia"])
+    assert lookups == 1
     assert captured["cmd"] == [
-        "uv",
+        "/custom/bin/uv",
         "sync",
         "--locked",
         "--inexact",
@@ -532,53 +545,266 @@ def test_install_via_uv_sync_targets_active_virtualenv(monkeypatch: pytest.Monke
     assert env["VIRTUAL_ENV"] == sys.prefix
 
 
-def test_install_via_uv_tool_extends_running_environment_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Uv tool installs must reuse the running interpreter so a failed build cannot delete the environment."""
-    captured: dict[str, object] = {}
+@pytest.mark.parametrize("via_dispatch", [False, True], ids=["direct", "auto-install"])
+@pytest.mark.parametrize("kind", ["foreign-editable", "non-editable", "no-direct-url", "bad-json", "no-dist", "owner"])
+def test_checkout_sync_requires_matching_editable_install(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    via_dispatch: bool,
+    kind: str,
+) -> None:
+    """Only the checkout that owns the editable install may sync the active virtualenv."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "uv.lock").touch()
+    alias = tmp_path / "checkout alias"
+    alias.symlink_to(checkout, target_is_directory=True)
+    dist_info = tmp_path / "mindroom-1.0.dist-info"
+    if kind != "no-dist":
+        dist_info.mkdir()
+    if kind not in {"no-dist", "no-direct-url"}:
+        source = tmp_path if kind == "foreign-editable" else alias
+        direct_url = {"url": source.as_uri(), "dir_info": {"editable": kind != "non-editable"}}
+        content = "{" if kind == "bad-json" else json.dumps(direct_url)
+        (dist_info / "direct_url.json").write_text(content, encoding="utf-8")
 
-    def fake_run(cmd: list[str], *, check: bool, **_kwargs: object) -> SimpleNamespace:
-        captured["cmd"] = cmd
-        captured["check"] = check
+    def distribution(name: str) -> importlib_metadata.Distribution:
+        assert name == "mindroom"
+        if not dist_info.exists():
+            raise importlib_metadata.PackageNotFoundError(name)
+        return importlib_metadata.PathDistribution(dist_info)
+
+    syncs: list[tuple[list[str], Path]] = []
+
+    def run(cmd: list[str], *, cwd: Path, **_kwargs: object) -> SimpleNamespace:
+        syncs.append((cmd, cwd))
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr("mindroom.tool_system.dependencies.subprocess.run", fake_run)
-    monkeypatch.setattr(sys, "_base_executable", "/managed/cpython-3.13-macos-aarch64-none/bin/python3.13")
+    monkeypatch.setattr(dependencies, "_PROJECT_ROOT", checkout)
+    monkeypatch.setattr(dependencies, "_is_uv_tool_install", lambda: False)
+    monkeypatch.setattr(dependencies, "_in_virtualenv", lambda: True)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
+    monkeypatch.setattr(dependencies, "_install_in_environment", lambda _extras: pytest.fail("Unexpected pip fallback"))
+    monkeypatch.setattr(importlib_metadata, "distribution", distribution)
+    monkeypatch.setattr(subprocess, "run", run)
 
-    assert _install_via_uv_tool(["browser", "duckduckgo"])
-    # `--force` or a bare `--python 3.13` (which may pick another patch or arch) makes uv delete and
-    # recreate the environment before building, so a build failure leaves the running install gone.
-    assert captured["cmd"] == [
-        "uv",
-        "tool",
-        "install",
-        "mindroom[browser,duckduckgo]",
-        "--python",
-        "/managed/cpython-3.13-macos-aarch64-none/bin/python3.13",
-        "-q",
-    ]
-    assert captured["check"] is False
+    install = _install_optional_extras if via_dispatch else _install_via_uv_sync
+    owns_checkout = kind == "owner"
+    installed = install(["wikipedia"])
+    assert len(syncs) == int(owns_checkout), syncs
+    assert installed is owns_checkout
+    if via_dispatch and not owns_checkout:
+        monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: None)
+        assert install(["wikipedia"]) is False
+        assert not syncs
 
 
-def test_install_optional_extras_keeps_receipt_extras_for_uv_tool(
+def _uv_tool_entrypoints(launcher: Path) -> str:
+    return f'entrypoints = [{{ name = "mindroom", install-path = {json.dumps(str(launcher))}, from = "mindroom" }}]\n'
+
+
+def test_uv_tool_install_preserves_the_running_environment(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Uv syncs the tool environment exactly to the request, so installed extras must be requested again."""
-    (tmp_path / "uv-receipt.toml").write_text(
-        '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", "Duck_Duck_Go"] }]\n',
+    """Replay the recorded requirements and directories, rather than the caller's defaults."""
+    prefix = tmp_path / "tool-home" / "mindroom"
+    bin_dir = tmp_path / "launchers"
+    base_python = "/managed/cpython-3.13-macos-aarch64-none/bin/python3.13"
+    prefix.mkdir(parents=True)
+    (prefix / "uv-receipt.toml").write_text(
+        f"""[tool]
+requirements = [
+    {{ name = "mindroom", extras = ["duck-duck-go", "website"], specifier = "==1.0", marker = "python_version >= '3.13'" }},
+    {{ name = "sample-plugin", extras = ["feature"], specifier = ">=1,<2" }},
+]
+python = "{base_python}"
+{_uv_tool_entrypoints(bin_dir / "mindroom")}
+""",
         encoding="utf-8",
     )
-    monkeypatch.setattr(sys, "prefix", str(tmp_path))
-    requested: list[list[str]] = []
+    commands: list[list[str]] = []
 
-    def fake_install_via_uv_tool(extras: list[str]) -> bool:
-        requested.append(extras)
-        return True
+    def fake_run(cmd: list[str], *, check: bool, env: dict[str, str], **_kwargs: object) -> SimpleNamespace:
+        commands.append(cmd)
+        assert not check
+        assert env["UV_TOOL_DIR"] == str(prefix.parent)
+        assert env["UV_TOOL_BIN_DIR"] == str(bin_dir)
+        return SimpleNamespace(returncode=0, stdout="mindroom v1.0\n")
 
-    monkeypatch.setattr("mindroom.tool_system.dependencies._install_via_uv_tool", fake_install_via_uv_tool)
+    monkeypatch.setattr("mindroom.tool_system.dependencies.subprocess.run", fake_run)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "_base_executable", base_python)
+    monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "other-tools"))
+    monkeypatch.setenv("UV_TOOL_BIN_DIR", str(tmp_path / "other-bin"))
 
-    assert _install_optional_extras(["browser", "duck-duck-go"])
-    assert requested == [["browser", "duck-duck-go", "website"]]
+    assert _install_optional_extras(["browser", "DUCK_DUCK_GO"])
+    assert commands == [
+        ["/custom/bin/uv", "tool", "list", "--color", "never"],
+        [
+            "/custom/bin/uv",
+            "tool",
+            "install",
+            'mindroom[DUCK_DUCK_GO,browser,website]==1.0; python_version >= "3.13"',
+            "--with",
+            "sample-plugin[feature]<2,>=1",
+            "--python",
+            base_python,
+            "-q",
+        ],
+    ]
+
+
+def test_install_via_uv_returns_false_when_uv_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no uv binary, report install failure without starting a subprocess."""
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: None)
+    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("No uv binary to run"))
+
+    assert _install_via_uv_tool(["mindroom[browser]", "--python", "/managed/bin/python3.13"], {}) is False
+    assert _install_via_uv_sync(["browser"]) is False
+
+
+def test_install_in_environment_returns_false_when_installer_cannot_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing installer executable or shim interpreter is a failed install, not a crash."""
+
+    def missing_executable(*_args: object, **_kwargs: object) -> None:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(subprocess, "run", missing_executable)
+    assert dependencies._install_in_environment(["browser"]) is False
+
+
+def test_uv_tool_install_stops_if_uv_cannot_list_the_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let uv reject invalid receipts that pass MindRoom's narrower checks."""
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        assert cmd[2] == "list", "Must not replace a tool uv did not list"
+        return SimpleNamespace(returncode=0, stdout="unrelated-tool v1.0\n")
+
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert _install_via_uv_tool(["mindroom[browser]", "--python", "/managed/bin/python3.13"], {}) is False
+
+
+_UV_TOOL_REINSTALL_HINT = (
+    "Re-run your original uv tool install command with the claude_agent extra, "
+    "keeping its existing pin, plugins, options, and directories."
+)
+
+
+@pytest.mark.parametrize(
+    ("receipt", "command"),
+    [
+        (None, "Install with: pip install 'mindroom[claude_agent]'"),
+        (
+            '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", "claude-agent"] }]\n',
+            "Install with: {directories} uv tool install 'mindroom[claude_agent,website]' --python {base_python}",
+        ),
+        (
+            '[tool]\noptions = {}\npython = "3.13"\n'
+            'requirements = [{ name = "mindroom", specifier = "==2026.12.1" }, { name = "sample-plugin" }]\n',
+            "Install with: {directories} uv tool install 'mindroom[claude_agent]==2026.12.1'"
+            " --with sample-plugin --python {base_python}",
+        ),
+        ('[tool]\nrequirements = [{ name = "mindroom" }]\noptions = { link-mode = "copy" }\n', _UV_TOOL_REINSTALL_HINT),
+        ("[malformed", _UV_TOOL_REINSTALL_HINT),
+    ],
+    ids=["pip", "uv-tool", "uv-tool-pinned-with-addon", "uv-tool-with-options", "malformed-receipt"],
+)
+def test_missing_optional_dependency_install_hint_matches_installation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    runtime_paths: RuntimePaths,
+    receipt: str | None,
+    command: str,
+) -> None:
+    """Copying a uv tool hint preserves requirements, directories, and the exact running interpreter."""
+    tool_dir = tmp_path / "custom tools"
+    bin_dir = tmp_path / "custom launchers"
+    base_python = "/managed/python with spaces/bin/python3.13"
+    prefix = tool_dir / "mindroom"
+    prefix.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "_base_executable", base_python)
+    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("Hints must not launch subprocesses"))
+    if receipt is not None:
+        receipt += _uv_tool_entrypoints(bin_dir / "mindroom")
+        (prefix / "uv-receipt.toml").write_text(receipt, encoding="utf-8")
+
+    directories = f"UV_TOOL_DIR={shlex.quote(str(tool_dir))} UV_TOOL_BIN_DIR={shlex.quote(str(bin_dir))}"
+    expected = command.format(directories=directories, base_python=shlex.quote(base_python))
+    with pytest.raises(ImportError, match=rf"{re.escape(expected)}$"):
+        ensure_optional_deps(["invented-missing-sdk"], "CLAUDE-AGENT", runtime_paths, auto_install=False)
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        None,
+        "[malformed",
+        '[tool]\nrequirements = [{ name = "mindroom", extras = ["website", 42] }]\n<entrypoints>',
+        '[tool]\nrequirements = [{ name = "mindroom", extras = "website" }]\n<entrypoints>',
+        '[tool]\nrequirements = [{ name = "mindroom" }, { name = "sample-plugin", path = "/tmp/plugin.whl" }]\n<entrypoints>',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\n<entrypoints>[tool.options]\nresolution = "lowest"\n',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\n<entrypoints>[tool.options]\n'
+        'index-url = "https://index.example/simple"\n',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\n<entrypoints>[tool.options]\n'
+        'index = [{ url = "https://index.example/simple", default = true }]\n',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\n<entrypoints>[tool.options]\nlink-mode = "copy"\n',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\noptions = []\n<entrypoints>',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\npython = 42\n<entrypoints>',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\npython = ""\n<entrypoints>',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\n',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\nentrypoints = [{}]\n',
+        '[tool]\nrequirements = [{ name = "mindroom" }]\nentrypoints = [{ name = "mindroom" }]\n',
+    ],
+    ids=[
+        "unreadable",
+        "bad-toml",
+        "non-string-extra",
+        "non-list-extras",
+        "path-addon",
+        "options",
+        "legacy-index-url",
+        "default-index",
+        "link-mode",
+        "non-table-options",
+        "non-string-python",
+        "empty-python",
+        "no-entrypoints",
+        "empty-entrypoint",
+        "no-install-path",
+    ],
+)
+def test_missing_optional_dependency_does_not_install_with_a_bad_uv_tool_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    contents: str | None,
+) -> None:
+    """Auto-install must not replace a tool installation whose receipt it cannot replay."""
+    runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    prefix = tmp_path / "mindroom"
+    prefix.mkdir()
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    receipt = prefix / "uv-receipt.toml"
+    if contents is None:
+        receipt.mkdir()
+    else:
+        receipt.write_text(
+            contents.replace("<entrypoints>", _uv_tool_entrypoints(tmp_path / "bin" / "mindroom")),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(
+        dependencies,
+        "_install_via_uv_tool",
+        lambda *_: pytest.fail("Cannot preserve existing install"),
+    )
+
+    message = f"Missing dependencies: invented-missing-sdk. {_UV_TOOL_REINSTALL_HINT}"
+    with pytest.raises(ImportError, match=rf"^{re.escape(message)}$"):
+        ensure_optional_deps(["invented-missing-sdk"], "CLAUDE-AGENT", runtime_paths)
 
 
 def test_install_command_for_current_python_uses_uv_system_outside_virtualenv(
@@ -590,7 +816,7 @@ def test_install_command_for_current_python_uses_uv_system_outside_virtualenv(
     monkeypatch.setattr("mindroom.tool_system.dependencies.shutil.which", lambda _binary: "/usr/bin/uv")
 
     assert install_command_for_current_python() == [
-        "uv",
+        "/usr/bin/uv",
         "pip",
         "install",
         "--python",
@@ -608,7 +834,7 @@ def test_install_command_for_current_python_prefers_current_python_uv_module(
         "mindroom.tool_system.dependencies._current_python_has_module",
         lambda module_name: module_name == "uv",
     )
-    monkeypatch.setattr("mindroom.tool_system.dependencies.shutil.which", lambda _binary: None)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: "/custom/bin/uv")
 
     assert install_command_for_current_python() == [
         sys.executable,
@@ -630,7 +856,7 @@ def test_install_command_for_current_python_uses_pip_user_outside_virtualenv(
     """Non-venv pip installs must avoid writing to the managed interpreter directly."""
     monkeypatch.setattr("mindroom.tool_system.dependencies._in_virtualenv", lambda: False)
     monkeypatch.setattr("mindroom.tool_system.dependencies._current_python_has_module", lambda _module_name: False)
-    monkeypatch.setattr("mindroom.tool_system.dependencies.shutil.which", lambda _binary: None)
+    monkeypatch.setattr(dependencies, "_find_uv_binary", lambda: None)
 
     assert install_command_for_current_python() == [
         sys.executable,
@@ -810,6 +1036,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+from packaging.requirements import Requirement
+
 root = Path(sys.argv[1])
 mode = sys.argv[2]
 sys.prefix = str(root)
@@ -821,14 +1049,19 @@ receipt = root / 'uv-receipt.toml'
 info = root / 'transient_embedding-1.dist-info'
 
 
-def install(extras):
+def install(args, _overrides):
     if mode == 'writer':
         info.mkdir()
         (info / 'top_level.txt').write_text('transient_embedding\\n')
         print('installing', flush=True)
         assert sys.stdin.readline().strip() == 'publish'
         (info / 'METADATA').write_text('Metadata-Version: 2.1\\nName: transient-embedding\\nVersion: 1\\n')
-    receipt.write_text('[tool]\\nrequirements = [{ name = "mindroom", extras = ' + json.dumps(extras) + ' }]\\n')
+    extras = sorted(Requirement(args[0]).extras)
+    entrypoints = receipt.read_text().partition('entrypoints = ')[2]
+    receipt.write_text(
+        '[tool]\\nrequirements = [{ name = "mindroom", extras = ' + json.dumps(extras) + ' }]\\n'
+        + 'entrypoints = ' + entrypoints,
+    )
     return True
 
 
@@ -916,11 +1149,12 @@ def test_optional_dependency_environment_coordinates_processes(tmp_path: Path, c
     """Imports wait for complete metadata, and concurrent uv installs preserve receipt extras."""
     # The scripts put this directory first on sys.path before importing MindRoom,
     # so its MindRoom distribution holds their lock.
-    environment = _fake_mindroom_site_packages(tmp_path / "environment")
+    environment = _fake_mindroom_site_packages(tmp_path / "mindroom")
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     (environment / "uv-receipt.toml").write_text(
-        '[tool]\nrequirements = [{ name = "mindroom", extras = ["website"] }]\n',
+        '[tool]\nrequirements = [{ name = "mindroom", extras = ["website"] }]\n'
+        + _uv_tool_entrypoints(tmp_path / "bin" / "mindroom"),
     )
     writer = subprocess.Popen(
         [sys.executable, "-u", "-c", textwrap.dedent(_DEPENDENCY_PROCESS_SCRIPT), str(environment), "writer"],

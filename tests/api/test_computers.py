@@ -11,6 +11,7 @@ from typing import Literal, Never, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
+import anyio
 import httpx
 import pytest
 from fastapi import FastAPI, Request, WebSocket
@@ -23,7 +24,6 @@ from structlog.testing import capture_logs
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import computers, config_lifecycle
 from mindroom.api import main as api_main
-from mindroom.api import workers as workers_api
 from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.computers import router
 from mindroom.constants import resolve_runtime_paths
@@ -33,6 +33,7 @@ from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.worker_computer.client import computer_request
 from mindroom.worker_computer.protocol import BrowserSession, ComputerStatus
 from mindroom.worker_computer.sessions import ComputerError, ComputerSession, ComputerSessionStore, ComputerTarget
+from mindroom.workers import in_use
 from mindroom.workers.backend import WorkerBackend
 from mindroom.workers.models import WorkerHandle, WorkerMaintenanceResult
 from tests.computer_helpers import ComputerPeer, authorized_target, computer_app
@@ -54,7 +55,7 @@ def test_public_control_requires_session_bearer_and_returns_no_store() -> None:
 @pytest.fixture
 def gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Gateway]:
     """Gateway."""
-    peer = ComputerPeer()
+    peer = ComputerPeer(expected_audience="http://localhost:8765")
     app = computer_app(peer, tmp_path)
     monkeypatch.setattr(computers, "_resolve_worker", lambda *_args, **_kwargs: peer.handle)
     with TestClient(app) as client:
@@ -411,17 +412,20 @@ def _set_public_url(app: FastAPI, public_url: str) -> None:
     )
 
 
-def test_session_creation_binds_openid_to_the_configured_public_url(gateway: Gateway) -> None:
-    """A binding homeserver gets the normalized MINDROOM_PUBLIC_URL origin, and a token for another origin is refused."""
+@pytest.mark.parametrize("token_audience", ["", "https://elsewhere.example.org"], ids=["unbound", "wrong-audience"])
+def test_session_creation_binds_openid_to_the_configured_public_url(gateway: Gateway, token_audience: str) -> None:
+    """Verify the deployment origin, rejecting unbound tokens and tokens minted for another origin."""
     client, peer, app = gateway
     _set_public_url(app, "https://Mindroom.Example.org:443/some/path")
-    peer.expected_audience = "https://elsewhere.example.org"
+    peer.expected_audience = token_audience
     response = create(client)
     assert response.status_code == 401
-    assert "openid-secret" not in response.text
+    assert response.json() == {"detail": "Matrix OpenID verification failed."}
+    assert response.headers["cache-control"] == "no-store"
+    assert not peer.requests
     peer.expected_audience = "https://mindroom.example.org"
     assert create(client).status_code == 200
-    assert peer.userinfo_audiences == ["https://mindroom.example.org"] * 2
+    assert peer.userinfo_audiences == ["https://mindroom.example.org"] * 3
 
 
 def test_session_creation_never_takes_the_audience_from_the_host_header(gateway: Gateway) -> None:
@@ -430,21 +434,44 @@ def test_session_creation_never_takes_the_audience_from_the_host_header(gateway:
     _set_public_url(app, "https://mindroom.example.org")
     peer.expected_audience = "https://mindroom.example.org"
     assert create(client, headers={"Host": "evil.example.org"}).status_code == 200
-    assert peer.userinfo_audiences == ["https://mindroom.example.org"]
+    assert peer.userinfo_audiences == ["https://mindroom.example.org"] * 2
 
 
-@pytest.mark.parametrize(("public_url", "audience"), [(None, "http://localhost:8765"), ("mindroom.example.org", None)])
-def test_session_creation_audience_without_a_usable_public_url(
+@pytest.mark.parametrize(
+    ("versions_status", "expected_status", "detail"),
+    [
+        (200, 403, "Computer sessions need a homeserver that binds OpenID tokens to this deployment."),
+        (502, 503, "Could not check whether the homeserver binds OpenID tokens."),
+    ],
+)
+def test_session_creation_requires_confirmed_binding(
     gateway: Gateway,
-    public_url: str | None,
-    audience: str | None,
+    versions_status: int,
+    expected_status: int,
+    detail: str,
 ) -> None:
-    """Unset, the audience is the local default; unusable, none is sent; a homeserver that binds no tokens verifies both."""
+    """Successful userinfo is insufficient if binding is disabled or the capability probe fails."""
+    client, peer, _ = gateway
+    peer.expected_audience = None
+    peer.versions_status = versions_status
+    response = create(client)
+    assert response.status_code == expected_status
+    assert response.json() == {"detail": detail}
+    assert not peer.requests
+
+
+def test_session_creation_requires_a_usable_deployment_origin(gateway: Gateway) -> None:
+    """Even a binding-capable server can accept an unbound token when no audience is supplied."""
     client, peer, app = gateway
-    if public_url is not None:
-        _set_public_url(app, public_url)
-    assert create(client).status_code == 200
-    assert peer.userinfo_audiences == [audience]
+    _set_public_url(app, "mindroom.example.org")
+    peer.expected_audience = ""
+    response = create(client)
+    assert response.status_code == 403
+    assert response.json() == {
+        "detail": "Computer sessions need a homeserver that binds OpenID tokens to this deployment.",
+    }
+    assert peer.userinfo_audiences == [None]
+    assert not peer.requests
 
 
 def test_session_refused_at_another_address_names_the_public_url_setting(gateway: Gateway) -> None:
@@ -563,7 +590,7 @@ def test_worker_maintenance_touches_computer_stream_before_cleanup(
         lambda *_args, **_kwargs: nullcontext(manager),
     )
     monkeypatch.setattr(
-        workers_api,
+        in_use,
         "maintain_workers",
         lambda _manager: actions.append("maintain") or WorkerMaintenanceResult((), ()),
     )
@@ -579,6 +606,76 @@ def test_worker_maintenance_touches_computer_stream_before_cleanup(
             held_worker_keys=computers.active_computer_worker_keys(app),
         )
         assert actions == ["touch:worker", "maintain"]
+
+
+@pytest.mark.asyncio
+async def test_stream_disconnect_drains_and_releases_session_under_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancel the handler only after a viewer disconnect has started draining its siblings."""
+    peer = ComputerPeer()
+    app = computer_app(peer, tmp_path)
+    monkeypatch.setattr(computers, "_resolve_worker", lambda *_args, **_kwargs: peer.handle)
+    started, draining, proceed, drained = (asyncio.Event() for _ in range(4))
+
+    async def maintain(*_args: object) -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await proceed.wait()
+            drained.set()
+
+    monkeypatch.setattr(computers, "_maintain", maintain)
+    messages: asyncio.Queue[dict] = asyncio.Queue()
+    messages.put_nowait({"type": "websocket.connect"})
+    send = AsyncMock()
+    scope = anyio.CancelScope()
+
+    async def disconnect_and_cancel() -> None:
+        release_scheduled = False
+        try:
+            await started.wait()
+            assert computers.active_computer_worker_keys(app) == frozenset({"worker"})
+            messages.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await draining.wait()
+            scope.cancel()
+            # Leave the drain blocked for AnyIO's next cancellation delivery.
+            asyncio.get_running_loop().call_soon(proceed.set)
+            release_scheduled = True
+        finally:
+            if not release_scheduled:
+                proceed.set()
+
+    async with app.router.lifespan_context(app):
+        store = app_state(app).computer_sessions
+        assert store is not None
+        session = store.create(authorized_target())
+        session.handle = peer.handle
+        session.generation = (await peer.runtime.ensure_started())["generation"]
+        ticket = store.issue_stream_ticket(session.session_id).ticket
+        websocket = WebSocket(
+            {
+                "type": "websocket",
+                "app": app,
+                "headers": [(b"origin", b"https://chat.example.org")],
+                "subprotocols": ["binary", f"mindroom-ticket.{ticket}"],
+            },
+            messages.get,
+            send,
+        )
+        async with asyncio.timeout(5), anyio.create_task_group() as group:
+            group.start_soon(disconnect_and_cancel)
+            with scope:
+                await computers.stream(websocket, session.session_id)
+
+            assert scope.cancelled_caught
+            assert drained.is_set()
+            assert session.stream is None
+            assert computers.active_computer_worker_keys(app) == frozenset()
+            send.assert_awaited_with({"type": "websocket.close", "code": 1008, "reason": ""})
 
 
 def test_orchestrator_unbind_revokes_active_stream(gateway: Gateway, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -878,13 +975,13 @@ async def test_background_maintenance_snapshots_computers_on_owning_loop(
             return WorkerMaintenanceResult((), ())
 
         monkeypatch.setattr(store, "active_worker_keys", collect)
-        monkeypatch.setattr(api_main, "worker_cleanup_interval_seconds", lambda _paths: 0.001)
+        monkeypatch.setattr(api_main, "worker_cleanup_interval_seconds", lambda _paths, **_kwargs: 0.001)
         monkeypatch.setattr(
             api_main,
             "lease_configured_primary_worker_manager",
             lambda *_args, **_kwargs: nullcontext(manager),
         )
-        monkeypatch.setattr(workers_api, "maintain_workers", maintain)
+        monkeypatch.setattr(in_use, "maintain_workers", maintain)
         await asyncio.wait_for(
             api_main._worker_cleanup_loop(stop, app, touch_live_workers=lambda _manager: None),
             timeout=1,

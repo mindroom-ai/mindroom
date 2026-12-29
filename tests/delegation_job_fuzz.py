@@ -34,9 +34,10 @@ from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import FakeApprovalTransport, restore_builtin_tools, snapshot_builtin_tools
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.support.approvals import FakeApprovalTransport
+from tests.support.plugins import restore_builtin_tools, snapshot_builtin_tools
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     DelegatingLeader,

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "UNSET",
+    "NativeStatusError",
     "UnsetType",
     "error_json",
     "escape_sql_literal",
@@ -317,9 +318,15 @@ def error_json(message: str, **extra: Any) -> str:  # noqa: ANN401
     return json_dumps({"error": message, **extra})
 
 
+class NativeStatusError(str):
+    """Distinguish our own failure text from arbitrary command or file output with the same bytes."""
+
+    __slots__ = ()
+
+
 def status_error_json(message: str) -> str:
     """Return a JSON status/message error payload."""
-    return json.dumps({"status": "error", "message": message})
+    return NativeStatusError(json.dumps({"status": "error", "message": message}))
 
 
 def format_http_error(

@@ -12,10 +12,16 @@ from uuid import uuid4
 
 import nio
 import pytest
+import pytest_asyncio
 from pydantic import ValidationError
 
 from mindroom.agent_cli.lifetime import response_cli_lifetime
-from mindroom.agent_cli.protocol import ToolCallOperation, ToolCallReceipt, ToolDescribeOperation, parse_operation
+from mindroom.agent_cli.protocol import (
+    ToolCallOperation,
+    ToolCallReceipt,
+    ToolDescribeOperation,
+    parse_operation,
+)
 from mindroom.agent_cli.response_owner import bind_response_owner
 from mindroom.agent_cli.session import (
     CONFIG_RELOAD_CALL,
@@ -47,18 +53,18 @@ from tests.access_schema_support import (
     with_responder_access,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    gc_paused,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    runtime_paths_for,
-)
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     agent_cli_api,
     settled_receipt,
 )
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+)
+from tests.support.common import gc_paused
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -67,7 +73,7 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
-    from mindroom.tool_system.tool_function import AdaptedToolkit
+    from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 
 
 def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = None) -> ToolRuntimeContext:
@@ -93,7 +99,7 @@ def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = 
         make_test_tool_runtime_context(
             agent_name="helper",
             target=MessageTarget(
-                room_id="!room:example.test",
+                room_id="!room-a:example.test",
                 source_thread_id="$thread:example.test",
                 resolved_thread_id="$thread:example.test",
                 reply_to_event_id="$reply:example.test",
@@ -119,7 +125,7 @@ def _turn_context() -> ResponseTurnContext:
         run_id="generation-1",
         correlation_id="correlation-1",
         reply_to_event_id="$reply:example.test",
-        room_id="!room:example.test",
+        room_id="!room-a:example.test",
         thread_id="$thread:example.test",
         requester_id="@alice:example.test",
         matrix_run_metadata=None,
@@ -151,7 +157,6 @@ def _bound_owner(
         context_documents={},
         output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
         delegation_depth=0,
-        refresh_scheduler=None,
         reload_ends_run=reload_ends_run,
     )
 
@@ -538,32 +543,65 @@ def test_protocol_allows_omitted_describe_function_and_still_requires_call_funct
         parse_operation({**base_call, "function": None})
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
-async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path) -> None:
+@pytest_asyncio.fixture
+async def room_member_runtime(tmp_path: Path) -> ToolRuntimeContext:
+    """Provide an agent restricted to live members, including the requesting user."""
     runtime = _runtime_context(tmp_path)
     config = with_responder_access(runtime.config, "helper", current_room_members=True)
-    runtime = replace(runtime, orchestrator=ready_runtime(config, runtime.runtime_paths))
-    memberships = runtime.require_agent_reply_memberships()
     client = AsyncMock()
     client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[runtime.room_id])
     client.joined_members.return_value = joined_members_response(runtime.room_id, runtime.requester_id)
-    await refresh_memberships(memberships, config, runtime.runtime_paths, client)
+    await refresh_memberships(runtime.require_agent_reply_memberships(), config, runtime.runtime_paths, client)
+    return replace(runtime, orchestrator=ready_runtime(config, runtime.runtime_paths))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
+@pytest.mark.parametrize("hidden", [False, True], ids=["absent", "denied"])
+async def test_toolkit_typo_suggestions_follow_live_membership(
+    tmp_path: Path,
+    room_member_runtime: ToolRuntimeContext,
+    hidden: bool,
+) -> None:
+    runtime = replace(room_member_runtime, tool_function_filter=lambda function: function.name != "ops")
+    memberships = runtime.require_agent_reply_memberships()
     catalog = _catalog(runtime)
 
     def check() -> None:
         pytest.fail("a misspelled toolkit must never run a function")
 
+    def ops() -> None:
+        pytest.fail("a denied tool must never run")
+
     await catalog.prepare([adapt_toolkit(Toolkit(name="mcp_ops", tools=[check]), key="mcp_ops")])
-    describe = ToolDescribeOperation(operation="tools.describe", toolkit="ops")
+    if hidden:
+        await catalog.prepare([adapt_toolkit(Toolkit(name="logbook", tools=[ops]), key="logbook")])
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path)
         async with owner._window("bash") as window:
             for authorized in (True, False):
                 hint = "; did you mean 'mcp_ops'?" if authorized else ""
-                with pytest.raises(CliOperationError) as error:
-                    await owner.operation(window=window, operation=describe)
-                assert str(error.value) == f"No toolkit 'ops'{hint}"
+                for single in (False, True):
+                    with pytest.raises(CliOperationError) as error:
+                        await owner.operation(
+                            window=window,
+                            operation=ToolDescribeOperation(
+                                operation="tools.describe",
+                                toolkit="ops",
+                                require_single=single,
+                            ),
+                        )
+                    assert str(error.value) == f"No toolkit 'ops'{hint}"
+                if hidden:
+                    with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                        await owner.operation(
+                            window=window,
+                            operation=ToolDescribeOperation(
+                                operation="tools.describe",
+                                toolkit="logbook",
+                                function="ops",
+                            ),
+                        )
                 receipt = await owner.operation(
                     window=window,
                     operation=ToolCallOperation(
@@ -577,11 +615,85 @@ async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path) -
                 assert receipt["outcome"] == f"No toolkit 'mcp_osp'{hint}"
                 if authorized:
                     assert memberships.apply_member_event(
-                        config,
+                        runtime.config,
                         runtime.room_id,
                         member_event(runtime.requester_id, "leave", previous="join"),
                         control_user_id=OBSERVER_USER_ID,
                     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("failure", ["denied", "empty", "duplicate", "reload"])
+async def test_named_deferred_refusal_cannot_redirect_to_a_prepared_owner(tmp_path: Path, failure: str) -> None:
+    """A refused same-named toolkit must not redirect a bare selector to a different owner."""
+    loaded = 0
+    checked: list[str] = []
+
+    def authorize(function: ToolFunction) -> bool:
+        checked.append(function.name)
+        return function.name != "read_index"
+
+    def mcp_almanac() -> None:
+        pytest.fail("describing a tool must not invoke it")
+
+    def read_index() -> None:
+        pytest.fail("describing a tool must not invoke it")
+
+    def read_entry() -> None:
+        pytest.fail("describing a tool must not invoke it")
+
+    runtime = _runtime_context(tmp_path)
+    current = runtime.config
+    runtime = replace(
+        runtime,
+        orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
+        config_provider=lambda: current,
+        tool_function_filter=authorize,
+    )
+    catalog = _catalog(runtime)
+    await catalog.prepare([adapt_toolkit(Toolkit(name="mcp_library", tools=[mcp_almanac]), key="mcp_library")])
+
+    async def materialize() -> AdaptedToolkit:
+        nonlocal current, loaded
+        loaded += 1
+        tools = [] if failure == "empty" else [read_index]
+        if failure == "duplicate":
+            tools.append(mcp_almanac)
+        elif failure == "reload":
+            tools.append(read_entry)
+            current = runtime.config.model_copy(deep=True)
+            current.tool_approval.rules = [ApprovalRuleConfig(match="read_index", action="require_approval")]
+        return adapt_toolkit(Toolkit(name="mcp_almanac", tools=tools))
+
+    catalog.add_deferred(
+        DeferredAgentToolkit("mcp_almanac", "Almanac", materialize, frozenset({"read_index", "read_entry"})),
+    )
+    async with response_cli_lifetime() as lifetime:
+        owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
+        async with owner._window("bash") as window:
+            selector = ToolDescribeOperation(operation="tools.describe", toolkit="mcp_almanac", require_single=True)
+            qualified = selector.model_copy(update={"toolkit": "mcp_library", "function": "mcp_almanac"})
+            assert (await owner.operation(window=window, operation=qualified))["function"] == "mcp_almanac"
+            checked.clear()
+            discovery = selector.model_copy(update={"require_single": False})
+            if failure == "duplicate":
+                await owner.operation(window=window, operation=discovery)
+            error = CliCatalogReloadedError if failure == "reload" else CliOperationError
+            pattern = {
+                "duplicate": (
+                    r"^Toolkit 'mcp_almanac' has multiple functions: "
+                    r"mcp_almanac, read_index; specify TOOLKIT\.FUNCTION$"
+                ),
+                "reload": "configuration was reloaded",
+            }.get(failure, r"^Tool is unavailable$")
+            with pytest.raises(error, match=pattern):
+                await owner.operation(window=window, operation=selector if failure == "duplicate" else discovery)
+            if failure == "empty":
+                with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                    await owner.operation(window=window, operation=selector)
+    assert failure != "reload" or not checked  # Reload was detected before any keys were offered.
+    assert loaded == 1
 
 
 @pytest.mark.asyncio
@@ -668,21 +780,28 @@ async def test_unrelated_approval_reload_allows_prepared_descriptions_but_refuse
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path) -> None:
-    """Editing non-catalog settings (`timezone`, `judgments`, `rooms`, `defaults.markdown`, history limits) does not trigger RELOAD_STOPPED."""
+@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
+@pytest.mark.parametrize("edit", ["presentation", "unrelated_room", "delegated_unrelated_room"])
+async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path, edit: str) -> None:
+    """An active minimal turn keeps its prepared tools after edits unrelated to its authority."""
     runtime = _runtime_context(tmp_path)
-    current = runtime.config.model_copy(deep=True)
-    current.timezone = "America/Los_Angeles"
-    current.judgments["fast"] = LLMJudgmentConfig(provider="llm", model="default")
-    current.rooms["lobby"] = RoomConfig(display_name="Lobby")
-    current.defaults.markdown = False
-    current.defaults.num_history_messages = 20
+    runtime.config.agents["helper"].rooms = [runtime.room_id, "!room-b:example.test"]
+    current = with_responder_access(runtime.config, "helper", users=[runtime.requester_id])
     runtime = replace(
         runtime,
         orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
         config_provider=lambda: current,
+        parent_turn_id="parent-turn" if edit == "delegated_unrelated_room" else None,
     )
+    reloaded = current.model_copy(deep=True)
+    if edit == "presentation":
+        reloaded.timezone = "America/Los_Angeles"
+        reloaded.judgments["fast"] = LLMJudgmentConfig(provider="llm", model="default")
+        reloaded.rooms["lobby"] = RoomConfig(display_name="Lobby")
+        reloaded.defaults.markdown = False
+        reloaded.defaults.num_history_messages = 20
+    else:
+        reloaded.agents["helper"].rooms.remove("!room-b:example.test")
     catalog = _catalog(runtime)
 
     def calculate() -> str:
@@ -692,17 +811,17 @@ async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
         async with owner._window("bash") as window:
-            receipt = await owner.operation(
-                window=window,
-                operation=ToolCallOperation(
-                    operation="tools.call",
-                    call_id=uuid4(),
-                    toolkit="calculator",
-                    function="calculate",
-                ),
-            )
-            receipt = await settled_receipt(owner, receipt["call_id"])
-
-    assert receipt["status"] == "completed"
-    assert receipt["outcome"] == "42"
-    assert owner.control_calls == []
+            for config in (runtime.config, reloaded):
+                current = config
+                receipt = await owner.operation(
+                    window=window,
+                    operation=ToolCallOperation(
+                        operation="tools.call",
+                        call_id=uuid4(),
+                        toolkit="calculator",
+                        function="calculate",
+                    ),
+                )
+                receipt = await settled_receipt(owner, receipt["call_id"])
+                assert (receipt["status"], receipt["outcome"]) == ("completed", "42")
+                assert owner.control_calls == []

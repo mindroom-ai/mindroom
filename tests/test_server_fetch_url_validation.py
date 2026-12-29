@@ -19,7 +19,7 @@ from mindroom.server_fetch_url import (
     validate_server_fetch_url,
     validated_connect_addresses,
 )
-from tests.conftest import loop_runs_while_blocked
+from tests.support.common import loop_runs_while_blocked
 
 
 def _addrinfo(ip_address: str) -> list[tuple[int, int, int, str, tuple[str, int]]]:

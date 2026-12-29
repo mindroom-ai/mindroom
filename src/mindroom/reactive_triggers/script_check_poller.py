@@ -11,8 +11,14 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
+from mindroom.cancellation import request_task_cancel
 from mindroom.logging_config import get_logger
-from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
+from mindroom.reactive_triggers.models import (
+    FAILURE_NOTICE_THRESHOLD,
+    ReactiveTriggerRecord,
+    ScriptCheckCheckpoint,
+    ScriptCheckSourceSpec,
+)
 from mindroom.reactive_triggers.script_check import (
     check_script_check_access,
     normalize_script_check_event,
@@ -97,16 +103,20 @@ class ScriptCheckPoller:
         """Allow new script_check admissions after a previous stop."""
         self._stopped = False
 
-    async def stop(self) -> None:
-        """Cancel active poller tasks and drain tracked runner cleanup tasks."""
+    def close_admission(self) -> None:
+        """Stop admitting ticks, including from scans already in flight."""
         self._stopped = True
+
+    async def stop(self, *, drain_cleanup: bool = True) -> None:
+        """Cancel active ticks and drain cleanup unless script runtime shutdown will take over."""
+        self.close_admission()
         while tasks := list(self._active_tasks):
             for task in tasks:
-                task.cancel()
+                request_task_cancel(task, process_shutdown=not drain_cleanup)
             await asyncio.gather(*tasks, return_exceptions=True)
         stop_fn = getattr(self._tick_runner, "stop", None)
         if callable(stop_fn):
-            result = stop_fn()
+            result = stop_fn(drain_cleanup=drain_cleanup)
             if inspect.isawaitable(result):
                 await result
 
@@ -287,6 +297,9 @@ class ScriptCheckPoller:
         now: float,
     ) -> bool:
         if outcome.status in {"deferred", "unauthorized"}:
+            if outcome.status == "deferred" and self._stopped:
+                # Leave the existing schedule for the next primary instead of delaying its first poll.
+                return False
             delay = (
                 _DEFERRED_RETRY_SECONDS
                 if outcome.status == "deferred"
@@ -338,6 +351,7 @@ class ScriptCheckPoller:
                 "state": next_state,
                 "next_poll_at": now + delay,
                 "consecutive_errors": 0,
+                "auto_wake_count": 0,
                 "last_error_code": None,
                 "last_error_message": None,
                 "active_error_streak_id": None,
@@ -397,6 +411,7 @@ class ScriptCheckPoller:
             error_message=sanitized,
             expected_rule_uid=rule.rule_uid,
             expected_revision=cp.revision,
+            open_streak=errors >= FAILURE_NOTICE_THRESHOLD,
         )
         if queued and self._on_enqueued is not None:
             self._on_enqueued()

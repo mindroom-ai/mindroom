@@ -13,17 +13,10 @@ import pytest
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    TOOL_TRACE_CONTENT_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_api import MatrixApiTools
-from mindroom.custom_tools.matrix_conversation_operations import _message_payload
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, _reply_row_wire_content
 from mindroom.event_journal.models import MatrixDelivery, ReplyRowFacts
 from mindroom.matrix.client_delivery import (
@@ -42,8 +35,15 @@ from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.segmented_messages import segment_matrix_content
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    INLINE_MEDIA_CONTENT_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     register_tool_runtime_media_attachment,
@@ -51,7 +51,8 @@ from mindroom.tool_system.runtime_context import (
 )
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_relation_lookup
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
+from tests.support.delivery import serve_conversation_reader
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
@@ -93,6 +94,7 @@ def _encrypted_client(room_id: str, *, encrypted: bool = True, has_olm: bool = T
     client.olm = MagicMock() if has_olm else None
     client.user_id = "@mindroom_agent:localhost"
     client.room_send = AsyncMock(return_value=nio.RoomSendResponse(event_id="$sent", room_id=room_id))
+    client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse([], room_id))
     return client
 
 
@@ -483,7 +485,6 @@ async def test_durable_intent_keeps_inline_media_across_registry_loss(
         response_hooks=SimpleNamespace(),
         outbox=outbox,
         turn_handoff=None,
-        sending_device_id=lambda: "DEV1",
     )
     intent = await DeliveryGateway(deps)._capture_response_intent(
         MessageTarget.resolve(room_id, None, None),
@@ -551,7 +552,7 @@ def test_late_bound_edit_drops_inline_media_from_outer_envelope() -> None:
 
 @pytest.mark.asyncio
 async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> None:
-    """matrix_message read and matrix_api get_event strip io.mindroom.inline_media from top-level and m.new_content."""
+    """The compact read and the separate raw edit both keep inline media keys out of tool results."""
     room_id = "!enc:localhost"
     file1 = _encrypted_file("mxc://hs/read1")
     register_inline_media(room_id, "mxc://hs/read1", file1)
@@ -573,9 +574,14 @@ async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> 
         event_id="$e1",
         content=sent,
     )
-    read_payload = _message_payload(msg)
-    assert INLINE_MEDIA_CONTENT_KEY not in read_payload["content"]
-    assert "k-secret-value" not in json.dumps(read_payload)
+    serve_conversation_reader(ctx.conversation_reader, [msg])
+    with tool_runtime_context(ctx):
+        read_payload = await MatrixMessageTools().matrix_message(action="read")
+    [row] = json.loads(read_payload)["messages"]
+    assert row["body"] == "![a](mxc://hs/read1)"
+    assert "content" not in row
+    assert INLINE_MEDIA_CONTENT_KEY not in read_payload
+    assert "k-secret-value" not in read_payload
 
     # matrix_api(action="get_event") boundary (both top-level and m.new_content)
     edit_with_keys = {
@@ -591,10 +597,22 @@ async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> 
             "content": edit_with_keys,
         },
     )
-    ctx.client.room_get_event = AsyncMock(return_value=raw_response)
+    original = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.message",
+            "event_id": "$e1",
+            "sender": "@mindroom_agent:localhost",
+            "origin_server_ts": 999,
+            "content": sent,
+        },
+    )
+    ctx.client.room_get_event = AsyncMock(
+        side_effect=lambda _, event_id: {"$e1": original, "$e2": raw_response}[event_id],
+    )
     with tool_runtime_context(ctx):
         api_payload = json.loads(await MatrixApiTools().matrix_api_read(action="get_event", event_id="$e2"))
     assert api_payload["status"] == "ok"
+    assert api_payload["event"]["content"]["m.new_content"]["body"] == row["body"]
     assert INLINE_MEDIA_CONTENT_KEY not in api_payload["event"]["content"]
     assert INLINE_MEDIA_CONTENT_KEY not in api_payload["event"]["content"]["m.new_content"]
     assert "k-secret-value" not in json.dumps(api_payload)

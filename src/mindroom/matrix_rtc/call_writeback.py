@@ -6,11 +6,12 @@ from dataclasses import dataclass
 from html import escape
 from typing import TYPE_CHECKING
 
-from mindroom.constants import CALL_TRANSCRIPT_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence

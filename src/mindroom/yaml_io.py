@@ -22,7 +22,14 @@ from yaml.constructor import ConstructorError
 
 from mindroom.constants import safe_replace
 
-__all__ = ["SafeLoader", "safe_dump", "safe_load", "safe_load_without_aliases", "write_text_atomic"]
+__all__ = [
+    "MAX_UNTRUSTED_NODES",
+    "SafeLoader",
+    "safe_dump",
+    "safe_load",
+    "safe_load_without_aliases",
+    "write_text_atomic",
+]
 
 try:
     from yaml import CSafeDumper
@@ -42,7 +49,7 @@ class SafeLoader(_SafeLoader):  # ty: ignore[unsupported-base] - both PyYAML loa
 
 _MAX_UNTRUSTED_DEPTH = 64
 _MAX_UNTRUSTED_DIRECTIVES = 16
-_MAX_UNTRUSTED_NODES = 250_000
+MAX_UNTRUSTED_NODES = 250_000
 _MAX_UNTRUSTED_MERGE_KEYS = 64
 _MAX_UNTRUSTED_NUMERIC_KEYS = 1024
 _MAX_UNTRUSTED_BASE_60_LENGTH = 64
@@ -129,8 +136,8 @@ def safe_load_without_aliases(stream: str) -> Any:  # noqa: ANN401
         elif isinstance(event, yaml.NodeEvent):
             nodes += 1
             depth += isinstance(event, yaml.CollectionStartEvent)
-            if depth > _MAX_UNTRUSTED_DEPTH or nodes > _MAX_UNTRUSTED_NODES:
-                msg = f"YAML may nest {_MAX_UNTRUSTED_DEPTH} levels and hold {_MAX_UNTRUSTED_NODES} nodes at most"
+            if depth > _MAX_UNTRUSTED_DEPTH or nodes > MAX_UNTRUSTED_NODES:
+                msg = f"YAML may nest {_MAX_UNTRUSTED_DEPTH} levels and hold {MAX_UNTRUSTED_NODES} nodes at most"
                 raise yaml.YAMLError(msg)
     try:
         return yaml.load(stream, Loader=_UntrustedLoader)  # noqa: S506

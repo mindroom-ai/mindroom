@@ -46,10 +46,12 @@ from mindroom.desktop.client import DesktopRequestError
 from mindroom.desktop.protocol import DesktopResponse
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_RESULT_TRANSFORM
+from mindroom.inline_byte_limits import MAX_MEDIA_BYTES
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.messages import Message, system_text
@@ -76,8 +78,9 @@ from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
-from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES
 from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
+from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import report_tool_progress, structured_result_requested
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -104,9 +107,9 @@ from tests.access_schema_support import joined_members_response, member_event, r
 from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import flush_tool_call_logs, make_conversation_reader_mock, make_relation_lookup
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -117,6 +120,8 @@ if TYPE_CHECKING:
     import pydantic_monty
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.model_loop import LoopState
+    from mindroom.agent_loop.tools import ToolBatch
     from mindroom.hooks.context import ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.llm.events import RunEvent
     from mindroom.tool_system.invocation import ToolCall, ToolNext
@@ -296,7 +301,6 @@ async def _run_configured(
         config,
         paths,
         current_execution_identity(),
-        outside_matrix=isinstance(authority, DetachedRequesterContext),
         supports_native_tool_approval=True,
         knowledge=None,
         model=turn_model(config, paths, "code"),
@@ -305,6 +309,87 @@ async def _run_configured(
     )
     _, record = await _run(model, authority, build=build, hooks=LoopHooks(rewrite_tool_calls=resolve_call_tool_calls))
     return build, record
+
+
+@pytest.mark.asyncio
+async def test_monty_pages_inline_output_without_another_read(authority: DetachedRequesterContext) -> None:
+    """Discover by literal then page original Unicode text by returned IDs, not by another read."""
+    value = "lamp[7]:" + "é🪔" * 8_000 + "!"
+    reads = 0
+
+    def read_sample() -> str:
+        nonlocal reads
+        reads += 1
+        return value if reads == 1 else "fresh sample"
+
+    code = """\
+name = 'read_tool_output.read_tool_output'
+found = tool(name, query='LAMP[7]')
+assert found.startswith('[tool_output '), found
+assert found.count('message_id=') == 1, found
+header = found.split('\\n')[0].split()
+ids = dict(item.split('=', 1) for item in header[1:3])
+assert tool(name, query='archived lamp').startswith('No matches')
+offset = 0
+lamps = 0
+while True:
+    page = tool(name, tool_call_id=ids['tool_call_id'], message_id=ids['message_id'], offset=offset, limit=2048)
+    header, text = page.split('\\n', 2)[:2]
+    end, total = header.split(' chars=')[1][:-1].split('/')
+    end = int(end.split('-')[1])
+    assert 0 < len(text) == end - offset <= 2048
+    lamps += text.count('🪔')
+    offset = end
+    if end == int(total):
+        break
+print(offset, lamps)
+"""
+    lookup = "read_tool_output"
+    model = ScriptedModel(
+        [
+            calls(tool_call("read_sample", "sample"), tool_call(lookup, "sibling", query="lamp[7]")),
+            calls(tool_call("code_mode", "compute", code=code)),
+            calls(tool_call("read_sample", "reread")),
+            answer("done"),
+        ],
+    )
+
+    async def read_then_lookup(_state: LoopState, batch: ToolBatch) -> ToolBatch:
+        # The source finishes in the previous wave, but the model has not seen it yet.
+        for call in batch.planned:
+            call.stage = int(call.execution.tool_name == lookup)
+        return batch
+
+    reader = bind_tool_output_reader(None)
+    ctx = replace(
+        context(),
+        session=ConversationSession(session_id="session-1", kind="agent", owner_id="code"),
+        user_id=authority.requester_id,
+        tool_output_reader=reader,
+    )
+    agent = spec(model, _registered(authority), toolkit(read_sample), tool_output_offer().project())
+    _, record = await collect(
+        run_agent(
+            agent,
+            [
+                Message(role="assistant", tool_calls=[tool_call("read_sample", "archived")]),
+                Message(role="tool", content="archived lamp", tool_call_id="archived", tool_name="read_sample"),
+                Message(role="user", content="Summarize the sample."),
+            ],
+            ctx=ctx,
+            hooks=LoopHooks(plan_tool_batch=read_then_lookup),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert record.status is RunStatus.completed
+    source = next(message for message in model.requests[1].messages if message.tool_call_id == "sample")
+    assert source.content == value
+    assert _result(record, 1).startswith("No matches")
+    assert "16009 8000" in _result(record, 2)
+    assert reads == 2
+    assert _result(record, 3) == "fresh sample"
+    assert (await reader("sample", source.id)).status == "not_found"
 
 
 @pytest.mark.asyncio
@@ -504,7 +589,6 @@ tool('calculator.calculate', action='add', a=40, b=2)
         config,
         paths,
         current_execution_identity(),
-        outside_matrix=True,
         knowledge=None,
         model=turn_model(config, paths, "code"),
         provider=model,
@@ -568,7 +652,6 @@ def test_authored_persona_refuses_code_mode_only_calculator_without_a_route(
             config,
             paths,
             current_execution_identity(),
-            outside_matrix=True,
             knowledge=None,
             model=turn_model(config, paths, "code"),
             provider=ScriptedModel(answer("done")),
@@ -599,7 +682,6 @@ def test_monty_does_not_advertise_unreachable_deferred_tools(
             paths,
             current_execution_identity(),
             supports_native_tool_approval=True,
-            outside_matrix=True,
             knowledge=None,
             model=turn_model(config, paths, "code"),
             provider=ScriptedModel([]),
@@ -645,7 +727,8 @@ rows = describe_tool('data')
 assert [row['name'] for row in rows] == ['read', 'total']
 assert rows[0].get('instructions', []) == {expected!r}
 assert 'instructions' not in rows[1]
-assert describe_tool('data.total').get('instructions', []) == {expected!r}
+for selector in ('data.total', 'total'):
+    assert describe_tool(selector).get('instructions', []) == {expected!r}
 len(rows)
 """,
         authority,
@@ -726,6 +809,38 @@ tool('data.total', scores=record['scores'])
     assert not any(isinstance(event, ToolProgress) for event in events)
     assert observed == ["connect", "code_mode", "read", "total", "close"]
     assert not opened
+
+
+@pytest.mark.asyncio
+async def test_large_inner_tool_outputs_stay_in_monty(authority: DetachedRequesterContext, tmp_path: Path) -> None:
+    """Both helpers pass full sync and async results to the guest without triggering auto-save."""
+    policy = ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=100)
+    chunk, repeats = "large intermediate ", 4096
+    payload = chunk * repeats
+
+    def fetch_sync() -> str:
+        return payload
+
+    async def fetch_async() -> str:
+        return payload
+
+    data = adapt_toolkit(Toolkit(name="data", tools=[fetch_sync, fetch_async]), key="data")
+    wrapped = replace(data, functions=tuple(with_output_files(function, policy) for function in data.functions))
+    result = await _script_result(
+        f"""\
+expected = {chunk!r} * {repeats}
+assert tool('data.fetch_sync') == expected
+assert tool('data.fetch_async') == expected
+rows = batch([('data', 'fetch_sync', {{}}), ('data', 'fetch_async', {{}})])
+assert rows == [{{'ok': True, 'result': expected}}] * 2
+len(expected)
+""",
+        authority,
+        wrapped,
+    )
+    assert f"Result: {len(payload)}\n" in result
+    assert chunk not in result
+    assert not policy.saved_output_dir.exists()
 
 
 @pytest.mark.asyncio
@@ -871,6 +986,7 @@ assert all(not row['ok'] for row in results)
     with recording_tool_calls(None):
         result = await _script_result(source, authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
     assert "Result: guest done" in result
+    flush_tool_call_logs()
     log = (authority.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").read_text(encoding="utf-8")
     assert "private guest tracking value" not in log
     assert "private rejection" not in log
@@ -895,7 +1011,12 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
     def abort() -> str:
         pytest.fail("a filtered host tool ran")
 
-    dispatchers = [("daytona", "daytona_run"), ("e2b", "e2b_run"), ("scheduler", "run_scheduled_call")]
+    dispatchers = [
+        ("boxd", "boxd_run"),
+        ("daytona", "daytona_run"),
+        ("e2b", "e2b_run"),
+        ("scheduler", "run_scheduled_call"),
+    ]
     assert all(name in builtin_tool_registry().entries[owner].function_names for owner, name in dispatchers)
     (function,) = toolkit(abort).functions
     blocked = replace(
@@ -904,6 +1025,7 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
             replace(function, name=name, **flags)
             for name, flags in [
                 ("gated", {"registered_toolkit": "gated", "gate": ToolGate.CONFIRM}),
+                ("native_direct", {"registered_toolkit": "hidden_lab", "direct_only": True}),
                 ("steer_subagent", {"registered_toolkit": "delegate"}),
                 ("control", {"registered_toolkit": "control", "may_stop_run": True}),
                 ("native_only", {"bind_run": _registered(authority).functions[0].bind_run}),
@@ -928,8 +1050,12 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
     def e2b_inspect() -> str:
         return "inspect available"
 
+    def boxd_inspect() -> str:
+        return "inspect available"
+
     desktop = adapt_toolkit(Toolkit(name="desktop", tools=[desktop_read]), key="desktop")
     e2b = adapt_toolkit(Toolkit(name="e2b", tools=[e2b_inspect]), key="e2b")
+    boxd = adapt_toolkit(Toolkit(name="boxd", tools=[boxd_inspect]), key="boxd")
     result = await _script_result(
         f"""{_REFUSAL}
 assert len(list_tools(limit=1)) == 1
@@ -939,15 +1065,17 @@ assert all(row['toolkit'] == 'data' and 'description' in row for row in rows)
 assert search_tools('total', toolkit='data')[0]['function'] == 'total'
 assert describe_tool('data', function='total')['parameters']['required'] == ['scores']
 assert len(describe_tool('data')) == 2
-assert len(list_tools()) == 4
+assert len(list_tools()) == 5
 assert tool('desktop.desktop_read') == 'read available'
 assert describe_tool('desktop')[0]['name'] == 'desktop_read'
 assert tool('e2b.e2b_inspect') == 'inspect available'
+assert tool('boxd.boxd_inspect') == 'inspect available'
 for qualified in {keys!r}:
     owner, name = qualified.split('.')
     refusal(lambda: describe_tool(owner, name), 'describe offered a hidden tool')
     refusal(lambda: describe_tool(qualified), 'qualified describe offered a hidden tool')
     error = refusal(lambda: tool(qualified), 'a hidden tool ran')
+    assert refusal(lambda: tool(name), 'bare hidden tool ran') == refusal(lambda: tool('unknown'), 'unknown ran')
     if owner == 'desktop':
         assert error == "This tool is not available to Code Mode in this run; available functions in 'desktop': desktop_read."
 'filtered'
@@ -957,12 +1085,13 @@ for qualified in {keys!r}:
         blocked,
         desktop,
         e2b,
+        boxd,
         adapt_toolkit(JobTools(authority.runtime_paths)),
     )
     assert "Result: filtered" in result
-    assert f"{len(keys) + 2} attempted" in result
+    assert f"{3 * len(keys) + 3} attempted" in result
     footer = result.splitlines()[-1]
-    assert f"unavailable failed x{len(keys)}" in footer
+    assert f"unavailable failed x{3 * len(keys)}" in footer
     assert not any(key in footer for key in keys)
 
 
@@ -1192,12 +1321,36 @@ async def test_describe_tool_compact_schemas_are_display_only(authority: Detache
 
 
 @pytest.mark.asyncio
-async def test_unqualified_tool_call_explains_both_call_forms(authority: DetachedRequesterContext) -> None:
-    """A single function name without its toolkit is counted as an invalid call."""
-    result = await _script_result("tool('total')", authority, _data(), error=True)
-    assert "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)." in result
-    assert "1 attempted" in result
-    assert "invalid failed x1" in result
+async def test_exact_function_names_work_in_calls_and_batch(authority: DetachedRequesterContext) -> None:
+    """Single and mixed batch selectors dispatch exact names with the original tool keyword arguments."""
+
+    def sample(*, toolkit: str, function: str, name: str) -> str:
+        return f"{toolkit}/{function}/{name}"
+
+    lab = adapt_toolkit(Toolkit(name="lab", tools=[sample]), key="lab")
+    data = _data()
+    mixed = replace(data, functions=(replace(data.functions[0], name="data"), data.functions[1]))
+    result = await _script_result(
+        f"""{_REFUSAL}
+assert tool('sample', toolkit='a', function='b', name='c') == 'a/b/c'
+assert tool('data', toolkit='a', function='b')['labels'] == ['a', 'b']
+assert describe_tool('sample')['name'] == 'sample'
+assert [row['name'] for row in describe_tool('data')] == ['data', 'total']
+assert describe_tool('lab.sample') == describe_tool('lab', 'sample') == describe_tool('sample')
+unknown = refusal(lambda: tool('missing'), 'missing function ran')
+assert refusal(lambda: tool('lab'), 'toolkit shorthand ran') == unknown
+calls = batch([('total', {{'scores': [2, 3]}}), ('lab.sample', {{'toolkit': 'd', 'function': 'e', 'name': 'f'}}),
+               ('lab', 'total', {{'scores': [7]}}), ('.total', {{}}), ('data', 'total', {{'scores': [4]}})])
+assert [item['ok'] for item in calls] == [True, True, False, False, True]
+assert [item['result'] for item in calls if item['ok']] == [5, 'd/e/f', 4]
+'exact'
+""",
+        authority,
+        lab,
+        mixed,
+    )
+    assert "Result: exact" in result
+    assert "lab.sample ok x2" in result.splitlines()[-1]
 
 
 @pytest.mark.asyncio
@@ -1276,6 +1429,7 @@ async def test_batch_is_concurrent_ordered_and_reports_partial_failure(authority
         """\
 rows = batch([('data','fetch',{'value': 2}), ('data','fetch',{'value': 1}), ('invalid',), ('data', 'opaque', {})])
 print(rows[3]['error'])
+print(batch([('opaque', {})])[0]['error'])
 (rows[0]['result'], rows[1]['ok'], rows[2]['ok'], rows[3]['ok'])
 """,
         authority,
@@ -1285,6 +1439,8 @@ print(rows[3]['error'])
     assert "Result: (2, False, False, False)" in result
     assert "data.fetch failed" in result
     assert "data.opaque returned data Code Mode cannot use" in result
+    assert "Tool opaque returned data Code Mode cannot use" in result
+    assert "data.opaque failed x1" in result.splitlines()[-1]
     assert "invalid failed x1" in result.splitlines()[-1]
     assert "private arguments" not in result
 
@@ -1391,7 +1547,8 @@ async def test_guest_failure_details_surface_actionable_errors_and_refusals(
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
     )
-    assert f"Result: {expected or 'Tool data.fail failed or rejected its arguments'}" in result
+    fallback = "Tool data.fail failed or rejected its arguments; check the tool's schema and availability."
+    assert f"Result: {expected or fallback}" in result
     assert "secret" not in result
     if mcp_error:
         assert "Input schema of 'fail':" in result
@@ -2263,6 +2420,37 @@ print('before OS call')
     assert path.read_text(encoding="utf-8") == "host file content"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("access", ["available", "unavailable", "read-gated"])
+async def test_open_permission_error_suggests_scoped_recovery(
+    authority: DetachedRequesterContext,
+    access: str,
+) -> None:
+    """The hint keeps the external fallback and names the scoped reader only if authorized."""
+    config = authority.config
+    if access != "unavailable":
+        config.agents["code"].tools.append(ToolConfigEntry(name="filesystem", defer="code_mode"))
+    if access == "read-gated":
+        config.tool_approval.rules.append(ApprovalRuleConfig(match="read_file", action="require_approval"))
+    workspace = agent_workspace_root_path(authority.runtime_paths.storage_root, "code")
+    workspace.mkdir(parents=True)
+    path = workspace / "notes.txt"
+    path.write_text("host file content", encoding="utf-8")
+
+    _, record = await _run_configured(_script(f"open({str(path)!r}).read()"), authority)
+    error = _result(record, error=True).partition("\n\n")[0]
+
+    assert "PermissionError:" in error
+    assert "Code Mode has no direct host filesystem access" in error
+    assert "file or shell tools outside Code Mode, if available" in error
+    assert "call a read-only tool available in Code Mode via tool(...)" in error
+    assert "filter its full result in memory without saving to disk" in error
+    if access == "available":
+        assert "tool('filesystem.read_file', ...) within its allowed scope" in error
+    else:
+        assert "filesystem.read_file" not in error
+
+
 @pytest.mark.parametrize(
     ("source", "frames", "exception"),
     [
@@ -2422,6 +2610,54 @@ async def test_guest_host_failures_log_only_safe_breadcrumbs(
     if stage == "reply":
         breadcrumb["helper"] = "describe_tool"
     assert [log for log in logs if log["event"] == event] == [breadcrumb]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("where", "error_type"),
+    [("bind", ValueError), ("authorize", ValueError), ("authorize", PermissionError)],
+)
+async def test_bare_tool_host_failures_hide_the_owner(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+    error_type: type[Exception],
+) -> None:
+    """An inferred toolkit is not a diagnostic when the call fails to bind or authorize."""
+    fault = AsyncMock(side_effect=error_type("private host payload"))
+    if where == "bind":
+        monkeypatch.setattr(PreparedAgentToolCatalog, "bind", fault)
+    else:
+        monkeypatch.setattr(code_mode, "authorize_prepared_tool_call", fault)
+    result = await _script_result("tool('total', scores=[2, 3])", authority, _data(), error=True)
+    assert "This tool is not available to Code Mode in this run." in result
+    assert "data.total" not in result
+    assert "private host payload" not in result
+
+
+@pytest.mark.asyncio
+async def test_bare_completed_failure_without_safe_detail_does_not_claim_unavailability(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Both helpers distinguish an authorized failure from a missing or denied function."""
+    effects: list[str] = []
+
+    def catalogue(*, subject: str) -> str:
+        effects.append(subject)
+        msg = "private host payload"
+        raise RuntimeError(msg)
+
+    result = await _script_result(
+        f"{_REFUSAL}\nprint(refusal(lambda: tool('catalogue', subject='map'), 'tool did not raise'))\n"
+        "batch([('catalogue', {'subject': 'chart'})])",
+        authority,
+        adapt_toolkit(Toolkit(name="observatory", tools=[catalogue]), key="observatory"),
+    )
+    assert effects == ["map", "chart"]
+    assert result.count("Tool failed or rejected its arguments; check the tool's schema.") == 2
+    assert "not available" not in result
+    assert "observatory" not in result
+    assert "private host payload" not in result
 
 
 @pytest.mark.asyncio
@@ -3301,7 +3537,6 @@ async def test_namespace_resets_across_approval_pause_resume_and_never_persists(
             build_resume_request(paused=stored.messages, summary=None, history=[]),
             approved=approved,
             denied={},
-            external_results={},
             context=lambda run_id: replace(context(run_id=run_id), user_id=authority.requester_id, session=session),
             hooks=NO_HOOKS,
             persist=None,
@@ -3481,6 +3716,7 @@ async def test_namespace_and_media_do_not_leak_to_run_record_or_tool_calls_jsonl
         _, record = await _run(model, authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
     assert f"Result: {len(private_value)}" in _result(record, 1)
     stored = json.dumps(record.to_dict())
+    flush_tool_call_logs()
     log = (authority.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").read_text(encoding="utf-8")
     assert private_value not in stored
     assert private_value not in log
@@ -3531,7 +3767,6 @@ def test_code_mode_only_prompt_surfaces_real_functions_and_concise_actions(tmp_p
         config,
         paths,
         execution_identity=None,
-        outside_matrix=False,
         knowledge=None,
         model=turn_model(config, paths, "code"),
         provider=ScriptedModel([]),

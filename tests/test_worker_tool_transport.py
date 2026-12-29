@@ -37,14 +37,10 @@ from mindroom.workers.protocol import ExecuteResponse, LeaseRequest
 from tests.agent_tool_helpers import offered_function, run_offered, source_toolkit
 from tests.api.sandbox_runner_support import execute_call
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    call_proxy_sync_for_test,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    write_config_yaml,
-)
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
+from tests.support.plugins import write_config_yaml
+from tests.support.turn_inputs import call_proxy_sync_for_test
 from tests.test_agent_worker_routing import _create_routing_agent
 from tests.turn_model_helpers import turn_model
 from tests.workflow_helpers import NodeFailed, tool_args, workflow_stack
@@ -920,7 +916,7 @@ async def test_browser_primary_placement_binds_positional_arguments(
     ("arguments", "error"),
     [
         ({"target": "host", "node": "unsupported"}, "node parameter is not supported"),
-        ({"target": "desktop"}, "configured Matrix desktop device identity"),
+        ({"target": "desktop"}, "setup_required"),
     ],
 )
 async def test_browser_invalid_targets_fail_before_worker_lease(
@@ -934,7 +930,10 @@ async def test_browser_invalid_targets_fail_before_worker_lease(
         result = await run_offered(agent, "browser_read", {"action": "status", **arguments})
 
     assert result.is_error
-    assert error in result.content
+    if arguments["target"] == "desktop":
+        assert json.loads(result.content)["code"] == error
+    else:
+        assert error in result.content
 
 
 @pytest.mark.asyncio

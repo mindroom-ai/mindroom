@@ -31,12 +31,6 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.token_counting.counts import count
-from tests.conftest import (
-    install_model_providers,
-    loop_runs_while_blocked,
-    request_frame,
-    seed_session,
-)
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     RecordingCompactionLifecycle,
@@ -48,6 +42,10 @@ from tests.history_helpers import (
     completed_outcome,
 )
 from tests.providers.openai_family_support import responses_adapter
+from tests.support.common import loop_runs_while_blocked
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import request_frame
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -287,8 +285,8 @@ async def test_cancelling_history_sizing_preserves_durable_state(  # noqa: PLR09
     sized: list[ModelRequest] = []
 
     def controlled_request_tokens(self: ResponsesAdapter, request: ModelRequest, *, start: int = 0) -> int:
-        # A size of what messages add also sizes the request without them, which holds nothing to wait on.
-        if request.messages:
+        # Count only the actual summary, not its empty replay wrapper sized before generation.
+        if any("Greeting received." in message.get_content_string() for message in request.messages):
             sized.append(request)
         # The first size checks the new summary before it is stored; the sizing after the store is the one held.
         if len(sized) > 1:

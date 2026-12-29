@@ -6,25 +6,44 @@ import asyncio
 import json
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom import headless, logging_config, plugin_worker_services
+from mindroom import headless, logging_config, plugin_api, plugin_worker_services
+from mindroom.ai import ai_response
 from mindroom.constants import resolve_runtime_paths
-from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
+from mindroom.headless import HeadlessConfigError, HeadlessSession, run_turn, run_workflow, validate_config
 from mindroom.hooks.decorators import hook
+from mindroom.memory.contracts import MemoryBackendUnavailableError
 from mindroom.orchestration.entity_fleet import _FleetShutdown
-from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.orchestrator import _MultiAgentOrchestrator, _StagedPlugins
+from mindroom.plugin_api import RequestMessage, RequestToolCall
+from mindroom.session_storage.store import ConversationStore
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.plugin_identity import plugin_state_root
 from mindroom.tool_system.plugin_imports import PluginValidationError
+from mindroom.tool_system.runtime_context import emit_custom_event
 from mindroom.workflow_runs.models import WorkflowRunState
-from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.memory_plugin_support import LIFECYCLE_SOURCE, memory_events, write_memory_plugin
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.config_reload import initialize_from_config_file
+from tests.support.loop_hook_examples import (
+    FIRST_REQUEST,
+    NEXT_REQUEST,
+    assert_compacted_review,
+    capture_summary_provider,
+    loop_hook_examples,
+    review_steps,
+    summary_model,
+)
+from tests.support.turn_mocks import install_model_providers
 from tests.test_headless import _last_tool_result
 from tests.test_headless_mcp_minimal import _cli, _config, _forbidden
 from tests.test_plugins import _bump_mtime
@@ -33,11 +52,23 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.ai import TurnResult
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks.context import ToolEnvironmentContext, ToolResultTransformContext
+    from mindroom.hooks.context import (
+        AfterAnswerContext,
+        BeforeRequestContext,
+        CustomEventContext,
+        ToolAfterCallContext,
+        ToolBeforeBatchContext,
+        ToolBeforeCallContext,
+        ToolEnvironmentContext,
+        ToolResultTransformContext,
+    )
     from mindroom.mcp.manager import MCPServerManager
+    from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.tool_system.registry import ToolRegistry
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 pytestmark = pytest.mark.asyncio
 
@@ -231,6 +262,115 @@ async def active(ctx):
     assert all(entry.plugin_name == "greet" for entry in base.hooks_for("tool:result_transform"))
 
 
+async def test_headless_subagent_custom_events_require_child_tool_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A direct child inherits the turn's attribution and tool filter, but not its emission scope."""
+    provider = ScriptedProvider([[("run_subagent", {"agent_name": "coder", "task": "Greet"})], [("greet", {})]])
+    provider.install(monkeypatch)
+
+    async def filtered_response(
+        turn: ResponseTurnContext,
+        paths: RuntimePaths,
+        config: Config,
+        *,
+        sinks: TurnSinks,
+        on_update: None,
+    ) -> TurnResult:
+        turn = replace(turn, tool_function_filter=lambda function: function.name != "calculate")
+        return await ai_response(turn, paths, config, sinks=sinks, on_update=on_update)
+
+    monkeypatch.setattr(headless, "ai_response", filtered_response)
+    event = "greet:delegated_tool"
+    correlations: dict[str, str] = {}
+    events: list[tuple[object, str]] = []
+    rejected: list[bool] = []
+
+    @hook(event)
+    async def observe(ctx: CustomEventContext) -> None:
+        events.append((ctx.payload["phase"], ctx.correlation_id))
+
+    @hook("tool:before_batch")
+    async def plan(ctx: ToolBeforeBatchContext) -> None:
+        if any(call.tool_name == "greet" for call in ctx.calls):
+            correlations["child"] = ctx.correlation_id
+            with pytest.raises(RuntimeError, match="requires an active tool call or external tool-hook phase"):
+                await emit_custom_event("greet", event, {"phase": "child batch"})
+            rejected.append(True)
+
+    @hook("tool:before_call")
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            correlations["parent"] = ctx.correlation_id
+        elif ctx.tool_name == "greet":
+            await emit_custom_event("greet", event, {"phase": "child call"})
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            await emit_custom_event("greet", event, {"phase": "parent call"})
+
+    result = await run_turn(
+        _config_for(_plugin(tmp_path / "greet"), "calculator", delegate_to=["coder"]),
+        agent="coder",
+        prompt="go",
+        storage=tmp_path / "state",
+        hooks=[plan, before, after, observe],
+    )
+
+    assert result.completed
+    assert correlations["child"] == correlations["parent"]
+    child_tools = offered_tools(provider.requests[1])
+    assert "greet" in child_tools
+    assert "calculate" not in child_tools
+    assert events == [("child call", correlations["child"]), ("parent call", correlations["parent"])]
+    assert rejected == [True]
+
+
+async def test_task_inheriting_tool_hook_scope_cannot_emit_after_headless_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A task started by a tool hook loses its ability to emit when the tool call exits."""
+    ScriptedProvider([[("greet", {})]]).install(monkeypatch)
+    release = asyncio.Event()
+    seen: list[bool] = []
+    rejected: list[RuntimeError] = []
+
+    @hook("greet:late_event")
+    async def observe(ctx: CustomEventContext) -> None:
+        seen.append(ctx.is_active())
+
+    async def emit_later() -> None:
+        await release.wait()
+        try:
+            await emit_custom_event("greet", "greet:late_event", {})
+        except RuntimeError as error:
+            rejected.append(error)
+
+    async with asyncio.TaskGroup() as tasks:
+
+        @hook("tool:after_call")
+        async def spawn(ctx: ToolAfterCallContext) -> None:
+            if ctx.tool_name == "greet":
+                tasks.create_task(emit_later())
+
+        result = await run_turn(
+            _config_for(_plugin(tmp_path / "greet")),
+            agent="coder",
+            prompt="go",
+            storage=tmp_path / "state",
+            hooks=[spawn, observe],
+        )
+        assert result.completed
+        release.set()
+
+    assert not seen
+    [error] = rejected
+    assert "requires an active tool call or external tool-hook phase" in str(error)
+
+
 @pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
 async def test_workflow_tool_veto_and_agent_nodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Workflow hooks can veto script tools before effects and also run in both kinds of agent node."""
@@ -238,11 +378,28 @@ async def test_workflow_tool_veto_and_agent_nodes(tmp_path: Path, monkeypatch: p
     provider = ScriptedProvider([[("greet", {})], "standard done", _bash_call(), "minimal done"])
     provider.install(monkeypatch)
     marker = tmp_path / "blocked"
+    events: list[tuple[object, str | None]] = []
+
+    @hook("greet:workflow_tool")
+    async def observe(ctx: CustomEventContext) -> None:
+        events.append((ctx.payload["phase"], ctx.room_id))
+
+    @hook("tool:before_call")
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            await emit_custom_event("greet", "greet:workflow_tool", {"phase": "before"})
+
+    @hook("tool:after_call")
+    async def after(ctx: ToolAfterCallContext) -> None:
+        if ctx.tool_name == "run_subagent":
+            await emit_custom_event("greet", "greet:workflow_tool", {"phase": "after"})
+
     result = await run_workflow(
         _config_for(_plugin(tmp_path / "greet"), "workflow", "shell"),
         agent="coder",
         storage=tmp_path / "state",
         args={"marker": str(marker)},
+        hooks=[before, after, observe],
         source="""\
 from mindroom.workflow import ToolError, agent, tool
 
@@ -259,6 +416,7 @@ def main(args):
     assert isinstance(result.result, list)
     assert "marker writes are blocked" in str(result.result[0])
     assert result.result[1:] == ["greet:hello", "standard done", "minimal done"]
+    assert events == [("before", None), ("after", None)] * 2
     assert all("greet:hello" in _last_tool_result(provider.requests[i]) for i in (1, 3))
     for request in provider.requests[::2]:
         assert any("sample-skill" in str(message.content) for message in request.messages)
@@ -419,8 +577,15 @@ async def test_orchestrator_shutdown_releases_plugin_ownership(
     config = validate_config(data, agent="coder", storage=tmp_path)
     daemon = _MultiAgentOrchestrator(paths, config=config)
     generation = plugins.prepare_plugins(config, paths)
-    daemon._commit_plugins(generation, config, daemon.plugin_watch.capture(config))
+    daemon._commit_plugins(_StagedPlugins(generation, daemon.plugin_watch.capture(config)), config)
     assert plugins._PUBLISHED is generation
+
+    worker_data = _config_for(_plugin(tmp_path / "chime"))
+    worker_config = validate_config(worker_data, agent="coder", storage=tmp_path)
+    refreshed = plugins.refresh_plugins(worker_config, paths).generation
+    assert refreshed is not generation
+    assert refreshed.primary_owned
+    assert {tmp_path / "greet", tmp_path / "chime"} == refreshed.plugins.keys()
 
     during_stop = []
     stop = daemon._tool_job_runtime.stop
@@ -436,18 +601,35 @@ async def test_orchestrator_shutdown_releases_plugin_ownership(
     await daemon.stop()
     if owns_resources:
         assert during_stop == []
-        assert plugins._PUBLISHED is generation
+        assert plugins._PUBLISHED is refreshed
         return
 
-    assert during_stop == [generation]
+    assert during_stop == [refreshed]
     assert not plugins._PUBLISHED.primary_owned
-    assert not generation.modules.keys() & plugins._canonical_plugin_modules().keys()
+    assert not refreshed.modules.keys() & plugins._canonical_plugin_modules().keys()
 
     provider = ScriptedProvider([[("chime", {})]])
     provider.install(monkeypatch)
-    result = await run_turn(_config_for(_plugin(tmp_path / "chime")), agent="coder", prompt="go", storage=tmp_path)
+    result = await run_turn(worker_data, agent="coder", prompt="go", storage=tmp_path)
     assert result.completed
     assert _last_tool_result(provider.requests[1]) == "chime:hello"
+
+
+async def test_releasing_previous_primary_keeps_new_primary_after_worker_refresh(tmp_path: Path) -> None:
+    """A newer primary publication can reuse the same modules but supersedes the old owner."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    config = validate_config(_config_for(_plugin(tmp_path / "greet")), agent="coder", storage=tmp_path)
+    previous = plugins.prepare_plugins(config, paths)
+    plugins.publish_plugins(previous)
+    current = replace(previous)
+    plugins.publish_plugins(current)
+    worker_config = validate_config(_config_for(_plugin(tmp_path / "chime")), agent="coder", storage=tmp_path)
+    refreshed = plugins.refresh_plugins(worker_config, paths).generation
+    assert refreshed is not current
+
+    plugins.release_plugins(previous)
+    assert plugins._PUBLISHED is refreshed
+    assert refreshed.primary_owned
 
 
 async def test_broken_optional_stays_unavailable_until_repaired(
@@ -522,7 +704,7 @@ async def test_required_live_load_rolls_back_modules_cache_and_tasks(
     ScriptedProvider().install(monkeypatch)
     await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
     before, modules = plugins._PUBLISHED, plugins._canonical_plugin_modules()
-    cache = dict(plugin_imports._MODULE_IMPORT_CACHE)
+    cache = dict(plugin_imports.MODULE_IMPORT_CACHE)
     source.write_text(
         source.read_text() + "\nimport asyncio\ntask = asyncio.create_task(asyncio.Event().wait(), name=__name__)\n",
     )
@@ -530,11 +712,11 @@ async def test_required_live_load_rolls_back_modules_cache_and_tasks(
         broken.read_text() + "\nif __name__.startswith('mindroom_plugin_'): raise RuntimeError('live failure')\n",
     )
     data["plugins"].append({"path": str(broken.parent), "required": True})
-    with pytest.raises(PluginValidationError, match=r"Required plugin .* failed to load: .*live failure"):
+    with pytest.raises(HeadlessConfigError, match=r"Required plugin .* failed to load: .*live failure"):
         await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
     assert plugins._PUBLISHED is before
     assert plugins._canonical_plugin_modules() == modules
-    assert cache == plugin_imports._MODULE_IMPORT_CACHE
+    assert cache == plugin_imports.MODULE_IMPORT_CACHE
     tasks = [task for task in asyncio.all_tasks() if task.get_name() in modules]
     assert len(tasks) == 1
     assert tasks[0].cancelling()
@@ -556,3 +738,351 @@ async def test_daemon_modules_and_worker_services_do_not_run(tmp_path: Path, mon
     assert result.completed
     assert not marker.exists()
     assert "Worker services are unavailable in headless runs." in _last_tool_result(provider.requests[1])
+
+
+def _memory_config(root: Path, name: str, *tools: str) -> dict[str, Any]:
+    return {
+        **_config(*tools, memory_backend="plugin:notes"),
+        "plugins": [{"path": str(root), "settings": {"name": name}}],
+    }
+
+
+async def test_headless_memory_is_private_even_with_shared_module(tmp_path: Path) -> None:
+    """The additive process generation holds only code, not either invocation's connections."""
+    root = write_memory_plugin(tmp_path / "notes", LIFECYCLE_SOURCE)
+    async with headless.HeadlessSession(_memory_config(root, "right"), agent="coder", storage=tmp_path) as right:
+        async with headless.HeadlessSession(_memory_config(root, "left"), agent="coder", storage=tmp_path) as left:
+            left_view = left._require_open().authority.plugins
+            right_view = right._require_open().authority.plugins
+            assert left_view is not None
+            assert right_view is not None
+            assert left_view.generation.memory is not None
+            assert right_view.generation.memory is not None
+            assert left_view.generation.memory is not right_view.generation.memory
+            assert left_view.memory_factories()["notes"][1] is right_view.memory_factories()["notes"][1]
+            assert plugins._PUBLISHED.memory is None
+        assert left_view.generation.memory.retired
+        assert right_view.generation.memory.backend("notes", right_view)
+        assert memory_events(tmp_path) == ["import:notes", "open:right", "open:left", "close:left"]
+    assert memory_events(tmp_path)[-1] == "close:right"
+
+
+async def test_headless_memory_unwinds_failed_setup(tmp_path: Path) -> None:
+    """Later setup failures close storage; outages and invalid providers give distinct, safe diagnostics."""
+    root = write_memory_plugin(tmp_path / "notes", LIFECYCLE_SOURCE)
+    data = _memory_config(root, "failed")
+    with (
+        patch.object(headless, "_headless_http_connections", side_effect=RuntimeError("setup")),
+        pytest.raises(RuntimeError, match="setup"),
+    ):
+        async with headless.HeadlessSession(data, agent="coder", storage=tmp_path):
+            pytest.fail("unreachable")
+    assert memory_events(tmp_path)[-2:] == ["open:failed", "close:failed"]
+    for failure, error in (("fail", MemoryBackendUnavailableError), ("missing_return", HeadlessConfigError)):
+        data["plugins"][0]["settings"] = {failure: True}
+        with pytest.raises(error, match="plugin:notes") as exc:
+            async with headless.HeadlessSession(data, agent="coder", storage=tmp_path):
+                pytest.fail("unreachable")
+        assert "private-value" not in str(exc.value)
+
+
+async def test_no_plugin_headless_session_does_not_retire_primary_memory(tmp_path: Path) -> None:
+    """The no-enabled-plugins fast path can hand back a view of the primary publisher."""
+    paths = test_runtime_paths(tmp_path)
+    write_memory_plugin(tmp_path / "notes", LIFECYCLE_SOURCE)
+    paths.config_path.write_text("plugins: [./notes]\nmemory: {backend: 'plugin:notes'}\n")
+    daemon = await initialize_from_config_file(paths)
+    try:
+        primary = plugins.config_plugins(daemon.config, paths)
+        async with headless.HeadlessSession(_config(), agent="coder", storage=tmp_path / "private") as session:
+            view = session._require_open().authority.plugins
+            assert view is not None
+            assert view.generation.memory is None
+        assert primary.generation is plugins._PUBLISHED
+        assert primary.generation.memory is not None
+        assert primary.generation.memory.backend("notes", primary)
+        assert "close:notes" not in memory_events(tmp_path)
+    finally:
+        await daemon.stop()
+    assert memory_events(tmp_path).count("close:notes") == 1
+
+
+@pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
+async def test_workflow_owns_private_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standalone workflow authority spans one activation, without publishing the owner."""
+    monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "local")
+    root = write_memory_plugin(tmp_path / "notes", LIFECYCLE_SOURCE)
+    result = await run_workflow(
+        _memory_config(root, "workflow", "workflow"),
+        agent="coder",
+        storage=tmp_path / "state",
+        source="def main(args): return 'done'",
+    )
+    assert result.state == WorkflowRunState.COMPLETED, result.error
+    assert memory_events(tmp_path) == ["import:notes", "open:workflow", "close:workflow"]
+    assert plugins._PUBLISHED.memory is None
+
+
+@pytest.mark.parametrize("mode", ["standard", "minimal", "delegated", "workflow"])
+async def test_turn_hooks_run_as_the_configured_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Both hooks follow agent identity through each kind of headless loop."""
+    agent = "helper" if mode == "delegated" else "coder"
+    tools = {"minimal": ["shell"], "workflow": ["workflow"]}.get(mode, [])
+    config = _config(*tools, delegate_to=[agent] if mode == "delegated" else [])
+    turns = [answer("finished")]
+    if mode == "delegated":
+        config["agents"][agent] = {"display_name": "Helper", "model": "default", "tools": []}
+        turns = [calls(tool_call("run_subagent", "child", agent_name=agent, task="Ask")), *turns, answer("parent")]
+    model = ScriptedModel(turns)
+    install_model_providers(monkeypatch, {"default": model})
+    seen: list[tuple[str, str]] = []
+    identities: list[ToolExecutionIdentity | None] = []
+
+    @hook("turn:before_request", agents=[agent])
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        seen.append(("before", ctx.agent_name))
+        identities.append(plugin_api.current_execution_identity())
+        return (*ctx.messages, RequestMessage(role="user", text="Plugin input"))
+
+    @hook("turn:after_answer", agents=[agent])
+    async def finished(ctx: AfterAnswerContext) -> None:
+        seen.append((ctx.answer, ctx.agent_name))
+
+    options = {"agent": "coder", "storage": tmp_path, "hooks": [rewrite, finished], "requester_id": "@alice:localhost"}
+    if mode == "workflow":
+        result = await run_workflow(
+            config,
+            source="from mindroom.workflow import agent\ndef main(args):\n    return agent('Ask')\n",
+            **options,
+        )
+        assert result.state == WorkflowRunState.COMPLETED, result.error
+    else:
+        reply = await run_turn(config, prompt="Ask", minimal=mode == "minimal", **options)
+        assert reply.completed
+    assert seen == [("before", agent), ("finished", agent)]
+    [identity] = identities
+    assert identity is not None
+    assert (identity.agent_name, identity.requester_id) == (agent, "@alice:localhost")
+    assert [request.messages[-1].content == "Plugin input" for request in model.requests] == (
+        [False, True, False] if mode == "delegated" else [True]
+    )
+
+
+@pytest.mark.parametrize("failure", ["raise", "timeout", "invalid", "orphan_call", "orphan_result", "none"])
+async def test_request_rewrites_chain_without_changing_the_next_turn(  # noqa: C901 - plugin failure cases
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Each failed rewrite preserves the previous rewrite; stored conversation retains the original prompt."""
+    model = ScriptedModel([answer("first"), answer("second")])
+    install_model_providers(monkeypatch, {"default": model})
+    originals: list[tuple[str, ...]] = []
+
+    @hook("turn:before_request", priority=10)
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...] | None:
+        originals.append(tuple(message.text for message in ctx.messages))
+        if len(originals) == 1:
+            return (*ctx.messages[:-1], replace(ctx.messages[-1], text="changed"))
+        return None
+
+    @hook("turn:before_request", priority=20, timeout_ms=5)
+    async def bad(ctx: BeforeRequestContext) -> object:
+        if ctx.messages[-1].text != "changed":
+            return None
+        if failure == "raise":
+            raise ValueError(ctx.messages[-1].text)
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "invalid":
+            return "not a sequence of messages"
+        if failure == "orphan_call":
+            call = RequestToolCall(id="one", name="read", arguments="{}")
+            return (*ctx.messages, RequestMessage(role="assistant", tool_calls=(call,)))
+        if failure == "orphan_result":
+            return (*ctx.messages, RequestMessage(role="tool", tool_call_id="one", text="found"))
+        return None
+
+    @hook("turn:before_request", priority=30)
+    async def chain(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...] | None:
+        if ctx.messages[-1].text == "changed":
+            return (*ctx.messages[:-1], replace(ctx.messages[-1], text="changed twice"))
+        return None
+
+    async with HeadlessSession(_config(), agent="coder", hooks=[rewrite, bad, chain]) as session:
+        assert (await session.send("original")).text == "first"
+        assert (await session.send("follow-up")).text == "second"
+    assert model.requests[0].messages[-1].content == "changed twice"
+    assert originals[1][-3:] == ("original", "first", "follow-up")
+    assert [m.content for m in model.requests[1].messages[-3:]] == ["original", "first", "follow-up"]
+
+
+@pytest.mark.parametrize("plugin", ["observe", "append", "failed_summary", "blank_summary"])
+async def test_rewrite_observes_history_outside_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plugin: str,
+) -> None:
+    """A hook sees restored history, but cannot send it back oversized if it leaves it intact."""
+    seen: list[str] = []
+    sizes: list[tuple[int | None, int]] = []
+
+    @hook("turn:before_request", priority=10)
+    async def see(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...] | None:
+        sizes.append((ctx.token_limit, await ctx.count_tokens()))
+        seen.extend(message.text for message in ctx.messages)
+        if plugin == "append":
+            return (*ctx.messages, RequestMessage(role="user", text="Read carefully."))
+        return None
+
+    async def fail() -> None:
+        msg = "Summary provider unavailable"
+        raise RuntimeError(msg)
+
+    config = _config(compaction={"enabled": False, "reserve_tokens": 1024})
+    config["agents"]["general"] = config["agents"].pop("coder")
+    config["models"]["default"]["context_window"] = 3072
+    uses_summary = plugin in {"failed_summary", "blank_summary"}
+    if uses_summary:
+        source = _plugin(tmp_path / "example", mindroom_plugin_api="1.73")
+        source.write_text(loop_hook_examples())
+        config["plugins"] = [{"path": str(source.parent), "required": True}]
+    helper = ScriptedModel([answer(" \n ") if plugin == "blank_summary" else [Await(fail)]])
+    monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args, **_kwargs: helper)
+    long_answer = "Review passed. " + "old answer " * 6000
+    model = ScriptedModel([answer(long_answer, chunk=len(long_answer)), answer("Review passed.")])
+    install_model_providers(monkeypatch, {"default": model})
+    storage = tmp_path / "state"
+    async with HeadlessSession(config, agent="general", storage=storage, hooks=[see]) as session:
+        assert (await session.send("start")).completed
+        assert (await session.send("follow-up")).completed
+    assert len(sizes) == 2
+    assert all(limit == 2048 and size > 0 for limit, size in sizes)
+    assert long_answer in seen
+    assert len(helper.requests) == int(uses_summary)
+    if uses_summary:
+        assert not list(plugin_state_root(storage, "example").glob("*.json"))
+    assert [m.authored_text() for m in model.requests[-1].messages if m.role != "system"] == ["follow-up"]
+
+
+@pytest.mark.parametrize("limit", ["finish", "model", "tool", "goal"])
+async def test_after_answer_continuations_respect_decisions_and_caps(
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+) -> None:
+    """A continuation can ask again, but cannot exceed the model or tool request allowance."""
+    model = ScriptedModel([answer("progress"), answer("finished"), answer("extra")])
+    install_model_providers(monkeypatch, {"default": model})
+    seen: list[int] = []
+    answers: list[tuple[str, str]] = []
+
+    @hook("turn:after_answer")
+    async def decide(ctx: AfterAnswerContext) -> None:
+        answers.append((ctx.messages[-1].text, ctx.answer))
+        seen.append(ctx.continuations)
+        if limit == "goal" or (limit == "finish" and ctx.continuations == 1):
+            ctx.stop()
+        else:
+            ctx.continue_with("Keep working")
+
+    result = await run_turn(
+        _config(**({"max_tool_calls_per_turn": 1} if limit == "tool" else {})),
+        agent="coder",
+        prompt="Start",
+        hooks=[decide],
+        goal=limit == "goal",
+        max_model_calls=2 if limit == "model" else None,
+    )
+    requests = {"finish": 2, "model": 2, "tool": 3, "goal": 1}[limit]
+    assert result.model_calls == requests
+    assert seen == ([0, 1] if limit in {"finish", "tool"} else [0])
+    assert all(last == answer_text for last, answer_text in answers)
+    if requests > 1:
+        assert "Keep working" in model.requests[1].messages[-1].authored_text()
+
+
+@pytest.mark.parametrize("split_second_fold", [False, True], ids=["single-part", "two-parts"])
+async def test_docs_loop_plugins_in_headless_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    split_second_fold: bool,
+) -> None:
+    """Load the published examples as a plugin and keep their summary cost out of the goal reply."""
+    source = _plugin(tmp_path / "example", mindroom_plugin_api="1.73")
+    source.write_text(loop_hook_examples())
+    config = _config(compaction={"enabled": False, "reserve_tokens": 1024})
+    config["agents"]["general"] = config["agents"].pop("coder")
+    config["plugins"] = [{"path": str(source.parent), "required": True}]
+    config["models"]["default"]["context_window"] = 4096
+    model = ScriptedModel(review_steps(split_second_fold=split_second_fold))
+    helper = summary_model(split_second_fold=split_second_fold)
+    install_model_providers(monkeypatch, {"default": model})
+    identities: list[tuple[str, str | None] | None] = []
+    monkeypatch.setattr(plugin_api, "build_model_provider", capture_summary_provider(helper, identities))
+
+    async def echo(text: str) -> str:
+        """Return the supplied text."""
+        return text
+
+    async with HeadlessSession(
+        config,
+        agent="general",
+        storage=tmp_path / "state",
+        toolkits=[Toolkit(name="readings", tools=[echo])],
+        goal=True,
+        requester_id="@alice:localhost",
+    ) as session:
+        result = await session.send(FIRST_REQUEST)
+        next_result = await session.send(NEXT_REQUEST)
+    assert identities == [("general", "@alice:localhost")] * 2
+    assert result.completed
+    assert next_result.completed
+    assert (result.model_calls, next_result.model_calls) == (5, 1)
+    assert_compacted_review(model.requests, helper, split_second_fold=split_second_fold)
+
+
+@pytest.mark.parametrize("action", ["steer", "interrupt"])
+async def test_after_answer_delivers_control_received_during_the_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A late Steer beats the hook's stop, and a late Stop leaves no unsent notice in history."""
+    entered, released = asyncio.Event(), asyncio.Event()
+    model = ScriptedModel([answer("Draft"), answer("Updated")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    @hook("turn:after_answer")
+    async def hold(ctx: AfterAnswerContext) -> None:
+        if ctx.answer != "Draft":
+            return
+        entered.set()
+        await released.wait()
+        if action == "steer":
+            ctx.stop()
+        else:
+            ctx.continue_with("Unsent plugin instruction")
+
+    async with HeadlessSession(_config(), agent="coder", storage=tmp_path, hooks=[hold]) as session:
+        task = asyncio.create_task(session.send("Write a draft"))
+        await asyncio.wait_for(entered.wait(), 10)
+        if action == "steer":
+            session.steer("Use the latest notes")
+        else:
+            assert session.interrupt()
+        released.set()
+        result = await task
+        if action == "steer":
+            assert result.model_calls == 2
+            assert not result.undelivered_steers
+            assert "Use the latest notes" in model.requests[1].messages[-1].authored_text()
+        else:
+            assert result.stop_reason == "interrupted"
+            store = ConversationStore(tmp_path / "agent_state/agents/coder/sessions/coder.db", read_only=True)
+            [run] = store.list_runs(session.session_id)
+            assert all("Unsent plugin instruction" not in m.authored_text() for m in run.messages)
+            assert (await session.send("New question")).completed
+            assert not any("Unsent plugin instruction" in m.authored_text() for m in model.requests[1].messages)

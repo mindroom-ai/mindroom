@@ -1,4 +1,4 @@
-"""The whole requests a conversation that holds its system prompt sends, as OpenRouter receives them for Claude."""
+"""The whole requests a conversation that holds its system prompt sends, as Claude receives them."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
+import httpx2
 import pytest
 
 from mindroom.ai import ai_response
@@ -19,32 +20,41 @@ from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.history.request_size import RequestSize, RequestSizer
+from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.media import Image
+from mindroom.llm.media import Audio, Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, TurnCompleted, complete
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.media_inputs import MediaInputs
+from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, after_checkpoint_state
 from mindroom.participation import ParticipationGate
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import compose, prompt_hold
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.skill_learning.capture import SkillReviewCapture
-from mindroom.skill_learning.reviewer import review_conversation
-from mindroom.skill_learning.tools import ReviewProgress
-from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.approval_continuation_helpers import RECEIPT_CALLS
-from tests.conftest import bind_runtime_paths, install_model_providers, make_turn_context
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import _make_config, compact_runs
-from tests.providers.golden_support import Wire, pipeline_provider, sse_response
+from tests.providers.anthropic_family_support import (
+    claude_message,
+    claude_turn,
+    native_settings,
+    provider_for,
+    route_provider,
+    sse_reply,
+)
+from tests.providers.golden_support import Wire, httpx2_transport, pipeline_provider, sse_response
 from tests.providers.openai_family_support import openai_family_adapter
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.test_agent_turn_runtime import _Reply, _respond, probe  # noqa: F401 - ``probe`` is a fixture
 from tests.test_agent_turn_runtime import _reply as _scripted_reply
 from tests.test_approval_turn_continuation import (
@@ -54,16 +64,22 @@ from tests.test_approval_turn_continuation import (
     _identity,
     _usage_config,
 )
+from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, StreamEvent
     from mindroom.response_turn import PausedAttempt, ResponseTurnContext
+    from tests.providers.golden_support import SentRequest
 
-_OPUS = "anthropic/claude-opus-5.5"
+_DIRECT = ("anthropic", "vertexai_claude", "bedrock_claude")
+_DIRECT_OPUS = "claude-opus-5-6"
+_CACHE = {"cache_system_prompt": True, "extended_cache_time": True}
+_THINKING = {"type": "thinking", "thinking": "Weather first.", "signature": "c2lnbmVk"}
+_OPUS = "anthropic/claude-opus-5.6"
 _HAIKU = "anthropic/claude-haiku-5.5"
 _HEADER = "MindRoom system prompt update."
 _AMBER = "- End every reply with AMBER."
@@ -122,10 +138,11 @@ def _extends(later: dict[str, Any], earlier: dict[str, Any], reply: dict[str, An
     assert {key: item for key, item in _plain(later).items() if key != "messages"} == {
         key: item for key, item in _plain(earlier).items() if key != "messages"
     }
-    before = [*_plain(earlier["messages"]), reply]
+    before = _plain(earlier["messages"])
     after = _plain(later["messages"])
     assert json.dumps(after[: len(before)]) == json.dumps(before)
-    return after[len(before) :]
+    assert after[len(before)] == reply
+    return after[len(before) + 1 :]
 
 
 @dataclass
@@ -150,35 +167,44 @@ class _Conversation:
     ) -> _Conversation:
         """Start a conversation whose agent inlines its workspace's ``AGENTS.md`` and may use a calculator."""
         extra = {"api_key": "test-key"}
-        if provider == "openrouter":
-            extra.update(cache_system_prompt=True, extended_cache_time=True)
+        if provider in (*_DIRECT, "openrouter"):
+            extra.update(_CACHE)
         model = ModelConfig(provider=provider, id=model_id, extra_kwargs=extra, context_window=200_000)
         config, runtime_paths = _make_config(tmp_path, models={"default": model})
         config.agents["test_agent"].tools = ["calculator"]
         config.agents["test_agent"].context_files = ["AGENTS.md"]
         config.memory.backend = "file"
-        conversation = cls(config, runtime_paths, Wire(*(replies or (_answer(),))))
+        conversation = cls(config, runtime_paths, Wire(*(replies or (_default_answer(provider),))))
         conversation.write_rules(_AMBER)
         conversation.memory.write_text("# Memory\nFact one.\n", encoding="utf-8")
         conversation.install(monkeypatch)
         return conversation
 
-    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def install(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        observe: Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]] | None = None,
+    ) -> None:
         """Build the conversation's model as the registry does, with its HTTP traffic answered by the wire."""
-        builds: list[ModelProvider] = []
 
         def build(config: Config, _paths: object, model_name: str = "default", **_kwargs: object) -> ModelProvider:
             model = config.models[model_name].model_dump(exclude_none=True)
             root = Path(tempfile.mkdtemp(dir=self.runtime_paths.storage_root))
-            builds.append(pipeline_provider(openai_family_adapter(model, root, self.respond)))
-            return builds[-1]
+            adapter = (
+                provider_for(model, root, httpx2.AsyncClient(transport=httpx2_transport(self.respond)))
+                if model["provider"] in _DIRECT
+                else openai_family_adapter(model, root, self.respond)
+            )
+            provider = pipeline_provider(adapter)
+            return provider if observe is None else WrappedProvider(provider, observe)
 
         monkeypatch.setattr(provider_registry, "build_model_provider", build)
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         """Answer with the next scripted reply, or ``ok`` once they ran out."""
         if len(self.wire.replies) == 1:
-            self.wire.replies.append(_answer())
+            self.wire.replies.append(_default_answer(self.config.models["default"].provider))
         return self.wire.respond(request)
 
     @property
@@ -253,16 +279,149 @@ def _assistant(text: str = "ok") -> dict[str, Any]:
 
 
 def _system_texts(body: dict[str, Any]) -> list[str]:
-    return [part["text"] for part in body["messages"][0]["content"]]
+    return [part["text"] for part in (body["system"] if "system" in body else body["messages"][0]["content"])]
+
+
+def _default_answer(provider: str) -> httpx.Response:
+    return sse_reply(_assistant()["content"]) if provider in _DIRECT else _answer()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("full_turn", [False, True], ids=["batch drop", "combined limit"])
+async def test_viewed_pictures_extend_a_warm_hold_until_one_batch_is_dropped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    full_turn: bool,
+) -> None:
+    """Keep the prompt update anchored after a viewed picture until the next batch drop."""
+    conversation = _Conversation.start(tmp_path, monkeypatch)
+    conversation.config.agents["test_agent"].tools = ["attachments"]
+    (conversation.workspace / "diagram.png").write_bytes(image_bytes())
+
+    async def view(index: int, pictures: int = 1) -> list[dict[str, Any]]:
+        function = {"name": "view_file", "arguments": json.dumps({"path": "diagram.png"})}
+        call = {"index": 0, "type": "function", "function": function}
+        conversation.wire.replies = [
+            *(
+                _reply({"tool_calls": [{**call, "id": f"view-{index}-{slot}"}]}, "tool_calls")
+                for slot in range(pictures)
+            ),
+            _answer(),
+        ]
+        return await conversation.turn(f"Look at diagram {index}.")
+
+    def count_pictures(body: dict[str, Any]) -> int:
+        return json.dumps(body["messages"]).count("data:image/png;base64,")
+
+    if full_turn:
+        # Eighteen earlier views fold to the history limit of eight.
+        await view(1, pictures=9)
+        await view(2, pictures=9)
+        requests = await view(3, pictures=12)
+        assert [count_pictures(body) for body in requests] == list(range(8, 21))
+        return
+
+    _, last = await view(1)
+    assert count_pictures(last) == 1
+    conversation.write_rules(_VIOLET)
+    for index in range(2, 9):
+        first, final = await view(index)
+        _extends(first, last, _assistant())
+        assert len(_updates(final)) == 1
+        assert count_pictures(final) == index
+        last = final
+
+    _, ninth = await view(9)
+    assert count_pictures(ninth) == 9
+    # The ninth view is first included in the fold when the next turn replays it.
+    replayed, tenth = await view(10)
+    assert count_pictures(replayed) == 4
+    assert json.dumps(replayed["messages"]).count("omitted from replay") == 5
+    assert count_pictures(tenth) == 5
+    [next_turn] = await conversation.turn("Describe what you can still see.")
+    _extends(next_turn, tenth, _assistant())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "model_id"), [("anthropic", _DIRECT_OPUS), ("openrouter", "example/listener")])
+@pytest.mark.parametrize("file_disappears", [False, True])
+async def test_voice_replay_extends_the_last_request_and_keeps_its_usage_anchor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model_id: str,
+    file_disappears: bool,
+) -> None:
+    """The first request can hear the clip; later requests agree on what they send and size."""
+    claude = provider == "anthropic"
+    arguments = {"action": "add", "a": 2, "b": 3}
+    tool_use = {"type": "tool_use", "id": "call_1", "name": "calculate", "input": arguments}
+    chat_call = {
+        "index": 0,
+        "type": "function",
+        "id": "call_1",
+        "function": {"name": "calculate", "arguments": json.dumps(arguments)},
+    }
+    call = (
+        sse_reply([tool_use], stop_reason="tool_use") if claude else _reply({"tool_calls": [chat_call]}, "tool_calls")
+    )
+    conversation = _Conversation.start(tmp_path, monkeypatch, call, provider=provider, model_id=model_id)
+    seen = _observe_last_request(conversation, monkeypatch)
+    wav = b"RIFF....WAVE"
+    path = tmp_path / "voice.wav"
+    path.write_bytes(wav)
+    clip = Audio(filepath=str(path), format="wav") if file_disappears else Audio(content=wav, format="wav")
+
+    initial, final = await conversation.turn("What is my voice note asking?", media=MediaInputs(audio=(clip,)))
+    marker = "[Inline media unavailable for this model]" if claude else "[Earlier inline audio omitted]"
+    assert ("input_audio" in json.dumps(initial)) is not claude
+    assert (marker in json.dumps(initial)) is claude
+    assert marker in json.dumps(final)
+    assert "input_audio" not in json.dumps(final)
+    hold = conversation.hold.read_bytes() if claude else None
+    if not claude:
+        first_model, first_answered = seen[0]
+        first_request = replace(first_answered, messages=first_answered.messages[:-1])
+        different = replace(clip, filepath=None, content=b"RIFF different WAVE")
+        changed = replace(
+            first_request,
+            messages=[
+                replace(message, audio=[different]) if message.audio else message for message in first_request.messages
+            ],
+        )
+        assert request_prefixes(first_model, first_request)[-1] != request_prefixes(first_model, changed)[-1]
+    if file_disappears:
+        path.unlink()
+    [replayed] = await conversation.turn("Now explain your answer.")
+    if claude:
+        assert _plain(replayed["system"]) == _plain(final["system"])
+        assert conversation.hold.read_bytes() == hold
+    _extends(replayed, final, _assistant() if claude else {"role": "assistant", "content": "ok"})
+    model, answered = seen[-1]
+    request = replace(answered, messages=answered.messages[:-1])
+    assert any(message.audio for message in request.messages if message.from_history)
+    anchor = RequestSizer(model, provider).size(request).anchor_index
+    assert anchor == len(seen[-2][1].messages) - 1
+    larger = replace(
+        request,
+        messages=[
+            replace(message, audio=[Audio(id=clip.id, content=wav * 1024, format="wav")]) if message.audio else message
+            for message in request.messages
+        ],
+    )
+    assert model.request_tokens(request) == model.request_tokens(larger)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "model_id"), [("openrouter", _OPUS), ("anthropic", _DIRECT_OPUS)])
 async def test_an_edited_file_reaches_a_warm_conversation_as_one_system_message_after_its_input(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model_id: str,
 ) -> None:
     """The request after an edit repeats the one before it byte for byte and adds one system message in place."""
-    conversation = _Conversation.start(tmp_path, monkeypatch)
+    conversation = _Conversation.start(tmp_path, monkeypatch, provider=provider, model_id=model_id)
     [first] = await conversation.turn("First question")
     assert _AMBER in _system_texts(first)[0]
     assert _updates(first) == []
@@ -287,7 +446,11 @@ async def test_an_edited_file_reaches_a_warm_conversation_as_one_system_message_
         "```",
     ]
     # The cache ladder marks the held prompt and the newest input, never the update.
-    assert second["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    system = second["system"] if "system" in second else second["messages"][0]["content"]
+    assert system[0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    if provider == "anthropic":
+        assert json.dumps(second["system"]) == json.dumps(first["system"])
+        assert second["messages"][index] == {"role": "system", "content": update}
     assert "cache_control" in second["messages"][index - 1]["content"][0]
 
     # A turn without an edit tells nothing new, and the update stays where it was sent.
@@ -297,9 +460,32 @@ async def test_an_edited_file_reaches_a_warm_conversation_as_one_system_message_
 
 
 @pytest.mark.asyncio
-async def test_an_update_never_moves_within_a_tool_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("provider", "model_id"), [("openrouter", _OPUS), ("anthropic", _DIRECT_OPUS)])
+async def test_an_update_never_moves_within_a_tool_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model_id: str,
+) -> None:
     """Each request of the loop extends the one before it, signed reasoning included, around the update's one place."""
-    conversation = _Conversation.start(tmp_path, monkeypatch, _answer(), _call("call_1"), _call("call_2"), _answer("5"))
+
+    def call(call_id: str) -> httpx.Response:
+        if provider == "openrouter":
+            return _call(call_id)
+        tool_use = {"type": "tool_use", "id": call_id, "name": "add", "input": {"a": 2, "b": 3}}
+        return sse_reply([_THINKING, tool_use], stop_reason="tool_use")
+
+    final = sse_reply(_assistant("5")["content"]) if provider == "anthropic" else _answer("5")
+    conversation = _Conversation.start(
+        tmp_path,
+        monkeypatch,
+        _default_answer(provider),
+        call("call_1"),
+        call("call_2"),
+        final,
+        provider=provider,
+        model_id=model_id,
+    )
     [first] = await conversation.turn("First question")
     conversation.write_rules(_VIOLET)
     opening, after_one, after_two = await conversation.turn("Add two and three, twice.")
@@ -308,16 +494,185 @@ async def test_an_update_never_moves_within_a_tool_loop(tmp_path: Path, monkeypa
     assert index == len(opening["messages"]) - 1
     _extends(opening, first, _assistant())
     for later, earlier, call_id in ((after_one, opening, "call_1"), (after_two, after_one, "call_2")):
-        [called] = [message for message in later["messages"] if message.get("tool_calls", [{}])[0].get("id") == call_id]
-        assert called["reasoning_details"] == [_SIGNED]
+        called = later["messages"][len(earlier["messages"])]
         [result] = _extends(later, earlier, _plain(called))
-        assert (result["role"], result["tool_call_id"]) == ("tool", call_id)
+        if provider == "anthropic":
+            assert called["content"][0] == _THINKING
+            assert called["content"][1]["id"] == call_id
+            assert (result["role"], result["content"][0]["tool_use_id"]) == ("user", call_id)
+        else:
+            assert called["reasoning_details"] == [_SIGNED]
+            assert (result["role"], result["tool_call_id"]) == ("tool", call_id)
         assert _updates(later) == [(index, update)]
 
     # The next turn replays the loop with the update in place and adds none.
     [next_turn] = await conversation.turn("Third question")
     assert [message["role"] for message in _extends(next_turn, after_two, _assistant("5"))] == ["user"]
     assert _updates(next_turn) == [(index, update)]
+
+
+def _hold_request(path: Path) -> ModelRequest:
+    return ModelRequest(
+        messages=(Message(role="system", content=_AMBER), Message(role="user", content="First")),
+        prompt_hold=path / "hold.json",
+    )
+
+
+def _next_prompt(request: ModelRequest, answer: Message, *, prompt: str, rule: str | None = None) -> ModelRequest:
+    system, *history = request.messages
+    if rule is not None:
+        system = replace(system, content=rule)
+    return replace(request, messages=(system, *history, answer, Message(role="user", content=prompt)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocks", [[], [_THINKING]], ids=["empty", "thinking-only"])
+@pytest.mark.parametrize("next_rule", [None, _GREEN], ids=["unchanged", "edited"])
+async def test_claude_merges_user_turns_around_an_update_when_the_answer_does_not_replay(
+    tmp_path: Path,
+    blocks: list[dict[str, Any]],
+    next_rule: str | None,
+) -> None:
+    """The two user turns merge before the updates when no replayed assistant turn separates them."""
+    okay = _default_answer("anthropic")
+    wire = Wire(okay, sse_reply(blocks), okay)
+    model = pipeline_provider(route_provider("anthropic", tmp_path, wire, id=_DIRECT_OPUS, extra_kwargs=_CACHE))
+    first = _hold_request(tmp_path)
+    if blocks:
+        first = replace(first, overrides=replace(first.overrides, omit_thinking_setting=True))
+    reply = await claude_turn(model, first)
+    edited = _next_prompt(first, reply.message, prompt="Second", rule=_VIOLET)
+    missing = await claude_turn(model, edited)
+    [update] = _updates(wire.body())
+    await claude_turn(model, _next_prompt(edited, missing.message, prompt="Third", rule=next_rule))
+    body = wire.body()
+    assert _system_texts(body) == [_AMBER]
+    assert [turn["role"] for turn in body["messages"]] == ["user", "assistant", "user", "system"] + ["system"] * bool(
+        next_rule,
+    )
+    assert [block["text"] for block in body["messages"][2]["content"]] == ["Second", "Third"]
+    assert _updates(body)[0] == update
+    if next_rule is not None:
+        assert f"+{next_rule}" in _updates(body)[-1][1].splitlines()
+
+
+@pytest.mark.asyncio
+async def test_claude_uses_the_held_prefix_for_on_demand_compaction_then_restarts_at_the_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """A checkpoint replaces the held prompt; later updates depend only on its replayed tail."""
+    signed = {
+        "type": "compaction",
+        "content": "Earlier decisions.",
+        "signature": "signed",
+        "encrypted_content": "opaque",
+    }
+    okay = _default_answer("anthropic")
+    wire = Wire(okay, okay, okay, httpx.Response(200, json=claude_message([signed], stop_reason="compaction")), okay)
+    adapter = route_provider("anthropic", tmp_path, wire, id=_DIRECT_OPUS, extra_kwargs=_CACHE)
+    model = pipeline_provider(adapter)
+    native = native_settings(adapter)
+    assert native is not None
+    first = replace(_hold_request(tmp_path), native_compaction=native)
+    reply = await claude_turn(model, first)
+    edited = _next_prompt(first, reply.message, prompt="Second", rule=_VIOLET)
+    answer = await claude_turn(model, edited)
+    held = wire.body()
+    assert len(_updates(held)) == 1
+    assert model.request_tokens(edited) > model.request_tokens(replace(edited, prompt_hold=None))
+
+    fork = _next_prompt(edited, answer.message, prompt="Summarize")
+    fork = replace(fork, overrides=replace(fork.overrides, prompt_cache_ttl="5m"))
+    await claude_turn(model, compaction_fork_request(fork, warm_only=False))
+    assert _updates(wire.body()) == _updates(held)
+    assert wire.body()["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+    before_checkpoint = replace(edited, messages=(*edited.messages, answer.message), compact_on_demand=True)
+    compacted = await claude_turn(model, compaction_fork_request(before_checkpoint, warm_only=False))
+    assert wire.body()["system"] == held["system"]
+    assert _updates(wire.body()) == _updates(held)
+    assert compacted.message.meta.native_compaction is not None
+    checkpoint = after_checkpoint_state(native.route, "verified-basis", [signed])
+    anchor = replace(
+        answer.message,
+        provider_data={**(answer.message.provider_data or {}), AFTER_CHECKPOINT_KEY: checkpoint},
+    )
+    after_checkpoint = _next_prompt(edited, anchor, prompt="Third")
+    reply = await claude_turn(model, after_checkpoint)
+    replayed = wire.body()
+    assert _system_texts(replayed) == [_VIOLET]
+    assert _updates(replayed) == []
+    assert replayed["messages"][0]["content"] == [signed]
+
+    changed = _next_prompt(after_checkpoint, reply.message, prompt="Fourth", rule=_GREEN)
+    reply = await claude_turn(model, changed)
+    updated = wire.body()
+    [(_index, update)] = _updates(updated)
+    assert f"+{_GREEN}" in update.splitlines()
+
+    following = _next_prompt(changed, reply.message, prompt="Fifth")
+    system, older_user, *tail = following.messages
+    older_edit = replace(older_user, content="An edit to the question already covered by the checkpoint.")
+    await claude_turn(model, replace(following, messages=(system, older_edit, *tail)))
+    latest = wire.body()
+    assert json.dumps(latest["system"]) == json.dumps(updated["system"])
+    assert _updates(latest) == _updates(updated)
+    assert [turn["role"] for turn in _extends(latest, updated, _assistant())] == ["user"]
+
+
+def _extra_body(**body: Any) -> dict[str, Any]:  # noqa: ANN401 - any wire values
+    return {"request_params": {"extra_body": body}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "model_id", "overrides", "eligible"),
+    [
+        ("anthropic", "claude-haiku-5-5", {}, False),
+        ("vertexai_claude", _DIRECT_OPUS, {}, False),
+        ("bedrock_claude", _DIRECT_OPUS, {}, False),
+        ("anthropic", _DIRECT_OPUS, {"client_params": {"base_url": "https://gateway.example"}}, False),
+        ("anthropic", _DIRECT_OPUS, {"extended_cache_time": False}, False),
+        ("anthropic", _DIRECT_OPUS, _extra_body(system="Operator prompt"), False),
+        ("anthropic", _DIRECT_OPUS, _extra_body(messages=[{"role": "user", "content": "Raw"}]), False),
+        ("anthropic", _DIRECT_OPUS, _extra_body(cache_control={"type": "ephemeral", "ttl": "1h"}), False),
+        (
+            "anthropic",
+            _DIRECT_OPUS,
+            _extra_body(
+                tools=[
+                    {
+                        "name": "add",
+                        "input_schema": {"type": "object"},
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    },
+                ],
+            ),
+            True,
+        ),
+        ("anthropic", _DIRECT_OPUS, _extra_body(model="claude-haiku-5-5"), False),
+        ("anthropic", "claude-haiku-5-5", _extra_body(model="claude-opus-5-5"), True),
+        ("anthropic", "claude-sonnet-5-6", {}, False),
+    ],
+)
+async def test_claude_only_holds_a_prompt_for_an_eligible_wire_route(
+    tmp_path: Path,
+    route: str,
+    model_id: str,
+    overrides: dict[str, Any],
+    eligible: bool,
+) -> None:
+    """Route and authored options are checked against the request the SDK actually sends."""
+    wire = Wire(_default_answer(route))
+    adapter = route_provider(route, tmp_path, wire, id=model_id, extra_kwargs={**_CACHE, **overrides})
+    model = pipeline_provider(adapter)
+    first = _hold_request(tmp_path)
+    answer = await claude_turn(model, first)
+    await claude_turn(model, _next_prompt(first, answer.message, prompt="Second", rule=_VIOLET))
+    assert bool(_updates(wire.body())) is eligible
+    assert (tmp_path / "hold.json").exists() is eligible
+    if eligible:
+        assert wire.body()["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
 
 @pytest.mark.asyncio
@@ -674,24 +1029,21 @@ async def test_a_route_that_may_reach_another_endpoint_or_model_is_sent_the_curr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("authored", [None, "message", "tool"])
-async def test_a_request_whose_own_content_turns_the_hour_cache_off_is_sent_the_current_prompt(
+@pytest.mark.parametrize("location", [None, "message", "schema"])
+async def test_only_a_wire_breakpoint_disables_the_hour_hold(
     tmp_path: Path,
-    authored: str | None,
+    location: str | None,
 ) -> None:
-    """An authored marker in a message, or a tool parameter named ``cache_control``, turns the automatic markers off.
-
-    Then no prefix keeps the held prompt cached, so an edit is sent as the current prompt and the hold is not written.
-    """
+    """Only an authored wire marker bypasses the hold; a tool schema property still sends a cached update."""
     wire = Wire(_answer())
     extra = {"api_key": "test-key", "cache_system_prompt": True, "extended_cache_time": True}
     model = pipeline_provider(
         openai_family_adapter({"provider": "openrouter", "id": _OPUS, "extra_kwargs": extra}, tmp_path, wire.respond),
     )
     expired = {"type": "text", "text": "First question", "cache_control": {"type": "ephemeral", "ttl": "5m"}}
-    question = Message(role="user", content=[expired] if authored == "message" else "First question")
+    question = Message(role="user", content=[expired] if location == "message" else "First question")
     schema = {"type": "object", "properties": {"cache_control": {"type": "string"}}}
-    tools = (ToolSpec(name="lookup", description=None, parameters=schema, strict=None),) if authored == "tool" else ()
+    tools = (ToolSpec(name="lookup", description=None, parameters=schema, strict=None),) if location == "schema" else ()
     hold = prompt_hold.prompt_hold_path(tmp_path / "sessions" / "agent.db", "session-1")
 
     def request(rules: str, *messages: Message) -> ModelRequest:
@@ -702,8 +1054,11 @@ async def test_a_request_whose_own_content_turns_the_hour_cache_off_is_sent_the_
     later = (question, Message(role="assistant", content="ok"), Message(role="user", content="Second question"))
     await complete(model, request(_VIOLET, *later))
     edited = wire.body()
-    if authored is None:
-        assert len(_updates(edited)) == 1
+    if location != "message":
+        ((_, update),) = _updates(edited)
+        assert _VIOLET in update
+        assert _AMBER in json.dumps(edited["messages"][0])
+        assert edited["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
         assert hold.exists()
         return
     assert _HEADER not in json.dumps(edited)
@@ -1049,94 +1404,6 @@ async def test_a_memory_file_with_headings_of_its_own_is_told_as_updates_like_an
     assert "withdrawn" in _updates(deleted)[-1][1]
 
 
-@pytest.mark.asyncio
-async def test_a_skill_review_that_forks_an_earlier_request_late_leaves_the_conversation_s_hold(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The fork reads the hold and is sent its own request once the conversation moved on; the next turn stays warm."""
-    conversation = _Conversation.start(tmp_path, monkeypatch)
-    capture = SkillReviewCapture()
-    await conversation.turn("First question", skill_review_capture=capture)
-    captured = capture.latest
-    assert captured is not None
-    # The conversation holds a new prompt after an idle hour, then tells a change to it.
-    conversation.idle(2 * 3600)
-    conversation.write_rules(_VIOLET)
-    [fresh] = await conversation.turn("Second question")
-    conversation.write_rules(_GREEN)
-    [warm] = await conversation.turn("Third question")
-    assert _system_texts(warm) == _system_texts(fresh)
-    assert len(_updates(warm)) == 1
-    before = conversation.hold.read_bytes()
-
-    # The review's request, as ``skill_learning.reviewer._fork`` builds it from the captured one.
-    review = [*captured.request.messages, Message(role="user", content="Review the work.")]
-    await complete(captured.model, replace(captured.request, messages=review, prompt_hold_pin=[]))
-    [forked] = [json.loads(request.content) for request in conversation.wire.requests[conversation.sent :]]
-    conversation.sent = len(conversation.wire.requests)
-    assert _AMBER in _system_texts(forked)[0]
-    assert _updates(forked) == []
-    assert conversation.hold.read_bytes() == before
-    [after] = await conversation.turn("Fourth question")
-    assert [message["role"] for message in _extends(after, warm, _assistant())] == ["user"]
-
-
-@pytest.mark.asyncio
-async def test_a_multistep_skill_review_keeps_its_one_hour_parent_hold(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The review writes five-minute breakpoints but both steps read the forty-minute-old parent prefix."""
-    call = tool_call(
-        "skill_manage",
-        "call_review",
-        action="create",
-        name="sample-review",
-        content=(
-            "---\nname: sample-review\ndescription: Use when testing reviews.\n"
-            "metadata: {mindroom: {learned: true}}\n---\nCheck the cache.\n"
-        ),
-    )
-    asking = _reply({"tool_calls": [{"index": 0, **call}]}, "tool_calls")
-    conversation = _Conversation.start(tmp_path, monkeypatch, _answer(), _answer(), asking, _answer())
-    conversation.config.agents["test_agent"].skill_learning.enabled = True
-    await conversation.turn("First question")
-    conversation.write_rules(_VIOLET)
-    capture = SkillReviewCapture()
-    [parent] = await conversation.turn("Second question", skill_review_capture=capture)
-    captured = capture.latest
-    assert captured is not None
-    assert _VIOLET in system_text(captured.request.messages)
-    assert _AMBER in _system_texts(parent)[0]
-    assert parent["messages"][0]["content"][0]["cache_control"]["ttl"] == "1h"
-    conversation.idle(40 * 60)
-    before = (conversation.hold.read_bytes(), conversation.hold.stat().st_mtime_ns)
-    captured.request.messages[-1].created_at = int(conversation.hold.stat().st_mtime)
-
-    progress = ReviewProgress()
-    await review_conversation(
-        config=conversation.config,
-        runtime_paths=conversation.runtime_paths,
-        agent_name="test_agent",
-        session_id=conversation.session_id,
-        identity=None,
-        skills_root=agent_workspace_skills_root(conversation.workspace),
-        captured=captured,
-        progress=progress,
-    )
-
-    first, second = (json.loads(request.content) for request in conversation.wire.requests[conversation.sent :])
-    assert progress.changes == {"sample-review": "created"}, second["messages"][-1]
-    assert [message["role"] for message in _extends(first, parent, _assistant())] == ["user"]
-    assert _plain(second["messages"][: len(first["messages"])]) == _plain(first["messages"])
-    assert second["messages"][-1]["tool_call_id"] == "call_review"
-    for body in (first, second):
-        assert body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
-        assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
-    assert (conversation.hold.read_bytes(), conversation.hold.stat().st_mtime_ns) == before
-
-
 def _billed(prompt_tokens: int = 8500) -> httpx.Response:
     """Return an answer whose provider reports ``prompt_tokens`` for its request."""
     reported = {"prompt_tokens": prompt_tokens, "completion_tokens": 5, "total_tokens": prompt_tokens + 5}
@@ -1145,13 +1412,28 @@ def _billed(prompt_tokens: int = 8500) -> httpx.Response:
     )
 
 
-def _next_size(capture: SkillReviewCapture) -> tuple[RequestSize, int]:
-    """Return the size of the request after the captured one, and the full estimate of what it would be sent."""
-    captured = capture.latest
-    assert captured is not None
-    following = [*captured.request.messages, Message(role="user", content="Next question")]
-    request = replace(captured.request, messages=following)
-    return RequestSizer(captured.model, "openrouter").size(request), captured.model.request_tokens(request)
+def _observe_last_request(
+    conversation: _Conversation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[ModelProvider, ModelRequest]]:
+    """Capture the provider's request and the answer carrying its reported usage."""
+    seen: list[tuple[ModelProvider, ModelRequest]] = []
+
+    async def observe(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        async for event in inner.stream(request):
+            if isinstance(event, TurnCompleted):
+                seen.append((inner, replace(request, messages=(*request.messages, event.message))))
+            yield event
+
+    conversation.install(monkeypatch, observe=observe)
+    return seen
+
+
+def _next_size(model: ModelProvider, last: ModelRequest) -> tuple[RequestSize, int]:
+    """Compare a following request's historical usage-based and model-estimated sizes."""
+    following = (*last.messages, Message(role="user", content="Next question"))
+    request = replace(last, messages=following)
+    return RequestSizer(model, "openrouter").size(request), model.request_tokens(request)
 
 
 @pytest.mark.asyncio
@@ -1163,7 +1445,7 @@ async def test_usage_reported_for_a_held_request_sizes_only_a_request_sent_the_s
 ) -> None:
     """The answer records what its request was sent, though the hold is gone or changed when the answer arrives."""
     conversation = _Conversation.start(tmp_path, monkeypatch, _answer(), _billed())
-    capture = SkillReviewCapture()
+    last_requests = _observe_last_request(conversation, monkeypatch)
     conversation.write_rules("- " + "keep an old copy of these rules. " * 130)
     await conversation.turn("First question")
     conversation.write_rules(_VIOLET)
@@ -1189,9 +1471,9 @@ async def test_usage_reported_for_a_held_request_sizes_only_a_request_sent_the_s
         return respond(request)
 
     monkeypatch.setattr(conversation, "respond", respond_while_the_hold_changes)
-    [held] = await conversation.turn("Second question", skill_review_capture=capture)
+    [held] = await conversation.turn("Second question")
     assert len(_updates(held)) == 1
-    size, estimate = _next_size(capture)
+    size, estimate = _next_size(*last_requests[-1])
     if meanwhile == "nothing":
         # The next request is sent the long held prompt and its update again, which the reported usage counted.
         assert size.reported
@@ -1209,9 +1491,9 @@ async def test_usage_reported_for_a_request_sent_as_built_sizes_only_requests_se
 ) -> None:
     """A request that extends an answer's request, both sent as built, is sized from the usage the answer reported."""
     conversation = _Conversation.start(tmp_path, monkeypatch, _billed(), _billed(7000), _billed())
-    capture = SkillReviewCapture()
-    await conversation.turn("First question", skill_review_capture=capture)
-    size, estimate = _next_size(capture)
+    last_requests = _observe_last_request(conversation, monkeypatch)
+    await conversation.turn("First question")
+    size, estimate = _next_size(*last_requests[-1])
     assert size.reported
     assert size.tokens > 8500 > estimate
 
@@ -1222,45 +1504,76 @@ async def test_usage_reported_for_a_request_sent_as_built_sizes_only_requests_se
     assert len(_updates(edited)) == 1
     with monkeypatch.context() as unwritable:
         unwritable.setattr(prompt_hold, "advisory_file_lock", _refuse)
-        [fresh] = await conversation.turn("Third question", skill_review_capture=capture)
+        [fresh] = await conversation.turn("Third question")
     assert _updates(fresh) == []
-    size, _estimate = _next_size(capture)
+    size, _estimate = _next_size(*last_requests[-1])
     assert size.reported
     assert 7000 < size.tokens < 8500
 
 
-async def _summaries(root: Path, monkeypatch: pytest.MonkeyPatch, question: str) -> tuple[int, list[int]]:
-    """Edit the prompt at length before each of twelve turns; return the folds made and the updates each turn sent."""
-    conversation = _Conversation.start(root, monkeypatch)
-    conversation.config.defaults.compaction.threshold_tokens = 26_000
+async def _summaries(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    question: str,
+    provider: str = "openrouter",
+) -> tuple[int, list[int]]:
+    """Edit the prompt before each turn; return the folds attempted and the updates each reply was sent."""
+    direct = provider == "anthropic"
+    conversation = _Conversation.start(root, monkeypatch, provider=provider, model_id=_DIRECT_OPUS if direct else _OPUS)
+    conversation.config.defaults.compaction.threshold_tokens = 22_000 if direct else 26_000
     folds: list[None] = []
 
     async def summarize(*_args: object, **_kwargs: object) -> str:
         folds.append(None)
         return "Short summary."
 
+    def reported(request: SentRequest) -> httpx.Response:
+        body = json.loads(request.content)
+        # Approximate the actual wire input, including held updates, and report both cached and uncached tokens.
+        tokens = len(json.dumps([body["system"], body["messages"], body.get("tools")])) // 3
+        usage = {"input_tokens": tokens // 5, "cache_read_input_tokens": tokens - tokens // 5, "output_tokens": 5}
+        if "compaction" in body:
+            folds.append(None)
+            signed = {
+                "type": "compaction",
+                "content": "Short summary.",
+                "signature": "signed",
+                "encrypted_content": "opaque",
+            }
+            return httpx.Response(200, json=claude_message([signed], stop_reason="compaction", usage=usage))
+        return sse_reply(_assistant()["content"], usage=usage)
+
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
-    await conversation.turn("First question")
+    if direct:
+        conversation.wire.replies = [reported]
+        monkeypatch.setattr(conversation, "respond", conversation.wire.respond)
+    await conversation.turn("First question" + (" Explain this clearly." * 1_200 if direct else ""))
+    if direct:
+        assert "compact-2026-09-04" in conversation.wire.requests[-1].headers["anthropic-beta"]
     told: list[int] = []
     for revision in range(12):
         conversation.write_rules(f"- Revision {revision}." + " Remain accurate and concise." * 190)
-        [body] = await conversation.turn(f"Question {revision}.{question}")
-        told.append(len(_updates(body)))
+        bodies = await conversation.turn(f"Question {revision}.{question}")
+        told.append(len(_updates(bodies[-1])))
     return len(folds), told
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openrouter", "anthropic"])
 async def test_a_prompt_edited_every_turn_folds_no_history_a_conversation_without_a_hold_keeps(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    provider: str,
 ) -> None:
     """Updates are sent again by every request; once they alone would fold the history, the hold starts over."""
     with monkeypatch.context() as unheld:
         unheld.setattr("mindroom.ai._with_prompt_hold", lambda _ctx, build, _scope: build)
-        assert await _summaries(tmp_path / "unheld", monkeypatch, "") == (0, [0] * 12)
-    folds, told = await _summaries(tmp_path / "held", monkeypatch, "")
-    # More updates than main kept, no fold, and a turn that sent the current prompt in its place.
-    assert (folds, max(told) > 8, 0 in told) == (0, True, True)
+        assert await _summaries(tmp_path / "unheld", monkeypatch, "", provider) == (0, [0] * 12)
+    folds, told = await _summaries(tmp_path / "held", monkeypatch, "", provider)
+    assert folds == 0
+    # The edits accumulate updates until a turn sends the current prompt in their place.
+    assert max(told) > (0 if provider == "anthropic" else 8), told
+    assert 0 in told, told
 
 
 @pytest.mark.asyncio

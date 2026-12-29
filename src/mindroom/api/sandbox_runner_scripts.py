@@ -12,9 +12,9 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 
+from mindroom.agent_cli_launchers import append_agent_cli_path
 from mindroom.api import sandbox_env_assembly, sandbox_exec, sandbox_worker_prep
 from mindroom.api.sandbox_runner import (
-    app_runner_token,
     app_runtime_paths,
     request_runtime_config,
     resolve_script_state_workspace,
@@ -22,6 +22,7 @@ from mindroom.api.sandbox_runner import (
 )
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.path_confinement import resolve_path_within_root
+from mindroom.runtime_env_policy import scrub_active_service_venv_env, scrub_active_service_venv_path
 from mindroom.script_runs import launch_contract
 from mindroom.script_runs.models import script_run_id_from_worker_key, script_worker_key_for_run
 from mindroom.script_runs.supervised import (
@@ -81,7 +82,6 @@ async def prepare_script_worker_before_serving(app: FastAPI) -> None:
         sandbox_worker_prep.prepare_script_worker,
         worker_key,
         runtime_paths,
-        runner_token=app_runner_token(app),
     )
     await asyncio.to_thread(ensure_shell_supervisor)
 
@@ -161,7 +161,6 @@ def _prepare_worker(
             runtime_paths=app_runtime_paths(request.app),
             agent_policies=config.get_agent_policies(),
             private_agent_names=(frozenset(private_agent_names) if private_agent_names is not None else None),
-            runner_token=app_runner_token(request.app),
         )
     except sandbox_worker_prep.WorkerRequestPreparationError as exc:
         status_code = 503 if exc.failure_kind == "worker" else 400
@@ -282,7 +281,8 @@ async def run_script_in_worker(request: Request, payload: SandboxScriptRunReques
     python_executable, base_environment, _cwd = sandbox_exec.resolve_subprocess_worker_context(prepared.paths)
     if python_executable is None or base_environment is None:
         return SandboxScriptRunResponse(ok=False, error="Worker Python runtime is unavailable.")
-    execution_environment = sandbox_exec.request_execution_env("python", None, app_runtime_paths(request.app))
+    runtime_paths = app_runtime_paths(request.app)
+    execution_environment = sandbox_exec.request_execution_env("python", None, runtime_paths)
     try:
         sandbox_env_assembly.build_request_execution_env(
             request_workspace=workspace,
@@ -295,6 +295,10 @@ async def run_script_in_worker(request: Request, payload: SandboxScriptRunReques
         socket_path = await asyncio.to_thread(ensure_shell_supervisor)
     except ShellSupervisorStartupError as exc:
         return SandboxScriptRunResponse(ok=False, error=str(exc))
+    # Scrub workspace-hook exports without dropping the shim's base PYTHONPATH.
+    environment = {**base_environment, **scrub_active_service_venv_env(execution_environment, cwd=workspace)}
+    path = scrub_active_service_venv_path(environment.get("PATH", ""), cwd=workspace)
+    environment["PATH"] = await asyncio.to_thread(append_agent_cli_path, runtime_paths.storage_root, path)
     refusal = await launch_supervised_script(
         socket_path,
         namespace=worker_script_namespace(payload.worker_key, payload.run_id),
@@ -302,7 +306,7 @@ async def run_script_in_worker(request: Request, payload: SandboxScriptRunReques
         source_digest=payload.source_digest,
         gateway_url=payload.gateway_url,
         python_executable=python_executable,
-        environment={**base_environment, **execution_environment},
+        environment=environment,
         snapshot=snapshot,
         workspace=workspace,
         max_runtime_seconds=payload.max_runtime_seconds,

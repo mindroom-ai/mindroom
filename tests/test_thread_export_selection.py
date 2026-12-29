@@ -17,7 +17,7 @@ from mindroom.room_steward import room_steward
 from mindroom.thread_export.models import ThreadExportAccumulator, ThreadExportGroup, ThreadExportRoom
 from mindroom.thread_export.selection import build_export_groups, export_rooms
 from mindroom.thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.thread_export_helpers import thread_export_config, write_thread_export_matrix_state
 
 if TYPE_CHECKING:

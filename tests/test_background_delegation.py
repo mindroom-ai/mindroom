@@ -1,9 +1,7 @@
 """Background subagent jobs retain exact execution and approval ownership.
 
 The leader runs as ``DelegatingLeader`` builds it: a reply's agent on the owned loop whose subagent calls run as
-managed jobs, or, with background jobs off or the ``delegate`` toolkit excluded, pause for the native driver, which
-runs their children and continues through the production resume. A child that needs approvals runs as a real child
-turn of ``code``.
+managed jobs, or inline when jobs are disabled or exclude ``delegate``. Only a child job can ask for approvals.
 """
 
 from __future__ import annotations
@@ -16,8 +14,9 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 
 from mindroom import ai
@@ -27,18 +26,20 @@ from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agents import create_agent
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import start_auto_approve
+from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.job import JobTools
+from mindroom.delegation import direct
 from mindroom.delegation import execution as delegation_execution
 from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
-from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.delegation.lifecycle import finish_child_turn, prepare_child_turn
 from mindroom.delegation.recovery import interrupt_child, read_child_run
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,
@@ -46,20 +47,21 @@ from mindroom.delegation.sessions import (
     subagent_liveness,
     subagent_recovery_lock,
 )
-from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, DelegationState, child_card_id
+from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, child_card_id
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.response_turn import pending_approval_requirements
 from mindroom.tool_jobs.control import (
     JobControl,
     job_control_context,
     job_owns_execution,
     pending_human_messages_context,
 )
+from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
@@ -67,11 +69,12 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import collect, spec, toolkit
 from tests.agent_tool_helpers import offered_function
 from tests.approval_card_helpers import wait_for_pending_card
-from tests.conftest import approval_manager_for_test, handle_card_response_for_test
+from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -81,7 +84,11 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.runtime_fakes import ready_runtime
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
+from tests.test_named_workers import _FakeBackend, _retired
+from tests.test_sandbox_proxy import _recording_client_class
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     JOB_TEST_TIMEOUT,
@@ -111,7 +118,8 @@ if TYPE_CHECKING:
 
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationChild, DelegationHookState
+    from mindroom.delegation.hooks import _DelegationHookState
+    from mindroom.delegation.state import DelegationChild
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 
@@ -147,69 +155,19 @@ def _registered_reports() -> Iterator[type[_ReportTools]]:
         yield _ReportTools
 
 
+async def _waiting_card(child: DelegationChild, config: Config, paths: RuntimePaths) -> str:
+    """Return the card id of the one call the child's stored run waits on, which names that pause of the call."""
+    run = await read_child_run(child, config, paths)
+    assert run is not None
+    [waiting] = run.requirements
+    call = waiting.tool_execution
+    assert call.pause_id is not None
+    return child_card_id(child.delegation_id, f"{call.pause_id}:{call.tool_call_id}")
+
+
 async def _unused_child(*_args: object, **_kwargs: object) -> str:
     msg = "This delegation must never start a child"
     raise AssertionError(msg)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("restored", [False, True])
-@pytest.mark.parametrize(
-    ("tool_name", "budget", "depth", "excluded"),
-    [
-        ("run_subagent", 0, 1, False),
-        ("run_subagent", 0, 0, True),
-        ("run_subagent", None, 0, True),
-        ("continue_subagent", 0, 0, True),
-    ],
-)
-async def test_invalid_native_wait_resolves_exact_requirement_without_child_execution(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    restored: bool,
-    tool_name: str,
-    budget: object,
-    depth: int,
-    excluded: bool,
-) -> None:
-    """Fresh and restored external requirements return correctable tool failures before admission."""
-    paths = _runtime_paths(tmp_path)
-    config = delegating_config()
-    owner = _identity()
-    if excluded:
-        config.background_tool_jobs.exclude_toolkits.append("delegate")
-    runtime = await tool_job_runtime(tmp_path)
-    pin_background_tool_jobs(config, paths)
-    register_background_runtime(paths, runtime)
-    agents = ScriptedAgents({})
-    agents.install(monkeypatch)
-    leader = DelegatingLeader(config, paths, owner, agents, depth=depth)
-    arguments = {"task": "must-not-run", "agent_name": "code", "background_after": budget}
-    if tool_name == "continue_subagent":
-        arguments = {"subagent_id": "missing", "message": "must-not-run", "background_after": budget}
-
-    try:
-        async with execution_resources():
-            with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
-                paused = await leader.turn(calls(tool_call(tool_name, "invalid", **arguments)), answer("corrected"))
-                assert paused.status is RunStatus.paused
-                if restored:
-                    paused = RunRecord.from_dict(paused.to_dict())
-                response = await asyncio.wait_for(leader.drive(paused, _unused_child), JOB_TEST_TIMEOUT)
-        assert response.status is RunStatus.completed
-        assert response.content == "corrected"
-        rejected = next(tool for tool in response.tools or [] if tool.tool_call_id == "invalid")
-        assert rejected.is_error
-        assert "background_after" in str(rejected.result)
-        assert rejected.tool_args == arguments
-        assert any(
-            message.tool_call_id == "invalid" and "background_after" in str(message.content)
-            for message in leader.model.requests[-1].messages
-        )
-        assert DelegationState.from_metadata(response.metadata).children == []
-        assert await runtime.list_jobs(owner=owner, depth=0) == []
-    finally:
-        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
@@ -430,7 +388,7 @@ async def test_a_background_subagent_runs_its_child_once(  # noqa: C901, PLR0915
         job_id = the_job().job_id
         await wait_for_status(runtime, job_id, "awaiting_approval")
         # The card names the child's turn with its call, under the job.
-        card = child_card_id(delegation_child(the_job()).delegation_id, "write-once")
+        card = await _waiting_card(delegation_child(the_job()), config, paths)
         assert cards.requested == [(tool_job_run_id(job_id), card, "write_report")]
         assert reports.effects == []
         if exclude_after_acceptance:
@@ -457,7 +415,7 @@ async def test_a_background_subagent_runs_its_child_once(  # noqa: C901, PLR0915
                 tool_runtime_context(
                     replace(
                         _delegate_runtime_context(config, paths, execution_identity=identity),
-                        membership_turn_id="$native-reader",
+                        membership_turn_id="$reader",
                     ),
                 ),
                 pending_human_messages_context(signal),
@@ -488,13 +446,14 @@ async def test_a_background_subagent_runs_its_child_once(  # noqa: C901, PLR0915
                 first = str(answer_of(result, "first").content)
                 if detach:
                     handle = json.loads(first)
-                    assert set(handle) == {"job_id", "subagent_id", "status", "tool", "summary", "summary_truncated"}
+                    expected_keys = {"job_id", "subagent_id", "status", "tool", "summary", "summary_truncated"}
+                    assert set(handle) == expected_keys | (set() if human else {"note"})
+                    assert human or f'job(action="wait", job_id="{job.job_id}")' in handle["note"]
                     assert handle["job_id"] == job.job_id
                     assert handle["subagent_id"] == child.subagent_id
                     assert handle["tool"] == "code"
                     assert handle["status"] == "running"
                     assert job.status == "running"
-                    assert DelegationState.from_metadata(result.metadata).children == []
                     if human:
                         listed = json.loads(await JobTools(paths).job("list"))
                         assert [item["status"] for item in listed if item["job_id"] == job.job_id] == ["running"]
@@ -556,6 +515,105 @@ async def test_a_background_subagent_runs_its_child_once(  # noqa: C901, PLR0915
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["complete", "cancel"])
+async def test_auxiliary_scratch_belongs_to_the_child_run(  # noqa: PLR0915 - one lifecycle from admission to retirement
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    """A background child outlives its reply; a nested child uses its own worker and shares its agent's quota."""
+    paths = scratch_runtime_paths(tmp_path)
+    config = delegating_config(child_tools=["shell"])
+    config.defaults.allow_shell_without_worker = True
+    code_agent = config.agents["code"]
+    code_agent.delegate_to = ["code"]
+    code_agent.worker_tools = []
+    code_agent.named_workers = 2
+    with_responder_access(config, "leader", users=[DELEGATING_REQUESTER])
+    owner = _identity()
+    runtime = await tool_job_runtime(tmp_path)
+    coordinator = ready_runtime(config, paths)._tool_job_runtime
+    coordinator.publish_authorizer()
+    register_background_runtime(paths, runtime)
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    posts = []
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
+    started, run_nested, nested_ended, finish = (asyncio.Event() for _ in range(4))
+
+    async def await_parent() -> None:
+        started.set()
+        await run_nested.wait()
+
+    async def after_nested() -> None:
+        nested_ended.set()
+        await finish.wait()
+
+    code = ScriptedModel(
+        [
+            calls(tool_call("run_worker_command", "child", worker="build", args="true")),
+            [Await(await_parent), *calls(tool_call("run_subagent", "nested", agent_name="code", task="Build"))],
+            calls(tool_call("run_worker_command", "nested-build", worker="build", args="true")),
+            calls(tool_call("run_worker_command", "over-limit", worker="other", args="true")),
+            answer("Nested done"),
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "narrow",
+                    agent_name="code",
+                    task="No shell",
+                    system_prompt="Answer without tools.",
+                    tools=[],
+                ),
+            ),
+            calls(tool_call("run_worker_command", "forged", worker="never", args="true")),
+            answer("No shell used"),
+            [Await(after_nested), *answer("Child done")],
+        ],
+    )
+    agents = ScriptedAgents({"code": code})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(config, paths, owner, agents)
+    try:
+        context = replace(
+            _delegate_runtime_context(config, paths, execution_identity=owner),
+            config_provider=lambda: config,
+        )
+        with idle_worker_cleanup_owner(auxiliary_scratch=True), tool_runtime_context(context):
+            async with asyncio.timeout(JOB_TEST_TIMEOUT):
+                response = await leader.reply(
+                    calls(tool_call("run_subagent", "child", task="Build", agent_name="code", background_after=0)),
+                    answer("Parent free"),
+                )
+                assert response.status is RunStatus.completed
+                await started.wait()
+                assert len(posts) == 1, [m.content for m in code.requests[-1].messages if m.role == "tool"]
+                [child_worker] = backend.specs
+                assert not await _retired(backend)
+                run_nested.set()
+                await nested_ended.wait()
+                assert len(posts) == 2, code.requests
+                _, nested_worker = backend.specs
+                assert nested_worker.worker_key != child_worker.worker_key
+                assert nested_worker.state_scope_worker_key == child_worker.state_scope_worker_key
+                assert any("already has 2 of the 2" in str(msg.content) for msg in code.requests[4].messages)
+                assert "run_worker_command" not in {tool.name for tool in code.requests[6].tools}
+                assert await _retired(backend) == [nested_worker.worker_key]
+                job_id = json.loads(str(answer_of(response, "child").content))["job_id"]
+                if cancel:
+                    assert (await cancel_settled(runtime, job_id, owner=owner, depth=0)).status == "cancelled"
+                else:
+                    finish.set()
+                    await wait_for_status(runtime, job_id, "completed")
+                assert await _retired(backend) == sorted([child_worker.worker_key, nested_worker.worker_key])
+    finally:
+        run_nested.set()
+        finish.set()
+        await runtime.shutdown()
+        coordinator.release_instance()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("policy", ["authored", "reloaded"])
 async def test_a_parent_waits_for_its_childs_approval_no_longer_than_a_gated_call_would(
     tmp_path: Path,
@@ -612,7 +670,7 @@ async def test_a_parent_waits_for_its_childs_approval_no_longer_than_a_gated_cal
             assert result.status is RunStatus.completed
             handle = json.loads(str(answer_of(result, "first").content))
             assert handle["status"] == "awaiting_approval"
-            card = child_card_id(delegation_child(runtime._entries[handle["job_id"]].job).delegation_id, "w")
+            card = await _waiting_card(delegation_child(runtime._entries[handle["job_id"]].job), config, paths)
             assert cards.requested == [(tool_job_run_id(handle["job_id"]), card, "write_report")]
             assert reports.effects == []
         finally:
@@ -651,7 +709,6 @@ async def test_a_job_child_gets_a_new_card_when_its_next_delegation_reuses_a_cal
         prepare_approval_event=AsyncMock(side_effect=lambda _room, _thread, content, _agent: content),
         send_approval_delivery=send,
         sender_bot=lambda _sender, _room: object(),
-        sender_device_id=AsyncMock(return_value="TEST"),
     )
     monkeypatch.setattr(approval_manager, "get_approval_store", lambda: manager)
 
@@ -692,12 +749,7 @@ async def test_a_job_child_gets_a_new_card_when_its_next_delegation_reuses_a_cal
                 assert card.call not in call_keys
                 call_keys.append(card.call)
                 # Recovery reads the same pause ID from the child's durable approval requirements.
-                retained = await read_child_run(child, config, paths)
-                assert retained is not None
-                [waiting] = pending_approval_requirements(retained)
-                pause_id = waiting.tool_execution.pause_id
-                assert pause_id is not None
-                assert card.call.tool_call_id == child_card_id(child.delegation_id, f"{pause_id}:same-id")
+                assert card.call.tool_call_id == await _waiting_card(child, config, paths)
                 assert len(writer.requests) == started
                 decision = await handle_card_response_for_test(
                     manager,
@@ -710,6 +762,7 @@ async def test_a_job_child_gets_a_new_card_when_its_next_delegation_reuses_a_cal
                 assert decision.consumed
             await wait_for_status(runtime, job_id, "completed")
         assert len(writer.requests) == 2
+        assert any("Second written" in str(message.content) for message in code.requests[-1].messages)
     finally:
         await manager.shutdown()
         await runtime.shutdown()
@@ -791,11 +844,11 @@ async def test_a_childs_gated_call_skips_its_card_only_inside_the_requesters_aut
 
 
 @pytest.mark.asyncio
-async def test_a_resumed_child_runs_under_the_policy_current_when_it_resumes(
+async def test_a_resumed_child_uses_the_policy_it_checked_before_a_reload(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A child resumed after its approvals is rebuilt under the current policy, so a rule a reload added gates it."""
+    """The resume uses the policy it checked, even when another reload happens before the build."""
     paths = _runtime_paths(tmp_path)
     write_rule = ApprovalRuleConfig(match="write_report", action="require_approval")
     delete_rule = ApprovalRuleConfig(match="delete_report", action="require_approval")
@@ -829,6 +882,19 @@ async def test_a_resumed_child_runs_under_the_policy_current_when_it_resumes(
         config_provider=lambda: live[0],
     )
 
+    newer = current.model_copy(deep=True)
+    newer.agents["code"].display_name = "Renamed after approval checks"
+
+    async def reload_after_checks(*args: Any, **kwargs: Any) -> tuple[str, ...]:  # noqa: ANN401
+        names = await required_approval_tool_names(*args, **kwargs)
+        assert kwargs["config"] is current
+        live[0] = newer
+        return names
+
+    monkeypatch.setattr(delegation_execution, "required_approval_tool_names", reload_after_checks)
+    builds = Mock(wraps=ai.build_turn_agent)
+    monkeypatch.setattr(ai, "build_turn_agent", builds)
+
     async def approve() -> None:
         await asyncio.wait_for(cards.posted.wait(), JOB_TEST_TIMEOUT)
         cards.decision.set_result(BackgroundApprovalDecision("approved", None))
@@ -847,6 +913,13 @@ async def test_a_resumed_child_runs_under_the_policy_current_when_it_resumes(
                 await approving
             assert result.status is RunStatus.completed
             assert "Child done" in str(answer_of(result, "first").content)
+            checked_builds = [
+                call.args[1]
+                for call in builds.call_args_list
+                if call.kwargs.get("require_persona_tool_routes") is False
+            ]
+            assert checked_builds
+            assert all(checked is current for checked in checked_builds)
             # The resumed child was built under the reloaded policy, so its newly gated call asked first.
             assert [card[2] for card in cards.requested] == ["write_report", "delete_report"]
             assert reports.effects == ["written", "deleted"]
@@ -940,7 +1013,7 @@ async def test_a_delegated_child_s_job_is_owned_by_the_agent_that_delegated(
     }
     child = job.adapter["child"]
     assert (child["parent_tool_call_id"], child["caller_agent_name"]) == ("call-child", "leader")
-    assert re.fullmatch(r"[0-9a-f]{64}", job.job_id)
+    assert re.fullmatch(r"[0-9a-f]{16}", job.job_id)
 
 
 def _prepared_child(paths: RuntimePaths) -> tuple[Config, ToolExecutionIdentity, DelegationChild]:
@@ -1055,50 +1128,48 @@ async def test_inline_child_failure_retains_liveness_through_settlement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A foreground child that fails stays claimed until its failure is durably settled."""
+    """A failure inside the call retains its liveness claim until its terminal write."""
     paths = _runtime_paths(tmp_path)
     config = delegating_config(jobs=False)
     owner = _identity()
     agents = ScriptedAgents({})
     agents.install(monkeypatch)
     leader = DelegatingLeader(config, paths, owner, agents)
-    children: list[DelegationChild] = []
     settling, release = asyncio.Event(), asyncio.Event()
-    original_interrupt = interrupt_child
+    children: list[DelegationChild] = []
 
-    async def interrupt(
-        retained: DelegationChild,
-        *,
-        config: Config,
-        runtime_paths: RuntimePaths,
-        reason: str,
-        status: Literal["cancelled", "failed"] = "cancelled",
-    ) -> None:
+    async def held_finish(child: DelegationChild, **kwargs: Any) -> str:  # noqa: ANN401
         settling.set()
         await release.wait()
-        await original_interrupt(retained, config=config, runtime_paths=runtime_paths, reason=reason, status=status)
+        return await finish_child_turn(child, **kwargs)
 
-    async def run_child(child: DelegationChild, **_kwargs: object) -> str:
+    async def fail(child: DelegationChild, **_kwargs: object) -> str:
         children.append(child)
-        msg = "startup failed"
+        msg = "Child setup failed"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(delegation_execution, "interrupt_child", interrupt)
+    monkeypatch.setattr(direct, "finish_child_turn", held_finish)
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
-        paused = await leader.turn(
-            calls(tool_call("run_subagent", "failing", agent_name="code", task="Research")),
-            answer("Parent done"),
-        )
-        pending = asyncio.create_task(leader.drive(paused, run_child))
-        try:
-            await asyncio.wait_for(settling.wait(), JOB_TEST_TIMEOUT)
-            with subagent_recovery_lock(children[0].subagent_id, paths) as acquired:
-                assert not acquired, "Failure settlement released its exact live child too early"
-        finally:
-            release.set()
-        response = await asyncio.wait_for(pending, JOB_TEST_TIMEOUT)
-    assert response.status is RunStatus.completed
-    with subagent_recovery_lock(children[0].subagent_id, paths) as acquired:
+        async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+            replying = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "child", agent_name="code", task="Read")),
+                    answer("Parent done"),
+                    run_child=fail,
+                ),
+            )
+            try:
+                await settling.wait()
+                [child] = children
+                with subagent_recovery_lock(child.subagent_id, paths) as acquired:
+                    assert not acquired
+            finally:
+                release.set()
+    result = answer_of(replying.result(), "child")
+    assert result.tool_call_error
+    assert "Child setup failed" in str(result.content)
+    assert (await load_retained_subagent_turn(child, paths)).status == "failed"
+    with subagent_recovery_lock(child.subagent_id, paths) as acquired:
         assert acquired
 
 
@@ -1278,7 +1349,6 @@ async def test_revoked_child_wait_becomes_the_parent_call_result(
         {"agent_name": "code", "task": "Research"},
         ToolOutcome(content="Tool job is not available in this conversation.", is_error=True),
     )
-    assert DelegationState.from_metadata(response.metadata).children == []
 
 
 @pytest.mark.asyncio
@@ -1370,7 +1440,7 @@ async def test_a_child_that_fails_without_error_text_tells_its_parent_what_faile
     else:
         response = await _drive_inline_child(tmp_path, monkeypatch, run_child)
     result = str(next(tool.result for tool in response.tools or () if tool.tool_call_id == "waiting"))
-    assert result.startswith("Delegation to 'code' failed: TimeoutError\n\n")
+    assert json.loads(result)["result"] == "Delegation to 'code' failed: TimeoutError"
     [record] = [json.loads(path.read_text()) for path in tmp_path.rglob("delegations/**/run.json")]
     assert (record["status"], record["error"]) == ("failed", "TimeoutError")
 
@@ -1428,7 +1498,7 @@ async def test_a_child_that_ran_and_did_not_complete_answers_its_parent_s_call_a
         "failed": "Delegation to 'code' failed: provider down",
         "cancelled": "Delegation cancelled.",
     }[outcome]
-    assert str(answered.content).startswith(expected)
+    assert json.loads(str(answered.content))["result"] == expected
     assert bool(answered.tool_call_error) is (outcome != "completed")
     if background:
         content = str(answered.content)
@@ -1455,11 +1525,11 @@ async def _drive_inline_child(
     agents.install(monkeypatch)
     leader = DelegatingLeader(config, paths, _BACKGROUND_PARENT, agents)
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=_BACKGROUND_PARENT)):
-        paused = await leader.turn(
+        return await leader.reply(
             calls(tool_call("run_subagent", "waiting", agent_name="code", task="Research")),
             answer("Parent done"),
+            run_child=run_child,
         )
-        return await leader.drive(paused, run_child)
 
 
 @pytest.mark.asyncio
@@ -1503,7 +1573,7 @@ async def test_a_subagent_calls_plugin_hooks_run_in_its_job_around_its_child(
     original_before = before_delegation
     original_after = after_delegation
 
-    async def before(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401
+    async def before(**kwargs: Any) -> _DelegationHookState:  # noqa: ANN401
         state = await original_before(**kwargs)
         hooks.append(("before", job_owns_execution()))
         if blocked:
@@ -1535,7 +1605,7 @@ async def test_a_subagent_calls_plugin_hooks_run_in_its_job_around_its_child(
         assert ran == []
         assert hooks == [("before", True), ("after", None)]
     else:
-        assert str(answered.content).startswith("Child finished")
+        assert json.loads(str(answered.content))["result"] == "Child finished"
         assert len(ran) == 1
         assert hooks == [("before", True), ("after", answered.content)]
 
@@ -1543,10 +1613,10 @@ async def test_a_subagent_calls_plugin_hooks_run_in_its_job_around_its_child(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("cleanup_error", "cleanup_text"),
-    [(OSError("native cleanup unavailable"), "native cleanup unavailable"), (OSError(), "OSError")],
+    [(OSError("child cleanup unavailable"), "child cleanup unavailable"), (OSError(), "OSError")],
     ids=["with_text", "without_text"],
 )
-async def test_child_failure_remains_primary_when_native_interruption_fails(
+async def test_child_failure_remains_primary_when_interruption_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cleanup_error: OSError,
@@ -1566,7 +1636,7 @@ async def test_child_failure_remains_primary_when_native_interruption_fails(
     async def interrupt(*_args: object, **_kwargs: object) -> None:
         raise cleanup_error
 
-    finish = AsyncMock(side_effect=AssertionError("Unsettled native cleanup cannot be reported as terminal"))
+    finish = AsyncMock(side_effect=AssertionError("Unsettled child cleanup cannot be reported as terminal"))
     monkeypatch.setattr(delegation_execution, "interrupt_child", interrupt)
     monkeypatch.setattr(delegation_execution, "finish_child_turn", finish)
     runtime = await tool_job_runtime(tmp_path)
@@ -1574,14 +1644,19 @@ async def test_child_failure_remains_primary_when_native_interruption_fails(
         with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
             await _start_job_body(runtime, child, owner=owner, config=config, paths=paths, run_child=run_child)
             outcome = await _ended(runtime, child, owner)
+            payload = await read_result_payload(runtime, outcome)
     finally:
         await runtime.shutdown()
 
     assert outcome.status == "failed"
     assert "primary execution failed" in (outcome.result or "")
-    assert (outcome.result or "").endswith(
+    assert isinstance(payload.value, str)
+    delivery = json.loads(payload.value)
+    assert delivery["result"] == outcome.result
+    assert delivery["result"].endswith(
         f"Delegation cleanup did not complete; recovery may still be required: {cleanup_text}",
     )
+    assert delivery["runtime"] == {"status": "failed"}
     finish.assert_not_awaited()
     retained = await load_retained_subagent_turn(child, paths)
     assert retained.status == "running"
@@ -1644,7 +1719,7 @@ async def test_only_a_build_whose_subagent_calls_become_jobs_offers_background_w
     """Only calls that can become jobs are offered a background wait.
 
     A nested subagent's calls run inside its parent's job, a minimal agent's return to the CLI command that made them,
-    and an excluded toolkit's keep their native wait.
+    and an excluded toolkit's run inline.
     """
     paths = _runtime_paths(tmp_path)
     config = delegating_config()
@@ -1668,11 +1743,20 @@ async def test_only_a_build_whose_subagent_calls_become_jobs_offers_background_w
             delegation_depth=depth,
             agent_mode=agent_mode,
         )
+        definition = offered_function(build, "run_subagent").definition()
+        # The minimal CLI describes the raw function; standard replies project the model's tool schema.
+        if agent_mode == "standard":
+            assert build.tool_jobs is not None
+            async with execution_resources():
+                with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
+                    [definition] = offered_definitions(build.tool_jobs, (definition,))
+        assert ("background_after" in definition.parameters["properties"]) == offered
+        assert ("Waits inline;" not in (definition.description or "")) == offered
+
         # A minimal agent's CLI describes each function with its toolkit's guidance.
         [guidance] = [toolkit.guidance for toolkit in build.spec.toolkits if toolkit.name == "delegate"]
-        offered_wait = "background_after" in (offered_function(build, "run_subagent").description or "")
         instructed = config.get_prompt("DELEGATE_BACKGROUND_JOB_INSTRUCTIONS") in (guidance or "")
-        assert (offered_wait, instructed) == (offered, offered)
+        assert instructed == offered
     finally:
         await runtime.shutdown()
 
@@ -1751,7 +1835,10 @@ async def test_a_follow_up_waits_until_the_earlier_turns_job_has_ended(
             await wait_for_status(runtime, handle["job_id"], "completed")
             monkeypatch.setattr(delegation_execution, "after_delegation", original_after)
             answered, failed = await follow_up(handle["subagent_id"], "later")
-            assert answered.startswith("Follow-up answer")
+            envelope = json.loads(answered)
+            assert envelope["result"] == "Follow-up answer"
+            assert "whose output you do not need" in envelope["notices"]
+            assert "handoff" not in envelope
             assert not failed
     finally:
         release.set()

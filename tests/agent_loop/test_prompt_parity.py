@@ -27,6 +27,7 @@ from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.llm.messages import Message, system_text
 from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agno_parity.golden_files import render
 from tests.agno_parity.prompt_scenarios import (
     FIXTURE_DIR,
@@ -36,8 +37,9 @@ from tests.agno_parity.prompt_scenarios import (
     record_scenario,
     regenerated_golden,
 )
-from tests.conftest import bind_runtime_paths, install_model_providers, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -94,6 +96,7 @@ def test_sections_render_as_a_stable_part_and_a_turn_part() -> None:
         role="Role.",
         instructions=("One.", "Two."),
         markdown=True,
+        meter_instructions="Meter guidance.",
         tool_instructions=("Toolkit guidance.\n", "More guidance."),
         turn_context="<context>\n",
         skills_block="<skills_system>\n</skills_system>",
@@ -103,7 +106,7 @@ def test_sections_render_as_a_stable_part_and_a_turn_part() -> None:
     stable, turn = render_system_messages(spec)
     assert stable.content == (
         f"Persona.\n\n<your_role>\nRole.\n</your_role>\n\n{MARKDOWN_OUTPUT_FORMAT}\n\n- One.\n- Two.\n\n"
-        "Toolkit guidance.\n\nMore guidance.\n\n<skills_system>\n</skills_system>\n\n"
+        "Meter guidance.\n\nToolkit guidance.\n\nMore guidance.\n\n<skills_system>\n</skills_system>\n\n"
         "<knowledge_base>\n</knowledge_base>"
     )
     assert (stable.role, turn.role, turn.content) == ("system", "system", "<context>")
@@ -187,17 +190,15 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         model=turn_model(config, runtime_paths, "general"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=False,
     )
     outside_build = create_agent(
         "general",
         config,
         runtime_paths,
-        execution_identity=None,
+        execution_identity=ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None),
         model=turn_model(config, runtime_paths, "general"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=True,
     )
     plain_build = create_agent(
         "plain",
@@ -207,7 +208,6 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         model=turn_model(config, runtime_paths, "plain"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=False,
     )
 
     matrix_text = system_text(prompt_for_turn(matrix_build))
@@ -249,7 +249,6 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         model=turn_model(config, runtime_paths, "general"),
         knowledge=None,
         plugins=plugins,
-        outside_matrix=False,
     )
     tool_text = system_text(prompt_for_turn(tool_build))
     assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in tool_text

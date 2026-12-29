@@ -130,8 +130,6 @@ struct LocalAgentsView: View {
                 Button("Install MindRoom") { runner.run(.installRuntime) }
                     .buttonStyle(.borderedProminent).disabled(busy)
             }
-            Text("Computer access uses the helper bundled with this app and does not need this runtime.")
-                .font(.callout).foregroundStyle(.secondary)
         }
     }
 

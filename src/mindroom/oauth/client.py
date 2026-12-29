@@ -25,7 +25,6 @@ from mindroom.oauth.credential_lifecycle import (
     oauth_credential_generation,
     oauth_credentials_have_required_scopes,
     oauth_credentials_have_scopes,
-    oauth_credentials_match_client_id,
     oauth_credentials_satisfy_identity_policy,
     refresh_oauth_credentials_sync,
     resolve_oauth_credential_context,
@@ -36,6 +35,7 @@ from mindroom.oauth.providers import (
     OAuthProvider,
     OAuthProviderError,
     OAuthRefreshRejectedError,
+    OAuthTokenEndpointChangedError,
     is_terminal_oauth_refresh_error_code,
     oauth_connection_required_payload,
 )
@@ -69,7 +69,7 @@ _SANITIZED_GOOGLE_REFRESH_ERROR_MESSAGE = "OAuth credential refresh failed"
 
 def _google_refresh_request() -> Callable[..., object]:
     """Build Google's requests adapter with a bounded token-endpoint timeout."""
-    return partial(google_requests.Request(), timeout=_GOOGLE_REFRESH_TIMEOUT_SECONDS)
+    return partial(google_requests.Request(), timeout=_GOOGLE_REFRESH_TIMEOUT_SECONDS, allow_redirects=False)
 
 
 def active_oauth_credential_context(
@@ -408,11 +408,15 @@ class ScopedOAuthClientMixin:
         """Create an unwrapped Google credential adapter from stored token data."""
         with optional_dependency_environment():
             from google.oauth2.credentials import Credentials as GoogleOAuthCredentials  # noqa: PLC0415
-        client_config = self._oauth_provider.client_config(self._runtime_paths)
-        if client_config is None:
+        resolution = self._oauth_provider.client_config_resolution(self._runtime_paths)
+        if resolution is None:
             msg = f"{self._oauth_provider.display_name} OAuth client config is missing."
             raise RuntimeError(msg)
-        if not oauth_credentials_match_client_id(client_config, token_data):
+        client_config = resolution.config
+        expected_token_url = resolution.bound_token_url or self._oauth_provider.token_url
+        if token_data.get("token_uri") != expected_token_url:
+            raise OAuthTokenEndpointChangedError(token_data.get("token_uri"), expected_token_url)
+        if not client_config.matches_credentials(token_data):
             msg = f"{self._oauth_provider.display_name} OAuth token was issued for a different client ID."
             raise RuntimeError(msg)
         scopes = token_data.get("scopes")
@@ -421,7 +425,7 @@ class ScopedOAuthClientMixin:
         return GoogleOAuthCredentials(
             token=token_data.get("token"),
             refresh_token=token_data.get("refresh_token"),
-            token_uri=token_data.get("token_uri") or self._oauth_provider.token_url,
+            token_uri=expected_token_url,
             client_id=token_data.get("client_id") or client_config.client_id,
             client_secret=client_config.client_secret,
             scopes=scopes,

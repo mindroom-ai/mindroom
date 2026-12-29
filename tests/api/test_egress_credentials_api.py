@@ -18,7 +18,7 @@ import jwt
 import pytest
 import yaml
 from fastapi import HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from structlog.testing import capture_logs
@@ -51,7 +51,9 @@ from mindroom.egress_broker.user_services import (
     effective_config,
 )
 from mindroom.oauth import credential_store as oauth_credential_store
+from mindroom.oauth import discovery as oauth_discovery
 from mindroom.oauth import github as github_oauth
+from mindroom.oauth import google as google_oauth
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth.github import _LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
 from mindroom.oauth.providers import OAuthProvider
@@ -69,9 +71,9 @@ from tests.api.test_oauth_api import (
     _oauth_credential_context,
     _runtime_paths,
 )
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.oauth_test_utils import corrupt_oauth_credential_payload
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -580,9 +582,11 @@ def test_every_route_is_a_404_while_the_broker_is_off(
     monkeypatch.setattr(egress_credentials, "get_runtime_credentials_manager", stores_opened.append)
     routes = sorted(
         (method, route.path)
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/connections/egress")
-        for method in route.methods
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIRoute)
+        and route.path
+        and route.path.startswith("/api/connections/egress")
+        for method in route.methods or ()
     )
     assert {("GET", "/api/connections/egress"), ("GET", "/api/connections/egress/presets")} <= set(routes)
 
@@ -604,6 +608,22 @@ def test_lists_only_usable_agents_that_opted_into_agent_keys(egress_portal: dict
     assert agent_names == {"personal", "shared_dev"}
     assert all(len(a["services"]) == 2 for a in response.json()["agents"])
     assert all(s["name"] in ("github", "openai") for a in response.json()["agents"] for s in a["services"])
+
+
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_agent_keys_requires_an_available_worker_shell(egress_portal: dict[str, Any], *, scratch: bool) -> None:
+    """An excluded shell grants neither an Agent Keys listing nor a key write."""
+    portal = egress_portal
+    portal["payload"]["agents"]["personal"]["worker_tools"] = ["shell"]
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    _restart_with_env(portal, **env)
+
+    listed = "personal" in _listed_agents(portal, "alice")
+    response = _put_key(portal, "alice", "personal", "github")
+
+    assert (listed, response.status_code) == ((False, 404) if scratch else (True, 204))
 
 
 def test_listing_reports_scope_scope_agents_and_managers(egress_portal: dict[str, Any]) -> None:
@@ -1033,6 +1053,7 @@ def test_services_without_an_oauth_provider_report_no_oauth(oauth_egress_portal:
     """Plain key services keep their status and carry a null oauth block."""
     row = _egress_row(oauth_egress_portal, "alice", "personal", "github")
     assert row["oauth"] is None
+    assert row["account_scope"] is None
     assert row["active_source"] is None
     assert row["key_configured"] is False
 
@@ -1218,6 +1239,98 @@ def test_listing_finds_logins_without_provisioning_an_oauth_client(
     logins = _listed_agents(portal, "alice")["personal"]["oauth_logins"]
     assert [(login["provider"], login["connected"]) for login in logins] == [("github", False), ("google_drive", False)]
     provision.assert_not_called()
+
+
+def test_agent_keys_offers_connect_before_provisioning_an_oauth_client(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paired localhost users can connect Drive; only their connect POST fetches the client."""
+    portal = egress_portal
+    portal["payload"]["egress_broker"]["services"]["drive"] = _oauth_services()["drive"]
+    _restart_with_env(portal, MINDROOM_PROVISIONING_URL="https://provisioning.example.org")
+    pairing = Mock(return_value=None)
+    monkeypatch.setattr(google_oauth, "local_provisioning_client_credentials_from_env", pairing)
+    provision = AsyncMock(return_value={"client_id": "test-client", "client_secret": "test-secret"})
+    monkeypatch.setattr(google_oauth, "_fetch_paired_desktop_client", provision)
+    remote = portal["client"]
+    local = TestClient(main.app, base_url="http://localhost")
+    portal["client"] = local
+
+    assert _egress_row(portal, "alice", "personal", "drive")["oauth"]["can_connect"] is False
+    pairing.return_value = ("test-pairing-id", "test-pairing-proof")
+    portal["client"] = remote
+    assert _egress_row(portal, "alice", "personal", "drive")["oauth"]["can_connect"] is False
+
+    portal["client"] = local
+    agent = _listed_agents(portal, "alice")["personal"]
+    drive = next(row for row in agent["services"] if row["name"] == "drive")["oauth"]
+    assert not drive["connected"]
+    assert not agent["oauth_logins"]  # The preset picker still requires an already configured client.
+    provision.assert_not_awaited()
+    assert drive["can_connect"]
+
+    response = _account_action(portal, "alice", "personal", "drive", "connect")
+    assert response.status_code == 200, response.text
+    assert parse_qs(urlparse(response.json()["auth_url"]).query)["client_id"] == ["test-client"]
+    provision.assert_awaited_once()
+
+
+@pytest.mark.parametrize("registration_enabled", [True, False])
+def test_agent_keys_offers_mcp_connect_before_dynamic_client_registration(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    registration_enabled: bool,
+) -> None:
+    """An operator-configured MCP service can register its client when Connect is clicked, not while listing."""
+    portal = egress_portal
+    origin = "https://mindroom.example.dev"
+    portal["payload"]["mcp_servers"] = {
+        "wiki": {
+            "transport": "streamable-http",
+            "url": "https://mcp.example.test/mcp",
+            "auth": {
+                "type": "oauth",
+                "discovery": "manual",
+                "authorization_url": "https://auth.example.test/authorize",
+                "token_url": "https://auth.example.test/token",
+                "registration_url": "https://auth.example.test/register",
+                "dynamic_client_registration": registration_enabled,
+            },
+        },
+    }
+    portal["payload"]["egress_broker"]["services"]["wiki"] = {
+        "oauth_provider": "mcp_wiki",
+        "rules": [{"host": "mcp.example.test", "auth": {"type": "bearer"}}],
+    }
+    _restart_with_env(portal, MINDROOM_PUBLIC_URL=origin)
+    discover = AsyncMock(wraps=oauth_discovery._discover_metadata)
+    monkeypatch.setattr(oauth_discovery, "_discover_metadata", discover)
+    register = AsyncMock(
+        return_value={
+            "client_id": "registered-client",
+            "redirect_uris": [f"{origin}/api/oauth/mcp_wiki/callback"],
+        },
+    )
+    monkeypatch.setattr(oauth_discovery, "_post_registration", register)
+
+    assert _egress_row(portal, "alice", "personal", "wiki")["oauth"]["can_connect"] is False  # Wrong callback host.
+    portal["client"] = TestClient(main.app, base_url=origin)
+    portal["headers"]["alice"]["Origin"] = origin
+    wiki = _egress_row(portal, "alice", "personal", "wiki")["oauth"]
+    discover.assert_not_awaited()
+    register.assert_not_awaited()
+    assert not wiki["connected"]
+    assert wiki["can_connect"] is registration_enabled
+
+    if registration_enabled:
+        response = _account_action(portal, "alice", "personal", "wiki", "connect")
+        assert response.status_code == 200, response.text
+        query = parse_qs(urlparse(response.json()["auth_url"]).query)
+        assert query["client_id"] == ["registered-client"]
+        assert query["redirect_uri"] == [f"{origin}/api/oauth/mcp_wiki/callback"]
+        register.assert_awaited_once()
 
 
 def test_listing_offers_a_localhost_only_client_only_on_a_loopback_host(
@@ -2301,10 +2414,20 @@ def test_connecting_a_service_with_its_own_account_stores_only_that_account(
     alice = "@alice:example.org"
     _put_own_account_service(portal)
 
-    _connect_account(portal, "alice", "personal", "mine", "google_drive")
+    path = "/api/connections/egress/agents/personal/mine/connect"
+    client, headers = portal["client"], portal["headers"]["alice"]
+    account = {"provider": "google_drive", "scope": "user_agent", "separate_account": True, "agent_scope": "user_agent"}
+    for change in ({"provider": "github"}, {"separate_account": False}, {"scope": "user"}):
+        refused = client.post(path, headers=headers, json={"expected_account": {**account, **change}})
+        assert refused.status_code == 412, refused.text
+    unknown = client.post(path, headers=headers, json={"expected_account": {**account, "target": "elsewhere"}})
+    assert unknown.status_code == 422, unknown.text
+    started = client.post(path, headers=headers, json={"expected_account": account})
+    _finish_oauth(client, started, "google_drive", headers)
 
     own = oauth_source.separate_account_provider(portal["providers"]["google_drive"], "mine")
     listed = _egress_row(portal, "alice", "personal", "mine")
+    assert listed["account_scope"] == "user_agent"
     row = listed["oauth"]
     assert (listed["separate_account"], _egress_row(portal, "alice", "personal", "drive")["separate_account"]) == (
         True,
@@ -2962,6 +3085,7 @@ def test_service_writes_require_the_same_origin(egress_portal: dict[str, Any]) -
     evil = {**portal["headers"]["alice"], "Origin": "https://evil.example.com"}
     url = _service_url("personal", "notes")
 
+    assert client.put(f"{url}/enabled", json={"enabled": False}, headers=evil).status_code == 403
     assert client.put(url, json=_NOTES, headers=evil).status_code == 403
     assert client.put(url, json={"description": "invalid"}, headers=evil).status_code == 403
     assert _get_service(portal, "alice", "personal", "notes").status_code == 404
@@ -3288,6 +3412,21 @@ def test_a_restrict_only_limit_is_saved_listed_and_never_takes_a_key(egress_port
     assert allowed.match is not None
     assert allowed.match.service == "github"
     assert route_request(rules, "api.github.com", 443, "/repos/o/b").restricted_by == "github-limited"
+    url = f"{_service_url('shared_dev', 'github-limited')}/enabled"
+    assert client.put(url, headers=portal["headers"]["alice"], json={"enabled": False}).status_code == 403
+    for enabled in (False, True):
+        assert client.put(url, headers=portal["headers"]["bob"], json={"enabled": enabled}).status_code == 204
+        current = EgressRules(
+            operator=config.egress_broker,
+            effective=effective_config(config.egress_broker, manager, target),
+        )
+        assert route_request(current, "api.github.com", 443, "/repos/o/a/pulls") == allowed
+        other = route_request(current, "api.github.com", 443, "/repos/o/b")
+        if enabled:
+            assert other.restricted_by == "github-limited"
+        else:
+            assert other.match is not None
+            assert other.match.service == "github"
 
 
 def test_user_services_are_loaded_off_the_event_loop(
@@ -3361,6 +3500,72 @@ def test_inactive_reason_keeps_its_openapi_component_name() -> None:
     assert "InactiveReason" in schemas
     assert "_InactiveReason" not in schemas
     assert schemas["InactiveUserService"]["properties"]["reason"]["$ref"] == "#/components/schemas/InactiveReason"
+
+
+def test_disable_and_restore_a_service_without_replacing_its_key_or_rules(egress_portal: dict[str, Any]) -> None:
+    """The switch is independent of the editor, including a stale save and a changed operator policy."""
+    portal = egress_portal
+    client, headers = portal["client"], portal["headers"]["alice"]
+    url = f"{_service_url('personal', 'notes')}/enabled"
+    body = {**_NOTES, "placeholder_env": {"NOTES_TOKEN": "placeholder"}, "restrict_to_rules": True}
+    assert _put_service(portal, "alice", "personal", "notes", body).status_code == 204
+    assert _put_key(portal, "alice", "personal", "notes", "same-key").status_code == 204
+    before = _egress_row(portal, "alice", "personal", "notes")
+    assert client.put(url, headers=portal["headers"]["bob"], json={"enabled": False}).status_code == 404
+    for _ in range(2):
+        assert client.put(url, headers=headers, json={"enabled": False}).status_code == 204
+    assert _put_service(portal, "alice", "personal", "notes").status_code == 409
+    assert _put_key(portal, "alice", "personal", "notes").status_code == 404
+    assert _put_service(portal, "alice", "personal", "other", {"preset": "openai"}).status_code == 204
+    assert _listed_names(portal, "alice", "personal") == ["github", "openai", "other"]
+    assert _listed_agents(portal, "alice")["personal"]["inactive_services"] == [
+        {"name": "notes", "reason": "disabled", "oauth_provider": None},
+    ]
+    portal["payload"]["egress_broker"]["unmatched_hosts"] = "deny"
+    _republish(portal)
+    assert client.put(url, headers=headers, json={"enabled": True}).status_code == 422
+    assert "notes" not in _listed_names(portal, "alice", "personal")
+    portal["payload"]["egress_broker"]["unmatched_hosts"] = "passthrough"
+    _republish(portal)
+    assert client.put(url, headers=headers, json={"enabled": True}).status_code == 204
+    assert _stored_key(portal, "notes") == "same-key"
+    assert _get_service(portal, "alice", "personal", "notes").json() == body
+    assert _egress_row(portal, "alice", "personal", "notes") == before
+
+
+def test_only_the_service_switch_accepts_enabled_and_nothing_else(egress_portal: dict[str, Any]) -> None:
+    """Only the dedicated endpoint takes a strict boolean, and never for an operator service."""
+    portal = egress_portal
+    client, headers = portal["client"], portal["headers"]["alice"]
+    url = f"{_service_url('personal', 'notes')}/enabled"
+    assert _put_service(portal, "alice", "personal", "notes", {**_NOTES, "enabled": False}).status_code == 422
+    assert _put_service(portal, "alice", "personal", "notes").status_code == 204
+    for body in ({}, {"enabled": 0}, {"enabled": "false"}, {"enabled": False, "rules": []}):
+        assert client.put(url, headers=headers, json=body).status_code == 422
+    operator = f"{_service_url('personal', 'github')}/enabled"
+    assert client.put(operator, headers=headers, json={"enabled": False}).status_code == 409
+    assert _listed_names(portal, "alice", "personal") == ["github", "openai", "notes"]
+
+
+def test_disabled_service_keeps_its_own_account_and_opt_in(oauth_egress_portal: dict[str, Any]) -> None:
+    """The inactive row only names the preset's provider; re-enabling needs neither login nor opt-in."""
+    portal = oauth_egress_portal
+    _put_own_account_service(portal)
+    _connect_and_allow(portal, "alice", "personal", "mine", "google_drive")
+    headers = portal["headers"]["alice"]
+    url = f"{_service_url('personal', 'mine')}/enabled"
+    assert portal["client"].put(url, headers=headers, json={"enabled": False}).status_code == 204
+    assert _listed_agents(portal, "alice")["personal"]["inactive_services"] == [
+        {"name": "mine", "reason": "disabled", "oauth_provider": "google_drive"},
+    ]
+    assert portal["client"].put(url, headers=headers, json={"enabled": True}).status_code == 204
+    assert _get_service(portal, "alice", "personal", "mine").json() == {
+        "preset": "google_drive",
+        "oauth_separate_account": True,
+    }
+    assert _broker_reads(portal, "@alice:example.org", "personal", "mine", "google_drive") == secrets.Secret(
+        "google_drive-access-token",
+    )
 
 
 def test_active_services_are_not_listed_as_inactive(egress_portal: dict[str, Any]) -> None:
@@ -3456,7 +3661,8 @@ def test_inactive_entries_of_a_shared_agent_are_listed_for_its_users_and_deleted
 def test_inactive_entries_count_toward_the_cap_until_deleted(egress_portal: dict[str, Any]) -> None:
     """A scope full of ignored entries cannot take another service, so the user must be able to delete them."""
     portal = egress_portal
-    _store_raw_entries(portal, {f"stale-{index}": {"rules": []} for index in range(50)})
+    invalid = {f"stale-{index}": {"rules": []} for index in range(49)}
+    _store_raw_entries(portal, {**invalid, "disabled": {**_NOTES, "enabled": False}})
 
     refused = _put_service(portal, "alice", "personal", "notes")
     assert refused.status_code == 422, refused.text

@@ -25,6 +25,7 @@ __all__ = [
     "apply_pruned_tool_outputs",
     "can_prune_tool_outputs",
     "is_inline_prunable_tool_output",
+    "is_live_inline_tool_output",
     "is_prunable_tool_output",
     "live_tool_output_ids",
     "log_tool_output_pruning",
@@ -43,7 +44,8 @@ _TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
 _SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search", "read_tool_output"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
-_SHELL_RESULT_HEADER = r"(?:\[worker: [^\n]*\]\n)?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
+_WORKER_RESULT_HEADER = r"\[worker: [^\n]*\]\n"
+_SHELL_RESULT_HEADER = rf"(?:{_WORKER_RESULT_HEADER})?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
 # LEGACY_COMPAT: Plain-text shell spill receipts (introduced in v2026.11.716).
 # Legacy format: a generated spill name in the leading shell receipt line, after optional worker/status headers.
 # Last legacy release: v2026.11.734; unified spills use the canonical saved_to_file envelope instead.
@@ -127,25 +129,53 @@ def is_inline_prunable_tool_output(message: Message, *, folded: bool = False) ->
     return text is not None and _tool_output_source(text) == "inline"
 
 
-def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
+def is_live_inline_tool_output(message: Message) -> bool:
+    """Filter already-proven direct results without applying historical recovery heuristics."""
+    text = _prunable_text(message, min_bytes=0)
+    if text is None:
+        return False
+    if message.tool_name in {"run_shell_command", "run_worker_command"}:
+        text = re.sub(rf"^{_WORKER_RESULT_HEADER}", "", text, count=1)
+    receipt = _parse_output(text, allow_literal=True)
+    # The CLI prints the call receipt itself, not just the protected tool's outcome.
+    match receipt:
+        case {"toolkit": str(kit), "function": str(fn), "call_id": str(), "parent_bash_call_id": str(), "outcome": _}:
+            if fn in _PROTECTED_TOOL_NAMES and kit == ("dynamic_tools" if fn == "tool_search" else fn):
+                return False
+    match _output_envelope(receipt, parse_outcome=True):
+        case {"status": "saved_to_file", "path": str()} | {"status": "error", "error": str()}:
+            return False
+    return True
+
+
+def _parse_output(text: str, *, allow_literal: bool = False) -> object:
     text = text.lstrip()
     if not text.startswith("{"):
         return None
     try:
-        receipt = json.loads(text)
+        return json.loads(text)
     except RecursionError:
         return None
     except ValueError:
         try:
-            receipt = literal_eval(text) if _looks_like_saved_output(text) else None
+            return literal_eval(text) if allow_literal or _looks_like_saved_output(text) else None
         except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
             return None
+
+
+def _output_envelope(receipt: object, *, parse_outcome: bool = False) -> object:
     if not isinstance(receipt, dict):
         return None
+    if _SAVED_OUTPUT_KEY in receipt:
+        return receipt[_SAVED_OUTPUT_KEY]
     outcome = receipt.get("outcome")
-    if _SAVED_OUTPUT_KEY not in receipt and isinstance(outcome, dict):
-        receipt = outcome
-    envelope = receipt.get(_SAVED_OUTPUT_KEY)
+    if parse_outcome and isinstance(outcome, str):
+        outcome = _parse_output(outcome, allow_literal=True)
+    return outcome.get(_SAVED_OUTPUT_KEY) if isinstance(outcome, dict) else None
+
+
+def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
+    envelope = _output_envelope(_parse_output(text))
     if isinstance(envelope, dict) and envelope.get("status") == "saved_to_file":
         path, size = envelope.get("path"), envelope.get("bytes")
         if isinstance(path, str) and path.strip() and type(size) is int and size >= 0:

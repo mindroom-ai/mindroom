@@ -53,20 +53,23 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix_rtc.call_tools import record_call_token_usage, record_call_voice_usage
 from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage, _RealtimeResponseUsage
-from mindroom.memory._mem0_backend import Mem0MemoryBackend
+from mindroom.memory._mem0_backend import _record_extraction_usage
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture
 from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.reviewer import review_conversation
 from mindroom.skill_learning.tools import ReviewProgress
+from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.thread_summary.generation import generate_summary
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.voice import handler as voice_handler
-from tests.conftest import bind_runtime_paths, install_model_providers, seed_session, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.history_helpers import _forced_compaction_context, _make_config, _session
 from tests.identity_helpers import persist_actual_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -234,7 +237,7 @@ async def _call_transcript(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
         paths,
     )
     _transcription_reply(monkeypatch)
-    await SpeechTranscriber(lambda: config, paths).transcribe(b"audio", call_id="call", user_id="@a:x", seconds=1.0)
+    await SpeechTranscriber(paths).transcribe(b"audio", config=config, call_id="call", user_id="@a:x", seconds=1.0)
     notes = {"summary": "A call.", "decisions": [], "action_items": [], "open_questions": []}
     _scripted(monkeypatch, json.dumps(notes))
     transcript = CallTranscript(
@@ -299,8 +302,7 @@ async def _memory_extraction(tmp_path: Path, *, owned: bool) -> Path:
     with counted_mem0_usage() as calls:
         llm.client.chat.completions.create()
         llm.client.chat.completions.create()
-    backend = Mem0MemoryBackend(runtime_paths=paths, create_memory=MagicMock())
-    await backend._record_extraction_usage(calls, owner if owned else None, "@user:localhost")
+    await _record_extraction_usage(paths, calls, owner if owned else None, "@user:localhost")
     return paths.storage_root
 
 
@@ -308,7 +310,7 @@ async def _claude_agent(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Pat
     _config, paths, owner, _context = _conversation(tmp_path)
     response = AssistantMessage(
         content=[TextBlock(text="Fixed it")],
-        model="claude-sonnet-5-5",
+        model="claude-sonnet-5-6",
         usage={"input_tokens": 40, "output_tokens": 1, "cache_read_input_tokens": 5, "cache_creation_input_tokens": 2},
         message_id="msg-1",
     )
@@ -328,6 +330,15 @@ async def _claude_agent(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Pat
 
 async def _skill_learning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     config, paths, _owner, _context = _conversation(tmp_path)
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    run = RunRecord(
+        run_id="run-1",
+        agent_id="test_agent",
+        session_id="session",
+        status=RunStatus.completed,
+        messages=[Message(role="user", content="Always run the smoke checks first.")],
+    )
+    seed_session(storage, _session("session", runs=[run]))
     _scripted(monkeypatch, "Nothing worth keeping as a skill.")
     await review_conversation(
         config=config,
@@ -336,8 +347,8 @@ async def _skill_learning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
         session_id="session",
         identity=None,
         skills_root=tmp_path / "skills",
-        captured=None,
         progress=ReviewProgress(),
+        transcript=build_session_digest([run]),
     )
     return paths.storage_root
 

@@ -19,6 +19,9 @@ from uuid import uuid4
 
 MINDROOM_BROWSER_EXTENSION_ID = "jihdpbhkelcipolllkdcioljjlipmjfo"
 _MINDROOM_CHROME_WEB_STORE_EXTENSION_ID: str | None = "fhemaejefdfpeohidegklmbpbnbbinij"
+MINDROOM_CHROME_WEB_STORE_URL = (
+    "https://chromewebstore.google.com/detail/mindroom-browser-control/fhemaejefdfpeohidegklmbpbnbbinij"
+)
 NATIVE_MESSAGING_HOST_NAME = "chat.mindroom.browser"
 MAX_FRAME_BYTES = 64 * 1024 * 1024
 _CHUNK_THRESHOLD_BYTES = 512 * 1024
@@ -348,6 +351,7 @@ def _parse_chunk_envelope(message: dict[str, Any]) -> tuple[str, int, int, bytes
 __all__ = [
     "MAX_FRAME_BYTES",
     "MINDROOM_BROWSER_EXTENSION_ID",
+    "MINDROOM_CHROME_WEB_STORE_URL",
     "NATIVE_MESSAGING_HOST_NAME",
     "ChunkReassembler",
     "allowed_browser_extension_origins",

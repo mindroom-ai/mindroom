@@ -64,7 +64,13 @@ jobs:
     # Helper build code runs on its own runner, never beside the signing and release secrets.
     # It starts after PyPI publishing so it cannot touch this run's wheel artifact before it is published.
     needs: deploy
-    runs-on: macos-latest
+    runs-on: >-
+      ${{
+        github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && 'blacksmith-6vcpu-macos-latest'
+        || 'macos-latest'
+      }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -95,7 +101,13 @@ jobs:
     # The app installs the runtime release matching its own version, so publish
     # it only after that version is on PyPI, which the helper job waits for.
     needs: build_macos_helper
-    runs-on: macos-latest
+    runs-on: >-
+      ${{
+        github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && 'blacksmith-6vcpu-macos-latest'
+        || 'macos-latest'
+      }}
     timeout-minutes: 45
     permissions:
       contents: write
@@ -187,12 +199,13 @@ jobs:
           PY
           NOTARIZE=1 macos/build-macos-app.sh --dmg
           ditto -c -k --keepParent dist/macos/MindRoom.app dist/macos/MindRoom.zip
-      # Notarizing MindRoom.dmg notarizes every nested Mach-O binary by CDHash,
-      # including MindRoom Desktop Helper.app; archive it only after notarization succeeds.
+      # build-macos-app.sh staples the nested helper after DMG notarization.
+      # Validate the stapled ticket before archiving the standalone helper.
       - name: Package signed desktop helper
         id: package-helper
         run: |
           macos/verify-desktop-helper.sh "dist/macos/MindRoom.app/Contents/Helpers/MindRoom Desktop Helper.app"
+          xcrun stapler validate "dist/macos/MindRoom.app/Contents/Helpers/MindRoom Desktop Helper.app"
           tar -C dist/macos/MindRoom.app/Contents/Helpers -czf dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz "MindRoom Desktop Helper.app"
           (cd dist/macos && shasum -a 256 MindRoom-Desktop-Helper-arm64.tar.gz > MindRoom-Desktop-Helper-arm64.tar.gz.sha256)
           (cd dist/macos && shasum -a 256 -c MindRoom-Desktop-Helper-arm64.tar.gz.sha256)

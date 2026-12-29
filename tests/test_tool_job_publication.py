@@ -80,6 +80,43 @@ def test_content_lists_live_jobs_without_arguments() -> None:
     assert "waiting_on" not in jobs[1]
 
 
+def test_passive_total_counts_services_before_truncation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live services stay listed, but approval takes precedence and the total still includes all work."""
+    running = replace(_job("job_1"), adapter={"service": True})
+    approval = replace(_job("job_2", status="awaiting_approval"), adapter={"service": True})
+    ended = replace(running, status="completed")
+    ordinary = _job("job_3")
+    content = _jobs_state_content([running, approval, ended, ordinary])
+    assert (content["total"], content["passive_total"]) == (3, 1)
+    rows = content["jobs"]
+    assert isinstance(rows, list)
+    assert [row.get("service") for row in rows] == [True, True, None]
+    assert "passive_total" not in _jobs_state_content([approval, ended, ordinary])
+    assert _jobs_state_content([ended]) == {"jobs": [], "total": 0}
+    # Both priority rows would fit if the surrounding content were not counted.
+    budget = len(nio.Api.to_json({**content, "jobs": rows[1:]}).encode()) - 1
+    monkeypatch.setattr(publication, "_MAX_LISTED_BYTES", budget)
+    assert _jobs_state_content([running, approval, ended, ordinary]) == {**content, "jobs": rows[1:2]}
+
+
+def test_newer_services_cannot_crowd_out_approvals_or_active_work() -> None:
+    """A room state update keeps approvals and other work ahead of passive services within the whole byte limit."""
+    approval = _job("job_1", status="awaiting_approval")
+    work = _job("job_2")
+    services = [
+        replace(_job("job_3"), job_id=f"service_{index:03d}", adapter={"service": True}) for index in range(300)
+    ]
+    content = _jobs_state_content([*reversed(services), work, approval])
+    assert len(nio.Api.to_json(content).encode()) <= publication._MAX_LISTED_BYTES
+    assert (content["total"], content["passive_total"]) == (302, 300)
+    rows = content["jobs"]
+    assert isinstance(rows, list)
+    assert 2 < len(rows) < 302
+    assert [row["job_id"] for row in rows[:2]] == [approval.job_id, work.job_id]
+    service_rows = rows[2:]
+    assert [row["job_id"] for row in service_rows] == [job.job_id for job in services[-len(service_rows) :]]
+
+
 @pytest.mark.parametrize("status", ["running", "cancel_requested", "awaiting_approval"])
 def test_waiting_on_is_only_published_for_an_awaiting_job(status: str) -> None:
     """A reason only describes an active human wait, not a running or stopping job."""
@@ -512,6 +549,54 @@ async def test_a_shutdown_after_jobs_were_turned_off_clears_a_kept_job_an_earlie
         assert bot.client.room_put_state.await_count == 1
         assert bot.client.room_put_state.await_args.kwargs["room_id"] == owner.room_id
         assert bot.client.room_put_state.await_args.kwargs["content"] == {"jobs": [], "total": 0}
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_joins_timed_out_room_writes_without_retrying(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Durable settlement survives a hung homeserver; writes run in parallel, but only up to the room limit."""
+    monkeypatch.setattr(tool_job_runtime_module, "_SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS", 0.5)
+    runtime = await tool_job_runtime(tmp_path)
+    owner = job_owner()
+    bot = _bot(owner.recipient)
+    rooms = [f"!room{index}:test" for index in range(6)]
+    bot.client.rooms = dict.fromkeys(rooms, MagicMock())
+    coordinator = job_coordinator(tmp_path, runtime, bot)
+    started, finished = set(), set()
+
+    async def hang(*, room_id: str, **_kwargs: object) -> None:
+        started.add(room_id)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.add(room_id)
+
+    async def wait_for_shutdown() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    bot.client.room_put_state.side_effect = hang
+    try:
+        for index, room_id in enumerate(rooms):
+            await start_job(
+                runtime,
+                f"job_{index}",
+                tool_name="run_tests",
+                owner=replace(owner, room_id=room_id),
+                depth=0,
+                adapter={},
+                operation=wait_for_shutdown,
+            )
+        await asyncio.wait_for(coordinator.quiesce(), timeout=4)
+        assert len(started) == 4
+        assert started == finished
+        assert {job.status for job in runtime.retained_jobs()} == {"interrupted"}
+        await coordinator.stop()
+        assert bot.client.room_put_state.await_count == 4
     finally:
         await runtime.shutdown()
 

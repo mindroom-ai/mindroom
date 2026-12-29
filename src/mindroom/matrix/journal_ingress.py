@@ -7,17 +7,19 @@ acknowledgement belong to matrix/durable_ingestion.py.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
 
-from mindroom.constants import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent, thread_root
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.event_types import (
+    AGENT_CALL_STATE_EVENT_TYPE,
     CALL_MEMBER_EVENT_TYPE,
+    POLL_START_EVENT_TYPES,
     RTC_NOTIFICATION_EVENT_TYPE,
     WORKFLOW_ANSWER_EVENT_TYPE,
     WORKFLOW_CONTROL_EVENT_TYPE,
@@ -28,13 +30,21 @@ from mindroom.matrix.media import (
     is_encrypted_media_event_source,
     parse_matrix_media_event_source,
 )
-from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
-from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
+from mindroom.matrix.projected_events import projected_event
+from mindroom.matrix.transport_progress import is_unfinished_reply
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    ROUTE_REVISION_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    is_member_notification,
+    is_tool_approval_notice,
+)
+from mindroom.matrix_identifiers import has_agent_username
 from mindroom.router.route_event import ROUTE_CONTENT_FORBIDDEN_KEYS, ROUTE_SOURCE_MARKS
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     from mindroom.event_journal.models import JournalEvent
 
@@ -49,17 +59,17 @@ _SECURITY_METADATA_KEY = "io.mindroom.dispatch_recovery_security"
 _UNKNOWN_EVENT_KINDS = {
     SILENT_SCHEDULE_EVENT_TYPE: EventKind.SCHEDULE_TRIGGER,
     ROUTE_EVENT_TYPE: EventKind.ROUTE,
+    AGENT_CALL_STATE_EVENT_TYPE: EventKind.RTC,
     CALL_MEMBER_EVENT_TYPE: EventKind.RTC,
     RTC_NOTIFICATION_EVENT_TYPE: EventKind.RTC,
     _TOOL_APPROVAL_RESPONSE_EVENT_TYPE: EventKind.APPROVAL,
     _BACKGROUND_JOB_CANCEL_EVENT_TYPE: EventKind.JOB_CANCEL,
     WORKFLOW_CONTROL_EVENT_TYPE: EventKind.WORKFLOW_CONTROL,
     WORKFLOW_ANSWER_EVENT_TYPE: EventKind.WORKFLOW_ANSWER,
+    **dict.fromkeys(POLL_START_EVENT_TYPES, EventKind.MESSAGE),
 }
 # Kinds only an account MindRoom manages may send; anyone else's is settled without work.
 _MANAGED_SENDER_KINDS = frozenset({EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE})
-# Kinds whose events carry conversation content, and so update the projection.
-_PROJECTED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.REDACTION})
 # Kinds a person sends to ask for something, the only ones the agent-authored marker demotes to context.
 _AGENT_AUTHORED_MARKER_KINDS = frozenset(
     {
@@ -142,6 +152,11 @@ def _happened_while_member(provenance: nio.TimelineEventProvenance) -> bool:
     return provenance is not nio.TimelineEventProvenance.HISTORY
 
 
+def _is_member_notification(content: Mapping[str, object]) -> bool:
+    new = content.get("m.new_content")
+    return is_member_notification(content) or (isinstance(new, Mapping) and is_member_notification(new))
+
+
 def _event_class_for(
     provenance: nio.TimelineEventProvenance,
     event: nio.Event,
@@ -166,6 +181,8 @@ def _event_class_for(
 
     That subsumes the narrower rule this used to carry for this bot's own
     stream frames: those are notices, so they are covered by being notices.
+
+    Member notifications are context-only regardless of sender, but use push-capable message types.
 
     A msgtype nio could not type is another exception, for a plainer reason:
     `RoomMessageUnknown` carries no `body`, so there is no utterance for a turn
@@ -192,11 +209,17 @@ def _event_class_for(
     changes the room itself, and its handlers must see that change whoever
     wrote its content.
     """
-    if not _happened_while_member(provenance):
+    if event.source.get("type") in POLL_START_EVENT_TYPES or not _happened_while_member(provenance):
         return EventClass.CONTEXT_ONLY
     if isinstance(event, nio.RoomMessageNotice | nio.RoomMessageUnknown):
         return EventClass.CONTEXT_ONLY
     content = event.source.get("content")
+    if (
+        kind in {EventKind.MESSAGE, EventKind.MEDIA}
+        and isinstance(content, dict)
+        and (_is_member_notification(content) or is_tool_approval_notice(content))
+    ):
+        return EventClass.CONTEXT_ONLY
     if isinstance(event, TEXTUAL_MESSAGE_EVENT_TYPE) and is_unfinished_reply(content or {}):
         return EventClass.CONTEXT_ONLY
     if (
@@ -254,61 +277,19 @@ def _inbound_event(
     )
 
 
-def _projected_event(
-    room_id: str,
-    event: nio.Event,
-    kind: EventKind,
-    *,
-    self_sender: str,
-) -> ProjectedEvent | None:
-    """Return the projection view of one event, when it carries content.
-
-    ``self_sender`` is this bot's raw Matrix user ID, which is what a timeline
-    event's sender is compared against. It is not the journal principal, whose
-    identity also carries the agent name.
-
-    Returning nothing for this bot's own in-flight streaming edit is what keeps
-    a streamed answer to one projection write rather than one per progress
-    edit. It happens here so that nothing which admits an event can forget to.
-    """
-    if kind not in _PROJECTED_KINDS:
-        return None
-    content = event.source.get("content")
-    content = content if isinstance(content, dict) else {}
-    # _ingested_kind checked the redaction target. Room version 11 moved `redacts` into
-    # content, but servers still serve the top-level key over the
-    # client-server API, which is what nio parses.
-    redacts = event.redacts if isinstance(event, nio.RedactionEvent) else None
-    projected = ProjectedEvent(
-        event_id=event.event_id,
-        room_id=room_id,
-        thread_id=thread_root(content),
-        sender=event.sender,
-        origin_server_ts=event.server_timestamp,
-        content=content,
-        replaces_event_id=None,
-        redacts_event_id=redacts,
-        transaction_id=event.transaction_id,
-    )
-    if is_transport_progress_revision(projected, self_sender=self_sender):
-        return None
-    return projected
-
-
 def _ingested_kind(parsed: nio.Event, sender_is_managed: Callable[[str], bool]) -> EventKind | None:
     """Return the kind one parsed timeline event is admitted as, or None to settle it without work."""
     is_timeline = is_timeline_event(parsed.source)
-    if parsed.decrypted and (isinstance(parsed, nio.RedactionEvent) or not is_timeline):
-        # Redactions and state are never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
-        return None
-    if isinstance(parsed, nio.RedactionEvent) and storable_matrix_id(parsed.redacts) is None:
-        # Nio can parse a target that batch validation would reject.
+    if parsed.decrypted and not is_timeline:
+        # State is never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
         return None
     kind = _event_kind(parsed)
     if kind in _MANAGED_SENDER_KINDS and not sender_is_managed(parsed.sender):
         return None
     if isinstance(parsed, nio.RoomMemberEvent):
         return EventKind.ROOM_LIFECYCLE
+    if isinstance(parsed, nio.RoomJoinRulesEvent) and parsed.source.get("state_key") == "":
+        return EventKind.RTC
     # A timeline event written into a state slot must never dispatch or project as that event.
     return kind if is_timeline or kind is EventKind.RTC else None
 
@@ -317,7 +298,6 @@ def ingestion_timeline_views(
     *,
     room_id: str,
     source: Mapping[str, object],
-    self_sender: str,
     provenance: nio.TimelineEventProvenance,
     expected_event_id: str | None = None,
     security_metadata: Mapping[str, object] | None = None,
@@ -325,7 +305,11 @@ def ingestion_timeline_views(
 ) -> tuple[InboundEvent, ProjectedEvent | None] | None:
     """Classify one durable timeline input, or return its compatibility fate."""
     message = "Unsupported ingestion event"
-    if isinstance(content := source.get("content"), dict) and has_agent_username(source.get("sender")):
+    if (
+        source.get("type") not in POLL_START_EVENT_TYPES
+        and isinstance(content := source.get("content"), dict)
+        and has_agent_username(source.get("sender"))
+    ):
         source = {**source, "content": tool_markers_in_text(cast("dict[str, object]", content))}
     parsed = parse_matrix_media_event_source(source) if is_encrypted_media_event_source(source) else None
     if not isinstance(parsed, MATRIX_MEDIA_EVENT_TYPES):
@@ -347,11 +331,12 @@ def ingestion_timeline_views(
     kind = _ingested_kind(parsed, sender_is_managed)
     if kind is None:
         return None
+    projected = projected_event(room_id, parsed)
+    if kind is EventKind.REDACTION and projected is None:
+        # A deletion that deletes nothing settles without work.
+        return None
     event_class = _event_class_for(provenance, parsed, kind, sender_is_managed=sender_is_managed)
-    return (
-        _inbound_event(room_id, parsed, kind, event_class),
-        _projected_event(room_id, parsed, kind, self_sender=self_sender),
-    )
+    return _inbound_event(room_id, parsed, kind, event_class), projected
 
 
 def parse_journal_event(stored: JournalEvent) -> nio.Event:

@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.history.run_checkpoint import InterruptedTurn
-    from mindroom.owner_run_options import OwnerRun
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -140,6 +139,7 @@ class ConversationStateWriter:
         await run_session_storage_operation(
             partial(self.create_storage, execution_identity, scope=scope),
             lambda storage: link_response_event(storage, session_id, run_id, response_event_id),
+            session_id=session_id,
         )
 
     async def recover_interrupted_turn(
@@ -150,7 +150,7 @@ class ConversationStateWriter:
         session_id: str,
         event_ids: Collection[str],
         natively: bool,
-        owner_run: OwnerRun | None = None,
+        owner_run_invocation: str | None = None,
     ) -> InterruptedTurn:
         """Recover the runs a restart cut short while they answered ``event_ids`` (``recover_interrupted_turn``).
 
@@ -164,6 +164,7 @@ class ConversationStateWriter:
                 scope,
                 event_ids,
                 natively=natively,
-                owner_run=owner_run,
+                owner_run_invocation=owner_run_invocation,
             ),
+            session_id=session_id,
         )

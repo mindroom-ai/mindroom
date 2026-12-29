@@ -19,6 +19,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.temporary_secrets import TemporarySecretsTools
+from mindroom.matrix.authenticated_user import MatrixDeviceAddress
 from mindroom.message_target import MessageTarget
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
 from mindroom.secret_requests import (
@@ -30,13 +31,14 @@ from mindroom.secret_requests import (
 )
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.runtime import ToolJobRuntime
+from mindroom.tool_system.cli_events import managed_shell_events
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -143,6 +145,7 @@ async def test_asks_with_a_card_and_says_how_long_the_secret_is_kept(
     request_id = _request_id(card)
     pending = secret_request_registry().claim(request_id, room_id=_ROOM, now=time.time())
     assert pending is not None
+    assert pending.asking_device == MatrixDeviceAddress(context.client.user_id, context.client.device_id)
     # The route records the requester's choice before it tells the tool.
     pending.kept = keep
     secret_request_registry().resolve(request_id, "saved")
@@ -410,19 +413,19 @@ def _call_context(call_id: str) -> ToolCallContext:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "cli-wrapped"])
+@pytest.mark.parametrize("mode", ["direct", "cli-wrapped", "handed-off"])
 @pytest.mark.parametrize(("in_reply", "reply_event_id"), [(True, "$reply"), (True, None), (False, None)])
 async def test_a_card_names_the_reply_and_the_call_that_asked(
     tmp_path: Path,
     *,
-    wrapped: bool,
+    mode: str,
     in_reply: bool,
     reply_event_id: str | None,
 ) -> None:
     """A call made by a reply that shows an event names that event and its own call on the card and every edit.
 
     A call made through the CLI from a Bash call has its own line in the reply, so the card names the inner call.
-    Without a shown reply the card names neither, and a client shows it as its own row.
+    Without a shown reply, or after handoff, the card names neither and the client shows it as its own row.
     """
     tool, context = _asking(tmp_path)
     (function,) = adapt_toolkit(tool, key="temporary_secrets").functions
@@ -439,20 +442,29 @@ async def test_a_card_names_the_reply_and_the_call_that_asked(
     handle.reply = MagicMock(event_id=reply_event_id)
     token = _current_slot.set(SpanSlot(handle=handle) if in_reply else None)
     try:
-        with tool_runtime_context(context):
+        with tool_runtime_context(context), managed_shell_events("0123456789abcdef", "call-bash") as shell:
+            if mode == "handed-off":
+                shell.seal()
             run = (
-                execute_tool_call(adapt_callable(bash), {}, _call_context("call-bash"), middleware=())
-                if wrapped
-                else ask()
+                ask()
+                if mode == "direct"
+                else execute_tool_call(adapt_callable(bash), {}, _call_context("call-bash"), middleware=())
             )
             task = asyncio.ensure_future(run)
     finally:
         _current_slot.reset(token)
     card = await _posted_card(context, task)
+    if mode == "cli-wrapped":
+        # Settled edits must keep an anchor published before the handoff.
+        shell.seal()
     secret_request_registry().resolve(_request_id(card), "declined")
     await task
 
-    named = {"response_event_id": "$reply", "tool_call_id": "call-ask"} if reply_event_id is not None else {}
+    named = (
+        {"response_event_id": "$reply", "tool_call_id": "call-ask"}
+        if reply_event_id is not None and mode != "handed-off"
+        else {}
+    )
     _card, edit = _sent(context)
     for content in (card[SECRET_REQUEST_CONTENT_KEY], edit["m.new_content"][SECRET_REQUEST_CONTENT_KEY]):
         assert {key: content[key] for key in ("response_event_id", "tool_call_id") if key in content} == named

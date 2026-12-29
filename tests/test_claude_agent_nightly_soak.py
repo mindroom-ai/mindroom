@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import pytest
 from claude_agent_sdk import AssistantMessage, ClaudeSDKError, ResultMessage, TextBlock
 
+from mindroom import claude_sdk_process as process_module
 from mindroom.custom_tools import claude_agent as claude_agent_module
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.tool_function import ToolFunction
@@ -106,7 +107,7 @@ async def test_claude_agent_nightly_soak_loop(monkeypatch: pytest.MonkeyPatch) -
 
     manager = claude_agent_module._ClaudeSessionManager()
     monkeypatch.setattr(claude_agent_module.ClaudeAgentTools, "_session_manager", manager)
-    monkeypatch.setattr(claude_agent_module, "ClaudeSDKClient", _NightlySoakSDKClient)
+    monkeypatch.setattr(process_module, "ClaudeSDKClient", _NightlySoakSDKClient)
 
     tools = claude_agent_module.ClaudeAgentTools(
         api_key="sk-test",
@@ -204,10 +205,12 @@ async def test_claude_agent_nightly_soak_loop(monkeypatch: pytest.MonkeyPatch) -
         for label in session_labels + parallel_labels:
             await tools.claude_agent_write(action="end", session_label=label)
 
-    await run_tool_call(
+    result = await run_tool_call(
         ToolFunction(name="soak", description=None, parameters={"type": "object", "properties": {}}, entrypoint=soak),
         {},
         ToolCallContext(run_id="run-soak", session_id="soak-session", user_id=None),
         middleware=(),
     )
+    if result.error is not None:
+        raise result.error
     assert not manager._sessions

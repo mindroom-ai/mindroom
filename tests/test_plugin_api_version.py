@@ -20,7 +20,8 @@ from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION, PluginValidationError
 from mindroom.tool_system.plugins import PluginGeneration, dispose_plugins, prepare_plugins
-from tests.conftest import bind_runtime_paths, initialize_from_config_file, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.config_reload import initialize_from_config_file
 from tests.test_plugin_check import _write_plugin
 
 if TYPE_CHECKING:

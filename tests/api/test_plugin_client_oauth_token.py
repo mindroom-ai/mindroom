@@ -43,13 +43,14 @@ from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, config_plugins
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from tests.access_schema_support import joined_members_response, refresh_memberships
-from tests.conftest import bind_runtime_paths, publish_test_plugins
 from tests.oauth_test_utils import (
     corrupt_oauth_credential_payload,
     publish_oauth_credentials,
     rotated_token_response,
     serve_token_endpoint,
 )
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

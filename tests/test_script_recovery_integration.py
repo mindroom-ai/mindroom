@@ -97,9 +97,12 @@ class _RecoveringWorkerBackend:
         del include_idle, now
         return [self.handle]
 
-    def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         del now
         return self.handle if worker_key == self.handle.worker_key else None
+
+    def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        return self.get_worker(worker_key, now=now)
 
     def retire_worker(self, worker_key: str) -> None:
         assert worker_key == self.handle.worker_key

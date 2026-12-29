@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
-from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
+from mindroom.run_metadata_keys import MINDROOM_HISTORY_METADATA_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -20,9 +20,11 @@ if TYPE_CHECKING:
 __all__ = [
     "COMPACTION_SUMMARY_MIN_INPUT_TOKENS",
     "COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS",
+    "MID_TURN_COMPACTION_QUEUED_TEXT",
     "NO_STORED_HISTORY",
     "CompactionAvailabilityReason",
     "CompactionDecision",
+    "CompactionFallbackCandidate",
     "CompactionLifecycle",
     "CompactionLifecycleFailure",
     "CompactionLifecycleProgress",
@@ -35,6 +37,7 @@ __all__ = [
     "HistoryPreparationInputs",
     "HistoryScope",
     "HistoryScopeState",
+    "MidTurnCompactionRequest",
     "NativeCompactionAnchor",
     "NativeHistory",
     "PendingIdleCompaction",
@@ -54,6 +57,7 @@ __all__ = [
 
 COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS = 1_000
 COMPACTION_SUMMARY_MIN_INPUT_TOKENS = 2 * COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS + 1
+MID_TURN_COMPACTION_QUEUED_TEXT = "Compaction will run now before the next model request in this scope."
 
 # Fields of the owner's history state, left out of the stored value at their defaults.
 _FORCE_COMPACTION = "force_compact_before_next_run"
@@ -69,6 +73,7 @@ _CompactionDecisionMode = Literal["none", "required"]
 CompactionReplyOutcome = Literal["none", "success", "failed", "timeout"]
 CompactionLifecycleStatus = Literal["failed", "timeout"]
 CompactionAvailabilityReason = Literal[
+    "active_connection_changed",
     "no_context_window",
     "non_positive_summary_input_budget",
     "summary_input_budget_without_retry_headroom",
@@ -376,6 +381,24 @@ def with_force_compaction(metadata: dict[str, Any] | None) -> dict[str, Any]:
     return with_force_compaction_flag(metadata, forced=True)
 
 
+@dataclass
+class MidTurnCompactionRequest:
+    """A scope's explicit fold and the tool results that asked for it, pending until settlement."""
+
+    focus: str | None = None
+    tool_call_ids: tuple[str, ...] = ()
+    results_sent: bool = False  # A warm summary fork dispatched with the current batch.
+
+
+@dataclass(frozen=True)
+class CompactionFallbackCandidate:
+    """A configured model alias and its usable summary input budget."""
+
+    model_name: str
+    input_budget_tokens: int
+    use_bound_active_route: bool = False
+
+
 @dataclass(frozen=True)
 class ResolvedHistoryExecutionPlan:
     """Single source of truth for history-budget policy in one run scope."""
@@ -394,11 +417,14 @@ class ResolvedHistoryExecutionPlan:
     summary_input_budget_tokens: int | None
     compaction_timeout_seconds: float
     unavailable_reason: CompactionAvailabilityReason | None = None
-    compaction_fallback_model_name: str | None = None
-    compaction_fallback_summary_input_budget_tokens: int | None = None
+    compaction_fallbacks: tuple[CompactionFallbackCandidate, ...] = ()
     compaction_context_window: int | None = None
     active_model_name: str = ""
     fit_limit_tokens: int | None = None
+    # The active model's window before any replay cap or reserve, including an explicit turn override.
+    active_context_window: int | None = None
+    # A warm or implicit summary may reuse the active provider only within the same Codex connection.
+    can_summarize_on_active_connection: bool = True
 
 
 @dataclass(frozen=True)
@@ -418,6 +444,8 @@ class ResolvedReplayPlan:
     add_history_to_context: bool
     num_history_runs: int | None = None
     num_history_messages: int | None = None
+    # A schedule can also use mode="limited", but that history must not be widened.
+    cut_to_fit: bool = False
 
 
 NO_STORED_HISTORY = ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)
@@ -639,9 +667,8 @@ class PreparedHistoryState:
 
     replay_plan: ResolvedReplayPlan | None = None
     replays_persisted_history: bool = False
-    compaction_decision: CompactionDecision = field(
-        default_factory=lambda: CompactionDecision(mode="none", reason="unclassified"),
-    )
+    # None means no compaction was planned, as when restoring a paused request.
+    compaction_decision: CompactionDecision | None = None
     compaction_reply_outcome: CompactionReplyOutcome = "none"
     # The size of the run's first request as preparation found it.
     prepared_context_tokens: int | None = None

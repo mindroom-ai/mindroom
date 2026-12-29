@@ -24,9 +24,9 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.providers.anthropic.messages import ClaudeProvider
 from mindroom.providers.anthropic.prompt_cache import _count_cache_markers, prepare_request_body
 from mindroom.tool_system.plugins import config_plugins
-from tests.conftest import test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import bare_adapter
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

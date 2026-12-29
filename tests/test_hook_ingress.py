@@ -11,7 +11,7 @@ from mindroom.hooks.context import MessageEnvelope
 from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.hooks.types import format_hook_source, split_hook_source
 from mindroom.message_target import MessageTarget
-from tests.conftest import message_origin
+from tests.support.turn_inputs import message_origin
 
 
 def _envelope(

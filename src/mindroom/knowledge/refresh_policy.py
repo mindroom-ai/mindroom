@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import agent_ai_policy_scope, check_tags_allowed, is_model_allowed, restricted_ai_policy_scope
+from mindroom.config.models import fallback_references
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.redaction import embedded_http_userinfo
@@ -41,7 +43,13 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["ready_index_effective_availability", "refresh_cooldown_key", "refresh_trigger"]
+__all__ = [
+    "agent_knowledge_refresh_allowed",
+    "file_memory_refresh_allowed",
+    "ready_index_effective_availability",
+    "refresh_cooldown_key",
+    "refresh_trigger",
+]
 
 _REFRESH_RETRY_COOLDOWN_SECONDS = 300.0
 _EMBEDDED_GIT_USERINFO_FINGERPRINT_KEY = secrets.token_bytes(32)
@@ -61,6 +69,38 @@ class _RefreshTrigger:
 
     availability_while_refreshing: KnowledgeAvailability
     cooldown_seconds: float
+
+
+def file_memory_refresh_allowed(agent_name: str, config: Config) -> bool:
+    """Return whether an agent's own file-memory overlay may schedule a semantic refresh."""
+    with agent_ai_policy_scope(config, agent_name):
+        return (
+            restricted_ai_policy_scope() is None
+            or check_tags_allowed(
+                config.ai_policy,
+                purpose="embedding",
+                destination="memory.embedder",
+                tags=config.memory.embedder.tags,
+                site="knowledge_refresh",
+                consequence="skipped",
+            )
+            is None
+        )
+
+
+def agent_knowledge_refresh_allowed(agent_name: str, config: Config, base_id: str) -> bool:
+    """Check every destination a background refresh of agent-owned knowledge may use."""
+    if not file_memory_refresh_allowed(agent_name, config):
+        return False
+    if model := config.get_knowledge_base_config(base_id).chunk_context_model:
+        # The refresh child does not inherit the agent scope, including for model fallbacks.
+        with agent_ai_policy_scope(config, agent_name):
+            if restricted_ai_policy_scope() is not None and any(
+                not is_model_allowed(config.ai_policy, config.models, ref, purpose="memory")
+                for ref in (model, *fallback_references(config.models, model))
+            ):
+                return False
+    return True
 
 
 def _published_index_age_seconds(value: str | None, *, wall_now: datetime) -> float | None:

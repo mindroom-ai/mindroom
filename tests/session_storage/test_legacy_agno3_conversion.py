@@ -20,14 +20,13 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom import constants
+from mindroom import run_metadata_keys
 from mindroom.constants import resolve_runtime_paths
 from mindroom.history.storage import has_queued_force_compaction
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.session_storage import legacy_agno3_conversion
-from mindroom.session_storage import store as store_module
+from mindroom.session_storage import agent_storage, legacy_agno3_conversion
 from mindroom.session_storage.agent_storage import prepare_conversation_database
 from mindroom.session_storage.legacy_agno3_conversion import (
     _BACKUP_SUFFIX,
@@ -42,7 +41,7 @@ from mindroom.session_storage.legacy_conversion_backup import (
 )
 from mindroom.session_storage.legacy_scope_metadata import LEGACY_COMPACTION_METADATA_KEY
 from mindroom.session_storage.schema import LOG_VERSION, SESSION_COLUMNS, TableNames, table_names
-from mindroom.session_storage.store import ConversationStore, connect_by_name
+from mindroom.session_storage.store import BUSY_TIMEOUT_SECONDS, ConversationStore, connect_conversation_database
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, history_event_ids, legacy_event_ids, retire
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.storage import SYSTEM_USAGE_STORAGE_NAME
@@ -134,7 +133,7 @@ def _run(run_id: str, *, status: RunStatus = RunStatus.completed, **fields: Any)
         status=status,
         created_at=100,
         messages=[Message(role="user", content=f"question {run_id}", id=f"{run_id}.u", created_at=100)],
-        metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}"},
+        metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}"},
         **fields,
     )
 
@@ -409,9 +408,9 @@ def test_a_paused_team_runs_embedded_members_become_its_member_rows(tmp_path: Pa
 
 
 def test_an_embedded_member_s_own_requirement_folds_into_its_call(tmp_path: Path) -> None:
-    """A paused team row's embedded member's delegation call keeps the id its own requirement stored, with no team copy."""
+    """The member's confirmation folds into its tool row even without a copy on the team row."""
     database = _agno_database(tmp_path, (_SESSION, "team", "squad"))
-    tool = ToolExecution(tool_call_id="call", tool_name="run_subagent", external_execution_required=True)
+    tool = ToolExecution(tool_call_id="call", tool_name="run_subagent", requires_confirmation=True)
     embedded = _run("member", status=RunStatus.paused, parent_run_id="team", tools=[tool])
     team_run = TeamRunRecord(
         run_id="team",
@@ -422,7 +421,7 @@ def test_an_embedded_member_s_own_requirement_folds_into_its_call(tmp_path: Path
     )
     stored = {
         **team_run.to_dict(),
-        "member_responses": [with_requirements(embedded, stored_requirement(tool, "own"))],
+        "member_responses": [with_requirements(embedded, stored_requirement(tool, "own", confirmation=True))],
         "requirements": [],
     }
     _insert_run(database, stored, run_index=0)
@@ -431,7 +430,7 @@ def test_an_embedded_member_s_own_requirement_folds_into_its_call(tmp_path: Path
 
     member = store.get_run("member")
     assert member is not None
-    assert member.tools == [replace(tool, pause_id="own")]
+    assert member.tools == [replace(tool, confirmed=True)]
 
 
 def test_a_team_row_s_copy_takes_the_embedded_member_call_its_member_s_entry_took(tmp_path: Path) -> None:
@@ -474,8 +473,8 @@ def test_a_fold_whose_run_has_no_row_gets_a_cancelled_row_after_its_summary(tmp_
     assert orphan is not None
     assert (orphan.status, orphan.messages, orphan.tools) == (RunStatus.cancelled, [], None)
     assert orphan.metadata == {
-        constants.MATRIX_EVENT_ID_METADATA_KEY: "$orphan",
-        constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$ctx-orphan"],
+        run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$orphan",
+        run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$ctx-orphan"],
     }
     # The fold's row sorts before every run, so its run does too.
     assert sorted(_seqs(database), key=_seqs(database).get) == ["orphan", "orphan-member", "r0"]
@@ -500,8 +499,8 @@ def test_a_fold_run_without_a_row_takes_its_latest_folds_place_and_keeps_its_mem
     _insert_run(database, _run("r0"), run_index=0)
     _insert_run(database, _run("r1"), run_index=1)
     copy = _run("member", parent_run_id="gone", content="as the fold saw it")
-    first = {constants.MATRIX_EVENT_ID_METADATA_KEY: "$gone"}
-    latest = {**first, constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$read-later"]}
+    first = {run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$gone"}
+    latest = {**first, run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$read-later"]}
     _insert_summary(database, 1, -1, segment_run_id="gone", segment=_segment(metadata=first, members=(copy,)))
     _insert_summary(database, 2, 0, segment_run_id="gone", segment=_segment(metadata=latest), created_at=300)
 
@@ -887,7 +886,7 @@ def test_summary_event_ids_keep_only_their_text_entries(tmp_path: Path, raw: str
     for kind in ("all", "seen"):
         assert history_event_ids(store, session_id=_SESSION, scope_key="agent:code", kind=kind) == set(kept)
     assert legacy_event_ids(store, session_id=_SESSION, scope_key="agent:code") is None
-    assert store.patch_run_metadata(_SESSION, "r0", {constants.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply"})
+    assert store.patch_run_metadata(_SESSION, "r0", {run_metadata_keys.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply"})
     assert "$reply" in history_event_ids(store, session_id=_SESSION, scope_key="agent:code", kind="all")
 
 
@@ -1099,9 +1098,9 @@ def test_a_fold_row_keeps_its_runs_provenance(tmp_path: Path) -> None:
     database = _agno_database(tmp_path)
     _insert_run(database, _run("live", status=RunStatus.paused), run_index=1)
     metadata = {
-        constants.MATRIX_EVENT_ID_METADATA_KEY: "$asked",
-        constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$read"],
-        constants.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply",
+        run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$asked",
+        run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$read"],
+        run_metadata_keys.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply",
     }
     _insert_summary(database, 1, -1)
     _insert_summary(database, 2, -1, segment_run_id="live", segment=_segment(metadata=metadata))
@@ -1358,7 +1357,7 @@ def test_a_queued_compaction_request_becomes_the_metadata_flag(tmp_path: Path) -
     assert (json.loads(state), json.loads(session_data)) == ({"tool": "kept"}, {"session_metrics": {"total_tokens": 3}})
     assert json.loads(metadata) == {
         "other": "kept",
-        constants.MINDROOM_HISTORY_METADATA_KEY: {"force_compact_before_next_run": True},
+        run_metadata_keys.MINDROOM_HISTORY_METADATA_KEY: {"force_compact_before_next_run": True},
     }
     assert updated_at == 1
     assert has_queued_force_compaction(store, _SESSION)
@@ -1394,7 +1393,9 @@ def test_a_request_queued_before_the_summary_rows_existed_leaves_the_scopes_tomb
     session = store.load_session(_SESSION)
     assert session is not None
     assert session.session_state == {}
-    assert session.metadata == {constants.MINDROOM_HISTORY_METADATA_KEY: {"force_compact_before_next_run": True}}
+    assert session.metadata == {
+        run_metadata_keys.MINDROOM_HISTORY_METADATA_KEY: {"force_compact_before_next_run": True},
+    }
 
 
 @pytest.mark.parametrize(
@@ -1547,6 +1548,21 @@ def test_a_failed_conversion_leaves_the_database_as_it_was(tmp_path: Path, monke
     assert backup.read_bytes() == original
 
 
+def test_a_database_linked_to_its_backup_is_refused_without_deleting_the_backup(tmp_path: Path) -> None:
+    """Even a writable open must refuse conversion without removing the link target."""
+    database = _agno_database(tmp_path, (_SESSION, "agent", "code"))
+    original = database.read_bytes()
+    backup = database.with_name(f"{database.name}{_BACKUP_SUFFIX}")
+    database.rename(backup)
+    database.symlink_to(backup.name)
+
+    with pytest.raises(OSError, match=r"code\.db"):
+        prepare_conversation_database(database, _NAMES, named_owner(_NAMES))
+
+    assert database.is_symlink()
+    assert backup.read_bytes() == original
+
+
 def test_a_failed_conversion_rolls_back_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A failure while a cursor still reads rolls back before the close, which that cursor would leave unfinished.
 
@@ -1656,7 +1672,7 @@ def test_a_write_ahead_log_another_connection_holds_stops_the_conversion(tmp_pat
     try:
         with (
             ExitStack() as descriptors,
-            closing(connect_by_name(database, timeout=0)) as connection,
+            closing(connect_conversation_database(database, timeout=0)) as connection,
             pytest.raises(RuntimeError, match=re.escape(str(database))),
         ):
             convert_conversation_database(connection, database, names, descriptors, owner=named_owner(names))
@@ -1824,10 +1840,11 @@ def test_a_failed_compaction_is_logged_and_keeps_the_conversion(
     """The conversion is committed before compacting, so a failed ``VACUUM`` leaves a converted file that opens."""
     database = _database_of_large_runs(tmp_path, 40)
 
-    def connect(path: Path, *, timeout: float) -> sqlite3.Connection:
+    def connect(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS, create: bool = True) -> sqlite3.Connection:
+        assert create  # This stub is for the regular opener, not the existing-only startup sweep.
         return sqlite3.connect(path, timeout=timeout, isolation_level=None, factory=_RefusesVacuum)
 
-    monkeypatch.setattr(store_module, "connect_conversation_database", connect)
+    monkeypatch.setattr(agent_storage, "connect_conversation_database", connect)
     with capture_logs() as logs:
         prepare_conversation_database(database, _NAMES, named_owner(_NAMES))
 
@@ -1866,26 +1883,30 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every store under the state root converts; a linked, unreadable, locked, or too large one is logged and skipped."""
+    """Convert healthy stores and log refused database entries without following links."""
     paths, root = _runtime(tmp_path)
     converted = [
         *(
             _store_at(root / relative)
-            for relative in ("agents/code", "private_instances/scope/code", SYSTEM_USAGE_STORAGE_NAME)
+            for relative in (
+                "agent_state/agents/code",
+                "agent_state/private_instances/scope/code",
+                SYSTEM_USAGE_STORAGE_NAME,
+            )
         ),
         _team_store_at(root / "teams"),
     ]
     # Linked in under the name of the database it holds, so following the link would reach it.
     outside = _store_at(tmp_path / "outside/alias")
-    (root / "agents/alias").symlink_to(outside.parent.parent, target_is_directory=True)
-    linked = root / "agents/linked/sessions/linked.db"
+    (root / "agent_state/agents/alias").symlink_to(outside.parent.parent, target_is_directory=True)
+    linked = root / "agent_state/private_instances/scope/alias/sessions/alias.db"
     linked.parent.mkdir(parents=True)
     linked.symlink_to(outside)
-    garbage = root / "agents/garbage/sessions/garbage.db"
+    garbage = root / "agent_state/agents/garbage/sessions/garbage.db"
     garbage.parent.mkdir(parents=True)
     garbage.write_bytes(b"not a database")
-    (root / "agents/empty/sessions").mkdir(parents=True)
-    locked, full = _store_at(root / "agents/locked"), _store_at(root / "agents/full")
+    (root / "agent_state/agents/empty/sessions").mkdir(parents=True)
+    locked, full = _store_at(root / "agent_state/agents/locked"), _store_at(root / "agent_state/agents/full")
     write_backup = write_conversion_backup
 
     def backup_without_space(database: Path, descriptors: ExitStack, **sizes: Any) -> None:  # noqa: ANN401
@@ -1910,7 +1931,7 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     assert elapsed < 10
     assert all(_is_converted(database) for database in converted)
     assert outside.read_bytes() == before
-    assert not (root / "agents/empty/sessions/empty.db").exists()
+    assert not (root / "agent_state/agents/empty/sessions/empty.db").exists()
     assert sorted(_skipped(logs, "conversation_conversion_skipped_store")) == sorted(
         str(path) for path in (full, garbage, linked, locked)
     )
@@ -1925,7 +1946,8 @@ async def test_the_startup_sweep_does_not_follow_a_linked_root(tmp_path: Path) -
     paths, root = _runtime(tmp_path)
     healthy = _team_store_at(root / "teams")
     outside = _store_at(tmp_path / "outside/agents/code")
-    (root / "agents").symlink_to(tmp_path / "outside/agents", target_is_directory=True)
+    (root / "agent_state").mkdir()
+    (root / "agent_state/agents").symlink_to(tmp_path / "outside/agents", target_is_directory=True)
 
     await migrate_conversation_storage(paths)
 
@@ -1939,8 +1961,8 @@ async def test_the_startup_sweep_skips_an_unlistable_private_instance(tmp_path: 
     """A private instance directory worker code made unlistable is logged and skipped, and startup goes on."""
     paths, root = _runtime(tmp_path)
     healthy = _team_store_at(root / "teams")
-    hidden = _store_at(root / "private_instances/scope/code")
-    scope = root / "private_instances/scope"
+    hidden = _store_at(root / "agent_state/private_instances/scope/code")
+    scope = root / "agent_state/private_instances/scope"
     scope.chmod(0)
     try:
         with capture_logs() as logs:
@@ -1958,8 +1980,8 @@ async def test_the_startup_sweep_skips_an_unlistable_private_instance(tmp_path: 
 async def test_the_startup_sweep_skips_a_store_it_cannot_read(tmp_path: Path) -> None:
     """A store worker code made unreadable is logged and skipped, and the others convert."""
     paths, root = _runtime(tmp_path)
-    healthy = _store_at(root / "agents/code")
-    unreadable = _store_at(root / "agents/blocked")
+    healthy = _store_at(root / "agent_state/agents/code")
+    unreadable = _store_at(root / "agent_state/agents/blocked")
     unreadable.parent.chmod(0)
     try:
         with capture_logs() as logs:

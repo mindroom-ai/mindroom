@@ -5,10 +5,16 @@ from typing import Annotated, Any
 
 from backend.config import logger, stripe
 from backend.deps import ensure_supabase, limiter, verify_user
-from backend.entitlements import decorate_subscription_for_response, is_expired_trial
+from backend.entitlements import PAYMENT_PENDING_STATUSES, decorate_subscription_for_response
 from backend.models import SubscriptionCancelResponse, SubscriptionOut
 from backend.services import provisioner_service
-from backend.services.instance_lifecycle import DELETION_BILLING_MARKER, PENDING_DELETION_BILLING_DETAIL
+from backend.services.instance_lifecycle import (
+    DELETION_BILLING_MARKER,
+    PENDING_DELETION_BILLING_DETAIL,
+    pause_expired_trial,
+    verified_subscription,
+)
+from backend.services.subscription_projection import has_paid_subscription_payment
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
@@ -48,13 +54,25 @@ async def get_user_subscription(request: Request, user: Annotated[dict, Depends(
         raise HTTPException(status_code=500, detail="Failed to create subscription")
 
     subscription = result.data[0]
-    if is_expired_trial(subscription):
-        now_iso = datetime.now(UTC).isoformat()
-        sb.table("subscriptions").update({"status": "paused", "updated_at": now_iso}).eq(
-            "id", subscription["id"]
-        ).execute()
-        subscription["status"] = "paused"
-        subscription["updated_at"] = now_iso
+    # The dashboard polls this route even before an instance exists. A payment webhook can have recorded the
+    # payment but failed to refresh the subscription after acknowledging delivery.
+    if (
+        subscription["status"] in PAYMENT_PENDING_STATUSES
+        and (stripe_id := subscription.get("stripe_subscription_id"))
+        and has_paid_subscription_payment(sb, stripe_id)
+    ):
+        try:
+            refreshed = await verified_subscription(sb, subscription["id"])
+        except stripe.StripeError:
+            logger.warning("Could not refresh subscription %s from Stripe; retrying on next read", subscription["id"])
+        else:
+            if refreshed is None:
+                raise HTTPException(status_code=404, detail="No subscription found")
+            subscription = refreshed
+
+    subscription, _ = pause_expired_trial(sb, subscription)
+    if subscription is None:
+        raise HTTPException(status_code=404, detail="No subscription found")
 
     return decorate_subscription_for_response(subscription)
 

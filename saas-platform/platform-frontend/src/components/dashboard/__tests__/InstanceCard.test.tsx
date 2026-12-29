@@ -151,13 +151,13 @@ describe('InstanceCard', () => {
       expect(mockAlert).not.toHaveBeenCalled()
     })
 
-    it('should send free users to choosing a plan instead of provisioning infrastructure', async () => {
+    it('should send free users to billing instead of provisioning infrastructure', async () => {
       render(<InstanceCard instance={null} subscription={freeSubscription} />)
 
       expect(screen.queryByRole('button', { name: /Provision Instance/i })).not.toBeInTheDocument()
-      expect(screen.getByRole('link', { name: 'Choose a plan' })).toHaveAttribute(
+      expect(screen.getByRole('link', { name: 'View billing' })).toHaveAttribute(
         'href',
-        '/dashboard/billing/upgrade'
+        '/dashboard/billing'
       )
     })
 

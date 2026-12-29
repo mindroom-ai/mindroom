@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,6 +15,8 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.ai_policy import AIPolicyError, _reset_reported_blocks
+from mindroom.attachments.media import attachment_records_to_media, resolve_scoped_attachments
+from mindroom.attachments.storage import _attachment_id_for_event
 from mindroom.authorization import classify_responder_candidates_from_cached_room
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -30,6 +33,7 @@ from mindroom.llm.media import Audio
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
+from mindroom.providers.openai.media import responses_audio_part
 from mindroom.voice import handler as voice_handler
 from tests.access_schema_support import (
     unresolved_membership_index,
@@ -37,9 +41,10 @@ from tests.access_schema_support import (
     with_responder_access,
 )
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import bind_runtime_paths, install_model_providers, runtime_paths_for, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_actual_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -663,6 +668,68 @@ class TestVoiceHandler:
 
         assert result is None
         mock_download.assert_awaited_once_with(client, event)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_fallback", [False, True], ids=["normalize", "raw-fallback"])
+    async def test_captioned_voice_preserves_filename_for_responses_audio(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        raw_fallback: bool,
+    ) -> None:
+        """Both voice ingress paths retain the original audio and send its filename-derived wire MIME."""
+        paths = test_runtime_paths(tmp_path)
+        config = bind_runtime_paths(Config(), paths)
+        room = _matrix_room("!voice:example.com")
+        event = nio.Event.parse_event(
+            {
+                "type": "m.room.message",
+                "event_id": "$mp3:example.com",
+                "sender": "@alice:example.com",
+                "origin_server_ts": 1_000,
+                "content": {
+                    "msgtype": "m.audio",
+                    "body": "Please summarize",
+                    "filename": "recording.mp3",
+                    "url": "mxc://example.com/recording",
+                    "info": {"mimetype": "application/octet-stream"},
+                },
+            },
+        )
+        assert isinstance(event, nio.RoomMessageAudio)
+        original = b"ID3 test recording"
+        monkeypatch.setattr(voice_handler, "download_media_bytes", AsyncMock(return_value=original))
+        prepare = (
+            voice_handler.prepare_raw_voice_fallback_message if raw_fallback else voice_handler.prepare_voice_message
+        )
+        thread_id = "$thread:example.com"
+        prepared = await prepare(
+            AsyncMock(),
+            tmp_path,
+            room,
+            event,
+            config,
+            runtime_paths=paths,
+            thread_id=thread_id,
+            membership_index=isolated_membership_index(),
+        )
+
+        assert prepared is not None
+        assert prepared.text == f"{VOICE_PREFIX}Please summarize"
+        attachment_ids = prepared.source["content"][ATTACHMENT_IDS_KEY]
+        assert attachment_ids == [_attachment_id_for_event(event.event_id)]
+        records = resolve_scoped_attachments(tmp_path, attachment_ids, room_id=room.room_id, thread_id=thread_id)
+        (record,) = records
+        assert record.filename == "recording.mp3"
+        assert record.mime_type == "application/octet-stream"
+        assert record.local_path.read_bytes() == original
+        audio, _, _, _ = attachment_records_to_media(records)
+        (clip,) = audio
+        assert clip.id == record.attachment_id
+        assert responses_audio_part(clip, provider="openai") == {
+            "type": "input_audio",
+            "audio_url": f"data:audio/mpeg;base64,{base64.b64encode(original).decode()}",
+        }
 
     @pytest.mark.asyncio
     async def test_prepare_voice_message_clears_inflight_task_after_failed_download(self, tmp_path: Path) -> None:

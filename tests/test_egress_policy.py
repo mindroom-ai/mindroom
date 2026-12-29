@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,12 +21,15 @@ from mindroom.egress.policy import (
     resolve_grant_subject,
     resolve_worker_egress_policy,
 )
+from mindroom.message_target import MessageTarget
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     resolve_worker_key,
     resolve_worker_target,
 )
 from mindroom.tools import approved_egress as approved_egress_module
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -249,7 +253,7 @@ def test_tool_and_worker_provisioning_resolve_the_same_policy(monkeypatch: pytes
     assert provisioning_key is not None
 
     # Policy-resolver path.
-    runtime_paths = _runtime_paths(tmp_path)
+    runtime_paths = _runtime_paths(tmp_path, {"CUSTOMER_ID": "tenant-a"})
     policy = resolve_worker_egress_policy(
         runtime_paths,
         agent_name="assistant",
@@ -271,18 +275,19 @@ def test_tool_and_worker_provisioning_resolve_the_same_policy(monkeypatch: pytes
         models={"default": ModelConfig(provider="openai", id="test-model")},
     )
 
-    class Context:
-        agent_name = "assistant"
-        room_id = "!room:server"
-        resolved_thread_id = None
-        thread_id = "$thread"
-        requester_id = "@user:server"
-        config = real_config
-        execution_identity = identity
-        session_id = identity.session_id
+    context = make_test_tool_runtime_context(
+        agent_name="assistant",
+        target=MessageTarget.resolve("!room:server", "$thread", "$reply"),
+        requester_id="@user:server",
+        client=AsyncMock(),
+        config=real_config,
+        runtime_paths=runtime_paths,
+        conversation_reader=make_conversation_reader_mock(),
+        relations=make_relation_lookup(),
+    )
 
     monkeypatch.setattr(approved_egress_module, "_post_grant", post_grant)
-    monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", lambda: Context())
+    monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", lambda: context)
 
     result = asyncio.run(
         approved_egress_module.approved_egress_tools()(runtime_paths=runtime_paths).request_network_access(

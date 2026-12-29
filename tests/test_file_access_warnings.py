@@ -83,6 +83,18 @@ def test_no_warning_when_primary_tools_cannot_bypass_a_worker(
     assert _warnings(_config(tools, agent), _runtime_paths(tmp_path)) == []
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_worker_isolation_warning_only_counts_available_worker_tools(tmp_path: Path, *, scratch: bool) -> None:
+    """An excluded worker-only shell neither isolates code nor moves into the primary."""
+    config = _config(["shell", "duckdb"], {"worker_tools": ["shell"]})
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    warnings = _warnings(config, _runtime_paths(tmp_path, env))
+
+    assert [warning["worker_code_tools"] for warning in warnings] == ([] if scratch else [["shell"]])
+
+
 @pytest.mark.parametrize(
     ("execution_mode", "unconfined"),
     [(None, []), ("sandbox_all", []), ("off", ["script"])],

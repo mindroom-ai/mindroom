@@ -2,7 +2,7 @@
 
 A turn binds the session its attempts save into to its scope context and takes each attempt's ``RunStorage`` from it
 (``bind_turn_session``); any other run in a scope takes it from the scope context it runs in (``scope_run_storage``).
-The run's hooks, resume, and delegation driver read the same value, and the tool catalog takes its store.
+The run's hooks and resume read the same value, and the tool catalog takes its store.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ class RunStorage:
     usage_kind: IndependentUsageKind | None = None
     telemetry: TurnTelemetry | None = None
     # Finalize the record before observing it or taking snapshots of usage and replayable messages.
-    before_persist: Callable[[AnyRunRecord], None] | None = None
+    before_persist: Callable[[AnyRunRecord], Awaitable[None] | None] | None = None
 
 
 def scope_run_storage(
@@ -92,9 +92,8 @@ class TerminalRecord[R: AnyRunRecord]:
     def collect(self, event: object) -> bool:
         """Keep the record a ``RunFinished`` carries; return whether ``event`` stops here instead of passing on.
 
-        A completed or paused record stops: whoever reads the stream ends it with the record, or drives the pause
-        on. A failed run's passes on to that reader's own readers, since only its failure follows it, so a reader
-        such as a delegated child's observer sees every record it can report, however many streams lie between.
+        The consumer handles completion or approval. An error record passes through so downstream observers
+        can capture the failed run before its exception propagates.
         """
         if isinstance(event, RunFinished):
             assert isinstance(event.record, self.kind)
@@ -148,8 +147,12 @@ def persist_into[R: AnyRunRecord](
     )
 
     async def persist(record: AnyRunRecord) -> None:
-        if storage is not None and storage.before_persist is not None:
-            storage.before_persist(record)
+        if (
+            storage is not None
+            and storage.before_persist is not None
+            and (pending := storage.before_persist(record)) is not None
+        ):
+            await pending
         if terminal is not None:
             terminal.keep(record)
         if storage is not None and storage.telemetry is not None:

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import re
 import secrets
 import time
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, quote, unquote
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -16,7 +16,11 @@ from mindroom.api.auth import require_connections_user
 from mindroom.api.config_lifecycle import api_runtime_paths
 from mindroom.api.report_headers import set_report_headers
 from mindroom.origins import connections_sign_in_page, deployment_origin, published_reports_require_sign_in
+from mindroom.redaction import REPORT_VIEW_LINK_SEGMENT
 from mindroom.report_publishing.store import PUBLIC_REPORT_SLUG_RE, ReportPublishingError, ReportPublishingStore
+
+if TYPE_CHECKING:
+    from re import Match
 
 __all__ = ["public_report", "public_report_asset", "public_report_index", "public_router", "sign_in_landing"]
 
@@ -27,14 +31,14 @@ _PUBLISHED_REPORT_HEADERS = {"X-Robots-Tag": "noindex, nofollow", "Referrer-Poli
 _NO_STORE_HEADERS = {**_PUBLISHED_REPORT_HEADERS, "Cache-Control": "no-store"}
 _SIGN_IN_REQUIRED_PAGE = (
     "<!doctype html><title>Sign-in required</title><p>Sign-in required. "
-    "Open Connections from MindRoom Chat to sign in, then open this link again.</p>"
+    "Sign in to the standalone Connections portal in this browser. In MindRoom Chat on the web, open Connections "
+    "and choose Open in Browser. Then open this link again.</p>"
 )
 # A sandboxed static site has an opaque origin, so its assets carry no cookie: after the sign-in check, the site is
 # served under a view link segment, `~<expiry>.<signature>`, that opens this one slug until the expiry.
 _VIEW_LINK_SECONDS = 4 * 3600
 # A new key per process, as for portal sessions, so a restart ends every view link.
 _VIEW_LINK_KEY = secrets.token_bytes(32)
-_VIEW_LINK_SEGMENT = re.compile(r"~(\d{1,12})\.([0-9a-f]{64})")
 # Remembers, across Chat's sign-in, the report page and query that sent the browser there.
 _RETURN_COOKIE = "mindroom_report_return"
 _RETURN_SECONDS = 600
@@ -83,7 +87,7 @@ async def _published_report_response(
     # Nothing below reads the store before the view link or the session checks out, so a signed-out request cannot
     # tell a live slug from a revoked or unknown one.
     segment, slash, rest = (asset_path or "").partition("/")
-    view_link = _VIEW_LINK_SEGMENT.fullmatch(segment)
+    view_link = REPORT_VIEW_LINK_SEGMENT.fullmatch(segment)
     if view_link is not None and slash and _view_link_valid(slug, view_link):
         response = _public_report_asset_response(request, slug, rest or None)
         # Module scripts and CSS fonts are CORS requests from the site's opaque origin; the view link is the credential.
@@ -153,14 +157,14 @@ def _view_link(slug: str) -> str:
     return f"~{expires_at}.{_view_link_signature(slug, expires_at)}"
 
 
-def _view_link_valid(slug: str, view_link: re.Match[str]) -> bool:
+def _view_link_valid(slug: str, view_link: Match[str]) -> bool:
     expires_at, signature = view_link.groups()
     return time.time() < int(expires_at) and hmac.compare_digest(signature, _view_link_signature(slug, expires_at))
 
 
 def _sign_in_response(request: Request, slug: str, asset: str | None, query: str) -> Response:
     """Send a signed-out browser to Chat's sign-in page, remembering the report page and query to come back to."""
-    sign_in_url = connections_sign_in_page(api_runtime_paths(request))
+    sign_in_url = connections_sign_in_page(api_runtime_paths(request), str(request.base_url))
     if sign_in_url is None:
         return HTMLResponse(_SIGN_IN_REQUIRED_PAGE, status_code=401, headers=_NO_STORE_HEADERS)
     response = RedirectResponse(sign_in_url, status_code=303, headers=_NO_STORE_HEADERS)

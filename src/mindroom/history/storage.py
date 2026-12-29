@@ -47,8 +47,9 @@ from mindroom.history.types import (
     with_pruned_tool_outputs,
 )
 from mindroom.session_storage import summary_rows
+from mindroom.session_storage.codec import seen_event_ids, source_event_ids
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.session_storage.store import ConversationStore, save_compaction_usage, seen_event_ids, source_event_ids
+from mindroom.session_storage.store import ConversationStore, save_compaction_usage
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
@@ -103,6 +104,7 @@ async def record_summary_usage(
             initial_session=initial_session,
             provider_calls=provider_calls,
         ),
+        session_id=session_id,
     )
 
 
@@ -245,7 +247,7 @@ async def remove_history_of_redacted_events(
                 event_id=event_id,
                 legacy_source_event_id=redacted[event_id],
             )
-            if await run_session_storage_operation(lambda: storage, removal):
+            if await run_session_storage_operation(lambda: storage, removal, session_id=session.session_id):
                 newly_removed.append(event_id)
         if not newly_removed:
             return removed_event_ids
@@ -455,8 +457,8 @@ def append_fold(
     """Append a mid-turn fold's summary row to the scope owning ``session`` and store what it took.
 
     Nothing is written when its basis proof went stale (including in-place message rewrites) or a cut removed its run.
-    ``session``, the turn's own, then holds what a fresh load does, so a request rebuilt from it within the turn, as a
-    delegation continuation is, replays only what the summary does not cover.
+    The live session matches a freshly loaded one after the write, so a request rebuilt from it replays only what
+    the summary does not cover.
     """
     scope = owner_scope(session)
     row_id = summary_rows.append_summary(

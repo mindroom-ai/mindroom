@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import secrets
 import webbrowser
+from contextlib import suppress
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socket import SHUT_RDWR
+from socketserver import TCPServer
+from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from socket import socket
 
 
 _SUCCESS_BODY = b"""<!doctype html>
@@ -31,7 +37,7 @@ class DesktopSsoError(RuntimeError):
     """Browser-assisted Matrix SSO could not produce one login token."""
 
 
-class _SsoCallbackServer(HTTPServer):
+class SsoCallbackReceiver(HTTPServer):
     """One-process loopback receiver carrying an unguessable callback path."""
 
     # Match BaseServer.serve_forever's polling interval so Windows can dispatch Ctrl-C.
@@ -40,17 +46,94 @@ class _SsoCallbackServer(HTTPServer):
     login_token: str | None
     callback_error: str | None
 
-    def __init__(self, callback_path: str) -> None:
-        self.callback_path = callback_path
+    def __init__(self) -> None:
+        self._cancelled = Event()
+        self._connection_lock = Lock()
+        self._connection: socket | None = None
+        self.callback_path = f"/_mindroom/matrix-sso/{secrets.token_urlsafe(32)}"
         self.login_token = None
         self.callback_error = None
         super().__init__(("127.0.0.1", 0), _SsoCallbackHandler)
+
+    def server_bind(self) -> None:
+        """Bind numeric loopback without HTTPServer's reverse lookup on the helper event loop."""
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = cast("tuple[str, int]", self.server_address)
+
+    def cancel(self) -> None:
+        """Wake the listener and interrupt any in-progress HTTP read or write."""
+        self._cancelled.set()
+        with self._connection_lock:
+            # Shutdown wakes blocked I/O; the serving side still owns closing the descriptors.
+            with suppress(OSError):
+                self.socket.shutdown(SHUT_RDWR)
+            if self._connection is not None:
+                with suppress(OSError):
+                    self._connection.shutdown(SHUT_RDWR)
+
+    def get_request(self) -> tuple[socket, tuple[str, int]]:
+        """Register the accepted socket before letting the handler block on it."""
+        connection, address = super().get_request()
+        with self._connection_lock:
+            if self._cancelled.is_set():
+                connection.close()
+                raise ConnectionAbortedError
+            connection.settimeout(self.timeout)
+            self._connection = connection
+        return connection, address
+
+    def close_request(self, request: socket | tuple[bytes, socket]) -> None:
+        """Forget the accepted socket when the handler finishes."""
+        with self._connection_lock:
+            self._connection = None
+            super().close_request(request)
+
+    def receive_login_token(
+        self,
+        homeserver: str,
+        *,
+        open_browser: bool,
+        announce: Callable[[str], None],
+        idp_id: str | None = None,
+        browser_opener: Callable[[str], bool] | None = None,
+        background_browser: bool = False,
+    ) -> str:
+        """Serve one loopback callback and return the short-lived Matrix login token."""
+        redirect_url = f"http://{self.server_name}:{self.server_port}{self.callback_path}"
+        login_url = _matrix_sso_login_url(homeserver, redirect_url=redirect_url, idp_id=idp_id)
+
+        opener = (browser_opener or webbrowser.open) if open_browser else None
+        announce_login = partial(_open_and_announce, login_url, opener=opener, announce=announce, stop=self._cancelled)
+        if opener is not None and background_browser:
+            # The listener must be cancellable even if the system browser launcher hangs.
+            Thread(target=announce_login, name="desktop-sso-browser", daemon=True).start()
+        else:
+            announce_login()
+
+        while self.login_token is None and self.callback_error is None and not self._cancelled.is_set():
+            self.handle_request()
+
+        if self._cancelled.is_set():
+            msg = "Matrix SSO login was cancelled."
+            raise DesktopSsoError(msg)
+        if self.callback_error is not None:
+            raise DesktopSsoError(self.callback_error)
+        assert self.login_token is not None
+        return self.login_token
 
 
 class _SsoCallbackHandler(BaseHTTPRequestHandler):
     """Accept exactly one Matrix login token on the generated callback path."""
 
-    server: _SsoCallbackServer  # ty: ignore[incompatible-mutable-override]  # socketserver assigns the serving server
+    server: SsoCallbackReceiver  # ty: ignore[incompatible-mutable-override]  # socketserver assigns the serving server
+
+    def handle(self) -> None:
+        """Silence the socket errors induced by cancellation."""
+        try:
+            super().handle()
+        except OSError:
+            if not self.server._cancelled.is_set():
+                raise
 
     def do_GET(self) -> None:
         callback = urlsplit(self.path)
@@ -95,6 +178,30 @@ def _matrix_sso_login_url(
     )
 
 
+def _open_and_announce(
+    login_url: str,
+    *,
+    opener: Callable[[str], bool] | None,
+    announce: Callable[[str], None],
+    stop: Event,
+) -> None:
+    if stop.is_set():
+        return
+    opened = False
+    if opener is not None:
+        with suppress(OSError, webbrowser.Error):
+            opened = opener(login_url)
+    if stop.is_set():
+        return
+    if opened:
+        announce(
+            "Browser opened for Matrix SSO. Complete sign-in there; this command will continue automatically. "
+            "Press Ctrl-C to cancel.",
+        )
+    else:
+        announce(f"Waiting for Matrix SSO. Press Ctrl-C to cancel.\nOpen this URL in a browser:\n{login_url}")
+
+
 def receive_sso_login_token(
     homeserver: str,
     *,
@@ -103,37 +210,15 @@ def receive_sso_login_token(
     idp_id: str | None = None,
     browser_opener: Callable[[str], bool] | None = None,
 ) -> str:
-    """Run one loopback callback and return the short-lived Matrix login token."""
-    callback_path = f"/_mindroom/matrix-sso/{secrets.token_urlsafe(32)}"
-    with _SsoCallbackServer(callback_path) as server:
-        host, port = cast("tuple[str, int]", server.server_address)
-        redirect_url = f"http://{host}:{port}{callback_path}"
-        login_url = _matrix_sso_login_url(homeserver, redirect_url=redirect_url, idp_id=idp_id)
-
-        opened = False
-        if open_browser:
-            opener = browser_opener or webbrowser.open
-            try:
-                opened = opener(login_url)
-            except (OSError, webbrowser.Error):
-                opened = False
-        if opened:
-            announce(
-                "Browser opened for Matrix SSO. Complete sign-in there; this command will continue automatically. "
-                "Press Ctrl-C to cancel.",
-            )
-        else:
-            announce(f"Waiting for Matrix SSO. Press Ctrl-C to cancel.\nOpen this URL in a browser:\n{login_url}")
-
-        while server.login_token is None and server.callback_error is None:
-            server.handle_request()
-
-        if server.callback_error is not None:
-            raise DesktopSsoError(server.callback_error)
-        if server.login_token is None:  # pragma: no cover - loop invariant
-            msg = "Matrix SSO callback completed without a login token."
-            raise DesktopSsoError(msg)
-        return server.login_token
+    """Receive one SSO callback, closing the listener before returning."""
+    with SsoCallbackReceiver() as receiver:
+        return receiver.receive_login_token(
+            homeserver,
+            open_browser=open_browser,
+            announce=announce,
+            idp_id=idp_id,
+            browser_opener=browser_opener,
+        )
 
 
-__all__ = ["DesktopSsoError", "receive_sso_login_token"]
+__all__ = ["DesktopSsoError", "SsoCallbackReceiver", "receive_sso_login_token"]

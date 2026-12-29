@@ -11,6 +11,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+# Keep disposable stacks' stop timeout inside the CI cancellation grace period.
+COMPOSE_DOWN_ARGS = ("down", "-v", "--timeout", "2")
 
 
 def getenv_int(name: str, default: int) -> int:
@@ -40,12 +42,14 @@ def run_command(
     *,
     check: bool = True,
     capture_output: bool = False,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a subprocess in the repository root."""
     return subprocess.run(
         command,
         check=check,
         capture_output=capture_output,
+        timeout=timeout,
         text=True,
         cwd=ROOT_DIR,
     )

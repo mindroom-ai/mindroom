@@ -1,4 +1,4 @@
-"""Same-turn continuation decisions after a thread-model switch."""
+"""Same-turn continuation decisions after a stopped tool call."""
 
 from __future__ import annotations
 
@@ -12,18 +12,24 @@ if TYPE_CHECKING:
     from mindroom.llm.events import ReportedCall
     from mindroom.llm.runs import ToolExecution
 
-__all__ = ["TURN_CONTINUATION_LIMIT", "ModelSwitchContinuation", "continuation_decision_from_tools", "stopped_calls"]
+__all__ = ["TURN_CONTINUATION_LIMIT", "AttemptContinuation", "continuation_decision_from_tools", "stopped_calls"]
 
 TURN_CONTINUATION_LIMIT = 4
 _MODEL_SWITCH_FUNCTION_NAME = "thread_model"
+_MODEL_SWITCH_NOTICE = (
+    "[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]\n"
+    "The previous model step switched this thread to `{model}` with timing `after-toolcall`. "
+    "You are `{model}`: continue the same task now. Do not repeat the model switch."
+)
 
 
 @dataclass(frozen=True)
-class ModelSwitchContinuation:
-    """The attempt that continues a turn after a switch for the current response: its prompt and the new model."""
+class AttemptContinuation:
+    """The next attempt in the same turn, optionally on a new model."""
 
-    prompt: str
-    model_name: str
+    notice: str | None = None
+    model_name: str | None = None
+    requested_model_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -34,7 +40,7 @@ class _TurnContinuationDecision:
     turn spent its continuations and ends with that text instead.
     """
 
-    continuation: ModelSwitchContinuation | None = None
+    continuation: AttemptContinuation | None = None
     limit_message: str | None = None
 
 
@@ -51,8 +57,8 @@ def _json_object(result: object) -> dict[str, object] | None:
     return cast("dict[str, object]", decoded)
 
 
-def _switched_model(call: ReportedCall) -> str | None:
-    """Return the model a switch for the current response moved to, or None when ``call`` made no such switch."""
+def _switched_model(call: ReportedCall) -> tuple[str, str] | None:
+    """Return the effective and requested models for a successful switch for the current response."""
     if call.tool_name != _MODEL_SWITCH_FUNCTION_NAME:
         return None
     payload = _json_object(call.result)
@@ -66,18 +72,9 @@ def _switched_model(call: ReportedCall) -> str | None:
         and payload.get("when") == "after-toolcall"
         and isinstance(model_name, str)
     ):
-        return model_name
+        requested = payload.get("requested_model")
+        return model_name, requested if isinstance(requested, str) else model_name
     return None
-
-
-def _model_switch_continuation_prompt(original_prompt: str, *, model_name: str) -> str:
-    """Append the hidden instruction that resumes a stopped model-switch call."""
-    prefix = f"{original_prompt}\n\n" if original_prompt else ""
-    return (
-        f"{prefix}[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]\n"
-        f"The previous model step switched this thread to `{model_name}` with timing `after-toolcall`. "
-        f"Continue the same task with `{model_name}` now. Do not repeat the model switch."
-    )
 
 
 def _model_switch_limit_message(*, model_name: str) -> str:
@@ -100,8 +97,8 @@ def stopped_calls(tools: Iterable[ToolExecution]) -> list[ReportedCall]:
 def continuation_decision_from_tools(
     tools: Sequence[ReportedCall] | None,
     *,
-    original_prompt: str,
     continuation_count: int,
+    goal_started: bool = False,
 ) -> _TurnContinuationDecision:
     """Return the continuation decision for a completed model response.
 
@@ -110,14 +107,22 @@ def continuation_decision_from_tools(
     the turn continues on. At the continuation limit, the reply ends with its limit message instead.
     """
     switched = [model for model in map(_switched_model, tools or ()) if model is not None]
+    if goal_started:
+        if continuation_count >= TURN_CONTINUATION_LIMIT:
+            return _TurnContinuationDecision(
+                limit_message="Goal mode was approved, but this turn reached its continuation limit.",
+            )
+        # The activated goal is supplied as ephemeral context, not written into the user's prompt.
+        return _TurnContinuationDecision(continuation=AttemptContinuation())
     if not switched:
         return _TurnContinuationDecision()
-    model_name = switched[-1]
+    model_name, requested_model_name = switched[-1]
     if continuation_count >= TURN_CONTINUATION_LIMIT:
         return _TurnContinuationDecision(limit_message=_model_switch_limit_message(model_name=model_name))
     return _TurnContinuationDecision(
-        continuation=ModelSwitchContinuation(
-            prompt=_model_switch_continuation_prompt(original_prompt, model_name=model_name),
+        continuation=AttemptContinuation(
+            notice=_MODEL_SWITCH_NOTICE.format(model=model_name),
             model_name=model_name,
+            requested_model_name=requested_model_name,
         ),
     )

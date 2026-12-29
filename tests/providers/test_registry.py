@@ -9,11 +9,16 @@ the client their config injects.
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import os
+import subprocess
+import sys
+import threading
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
+from unittest.mock import Mock, call, sentinel
 
 import anthropic
 import httpx
@@ -23,18 +28,31 @@ from google.oauth2.credentials import Credentials
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, rebind_ai_policy_scope
+from mindroom.budgets.pricing import model_prices
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config, iter_config_validation_messages
-from mindroom.config.models import DebugConfig, ModelConfig, ModelPricing
+from mindroom.config.models import DebugConfig, ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, MISSING_API_KEY, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, ProviderCallSink, ToolSpec, TurnCompleted, UsageReported, complete
+from mindroom.llm.provider import (
+    ModelRequest,
+    ModelSelected,
+    ProviderCallSink,
+    ReasoningDelta,
+    ReasoningReset,
+    ToolSpec,
+    TurnCompleted,
+    UsageReported,
+    complete,
+)
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.usage import RunMetrics, TokenCounts
-from mindroom.providers import names
+from mindroom.providers import names, registry
 from mindroom.providers.anthropic.messages import ClaudeProvider
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
 from mindroom.providers.claude_code.adapter import ClaudeCodeProvider
@@ -46,10 +64,19 @@ from mindroom.providers.names import PROVIDER_ROUTES
 from mindroom.providers.ollama.adapter import OllamaProvider
 from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
+from mindroom.providers.openai.codex_auth import user_codex_home, user_codex_usage_scope, write_codex_auth
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
-from mindroom.providers.registry import _stream_idle_timeout_seconds, build_model_provider, check_extra_kwargs
+from mindroom.providers.registry import (
+    _stream_idle_timeout_seconds,
+    build_model_provider,
+    check_extra_kwargs,
+    supports_tool_free_requests,
+)
 from mindroom.providers.synthetic_adapter import SyntheticProvider
+from mindroom.tool_system.runtime_context import live_config_context
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
+from mindroom.usage.settlement import price_run_usage
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
 from tests.providers.golden_support import (
@@ -63,14 +90,14 @@ from tests.providers.golden_support import (
     parsed_turn,
     sse_response,
 )
-from tests.providers.openai_family_support import provider_runtime, write_cli_logins
+from tests.providers.openai_family_support import provider_runtime, unsigned_jwt, write_cli_logins
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import StreamEvent
-    from mindroom.llm.usage import ProviderCall
+    from mindroom.llm.usage import HelperUsage, ProviderCall
 
 _GOOGLE_TOKEN = "parity-google-token"  # noqa: S105 - synthetic SDK credential
 _BAD_REQUEST = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad", "code": 400}}
@@ -97,6 +124,122 @@ def runtime_paths(tmp_path: Path) -> RuntimePaths:
     return resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env={})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("composer", [False, True], ids=["model", "composer"])
+async def test_async_builder_keeps_loop_responsive_and_preserves_context(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    composer: bool,
+) -> None:
+    """The patched sync builder sees the caller's policy and can block without stalling the loop."""
+    config = Config()
+    scope = AIPolicyScope(frozenset({"local"}), "test")
+    loop = asyncio.get_running_loop()
+    beat = threading.Event()
+
+    def build(*_args: object, **_kwargs: object) -> object:
+        loop.call_soon_threadsafe(beat.set)
+        assert beat.wait(timeout=2), "event loop stalled during provider construction"
+        assert current_ai_policy_scope() == scope
+        return sentinel.provider
+
+    builder = Mock(side_effect=build)
+    with rebind_ai_policy_scope(scope):
+        if composer:
+            identity = Mock(spec=ToolExecutionIdentity)
+            monkeypatch.setattr(registry, "_build_composer_model_provider", builder)
+            result = await registry.abuild_composer_model_provider(
+                config,
+                runtime_paths,
+                model_name="primary",
+                execution_identity=identity,
+                budget_monitor=None,
+                fallback_models=(),
+            )
+            builder.assert_called_once_with(
+                config,
+                runtime_paths,
+                model_name="primary",
+                execution_identity=identity,
+                budget_monitor=None,
+                fallback_models=(),
+            )
+        else:
+            monkeypatch.setattr(registry, "build_model_provider", builder)
+            result = await registry.abuild_model_provider(config, runtime_paths)
+            builder.assert_called_once_with(config, runtime_paths)
+    assert result is sentinel.provider
+
+
+@pytest.mark.asyncio
+async def test_async_model_builder_forwards_only_supplied_arguments(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync builders can rely on their own defaults and still receive explicitly supplied default values."""
+    config = Config()
+    identity = Mock(spec=ToolExecutionIdentity)
+    builder = Mock(return_value=sentinel.provider)
+    monkeypatch.setattr(registry, "build_model_provider", builder)
+
+    await registry.abuild_model_provider(config, runtime_paths)
+    await registry.abuild_model_provider(config, runtime_paths, "m")
+    await registry.abuild_model_provider(config, runtime_paths, "m", execution_identity=identity)
+    await registry.abuild_model_provider(config, runtime_paths, purpose="summary")
+    await registry.abuild_model_provider(config, runtime_paths, "default", execution_identity=None, purpose="chat")
+
+    assert builder.call_args_list == [
+        call(config, runtime_paths),
+        call(config, runtime_paths, "m"),
+        call(config, runtime_paths, "m", execution_identity=identity),
+        call(config, runtime_paths, purpose="summary"),
+        call(config, runtime_paths, "default", execution_identity=None, purpose="chat"),
+    ]
+
+
+def test_async_builder_keeps_loop_responsive_during_cold_anthropic_import(tmp_path: Path) -> None:
+    """Observe a heartbeat from inside an actual first import, independent of how long the SDK takes to load."""
+    probe = """
+import asyncio, sys, threading
+from importlib.abc import MetaPathFinder
+from pathlib import Path
+
+from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
+from mindroom.constants import resolve_runtime_paths
+from mindroom.providers.registry import abuild_model_provider
+
+async def main():
+    root = Path(sys.argv[1])
+    paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root, process_env={})
+    config = Config(models={"default": ModelConfig(provider="anthropic", id="test-model", api_key="test-key")})
+    loop = asyncio.get_running_loop()
+    beat = threading.Event()
+
+    class WatchImport(MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "anthropic":
+                loop.call_soon_threadsafe(beat.set)
+                assert beat.wait(timeout=2), "event loop stalled during lazy SDK import"
+            return None  # Let the real SDK import proceed.
+
+    sys.meta_path.insert(0, WatchImport())
+    assert "anthropic" not in sys.modules
+    await abuild_model_provider(config, paths)
+    assert "anthropic" in sys.modules and beat.is_set()
+
+asyncio.run(main())
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", probe, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
 def _user(text: str = "Hi", **media: Any) -> Message:  # noqa: ANN401 - media fields
     return Message(role="user", content=text, **media)
 
@@ -111,14 +254,14 @@ def _texts(gemini_body: dict[str, Any]) -> list[str]:
 _BEDROCK_KEYS = {"aws_region": "us-east-1", "aws_access_key": "access", "aws_secret_key": "secret"}
 # Every documented ``provider`` value, with its adapter and the provider name its runs and usage record.
 _ROUTES: dict[str, tuple[dict[str, Any], type, str]] = {
-    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-5"}, ClaudeProvider, "Anthropic"),
+    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-6"}, ClaudeProvider, "Anthropic"),
     "bedrock_claude": (
         {"provider": "bedrock_claude", "id": "anthropic.claude-sonnet-5-5", "extra_kwargs": _BEDROCK_KEYS},
         ClaudeProvider,
         "AwsBedrock",
     ),
     "vertexai_claude": (
-        {"provider": "vertexai_claude", "id": "claude-sonnet-5-5", "extra_kwargs": {"project_id": "p", "region": "r"}},
+        {"provider": "vertexai_claude", "id": "claude-sonnet-5-6", "extra_kwargs": {"project_id": "p", "region": "r"}},
         ClaudeProvider,
         "VertexAI",
     ),
@@ -198,7 +341,7 @@ _ROUTES: dict[str, tuple[dict[str, Any], type, str]] = {
         "GitHub Copilot",
     ),
     "claude_code": (
-        {"provider": "claude_code", "id": "claude-sonnet-5-5", "extra_kwargs": {"effort": "low"}},
+        {"provider": "claude_code", "id": "claude-sonnet-5-6", "extra_kwargs": {"effort": "low"}},
         ClaudeCodeProvider,
         "Anthropic (Claude Code)",
     ),
@@ -247,7 +390,7 @@ def test_every_documented_provider_value_gets_its_adapter_and_identity(route: st
         (
             {
                 "provider": "anthropic",
-                "id": "claude-sonnet-5-5",
+                "id": "claude-sonnet-5-6",
                 "extra_kwargs": {"client_params": {"base_url": "https://claude-proxy.example/"}},
             },
             "https://claude-proxy.example",
@@ -497,7 +640,7 @@ def test_stream_idle_limit_policy(tmp_path: Path) -> None:
     )
     hosted = ModelConfig(provider="openai", id="gpt-6-astra")
     assert _stream_idle_timeout_seconds(hosted, with_vertex_base_url) == 300.0
-    vertex = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5")
+    vertex = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6")
     assert _stream_idle_timeout_seconds(vertex, with_base_url) == 300.0
     assert _stream_idle_timeout_seconds(ModelConfig(provider="llama_cpp", id="m"), paths) is None
     assert (
@@ -528,11 +671,11 @@ _VERTEX_CREDENTIALS = {"credentials": Credentials(token="registry-google-token")
         ({"provider": "openai", "api": "responses", "id": "gpt-6-astra"}, "OPENAI_BASE_URL", "https://proxy.test/v1"),
         ({"provider": "groq", "id": "openai/gpt-oss-120b"}, "GROQ_BASE_URL", "https://proxy.test"),
         ({"provider": "cerebras", "id": "gpt-oss-120b"}, "CEREBRAS_BASE_URL", "https://proxy.test"),
-        ({"provider": "anthropic", "id": "claude-sonnet-5-5"}, "ANTHROPIC_BASE_URL", "https://proxy.test"),
+        ({"provider": "anthropic", "id": "claude-sonnet-5-6"}, "ANTHROPIC_BASE_URL", "https://proxy.test"),
         (
             {
                 "provider": "vertexai_claude",
-                "id": "claude-sonnet-5-5",
+                "id": "claude-sonnet-5-6",
                 "extra_kwargs": {"project_id": "p", "region": "us-east5", "client_params": _VERTEX_CREDENTIALS},
             },
             "ANTHROPIC_VERTEX_BASE_URL",
@@ -622,7 +765,7 @@ async def test_api_key_precedence(
 
 # The header each keyed family sends its key in, and how it formats it.
 _KEY_HEADERS: dict[str, tuple[dict[str, Any], str, str]] = {
-    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-5"}, "x-api-key", "{key}"),
+    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-6"}, "x-api-key", "{key}"),
     "azure": (
         {"provider": "azure", "id": "gpt-6-astra", "extra_kwargs": {"azure_endpoint": "https://r.openai.azure.com"}},
         "api-key",
@@ -718,7 +861,7 @@ async def test_a_llama_cpp_model_without_its_own_key_never_sends_a_shared_one(
 @pytest.mark.asyncio
 async def test_a_model_with_an_auth_token_never_sends_the_shared_key(runtime_paths: RuntimePaths, wire: Wire) -> None:
     get_runtime_shared_credentials_manager(runtime_paths).save_credentials("anthropic", {"api_key": "sk-shared"})
-    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-5", extra_kwargs={"auth_token": "tok"})
+    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-6", extra_kwargs={"auth_token": "tok"})
     wire.replies.append(httpx.Response(400, json=_BAD_REQUEST))
 
     with pytest.raises(ProviderError):
@@ -779,7 +922,7 @@ async def test_a_claude_key_goes_out_as_x_api_key_which_a_gateway_key_replaces(
     _forbid_client_copies(monkeypatch, anthropic.AsyncAnthropic)
     if custom_headers is not None:
         monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", custom_headers)
-    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-5", extra_kwargs=extra_kwargs)
+    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-6", extra_kwargs=extra_kwargs)
     wire.replies.append(httpx.Response(400, json=_BAD_REQUEST))
 
     with bind_request_headers(lambda: bound), pytest.raises(ProviderError):
@@ -835,7 +978,7 @@ async def test_a_claude_model_without_a_resolved_key_authenticates_as_its_sdk_wo
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
     extra_kwargs = {"client_params": client_params}
-    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-5", extra_kwargs=extra_kwargs)
+    model_config = ModelConfig(provider="anthropic", id="claude-sonnet-5-6", extra_kwargs=extra_kwargs)
     wire.replies.append(httpx.Response(400, json=_BAD_REQUEST))
 
     with pytest.raises(ProviderError) as raised:
@@ -920,7 +1063,7 @@ async def test_routes_without_api_keys_never_send_a_configured_one(
         "codex": {"id": "gpt-6.1-sol", "extra_kwargs": {"codex_home": logins["<codex_home>"]}},
         "kimi": {"id": "k3", "extra_kwargs": {"kimi_home": logins["<kimi_home>"]}},
         "vertexai_claude": {
-            "id": "claude-sonnet-5-5",
+            "id": "claude-sonnet-5-6",
             "extra_kwargs": {
                 "project_id": "p",
                 "region": "us-east5",
@@ -1174,7 +1317,7 @@ def _claude_refusal(_request: httpx.Request) -> httpx.Response:
         "id": "msg_1",
         "type": "message",
         "role": "assistant",
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "content": [],
         "stop_reason": None,
         "stop_sequence": None,
@@ -1182,6 +1325,13 @@ def _claude_refusal(_request: httpx.Request) -> httpx.Response:
     }
     events = [
         {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Abandoned thought."},
+        },
+        {"type": "content_block_stop", "index": 0},
         {
             "type": "message_delta",
             "delta": {"stop_reason": "refusal", "stop_sequence": None},
@@ -1198,7 +1348,7 @@ async def test_a_refusal_fails_the_request_once_and_its_usage_is_counted(
     wire: Wire,
 ) -> None:
     """A refused Claude turn raises the typed refusal after its usage; neither a retry nor a media-free resend follows."""
-    config = Config(models={"claude": ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="sk-test")})
+    config = Config(models={"claude": ModelConfig(provider="anthropic", id="claude-sonnet-5-6", api_key="sk-test")})
     wire.replies.append(_claude_refusal)
     image = Image(content=b"\x89PNG\r\n\x1a\n0000", mime_type="image/png")
     provider = build_model_provider(config, runtime_paths, "claude")
@@ -1215,6 +1365,167 @@ async def test_a_refusal_fails_the_request_once_and_its_usage_is_counted(
     assert [(usage.tokens.input_tokens, usage.tokens.output_tokens) for usage in final_usage] == [(40, 9)]
     (usage_line,) = [entry for entry in logs if entry["event"] == "LLM usage"]
     assert (usage_line["input_tokens"], usage_line["output_tokens"]) == (40, 9)
+
+
+@pytest.mark.asyncio
+async def test_configured_refusal_chain_streams_thinking_and_accounts_for_all_failed_attempts(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+) -> None:
+    routes = {
+        name: ModelConfig(provider="anthropic", id=f"claude-{name}", api_key="sk-test")
+        for name in ("primary", "z-first", "a-last")
+    }
+    routes["primary"].fallbacks = ["z-first", "a-last"]
+    config = Config(models=routes)
+    provider = build_model_provider(config, runtime_paths, "primary")
+    wire.replies.extend([_claude_refusal] * 3)
+    failed_usage: list[HelperUsage] = []
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await complete_prompt_with_failed_usage(provider, "Summarize this", on_failed_usage=failed_usage.append)
+
+    error = raised.value
+    assert [identity.id for identity, _ in error.prior_usage] == ["claude-primary", "claude-z-first"]
+    assert error.model_id == "claude-a-last"
+    [usage] = failed_usage
+    assert usage.metrics.tokens.total_tokens == 3 * 49
+    assert usage.provider_calls == error.provider_calls
+    assert [
+        (call.model_name, call.outcome, call.tokens.total_tokens) for call in error.provider_calls if call.tokens
+    ] == [(name, "failed", 49) for name in routes]
+    assert len(wire.requests) == len(routes)
+
+    good = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")
+    config.models["a-last"] = ModelConfig(
+        provider="openai",
+        id="gpt-6-astra",
+        api="chat_completions",
+        api_key="sk-test",
+    )
+    provider = build_model_provider(config, runtime_paths, "primary")
+    wire.replies.extend([_claude_refusal, _claude_refusal, lambda _: encoded_response(good["response_raw"])])
+    events: list[StreamEvent] = []
+    with capture_logs() as logs:
+        await drain_into(events, provider, ModelRequest(messages=[_user("Try again")]))
+
+    assert [
+        event.model_name if isinstance(event, ModelSelected) else event
+        for event in events
+        if isinstance(event, ModelSelected | ReasoningDelta | ReasoningReset)
+    ] == [
+        "primary",
+        ReasoningDelta("Abandoned thought."),
+        ReasoningReset(),
+        "z-first",
+        ReasoningDelta("Abandoned thought."),
+        ReasoningReset(),
+        "a-last",
+    ]
+    assert isinstance(turn := events[-1], TurnCompleted)
+    assert turn.message.meta.fallback_model == "a-last"
+    assert [log["provider_code"] for log in logs if log["event"] == "model_fallback_used"] == ["refusal", "refusal"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pinned_default", "live_default"), [("high", "low"), ("low", "high")])
+async def test_budget_fallback_uses_pinned_reasoning_default_after_reload(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    pinned_default: Literal["low", "high"],
+    live_default: Literal["low", "high"],
+) -> None:
+    """Only a pinned route that actually dispatches at low can use the paid@low cap exemption."""
+    config = Config(
+        models={
+            "default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6", api_key="sk-test", fallbacks=["paid"]),
+            "paid": ModelConfig(
+                provider="openai",
+                api="chat_completions",
+                id="gpt-6.3-astra",
+                api_key="sk-test",
+                pricing=ModelPricing(input=5, output=25),
+                reasoning=ReasoningConfig(levels=["low", "high"], default=pinned_default),
+            ),
+        },
+        budgets=BudgetsConfig(fallback_model="paid@low", monthly_limit_usd=0),
+    )
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["paid"].reasoning = ReasoningConfig(levels=["low", "high"], default=live_default)
+    live = config
+
+    def refuse_after_reload(request: httpx.Request) -> httpx.Response:
+        nonlocal live
+        live = reloaded
+        return _claude_refusal(request)
+
+    good = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")
+    wire.replies.extend([refuse_after_reload, lambda _: encoded_response(good["response_raw"])])
+    identity = build_requester_execution_identity(
+        agent_name="agent",
+        runtime_paths=runtime_paths,
+        requester_id="@alice:localhost",
+    )
+    provider = build_model_provider(config, runtime_paths, execution_identity=identity)
+    request = ModelRequest(messages=[_user()])
+    with live_config_context(lambda: live):
+        if pinned_default == "high":
+            with pytest.raises(ModelSafeguardRefusal):
+                await complete(provider, request)
+            assert len(wire.requests) == 1
+        else:
+            turn = await complete(provider, request)
+            assert turn.message.meta.fallback_model == "paid"
+            assert len(wire.requests) == 2
+            assert wire.body(1)["reasoning_effort"] == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "payload", "provider_code"),
+    [
+        ("anthropic", {"type": "invalid_request_error", "message": "Output blocked by content filtering policy"}, None),
+        ("openai", {"code": "content_policy_violation", "message": "Rejected"}, "content_policy_violation"),
+        (
+            "openrouter",
+            {"code": 403, "message": "Rejected", "metadata": {"reasons": ["safety"], "flagged_input": "example"}},
+            "moderation_blocked",
+        ),
+        (
+            "openrouter",
+            {"code": 400, "message": "Rejected", "metadata": {"raw": '{"error":{"code":"content_policy_violation"}}'}},
+            "content_policy_violation",
+        ),
+        (
+            "google",
+            {"code": 400, "message": "Rejected", "status": "INVALID_ARGUMENT", "details": [{"reason": "SAFETY"}]},
+            "SAFETY",
+        ),
+    ],
+)
+async def test_http_model_safeguards_normalize_to_a_refusal(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    route: str,
+    payload: dict[str, Any],
+    provider_code: str | None,
+) -> None:
+    status = 403 if payload.get("code") == 403 else 400
+    wire.replies.append(lambda _: httpx.Response(status, json={"type": "error", "error": payload}))
+    config = (
+        _gemini_config(wire)
+        if route == "google"
+        else Config(models={route: ModelConfig(provider=route, id="test-model", api_key="sk-test")})
+    )
+    if route in {"openai", "openrouter"}:
+        config.models[route].api = "chat_completions"
+    with pytest.raises(ModelSafeguardRefusal) as refused:
+        await complete(
+            build_model_provider(config, runtime_paths, "gemini" if route == "google" else route),
+            ModelRequest(messages=[_user()]),
+        )
+    assert (refused.value.status_code, refused.value.provider_code) == (status, provider_code)
+    assert len(wire.requests) == 1
 
 
 def _gemini_malformed(_request: httpx.Request) -> httpx.Response:
@@ -1340,18 +1651,181 @@ async def test_a_second_malformed_tool_call_fails_the_request(runtime_paths: Run
     assert len(wire.requests) == 2
 
 
-def test_source_modules_build_models_through_the_registry_module() -> None:
-    """``src`` calls ``build_model_provider`` on its module, the one attribute tests install their models at.
+@pytest.mark.parametrize("api", ["chat_completions", "responses"])
+@pytest.mark.parametrize("provider", ["openrouter", "openai"])
+@pytest.mark.parametrize(
+    ("model_id", "params", "supported"),
+    [
+        ("openai/gpt-5", {}, True),
+        ("openai/gpt-5", {"preset": "writer"}, False),
+        ("openai/gpt-5", {"extra_body": {"preset": "writer"}}, False),
+        ("@preset/writer", {}, False),
+        ("openai/gpt-5@preset/writer", {}, False),
+        ("perplexity/sonar", {}, False),
+        ("perplexity/sonar-pro", {"plugins": [{"id": "web", "enabled": False}]}, False),
+        ("openai/gpt-5", {"extra_body": {"models": ["perplexity/sonar-pro"]}}, False),
+    ],
+)
+def test_tool_free_readiness_rejects_openrouter_presets_and_sonar(
+    runtime_paths: RuntimePaths,
+    provider: str,
+    api: str,
+    model_id: str,
+    params: dict[str, object],
+    *,
+    supported: bool,
+) -> None:
+    """Tool-free edits must not route to an opaque preset or Sonar's integrated search."""
+    extra: dict[str, object] = {"request_params": params}
+    if provider == "openai":
+        extra["base_url"] = "https://openrouter.ai/api/v1"
+    model = ModelConfig.model_validate({"id": model_id, "provider": provider, "api": api, "extra_kwargs": extra})
+    assert supports_tool_free_requests(model, runtime_paths) is supported
 
-    ``plugin_api`` only re-exports it for plugins, and Tach keeps every MindRoom module from importing ``plugin_api``.
+
+_SYNC_PROVIDER_BUILDERS = {"build_model_provider", "build_single_model_provider", "_build_composer_model_provider"}
+
+
+def _provider_builder_sources() -> Iterator[tuple[Path, ast.Module]]:
+    root = Path(__file__).resolve().parents[2] / "src" / "mindroom"
+    for path in sorted(root.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if any(builder in source for builder in _SYNC_PROVIDER_BUILDERS):
+            yield path.relative_to(root), ast.parse(source)
+
+
+def test_source_modules_build_models_through_the_registry_module() -> None:
+    """``src`` calls the sync builders on their module, where tests install their models.
+
+    ``plugin_api`` only re-exports a builder for plugins; Tach keeps other MindRoom modules from importing it.
     """
-    source_root = Path(__file__).resolve().parents[2] / "src" / "mindroom"
     bindings = [
-        f"{path.relative_to(source_root)}:{node.lineno}"
-        for path in sorted(source_root.rglob("*.py"))
-        if path != source_root / "plugin_api.py"
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        if isinstance(node, ast.ImportFrom) and any(alias.name == "build_model_provider" for alias in node.names)
+        f"{path}:{node.lineno}"
+        for path, tree in _provider_builder_sources()
+        if path != Path("plugin_api.py")
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and any(alias.name in _SYNC_PROVIDER_BUILDERS for alias in node.names)
     ]
 
     assert bindings == []
+
+
+def _callee_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    return expr.attr if isinstance(expr, ast.Attribute) else None
+
+
+def _loop_builder_calls(node: ast.AST) -> Iterator[int]:
+    if isinstance(node, ast.Call):
+        callee = node.func
+        while isinstance(callee, ast.Call) and _callee_name(callee.func) == "partial" and callee.args:
+            callee = callee.args[0]
+        if _callee_name(callee) in _SYNC_PROVIDER_BUILDERS:
+            yield node.lineno
+        elif isinstance(callee, ast.Lambda):
+            yield from _loop_builder_calls(callee.body)  # A lambda invoked here, not just passed to a worker.
+    # Callable arguments to thread helpers do not execute here; eagerly evaluated arguments and defaults do.
+    if isinstance(node, ast.Lambda):
+        yield from _loop_builder_calls(node.args)
+        return
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or child not in node.body:
+            yield from _loop_builder_calls(child)
+
+
+def test_async_functions_do_not_call_sync_provider_builders() -> None:
+    """Flag direct builds on the event loop, but allow callables handed to workers."""
+    calls = [
+        f"{path}:{line}"
+        for path, tree in _provider_builder_sources()
+        for function in ast.walk(tree)
+        if isinstance(function, ast.AsyncFunctionDef)
+        for statement in function.body
+        for line in _loop_builder_calls(statement)
+    ]
+    assert not calls, "Synchronous provider construction in async code:\n" + "\n".join(calls)
+
+
+@pytest.mark.asyncio
+async def test_named_codex_borrows_and_attributes_the_slot_actually_dispatched(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+) -> None:
+    user = "@alice:example.org"
+    upstream = "gpt-6.2-sol"
+    api = ModelConfig(provider="openai", api="responses", id=upstream, api_key="sk-approved")
+    models = {
+        slot: ModelConfig(provider="codex", id=upstream, extra_kwargs={"auth_scope": "user", "connection": slot})
+        for slot in ("work", "personal")
+    }
+    models["work"].fallbacks = ["personal", "api"]
+    config = Config(models=models | {"api": api}, debug=DebugConfig(log_llm_requests=True))
+    chatgpt = load_golden(FIXTURE_ROOT / "codex" / "plain_turn.json")
+    response = chatgpt["response_raw"]
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=runtime_paths, requester_id=user)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
+    token = unsigned_jwt({"exp": 4102444800, "sub": "personal-login"})
+    home = user_codex_home(runtime_paths.storage_root, user, "personal")
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": token}},
+    )
+    wire.replies.extend([lambda _: encoded_response(response), lambda _: encoded_response(response)])
+    personal = build_model_provider(config, runtime_paths, "personal", execution_identity=identity)
+    work = build_model_provider(config, runtime_paths, "work", execution_identity=identity)
+    await complete(personal, request)
+    events = [event async for event in work.stream(request)]
+    assert [event.login_required_connection for event in events if isinstance(event, ModelSelected)] == [None, "work"]
+    assert [sent.headers["authorization"] for sent in wire.requests] == [f"Bearer {token}"] * 2
+    assert [call.codex_usage_scope for call in attempts] == [user_codex_usage_scope(user, "personal")] * 2
+    assert all(call.tokens is not None for call in attempts)
+    (log_file,) = (runtime_paths.storage_root / "logs" / "llm_requests").glob("llm-requests-*.jsonl")
+    logged = log_file.read_text(encoding="utf-8")
+    assert str(home) not in logged
+    assert '"codex_home"' not in logged
+
+
+@pytest.mark.parametrize("slug", ["default", "shared", "../work", "UPPER", "", None, 5, "a" * 33])
+def test_named_codex_rejects_invalid_slot(slug: object) -> None:
+    with pytest.raises(ValidationError, match=r"extra_kwargs\.connection must be a lowercase slug"):
+        ModelConfig(provider="codex", id="same", extra_kwargs={"auth_scope": "user", "connection": slug})
+
+
+@pytest.mark.parametrize(
+    ("provider", "scope", "host", "extra", "detail"),
+    [
+        ("openai", "user", None, {}, "requires Codex"),
+        ("codex", "shared", None, {}, "requires Codex"),
+        ("codex", "user", "https://example.test", {}, "host or API key"),
+        ("codex", "user", None, {"api_key": "fixture-key"}, "host or API key"),
+    ],
+)
+def test_named_codex_schema_rejects_incompatible_auth(
+    provider: str,
+    scope: str,
+    host: str | None,
+    extra: dict[str, object],
+    detail: str,
+) -> None:
+    fields = {"auth_scope": scope, "connection": "work", **extra}
+    with pytest.raises(ValidationError, match=detail):
+        ModelConfig(provider=provider, id="same", host=host, extra_kwargs=fields)
+
+
+@pytest.mark.parametrize(
+    ("extra", "detail"),
+    [
+        ({"codex_home": "~/.codex"}, "cannot be combined with codex_home"),
+        ({"client_params": {"base_url": "https://example.test"}}, "official Codex endpoint"),
+    ],
+)
+def test_named_codex_runtime_rejects_incompatible_auth(
+    runtime_paths: RuntimePaths,
+    extra: dict[str, object],
+    detail: str,
+) -> None:
+    model = ModelConfig(provider="codex", id="same", extra_kwargs={"auth_scope": "user", "connection": "work", **extra})
+    with pytest.raises(ValueError, match=detail):
+        check_extra_kwargs(model, runtime_paths)

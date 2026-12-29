@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
@@ -24,31 +25,18 @@ from mindroom.knowledge.indexing_config import (
 )
 from mindroom.knowledge.memory_entries import MEMORY_ENTRIES_STRATEGY_ID
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-from mindroom.knowledge.utils import resolve_agent_knowledge_access, resolve_agent_knowledge_access_async
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access, resolve_agent_knowledge_access_async
 from mindroom.knowledge.vector_store import KnowledgeCollection
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory_scope_ids import agent_scope_user_id
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from tests.fakes.knowledge import requester_identity
 from tests.knowledge_test_support import _FakeEmbedder
+from tests.memory_test_support import memory_context
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable
     from pathlib import Path
-
-    from mindroom.constants import RuntimePaths
-
-
-def _identity(agent_name: str, requester_id: str) -> ToolExecutionIdentity:
-    return ToolExecutionIdentity(
-        channel="matrix",
-        agent_name=agent_name,
-        requester_id=requester_id,
-        room_id="!room:localhost",
-        thread_id=None,
-        resolved_thread_id=None,
-        session_id="session",
-    )
 
 
 def test_memory_and_agent_resolvers_share_base_and_index_identity(tmp_path: Path) -> None:
@@ -198,13 +186,13 @@ def test_private_agent_resolver_fails_closed_and_scopes_requesters(tmp_path: Pat
         "alpha",
         config,
         runtime_paths,
-        execution_identity=_identity("alpha", "@alice:localhost"),
+        execution_identity=requester_identity("@alice:localhost", agent_name="alpha"),
     )
     bob = resolve_agent_file_memory_knowledge(
         "alpha",
         config,
         runtime_paths,
-        execution_identity=_identity("alpha", "@bob:localhost"),
+        execution_identity=requester_identity("@bob:localhost", agent_name="alpha"),
     )
 
     assert alice is not None
@@ -385,29 +373,6 @@ def test_rerank_flag_keeps_index_signature(tmp_path: Path) -> None:
     )
 
 
-class _RecordingRefreshScheduler(KnowledgeRefreshScheduler):
-    """Capture scheduled base IDs without spawning background refresh subprocesses."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.scheduled: list[str] = []
-
-    def schedule_refresh_after_cooldown(
-        self,
-        base_id: str,
-        *,
-        config: Config,
-        runtime_paths: RuntimePaths,
-        execution_identity: ToolExecutionIdentity | None,
-        cooldown_key: Hashable,
-        cooldown_seconds: float,
-    ) -> bool:
-        """Record a scheduled refresh without starting a background task."""
-        del config, runtime_paths, execution_identity, cooldown_key, cooldown_seconds
-        self.scheduled.append(base_id)
-        return True
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("embedder_tags", [["remote"], ["local"]], ids=["blocked-embedder", "allowed-embedder"])
@@ -449,19 +414,26 @@ async def test_reply_preparation_gates_owned_overlay_refresh_without_gating_shar
 
     overlay = resolve_agent_file_memory_knowledge("alpha", config, runtime_paths, execution_identity=None)
     assert overlay is not None
-    scheduler = _RecordingRefreshScheduler()
+    scheduler = Mock(spec=KnowledgeRefreshScheduler)
+    scheduler.is_refreshing.return_value = False
+    # Mocked before the cooldown, which would hide a base requested twice.
+    schedule_refresh = scheduler.schedule_refresh_after_cooldown
+    schedule_refresh.return_value = True
 
     resolution = (
         await resolve_agent_knowledge_access_async("alpha", config, runtime_paths, refresh_scheduler=scheduler)
         if use_async
-        else resolve_agent_knowledge_access("alpha", config, runtime_paths, refresh_scheduler=scheduler)
+        else _resolve_agent_knowledge_access("alpha", config, runtime_paths, refresh_scheduler=scheduler)
     )
 
     assert resolution.knowledge is None
     assert resolution.unavailable["docs"].availability is KnowledgeAvailability.INITIALIZING
     assert resolution.unavailable[overlay.base_id].availability is KnowledgeAvailability.INITIALIZING
-    expected_scheduled = ["docs"] if embedder_tags == ["remote"] else ["docs", overlay.base_id]
-    assert scheduler.scheduled == expected_scheduled
+    expected_scheduled: list[tuple[str, str | None]] = [("docs", None)]
+    if embedder_tags == ["local"]:
+        expected_scheduled.append((overlay.base_id, "alpha"))
+    scheduled = [(call.args[0], call.kwargs["policy_agent"]) for call in schedule_refresh.call_args_list]
+    assert scheduled == expected_scheduled
 
 
 @pytest.mark.asyncio
@@ -486,12 +458,12 @@ async def test_file_memory_write_reuses_trust_zone_refresh_gate(
         ),
         runtime_paths,
     )
-    refreshed: list[str] = []
+    refreshed: list[tuple[object, object]] = []
     monkeypatch.setattr(
         "mindroom.memory.file_backend.schedule_semantic_file_memory_refresh",
-        lambda **kwargs: refreshed.append(str(kwargs["scope_user_id"])) or True,
+        lambda **kwargs: refreshed.append((kwargs["scope_user_id"], kwargs["agent_name"])) or True,
     )
 
-    await FileMemoryBackend(runtime_paths=runtime_paths).add("Private note", "alpha", config)
+    await FileMemoryBackend().add(memory_context(config, "alpha", "add"), "Private note")
 
-    assert refreshed == ([] if embedder_tags == ["remote"] else [agent_scope_user_id("alpha")])
+    assert refreshed == ([] if embedder_tags == ["remote"] else [(agent_scope_user_id("alpha"), "alpha")])

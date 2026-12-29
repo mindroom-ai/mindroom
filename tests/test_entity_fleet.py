@@ -34,6 +34,7 @@ class _Bot:
     # The arguments of the cancellation that ended the stand-in sync loop, once it ended.
     sync_cancel_args: tuple[object, ...] | None = None
     running: bool = False
+    calls_fenced: bool = False
     client: object | None = None
     deferred_stop_required: bool = False
     pending_response_owner_count: int = 0
@@ -74,6 +75,9 @@ class _Bot:
     def begin_process_shutdown(self) -> None:
         self.order.append(f"begin_shutdown:{self.agent_name}")
 
+    def begin_call_shutdown(self) -> None:
+        self.calls_fenced = True
+
     async def finish_deferred_stop(self, *, shutdown_intent: object, timeout_seconds: float) -> None:
         del shutdown_intent, timeout_seconds
         self.order.append(f"finish_deferred:{self.agent_name}")
@@ -91,6 +95,7 @@ class _Harness:
     order: list[str] = field(default_factory=list)
     blocked: set[str] = field(default_factory=set)
     unresolved: set[str] = field(default_factory=set)
+    change_error: Exception | None = None
     started: list[EntityStartResults] = field(default_factory=list)
     built: dict[str, _Bot] = field(default_factory=dict)
     fleet: EntityFleet = field(init=False)
@@ -101,6 +106,8 @@ class _Harness:
 
         async def entities_changing(names: set[str]) -> None:
             self.order.append(f"changing:{','.join(sorted(names))}")
+            if self.change_error is not None:
+                raise self.change_error
 
         async def entities_started(results: EntityStartResults) -> None:
             self.started.append(results)
@@ -306,6 +313,49 @@ async def test_restart_stop_quiesces_every_source_concurrently() -> None:
         await asyncio.wait_for(stopping, timeout=2.0)
 
     assert not harness.fleet.bots
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["stop", "remove", "stop_all"])
+async def test_committed_fleet_change_fences_every_selected_bot_before_drain(owner: str) -> None:
+    """A blocked ingestion or removal drain cannot keep any selected call running."""
+    harness = _Harness()
+    first, second = harness.add("first"), harness.add("second")
+    retained = harness.add("retained") if owner != "stop_all" else None
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_drain(**_kwargs: object) -> None:
+        entered.set()
+        await release.wait()
+
+    if owner == "remove":
+        first.prepare_for_sync_shutdown = hold_drain
+        operation = harness.fleet.remove({"first", "second"})
+    else:
+        first.quiesce_matrix_ingestion = hold_drain
+        operation = harness.fleet.stop({"first", "second"}) if owner == "stop" else harness.fleet.stop_all()
+    stopping = asyncio.ensure_future(operation)
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert first.calls_fenced
+        assert second.calls_fenced
+        assert retained is None or not retained.calls_fenced
+    finally:
+        release.set()
+        await asyncio.wait_for(stopping, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["stop", "remove"])
+async def test_fleet_change_hook_failure_leaves_calls_running(owner: str) -> None:
+    """The fallible preflight hook does not commit a retirement."""
+    harness = _Harness(change_error=RuntimeError("changing failed"))
+    bot = harness.add("keep", running=True)
+    with pytest.raises(RuntimeError, match="changing failed"):
+        await getattr(harness.fleet, owner)({"keep"})
+    assert harness.fleet.bots["keep"] is bot
+    assert bot.running
+    assert not bot.calls_fenced
 
 
 @pytest.mark.asyncio

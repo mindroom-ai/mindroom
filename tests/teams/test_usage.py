@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.llm.usage import RunMetrics, TokenCounts
-from mindroom.teams.runtime import team_usage, team_usage_runs
+from mindroom.usage.turn import attempt_metrics, turn_members
 
 
 def test_a_team_turns_usage_is_the_leader_and_every_reporting_member_counted_once() -> None:
@@ -30,20 +30,24 @@ def test_a_team_turns_usage_is_the_leader_and_every_reporting_member_counted_onc
     )
     leader.ended_member_runs = [writer, silent, checker]
 
-    assert [(run.run_id, metrics.tokens.input_tokens) for run, metrics in team_usage_runs(leader)] == [
+    assert [
+        (run.run_id, run.metrics.tokens.input_tokens)
+        for run in (leader, *turn_members(leader))
+        if run.metrics is not None
+    ] == [
         ("team", 100),
         ("writer", 50),
         ("checker", 20),
     ]
-    total = team_usage(leader)
+    total = attempt_metrics(leader)
     assert total is not None
     assert (total.tokens.input_tokens, total.tokens.total_tokens, total.duration) == (170, 187, 5.0)
     # The sum is a new object; the stored records keep their own counters.
     assert (leader.metrics.tokens.input_tokens, writer.metrics.duration) == (100, 3.0)  # type: ignore[union-attr]
 
     leader.ended_member_runs = [silent]
-    assert team_usage(leader) is leader.metrics
+    assert attempt_metrics(leader) is leader.metrics
     leaderless = TeamRunRecord(run_id="team", team_id="squad", ended_member_runs=[writer])
-    assert team_usage(leaderless) is writer.metrics
+    assert attempt_metrics(leaderless) is writer.metrics
     leaderless.ended_member_runs = [silent]
-    assert team_usage(leaderless) is None
+    assert attempt_metrics(leaderless) is None

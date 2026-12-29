@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
 from mindroom.constants import AGENT_AUTHORED_KEY
 
-__all__ = ["carries_agent_authored_marker"]
+__all__ = ["carries_agent_authored_marker", "stamp_agent_authored"]
+
+
+def stamp_agent_authored(content: dict[Any, Any], agent_user_id: str) -> dict[Any, Any]:
+    """Mark a copy of the event, including the replacement content of an edit."""
+    stamped = {**content, AGENT_AUTHORED_KEY: agent_user_id}
+    if isinstance(new_content := content.get("m.new_content"), dict):
+        stamped["m.new_content"] = {**new_content, AGENT_AUTHORED_KEY: agent_user_id}
+    return stamped
 
 
 def carries_agent_authored_marker(content: Mapping[str, object]) -> bool:

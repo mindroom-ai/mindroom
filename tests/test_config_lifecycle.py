@@ -25,13 +25,9 @@ from mindroom.orchestration.config_lifecycle import _ReplacementDrainState
 from mindroom.orchestration.runtime import create_logged_task
 from mindroom.response_admission import ResponseAdmissionGate
 from tests.api.conftest import request_for, save_config
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bind_runtime_paths,
-    make_config_reload_lifecycle,
-    published_config_load,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.config_reload import make_config_reload_lifecycle, published_config_load
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -43,6 +39,27 @@ if TYPE_CHECKING:
 def _config_that_starts_the_owner() -> Config:
     """Return a config whose reload from the default one starts the owner account, so it waits for replies."""
     return Config(server_emoji={"enabled": True})
+
+
+@pytest.mark.parametrize(("plugin_flag", "approval_flag"), [(1, True), (True, 1)])
+def test_effective_reload_state_distinguishes_typed_values(plugin_flag: bool | int, approval_flag: bool | int) -> None:
+    """Reload equality must retain types that compare equal in a plain config dump."""
+
+    def config(plugin_value: bool | int, approved_value: bool | int) -> Config:
+        return Config.model_validate(
+            {
+                "plugins": [{"path": "plugins/demo", "settings": {"flag": plugin_value}}],
+                "tool_approval": {
+                    "rules": [{"match": "demo", "action": "require_approval", "arguments": {"flag": approved_value}}],
+                },
+            },
+        )
+
+    original = config(True, True)
+    changed = config(plugin_flag, approval_flag)
+    assert original.effective_reload_state() == config(True, True).effective_reload_state()
+    assert original.runtime_model_dump() == changed.runtime_model_dump()
+    assert original.effective_reload_state() != changed.effective_reload_state()
 
 
 def test_replacement_drain_state_tracks_wait_warning_and_force() -> None:

@@ -12,7 +12,12 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.voice import handler as voice_handler
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import bind_runtime_paths, runtime_paths_for, serve_media_from_download, test_runtime_paths
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    runtime_paths_for,
+    serve_media_from_download,
+    test_runtime_paths,
+)
 
 
 @pytest.mark.asyncio

@@ -19,10 +19,7 @@ from mindroom.cancellation import (
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import (
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    ROUTER_AGENT_NAME,
-)
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.final_delivery import (
@@ -49,10 +46,10 @@ from mindroom.response_turn import (
     CompletedAttempt,
     HandledAttempt,
     TurnAdapter,
-    TurnContinuationRunState,
     TurnPartialSnapshot,
     stream_response_turn,
 )
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import StreamCompletion, StreamingDeliveryError
@@ -74,7 +71,6 @@ from tests.ai_user_id_helpers import (
     team_orchestrator,
 )
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import bind_runtime_paths, install_model_providers, publish_hook_plugin, seed_session
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import (
@@ -84,6 +80,10 @@ from tests.response_runner_helpers import (
     stream_completion,
     turn_left_to_replay,
 )
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.plugins import publish_hook_plugin
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
 from tests.team_turn_helpers import scripted_team_stream
 
 if TYPE_CHECKING:
@@ -183,15 +183,6 @@ def _driven_team_stream(
             ctx,
             adapter,
             sinks,
-            continuation=TurnContinuationRunState.initial(
-                prompt=ctx.prompt,
-                model_prompt=None,
-                current_timestamp_ms=None,
-                current_prompt_is_structured=ctx.current_prompt_is_structured,
-                current_event_id=ctx.reply_to_event_id,
-                run_id=ctx.run_id,
-                continuation_model_prompt_tail="",
-            ),
         )
 
     return team_response_stream
@@ -414,7 +405,6 @@ async def test_team_delivery_exposes_fixed_shutdown_phase(
         response_task = coordinator.inbox.track_inbox_response(
             team_response_owner(),
             name=f"test_team_{boundary}_shutdown_phase",
-            recovery_proof_ready=lambda: True,
             room_id="!room:example.org",
         )
         await boundary_started.wait()

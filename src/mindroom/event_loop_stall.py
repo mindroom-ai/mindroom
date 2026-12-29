@@ -10,13 +10,14 @@ without ptrace capabilities, so it works in hardened non-root containers
 where external profilers such as py-spy cannot attach.
 
 Minute summaries retain the scheduled and observed UTC times of the worst
-heartbeat delay. Stack captures share a cooldown across separate stalls;
+heartbeat delay. Long-stall reports share a separate stack capture cooldown;
 suppressed captures still emit brief detection and recovery records.
 
-Every stall above ``MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS``
-(default 0.25 s) also gets one ``event_loop_stall_stack`` record: the stack
-is sampled while the loop is still blocked and logged with the stall's total
-lag once the heartbeat recovers, at most once per cooldown.
+When the watcher observes lag above ``MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS``
+(default 0.25 s), it can sample the blocked loop's stack once per heartbeat and
+log it as ``event_loop_stall_stack`` with the total lag on recovery. A 10 s
+cooldown limits subsecond noise; a full second of scheduler lag can bypass the
+cooldown, but not the configured stack threshold.
 """
 
 from __future__ import annotations
@@ -41,7 +42,12 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["EventLoopStallDetector", "shorten_gil_switch_interval", "start_event_loop_stall_detector"]
+__all__ = [
+    "EventLoopStallDetector",
+    "event_loop_stall_stack_threshold_seconds",
+    "shorten_gil_switch_interval",
+    "start_event_loop_stall_detector",
+]
 
 logger = get_logger(__name__)
 
@@ -50,6 +56,7 @@ _DEFAULT_EVENT_LOOP_STALL_THRESHOLD_SECONDS = 5.0
 _EVENT_LOOP_STALL_STACK_ENV = "MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS"
 _DEFAULT_EVENT_LOOP_STALL_STACK_SECONDS = 0.25
 _STALL_STACK_COOLDOWN_SECONDS = 10.0
+_STALL_STACK_COOLDOWN_BYPASS_SECONDS = 1.0
 _HEARTBEAT_INTERVAL_SECONDS = 0.05
 _SCHEDULER_LAG_WINDOW_SECONDS = 60.0
 _REPEAT_LOG_INTERVAL_SECONDS = 30.0
@@ -72,8 +79,12 @@ def _event_loop_stall_threshold_seconds(runtime_paths: RuntimePaths) -> float:
     return float(raw)
 
 
-def _event_loop_stall_stack_seconds(runtime_paths: RuntimePaths) -> float | None:
-    """Return the sub-second stack-sampling threshold; zero or negative disables sampling."""
+def event_loop_stall_stack_threshold_seconds(runtime_paths: RuntimePaths) -> float | None:
+    """Return the threshold from ``MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS``.
+
+    It also controls RelateDB slow-operation warnings even when the stall detector is disabled.
+    Zero or negative disables both stack sampling and slow-operation warnings.
+    """
     raw = (runtime_paths.env_value(_EVENT_LOOP_STALL_STACK_ENV) or "").strip()
     seconds = float(raw) if raw else _DEFAULT_EVENT_LOOP_STALL_STACK_SECONDS
     return seconds if seconds > 0 else None
@@ -120,7 +131,7 @@ class _ShortStall:
     beat: float
     """Monotonic time of the last heartbeat before the stall."""
     diagnostics: dict[str, object] | None
-    """Stack evidence sampled mid-stall, or None when the cooldown suppressed it."""
+    """Stack evidence sampled mid-stall, or None while waiting out the cooldown."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,19 +450,22 @@ class EventLoopStallDetector:
         stall = self._short_stall
         if stall is not None and last_beat != stall.beat:
             self._short_stall = None
-            if stall.diagnostics is not None:
+            if stall.diagnostics is None:
+                self._suppressed_short_stall_stacks += 1
+            else:
                 logger.warning(
                     "event_loop_stall_stack",
                     lag_ms=elapsed_ms_between(stall.beat + self.heartbeat_interval_seconds, last_beat),
                     threshold_ms=elapsed_ms_between(0.0, self.stack_threshold_seconds),
                     **stall.diagnostics,
                 )
-        lag_seconds = now - last_beat - self.heartbeat_interval_seconds
-        if self._short_stall is not None or lag_seconds <= self.stack_threshold_seconds:
+            stall = None
+        lag_seconds = now - (last_beat + self.heartbeat_interval_seconds)
+        if (stall is not None and stall.diagnostics is not None) or lag_seconds <= self.stack_threshold_seconds:
             return
-        if now < self._next_short_stall_stack:
-            self._suppressed_short_stall_stacks += 1
-            self._short_stall = _ShortStall(beat=last_beat, diagnostics=None)
+        if now < self._next_short_stall_stack and lag_seconds < _STALL_STACK_COOLDOWN_BYPASS_SECONDS:
+            if stall is None:
+                self._short_stall = _ShortStall(beat=last_beat, diagnostics=None)
             return
         self._next_short_stall_stack = now + _STALL_STACK_COOLDOWN_SECONDS
         diagnostics: dict[str, object] = {
@@ -507,7 +521,7 @@ def start_event_loop_stall_detector(runtime_paths: RuntimePaths) -> EventLoopSta
         return None
     detector = EventLoopStallDetector(
         threshold_seconds=threshold_seconds,
-        stack_threshold_seconds=_event_loop_stall_stack_seconds(runtime_paths),
+        stack_threshold_seconds=event_loop_stall_stack_threshold_seconds(runtime_paths),
     )
     detector.start()
     return detector

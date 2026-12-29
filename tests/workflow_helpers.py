@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import traceback
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import replace
@@ -38,12 +39,15 @@ from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.api.workflow_gateway import router as workflow_router
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.agent import AgentConfig
+from mindroom.config.database import ResolvedStoreDatabase
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.constants import RuntimePaths
+from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.message_target import MessageTarget
+from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.providers.identity import model_identity
 from mindroom.script_runs.broker import ScriptRuntimeWorkerAuthority, ScriptToolBroker
@@ -65,6 +69,7 @@ from mindroom.tool_jobs.runtime import register_background_runtime, workflow_job
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs import nodes as nodes_module
@@ -86,18 +91,18 @@ from mindroom.workflow_runs.store import WorkflowRunStore
 from mindroom.workflow_runs.view import RunViews
 from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
+from tests.delegation_helpers import ScriptedAgents
+from tests.fakes.scripted_model import ScriptedModel
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
 )
-from tests.delegation_helpers import ScriptedAgents
-from tests.fakes.scripted_model import ScriptedModel
-from tests.identity_helpers import entity_ids
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.subagent_activity_helpers import FrameRoom
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import (
     call_job_tool,
     continue_stopped_jobs,
@@ -114,6 +119,7 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.llm.provider import ModelProvider
     from mindroom.script_runs.manager import ScriptRunLimits
     from mindroom.script_runs.models import ScriptToolGrant
@@ -152,6 +158,7 @@ class FakeWorkflowGateway:
         self.requests: list[tuple[str, str]] = []
         self.nodes: list[dict[str, object]] = []
         self.logs: list[str] = []
+        self.status_updates: list[object] = []
         self.finished: dict[str, object] | None = None
         self.results: dict[str, object] = {}
         self.sources: dict[str, bytes] = {}
@@ -183,11 +190,11 @@ class FakeWorkflowGateway:
         self._server.server_close()
         self._thread.join()
 
-    def _answer(self, method: str, route: str, body: dict[str, object]) -> object:  # noqa: PLR0911
+    def _answer(self, method: str, route: str, body: dict[str, object]) -> object:  # noqa: C901, PLR0911
         if (method, route) == ("GET", "run"):
             return {"run_id": "wf-" + "b" * 32, "attempt": 1, "args": self.args}
         if method == "GET" and route.startswith("sources/"):
-            name = route.removeprefix("sources/")
+            name = route.removeprefix("sources/").partition("?")[0]
             raw = self.sources[name]
             return {
                 "name": name,
@@ -218,6 +225,9 @@ class FakeWorkflowGateway:
             return self.results[route.removeprefix("results/")]
         if (method, route) == ("POST", "log"):
             self.logs.append(str(body["text"]))
+            return {}
+        if (method, route) == ("POST", "status"):
+            self.status_updates.append(body["text"])
             return {}
         if (method, route) == ("POST", "finish"):
             self.finished = body
@@ -276,12 +286,11 @@ class FakeWorkflowGateway:
 
 
 def sdk_env(monkeypatch: pytest.MonkeyPatch, gateway: FakeWorkflowGateway) -> None:
-    """Point the SDK at *gateway* as the launcher would, with no pause between retries."""
+    """Point the SDK at *gateway* as the launcher would."""
     monkeypatch.setenv(ENTRY_ENV, "workflow")
     monkeypatch.setenv(GATEWAY_URL_ENV, gateway.url)
     monkeypatch.setenv(RUN_ID_ENV, SCRIPT_RUN_ID)
     monkeypatch.setenv(TOKEN_PATH_ENV, str(gateway.token_path))
-    monkeypatch.setattr(sdk, "_RETRY_SECONDS", 0.0)
     sdk._gateway.cache_clear()
 
 
@@ -290,9 +299,10 @@ _SETTLED_STATES = frozenset({"completed", "failed", "cancelled", "indeterminate"
 _CALL_RETURNED: ContextVar[asyncio.Event | None] = ContextVar("workflow_call_returned", default=None)
 
 
-def tool_args(toolkit: str, function: str, **arguments: object) -> dict[str, object]:
+def tool_args(toolkit: str | None, function: str, **arguments: object) -> dict[str, object]:
     """Return the arguments of a `tool` node, as the SDK's `tool()` sends them."""
-    return {"toolkit": toolkit, "function": function, "arguments": arguments}
+    request = {"function": function, "arguments": arguments}
+    return request if toolkit is None else {"toolkit": toolkit} | request
 
 
 class NodeFailed(Exception):  # noqa: N818 - named as the plan's tests name it.
@@ -332,7 +342,7 @@ class CountingTool:
 
         class CounterTools(Toolkit):
             def __init__(self) -> None:
-                tools = [self.append, self.fail, self.fail_once, self.text, self.count, self.answer]
+                tools = [self.append, self.fail, self.fail_once, self.text, self.count, self.answer, self.keys]
                 super().__init__(name="counter", tools=tools)
 
             async def append(self, line: str) -> str:
@@ -354,6 +364,10 @@ class CountingTool:
                     msg = "The counter failed once."
                     raise RuntimeError(msg)
                 return "ok"
+
+            def keys(self, values: dict[str, int]) -> list[str]:
+                """Return mapping keys in the order the tool received them."""
+                return list(values)
 
             def count(self) -> int:
                 """Return how many calls the toolkit has had, which differs on every call."""
@@ -455,10 +469,12 @@ class FakeScripts:
         *,
         source: str,
         workflow_run_id: str,
+        fresh_attempt: bool = False,
         resource_profile: str | None = None,
         limits: ScriptRunLimits | None = None,
     ) -> ScriptRunRecord:
         """Record one running attempt of *workflow_run_id* and keep its capability token."""
+        del fresh_attempt  # This fake does not write launch snapshots.
         if self.refuse_launch is not None:
             self.refused += 1
             raise self.refuse_launch
@@ -511,9 +527,11 @@ class FakeScripts:
         *,
         reason: str = PROCESS_EXIT_OBSERVED,
         output: str = "",
+        exit_code: int | None = None,
     ) -> ScriptRunRecord:
         """End the attempt's process as the manager records it: the exit, the broker's calls, the terminal state."""
-        exit_code = 0 if state is ScriptRunState.EXITED else 1
+        if exit_code is None:
+            exit_code = 0 if state is ScriptRunState.EXITED else 1
         self.ending.add(run_id)
         try:
             self.store.record_process_exit(
@@ -594,18 +612,33 @@ def owner_context(
     )
 
 
+@contextmanager
+def maintenance_deadline(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[asyncio.Timeout, list[float]]]:
+    """Use a real timeout for one maintenance pass, armed by the test at its boundary."""
+    deadline = asyncio.timeout(None)
+    budgets: list[float] = []
+
+    def timeout(seconds: float) -> asyncio.Timeout:
+        budgets.append(seconds)
+        return deadline
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow_runtime, "asyncio", SimpleNamespace(timeout=timeout, to_thread=asyncio.to_thread))
+        yield deadline, budgets
+
+
 class HeldWrite:
     """Hold one call of a store method in its thread, before it writes, so a test moves the run on meanwhile."""
 
     def __init__(
         self,
-        store: WorkflowRunStore,
+        owner: object,
         name: str,
         monkeypatch: pytest.MonkeyPatch,
         when: Callable[..., bool] = lambda *_args, **_options: True,
     ) -> None:
         self._entered, self._release, self.done = threading.Event(), threading.Event(), threading.Event()
-        write = getattr(store, name)
+        write = getattr(owner, name)
 
         def held(*args: Any, **options: Any) -> object:  # noqa: ANN401
             if self._entered.is_set() or not when(*args, **options):
@@ -617,7 +650,7 @@ class HeldWrite:
             finally:
                 self.done.set()
 
-        monkeypatch.setattr(store, name, held)
+        monkeypatch.setattr(owner, name, held)
 
     @property
     def stands(self) -> bool:
@@ -711,13 +744,44 @@ def set_run(store: WorkflowRunStore, run_id: str, **changes: object) -> Workflow
     return store.update_run(run_id, store.get_run(run_id).epoch, when=frozenset(WorkflowRunState), **changes)
 
 
+@contextmanager
+def assert_workflow_store_off_loop(store: WorkflowRunStore, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Watch actual store I/O, including calls from helpers or background engine tasks."""
+    loop_thread = threading.get_ident()
+    on_loop: list[str] = []
+
+    def guard[**P, T](operation: Callable[P, T]) -> Callable[P, T]:
+        def checked(*args: P.args, **kwargs: P.kwargs) -> T:
+            if threading.get_ident() == loop_thread:
+                on_loop.append(traceback.extract_stack(limit=2)[0].name)
+            return operation(*args, **kwargs)
+
+        return checked
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "read_connection", guard(store.read_connection))
+        patch.setattr(store, "write_transaction", guard(store.write_transaction))
+        yield
+    assert not on_loop, f"Workflow store I/O on the event loop: {on_loop}"
+
+
 class WorkflowStack:
     """The engine harness: real stores, broker and engine around a fake script manager (see the module docstring)."""
 
-    def __init__(self, tmp_path: Path, counting_tool: CountingTool, **owner_options: Any) -> None:  # noqa: ANN401
+    def __init__(
+        self,
+        tmp_path: Path,
+        counting_tool: CountingTool,
+        *,
+        database: ResolvedStoreDatabase | None = None,
+        job_journal: Callable[[], EventJournalStore] | None = None,
+        **owner_options: Any,  # noqa: ANN401
+    ) -> None:
         self.tmp_path = tmp_path
         self.counting_tool = counting_tool
         self.owner_options = owner_options
+        self.database = database or ResolvedStoreDatabase(backend="sqlite")
+        self.open_job_journal = job_journal
         self.run_id = ""
         self.tokens: dict[str, str] = {}
         self.admission: JobGrant = "allowed"
@@ -767,13 +831,22 @@ class WorkflowStack:
         """Build the runtimes on the stack's databases, as a starting primary does."""
         self.context = owner_context(self.tmp_path, **self.owner_options)
         self.script_store = ScriptRunStore(self.context.runtime_paths)
-        self.store = WorkflowRunStore(self.tmp_path / "control" / "workflow_runs" / "workflow_runs.sqlite3")
+        self.store = WorkflowRunStore.from_database(
+            self.database,
+            sqlite_path=self.tmp_path / "control" / "workflow_runs" / "workflow_runs.sqlite3",
+        )
         self.resolver = _StackResolver(self.context)
         self.broker = ScriptToolBroker(store=self.script_store, runtime_resolver=self.resolver)
         self.broker.open_call_admission()
         self.scripts = FakeScripts(self.script_store, self.broker)
         self.scripts.tokens = self.tokens
-        self.engine = WorkflowEngine(self.store, self.scripts, self.broker, clock=lambda: self.now)  # type: ignore[arg-type]
+        self.engine = WorkflowEngine(
+            self.store,
+            self.scripts,
+            self.broker,
+            clock=lambda: self.now,
+            runtime_paths=self.context.runtime_paths,
+        )  # type: ignore[arg-type]
         self.engine.owner_access = self._owner_access
         self.engine.owner_limits = self._owner_limits
         self.engine.agents = self._agents
@@ -840,6 +913,18 @@ class WorkflowStack:
         """Return the run and its current nodes."""
         return self.store.get_run(run_id), self.store.nodes(run_id)
 
+    def tree_usage_entries(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        """Read the usage ledger of a run and all nested workflows from one snapshot."""
+        seed = 'CAST(? AS TEXT) COLLATE "C"' if self.store.is_postgres else "CAST(? AS TEXT)"
+        with self.store.read_connection() as connection:
+            rows = connection.execute(
+                f"WITH RECURSIVE runs(id) AS (SELECT {seed} UNION ALL "  # noqa: S608 - fixed seed expressions
+                "SELECT run_id FROM workflow_runs JOIN runs ON parent_run_id = id) "
+                "SELECT usage_json FROM workflow_usage JOIN runs ON run_id = id",
+                (self.run_id if run_id is None else run_id,),
+            )
+            return [json.loads(row["usage_json"]) for row in rows]
+
     def node_job(self, key: str) -> BackgroundJob:
         """Return the job of the agent node at *key*, as the job runtime holds it."""
         node = self.store.get_node(self.run_id, key)
@@ -894,6 +979,7 @@ class WorkflowStack:
             resource_profile=None,
             runtime_seconds_left=None,
             origin_job_id=None,
+            scratch_workers=self.engine.scratch_workers,
         )
         self.run_id = run.run_id
         run = replace(run, **options)
@@ -971,9 +1057,11 @@ class WorkflowStack:
         """The job coordinator of the stack, for its passes over ended jobs."""
         self.jobs = await tool_job_runtime(
             paths.storage_root,
+            journal=self.open_job_journal() if self.open_job_journal is not None else None,
             grant=lambda _job: self.admission,
             # What the coordinator's runtime does for a job whose own handler is gone or declined.
             cancel=coordinator._interrupt,
+            workflow_cost=coordinator._reconcile_workflow_job_cost,
             continues=lambda job: self.continues(job),
         )
         start = self.jobs.start
@@ -1015,7 +1103,7 @@ class WorkflowStack:
         call_id: str | None = None,
         **arguments: object,
     ) -> str:
-        """Make one model call of the `workflow` toolkit through job admission, as a turn in *context* does.
+        """Make one model call of `workflow` or its job controls through admission, as a turn in *context* does.
 
         A call that fails raises `CallFailed` with the text the model would read.
 
@@ -1026,7 +1114,11 @@ class WorkflowStack:
         context = context or self.context
         toolkit = WorkflowTools(context.config)
         toolkit.tool_construction = ToolConstruction("workflow", None)
-        tools = toolkit_job_tools(toolkit, authored_name="workflow").values()
+        tools = toolkit_job_tools(toolkit, authored_name="workflow")
+        if name == "job":
+            controls = JobTools.build((), context.runtime_paths, context.execution_identity, depth=depth, enabled=True)
+            assert controls is not None
+            tools.update(toolkit_job_tools(controls, authored_name="job"))
         returned = asyncio.Event()
         held = _CALL_RETURNED.set(
             returned
@@ -1037,7 +1129,7 @@ class WorkflowStack:
             async with execution_resources():
                 with tool_runtime_context(context):
                     outcome = await call_job_tool(
-                        job_actor(*tools, name=context.agent_name, depth=depth),
+                        job_actor(*tools.values(), name=context.agent_name, depth=depth),
                         name,
                         arguments,
                         call_id=call_id or uuid4().hex,
@@ -1055,17 +1147,33 @@ class WorkflowStack:
         await nodes_module.finish(self.engine, self.attempt, result=result, error=error)
         await self.end_attempt(ScriptRunState.EXITED if error is None else ScriptRunState.FAILED)
 
-    async def collect(self, job: BackgroundJob) -> object:
-        """Return the whole result an ended job delivers to the conversation that started it."""
-        return (await read_result_payload(self.jobs, job)).value
+    async def collect(self, job: BackgroundJob, *, envelope: bool = False) -> object:
+        """Read the delivered report, or the full result envelope when requested."""
+        result = (await read_result_payload(self.jobs, job)).value
+        if not envelope and job.kind == "workflow" and isinstance(result, str):
+            with suppress(json.JSONDecodeError):
+                decoded = json.loads(result)
+                if isinstance(decoded, dict) and "runtime" in decoded:
+                    return decoded["report"]
+        return result
 
-    async def restart(self, *, kill: bool = False) -> WorkflowStack:
+    async def restart(self, *, kill: bool = False, jobs_enabled: bool | None = None) -> WorkflowStack:
         """Stop the runtimes and reopen them on the same databases, as a primary restart does.
 
         A primary that is killed closes nothing: its tasks stop where they are, and only what was saved survives.
         An orderly one stops its engine and interrupts its attempts first. The job runtime keeps the jobs of a kind
         it continues as they are saved, in both cases.
         """
+        await self._stop_runtimes(kill=kill)
+        await asyncio.to_thread(self.store.close)
+        self._open()
+        if jobs_enabled is not None:
+            self.has_jobs = self.context.config.background_tool_jobs.enabled = jobs_enabled
+        if self.has_jobs:
+            await (await self.open_jobs()).recover()
+        return self
+
+    async def _stop_runtimes(self, *, kill: bool) -> None:
         if kill:
             # A dead process starts nothing more, whatever its stopping tasks would make room for.
             self.engine.closed = True
@@ -1086,36 +1194,25 @@ class WorkflowStack:
                 await self.jobs.quiesce()
             await self.jobs.close_journal()
             release_background_tool_jobs(self.context.runtime_paths, self._instance)
-        await asyncio.to_thread(self.store.close)
-        self._open()
-        if self.has_jobs:
-            await (await self.open_jobs()).recover()
-        return self
+        if kill:
+            # Process-local registrations don't survive SIGKILL (which this harness simulates in one process).
+            for run_id in tuple(self.engine._budgets.bindings):
+                self.engine.unbind_run_budget(run_id)
 
-    async def kill(self) -> WorkflowStack:
+    async def kill(self, *, recover_jobs: bool = True) -> WorkflowStack:
         """Stop the primary as `SIGKILL` does and start the next one: only what was saved by now survives.
 
         The harness cannot stop a task without its cleanup, so it keeps a copy of everything durable as it is now,
         lets the runtimes stop, and puts the copy back before the next primary opens it.
+        Leave job recovery to the caller when testing a failure on the next primary's first pass.
         """
         durable = [self.tmp_path / name for name in ("storage", "control")]
         saved = self.tmp_path / "killed"
         for path in durable:
             _copy_saved(path, saved / path.name)
-        self.engine.closed = True
-        tasks = [
-            *self.broker._tasks.values(),
-            *self.engine._admissions,
-            *(task for st in self.engine._runs.values() for task in st.tasks),
-        ]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if self.has_jobs:
-            with suppress(ExceptionGroup):
-                await self.jobs.quiesce()
-            await self.jobs.close_journal()
-            release_background_tool_jobs(self.context.runtime_paths, self._instance)
+        await self._stop_runtimes(kill=True)
+        # Cancelled tools can enqueue log writes after the snapshot.
+        await aclose_tool_call_logs(self.context.runtime_paths.storage_root)
         for path in durable:
             shutil.rmtree(path)
             (saved / path.name).rename(path)
@@ -1124,7 +1221,9 @@ class WorkflowStack:
         session_store._WRITTEN.clear()
         self._open()
         if self.has_jobs:
-            await (await self.open_jobs()).recover()
+            jobs = await self.open_jobs()
+            if recover_jobs:
+                await jobs.recover()
         return self
 
     async def _retire_attempts(self, reason: str) -> None:
@@ -1217,7 +1316,11 @@ def workflow_stack(
 ) -> Iterator[WorkflowStack]:
     """Build the engine harness with its `counter` toolkit registered for the block."""
     counting_tool = CountingTool(tmp_path / "counter.txt")
-    with registered_toolkit("counter", counting_tool.toolkit()):
+    with registered_toolkit(
+        "counter",
+        counting_tool.toolkit(),
+        function_names=("append", "fail", "fail_once", "text", "count", "answer", "keys"),
+    ):
         stack = stack_type(tmp_path, counting_tool, **owner_options)
         try:
             yield stack

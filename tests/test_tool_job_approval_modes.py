@@ -22,10 +22,12 @@ from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import start_auto_approve
 from mindroom.approval.response import plan_approval_calls
+from mindroom.approval.tool_approval import _load_script_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
@@ -70,11 +72,13 @@ from mindroom.tool_system.tool_function import (
     ToolFunction,
     ToolGate,
 )
-from tests.conftest import FakeApprovalTransport, delivered_matrix_side_effect
+from mindroom.tools.shell import shell_tools
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
 from tests.reply_span_helpers import reply_span
+from tests.support.approvals import FakeApprovalTransport
+from tests.support.delivery import delivered_matrix_side_effect
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
@@ -563,6 +567,241 @@ async def test_reply_goes_on_while_its_call_waits_for_approval(tmp_path: Path, m
                 run.decide("approved")
                 await wait_for_status(run.runtime, handle["job_id"], "completed")
         assert run.effects == ["q3"]
+
+
+def _async_shell_rule(
+    run: _GatedRun,
+    result: bool | Literal["error", "cancelled"],
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Install a real approval script and return the events that hold its rule in evaluation."""
+    script = run.tmp_path / "approval_rule.py"
+    statement = {
+        True: "return True",
+        False: "return False",
+        "error": "raise ValueError('could not check approval')",
+        "cancelled": "raise asyncio.CancelledError",
+    }[result]
+    script.write_text(
+        "import asyncio\n"
+        "started = asyncio.Event()\n"
+        "release = asyncio.Event()\n\n"
+        "async def check(tool_name, arguments, agent_name):\n"
+        "    started.set()\n"
+        "    await release.wait()\n"
+        f"    {statement}\n",
+        encoding="utf-8",
+    )
+    run.config.tool_approval.rules = [ApprovalRuleConfig(match="run_shell_command", script=str(script))]
+    module, _ = _load_script_module(str(script), run.paths)
+    return module.started, module.release
+
+
+async def _shell_turn(run: _GatedRun, body: AsyncMock, *, service: bool = True, **budget: float) -> RunRecord:
+    """Call the managed shell with a controllable command body."""
+    toolkit = shell_tools()(runtime_paths=run.paths)
+    [tool] = toolkit_job_tools(toolkit, authored_name="shell").values()
+    function = replace(tool.function, gate=ToolGate.JOB, entrypoint=body)
+    actor = job_actor(replace(tool, function=function))
+    call = tool_call(function.name, "shell-call", args="true", service=service, **budget)
+    model = ScriptedModel([calls(call), answer("done")])
+    with tool_runtime_context(run.context):
+        return await run_job_turn(actor, model)
+
+
+@pytest.mark.asyncio
+async def test_shell_job_returns_inline_after_async_auto_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary call spends its work budget on policy evaluation, not its allowance for a human decision."""
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=0) as run:
+        evaluating, release = _async_shell_rule(run, False)
+        body = AsyncMock(return_value="command output")
+        async with execution_resources(), asyncio.TaskGroup() as tasks:
+            reply = tasks.create_task(_shell_turn(run, body, service=False))
+            await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
+            done, _ = await asyncio.wait({reply}, timeout=0.05)
+            assert not done, "The approval timeout detached a non-service call before policy resolved"
+            body.assert_not_awaited()
+            release.set()
+            assert _tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)) == "command output"
+        assert not run.cards.requested
+        body.assert_awaited_once_with(args="true")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shell", "paused_thread_workers", "live_thread_workers"),
+    [(True, False, True), (True, True, False), (True, True, True), (False, True, False)],
+    ids=["shell-enable", "shell-disable", "shell-unchanged", "tool-disable"],
+)
+async def test_managed_tool_approval_keeps_its_worker_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shell: bool,
+    paused_thread_workers: bool,
+    live_thread_workers: bool,
+) -> None:
+    """A human decision does not authorize the job to enter a stale worker route."""
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=None) as run:
+        run.paths = replace(run.paths, process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
+        run.config.agents["leader"].thread_workers = paused_thread_workers
+        live = run.config
+        owner = replace(run.owner, thread_id="$thread", resolved_thread_id="$thread")
+        run.context = replace(
+            _delegate_runtime_context(run.config, run.paths, execution_identity=owner),
+            turn_id="job-turn",
+            config_provider=lambda: live,
+        )
+        body = AsyncMock(return_value="command output")
+        with tool_runtime_context(run.context):
+            async with execution_resources(), asyncio.TaskGroup() as tasks:
+                reply = tasks.create_task(_shell_turn(run, body, service=False) if shell else run.turn())
+                await asyncio.wait_for(run.cards.posted.wait(), JOB_TEST_TIMEOUT)
+                body.assert_not_awaited()
+                assert not run.effects
+                live = run.config.model_copy(deep=True)
+                live.agents["leader"].thread_workers = live_thread_workers
+                run.decide("approved")
+                result = _tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT))
+        if paused_thread_workers == live_thread_workers:
+            assert result == "command output"
+            body.assert_awaited_once_with(args="true")
+        else:
+            assert "thread worker placement changed" in result
+            body.assert_not_awaited()
+            assert not run.effects
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approval_timeout", [0.2, None], ids=["times-out", "approved"])
+async def test_service_job_waits_for_approval_but_not_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approval_timeout: float | None,
+) -> None:
+    """The default service wait covers async policy and the card decision, not command execution."""
+    finish = asyncio.Event()
+
+    async def serve(args: str) -> str:
+        await finish.wait()
+        return args
+
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=approval_timeout) as run:
+        evaluating, release = _async_shell_rule(run, True)
+        body = AsyncMock(side_effect=serve)
+        loop = asyncio.get_running_loop()
+        async with execution_resources(), asyncio.TaskGroup() as tasks:
+            reply = tasks.create_task(_shell_turn(run, body))
+            await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
+            done, _ = await asyncio.wait({reply}, timeout=0.05)
+            assert not done, "Service detached before its approval rule resolved"
+            assert not run.cards.requested
+            released_at = loop.time()
+            release.set()
+            await asyncio.wait_for(run.cards.posted.wait(), JOB_TEST_TIMEOUT)
+            [(_, tool_name, arguments)] = run.cards.requested
+            assert (tool_name, arguments) == ("run_shell_command", {"args": "true"})
+            body.assert_not_awaited()
+            if approval_timeout is None:
+                done, _ = await asyncio.wait({reply}, timeout=0.05)
+                assert not done, "Service detached before the approval decision"
+                run.decide("approved")
+            handle = json.loads(_tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)))
+            assert handle["service"] is True
+            if approval_timeout is None:
+                assert handle["status"] == "running"
+            else:
+                assert handle["status"] == "awaiting_approval"
+                assert loop.time() - released_at >= approval_timeout
+                body.assert_not_awaited()
+                run.decide("approved")
+            finish.set()
+            await wait_for_status(run.runtime, handle["job_id"], "completed")
+        body.assert_awaited_once_with(args="true")
+
+
+@pytest.mark.asyncio
+async def test_service_job_detaches_after_async_auto_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A script that waives the card releases the default wait without waiting for the command to finish."""
+    finish = asyncio.Event()
+
+    async def serve(args: str) -> str:
+        await finish.wait()
+        return args
+
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=None) as run:
+        evaluating, release = _async_shell_rule(run, False)
+        body = AsyncMock(side_effect=serve)
+        async with execution_resources(), asyncio.TaskGroup() as tasks:
+            reply = tasks.create_task(_shell_turn(run, body))
+            await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
+            done, _ = await asyncio.wait({reply}, timeout=0.05)
+            assert not done, "Service detached before its approval rule resolved"
+            body.assert_not_awaited()
+            release.set()
+            handle = json.loads(_tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)))
+            assert (handle["status"], handle["service"], run.cards.requested) == ("running", True, [])
+            reattached = await asyncio.wait_for(_shell_turn(run, body), JOB_TEST_TIMEOUT)
+            assert json.loads(_tool_result(reattached))["job_id"] == handle["job_id"]
+            finish.set()
+            await wait_for_status(run.runtime, handle["job_id"], "completed")
+        body.assert_awaited_once_with(args="true")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detach_on", ["approval-timeout", "explicit-zero", "newer-message"])
+async def test_service_wait_can_end_while_its_approval_script_is_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    detach_on: str,
+) -> None:
+    """A blocked policy cannot hold the reply past its time limit or a newer message."""
+    approval_wait_timeout = 0.2 if detach_on == "approval-timeout" else None
+    budget = {"background_after": 0.0} if detach_on == "explicit-zero" else {}
+    newer = asyncio.Event()
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=approval_wait_timeout) as run:
+        evaluating, _release = _async_shell_rule(run, True)
+        body = AsyncMock()
+        loop = asyncio.get_running_loop()
+        async with execution_resources(), asyncio.TaskGroup() as tasks:
+            with pending_human_messages_context(newer):
+                started = loop.time()
+                reply = tasks.create_task(_shell_turn(run, body, **budget))
+                await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
+                if detach_on == "newer-message":
+                    done, _ = await asyncio.wait({reply}, timeout=0.05)
+                    assert not done
+                    newer.set()
+                handle = json.loads(_tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)))
+            if approval_wait_timeout is not None:
+                assert loop.time() - started >= approval_wait_timeout
+            assert (handle["status"], handle["service"], run.cards.requested) == ("running", True, [])
+            await run.runtime.cancel(handle["job_id"], owner=run.owner, depth=0)
+            await wait_for_status(run.runtime, handle["job_id"], "cancelled")
+        body.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("result", "message"), [("error", "failed with ValueError"), ("cancelled", "was cancelled")])
+async def test_ended_service_approval_releases_default_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    result: Literal["error", "cancelled"],
+    message: str,
+) -> None:
+    """An async rule that fails or is cancelled returns the terminal outcome, without needing an approval timeout."""
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=None) as run:
+        evaluating, release = _async_shell_rule(run, result)
+        body = AsyncMock()
+        async with execution_resources(), asyncio.TaskGroup() as tasks:
+            reply = tasks.create_task(_shell_turn(run, body))
+            await asyncio.wait_for(evaluating.wait(), JOB_TEST_TIMEOUT)
+            release.set()
+            response = await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)
+        assert message in _tool_result(response)
+        assert not run.cards.requested
+        body.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1385,12 +1624,24 @@ def test_service_edit_keeps_separate_operator_policy_approval_in_the_reply(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("browser_default", [None, "host", "desktop"])
 async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    browser_default: str | None,
 ) -> None:
-    """As on a paused reply, a background child's call that asked for confirmation itself is approved only once."""
-    config = Config(tool_approval=ToolApprovalConfig(default="require_approval"))
+    """Like a paused reply, a job cannot offer timed approval for native confirmation or Desktop calls."""
+    config = Config(
+        tool_approval=ToolApprovalConfig(default="require_approval"),
+        agents={"child": AgentConfig(display_name="Child", worker_scope="user_agent", tools=["browser"])},
+    )
+    owner = job_owner()
+    paths = _runtime_paths(tmp_path)
+    if browser_default is not None:
+        assert owner.requester_id is not None
+        store = get_runtime_credentials_manager(paths).for_primary_runtime_scope(owner.requester_id, "child")
+        store.save_credentials("browser", {"default_target": browser_default})
+    tool_name, toolkit_name = ("write_report", "reports") if browser_default is None else ("browser_read", "browser")
     runtime = await tool_job_runtime(tmp_path)
     cards = _Cards(asyncio.get_running_loop().create_future(), runtime.journal)
     cards.decision.set_result(BackgroundApprovalDecision("approved", None))
@@ -1398,8 +1649,8 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
     tools = [
         ToolExecution(
             tool_call_id=call_id,
-            tool_name="write_report",
-            tool_args={"title": call_id},
+            tool_name=tool_name,
+            tool_args={"title": call_id} if browser_default is None else {"action": "tabs"},
             requires_confirmation=True,
             approval_type=approval_type,
         )
@@ -1412,15 +1663,14 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
     calls = [
         ApprovalCall(
             tool_call_id=str(tool.tool_call_id),
-            tool_name="write_report",
+            tool_name=tool_name,
             invoking_agent="child",
-            toolkit_name="reports",
+            toolkit_name=toolkit_name,
             expires_at_ns=time.time_ns() + 60_000_000_000,
         )
         for tool in tools
     ]
-    owner = job_owner()
-    decided: list[tuple[bool, str | None]] = []
+    decided: list[BackgroundApprovalDecision] = []
 
     async def operation() -> BackgroundOutcome:
         decided.extend(
@@ -1431,7 +1681,7 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
                 calls,
                 owner=owner,
                 config=config,
-                runtime_paths=_runtime_paths(tmp_path),
+                runtime_paths=paths,
                 response_event_id=None,
             ),
         )
@@ -1442,10 +1692,15 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
         await runtime.wait("job-1", owner=owner, depth=0, claim=claim)
     finally:
         await runtime.shutdown()
-    assert decided == [(True, None)] * 3
-    assert cards.grants == [
-        ("parent", grant_operation(config, "write_report", {"title": "policy"})),
-        ("parent", None),
-        ("parent", None),
-    ]
+    assert decided == [BackgroundApprovalDecision("approved", None)] * 3
+    (entity, grant), *one_call_only = cards.grants
+    assert entity == "parent"
+    assert one_call_only == [("parent", None), ("parent", None)]
+    if browser_default == "desktop":
+        assert grant is None
+    elif browser_default == "host":
+        assert grant is not None
+        assert (grant.mcp_server_id, grant.mcp_tool_name) == ("browser", "tabs")
+    else:
+        assert grant == grant_operation(config, "write_report", {"title": "policy"})
     assert cards.explicit_confirmations == [False, False, True]

@@ -26,14 +26,14 @@ class _ProbeHandler(BaseHTTPRequestHandler):
 
     server: _ProbeServer  # ty: ignore[incompatible-mutable-override]  # socketserver assigns the serving server
 
-    def do_GET(self) -> None:
-        path = urlsplit(self.path).path
-        if path == "/api/health":
-            self._send_json(200, {"status": "healthy"})
-        elif path == "/api/ready":
-            self._send_json(503, {"status": "starting", "detail": self.server.detail})
-        else:
-            self._send_json(404, {"detail": "Not Found"})
+    def parse_request(self) -> bool:
+        """Answer here because ordinary method dispatch would refuse unknown methods with 501."""
+        if super().parse_request():
+            if self.command == "GET" and urlsplit(self.path).path == "/api/health":
+                self._send_json(200, {"status": "healthy"})
+            else:
+                self._send_json(503, {"status": "starting", "detail": self.server.detail})
+        return False
 
     def _send_json(self, status: int, payload: dict[str, str]) -> None:
         body = json.dumps(payload).encode()
@@ -41,7 +41,8 @@ class _ProbeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         """Keep probe requests out of what the terminal shows meanwhile, such as the pairing instructions."""
@@ -66,9 +67,9 @@ def _start_probe_server(server: _ProbeServer, servers: ExitStack) -> None:
     servers.callback(server.shutdown)
 
 
-def _start_borrowed_probes(socket_holder: str | Path, detail: str, servers: ExitStack) -> None:
+def _start_borrowed_probes(socket_holder: str | Path, host: str, detail: str, servers: ExitStack) -> None:
     try:
-        borrowed = servers.enter_context(borrow_listening_sockets(socket_holder))
+        borrowed = servers.enter_context(borrow_listening_sockets(socket_holder, api_host=host))
         for sock in borrowed.sockets:
             # Uvicorn leaves the underlying open file description nonblocking across restarts.
             sock.setblocking(True)
@@ -98,7 +99,7 @@ def serve_startup_probes(
     """
     with ExitStack() as servers:
         if socket_holder is not None:
-            _start_borrowed_probes(socket_holder, detail, servers)
+            _start_borrowed_probes(socket_holder, host, detail, servers)
             yield
             return
         try:

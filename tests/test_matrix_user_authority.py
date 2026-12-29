@@ -23,9 +23,8 @@ from mindroom.matrix.identity import managed_account_key
 from mindroom.matrix.state import update_matrix_state
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
-from tests.conftest import test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
-from tests.matrix_user_helpers import AGENT, OWNER, ROOM, owner_turn, write_owner_roster
+from tests.matrix_user_helpers import AGENT, OWNER, ROOM, owner_runtime_paths, owner_turn, write_owner_roster
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -42,14 +41,15 @@ if TYPE_CHECKING:
 OWNER_ALIAS = "@telegram_alice:example.com"
 STRANGER = "@bob:example.com"
 # The account recorded for Alice's agent, under a username other than the one MindRoom would generate.
-AGENT_USER_ID = "@recorded_mind_alice:localhost"
+AGENT_USER_ID = "@recorded_mind_alice:example.com"
 SHARED_AGENT = "helper"
 TEAM = "crew"
 CONTACT_ROOM = "!contact:example.com"
 THE_OWNERS_ACTOR = MatrixUserActor(agent_name=AGENT, agent_user_id=AGENT_USER_ID, person_user_id=OWNER)
 
 NOT_A_TURN = "matrix_user works only in a chat turn or through the MCP gateway."
-NOT_PERSONAL = "matrix_user works only for a personal agent."
+NOT_HUMAN = "Only a human requester may use matrix_user."
+NOT_LOCAL = "matrix_user requires an account on the configured homeserver."
 NOT_THE_OWNER = "Only the agent's owner may use matrix_user."
 NOT_IN_A_CONTACT_ROOM = "matrix_user is not available in a contact conversation."
 NO_ACCOUNT = "matrix_user is not available: this agent has no Matrix account yet."
@@ -60,7 +60,7 @@ _Channel = Literal["matrix", "mcp", "openai_compat"]
 @pytest.fixture
 def setup(tmp_path: Path) -> tuple[Config, RuntimePaths]:
     """A shared agent and Alice's personal agent, which has a contact room besides the room she talks to it in."""
-    paths = test_runtime_paths(tmp_path)
+    paths = owner_runtime_paths(tmp_path, MATRIX_SERVER_NAME="example.com")
     write_owner_roster(paths)
     data = {
         "models": {"default": {"provider": "openai", "id": "m"}},
@@ -86,13 +86,18 @@ def setup(tmp_path: Path) -> tuple[Config, RuntimePaths]:
     return config, paths
 
 
-def _detached_identity(paths: RuntimePaths, channel: _Channel) -> ToolExecutionIdentity:
+def _detached_identity(
+    paths: RuntimePaths,
+    channel: _Channel,
+    agent_name: str,
+    requester_id: str,
+) -> ToolExecutionIdentity:
     """Return the identity a runner without a Matrix conversation binds for Alice's call to her personal agent."""
     return build_tool_execution_identity(
         channel=channel,
-        agent_name=AGENT,
+        agent_name=agent_name,
         runtime_paths=paths,
-        requester_id=OWNER,
+        requester_id=requester_id,
         room_id=None,
         thread_id=None,
         resolved_thread_id=None,
@@ -110,8 +115,10 @@ def _requested_by_managed_account(entity_name: str) -> _Scope:
     return lambda config, paths: _turn(requester_id=current_entity_id(entity_name, paths).full_id)(config, paths)
 
 
-def _detached(channel: _Channel | None) -> _Scope:
-    return lambda _config, paths: detached_tool_scope(None if channel is None else _detached_identity(paths, channel))
+def _detached(channel: _Channel | None, agent_name: str = AGENT, requester_id: str = OWNER) -> _Scope:
+    return lambda _config, paths: detached_tool_scope(
+        None if channel is None else _detached_identity(paths, channel, agent_name, requester_id),
+    )
 
 
 def _owners_turn_without_a_recorded_account(config: Config, paths: RuntimePaths) -> AbstractContextManager[object]:
@@ -152,18 +159,35 @@ def test_the_owners_calls_are_allowed(setup: tuple[Config, RuntimePaths], scope:
         assert matrix_user_actor(config, paths) == THE_OWNERS_ACTOR
 
 
+@pytest.mark.parametrize("channel", ["matrix", "mcp"])
+def test_an_authored_agent_acts_as_each_requester(setup: tuple[Config, RuntimePaths], channel: _Channel) -> None:
+    """One authored agent uses the current canonical requester on either allowed ingress."""
+    config, paths = setup
+    agent_id = current_entity_id(SHARED_AGENT, paths).full_id
+    for requester, canonical in ((OWNER_ALIAS, OWNER), (STRANGER, STRANGER), (OWNER, OWNER)):
+        scope = (
+            _turn(agent_name=SHARED_AGENT, requester_id=requester)
+            if channel == "matrix"
+            else _detached(channel, SHARED_AGENT, requester)
+        )
+        with scope(config, paths):
+            assert matrix_user_actor(config, paths) == MatrixUserActor(SHARED_AGENT, agent_id, canonical)
+
+
 @pytest.mark.parametrize(
     ("scope", "message"),
     [
         pytest.param(_detached(None), NOT_A_TURN, id="no-identity"),
         pytest.param(_detached("openai_compat"), NOT_A_TURN, id="openai-compat"),
         pytest.param(_detached("matrix"), NOT_A_TURN, id="matrix-identity-without-a-turn"),
-        pytest.param(_turn(agent_name=SHARED_AGENT), NOT_PERSONAL, id="shared-agent"),
+        pytest.param(_turn(agent_name=SHARED_AGENT, requester_id="@eve:elsewhere.test"), NOT_LOCAL, id="foreign"),
+        pytest.param(_turn(agent_name=SHARED_AGENT, requester_id="not-a-user"), NOT_HUMAN, id="invalid-requester"),
         pytest.param(_turn(requester_id=STRANGER), NOT_THE_OWNER, id="another-person"),
         pytest.param(_turn(requester_id=STRANGER, transport_agent_name=TEAM), NOT_THE_OWNER, id="another-persons-team"),
         pytest.param(_requested_by_managed_account(AGENT), NOT_THE_OWNER, id="the-agent-itself"),
         pytest.param(_requested_by_managed_account(ROUTER_AGENT_NAME), NOT_THE_OWNER, id="the-router"),
         pytest.param(_turn(room_id=CONTACT_ROOM), NOT_IN_A_CONTACT_ROOM, id="contact-room"),
+        pytest.param(_turn(agent_name=SHARED_AGENT, room_id=CONTACT_ROOM), NOT_IN_A_CONTACT_ROOM, id="shared-contact"),
         pytest.param(_owners_turn_without_a_recorded_account, NO_ACCOUNT, id="no-recorded-account"),
     ],
 )

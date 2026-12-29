@@ -44,9 +44,9 @@ from mindroom.knowledge.registry import (
 from mindroom.knowledge.status import get_knowledge_index_status
 from mindroom.runtime_resolution import shared_knowledge_path
 from tests.api.conftest import publish_api_config
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.knowledge_test_support import seed_collection
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

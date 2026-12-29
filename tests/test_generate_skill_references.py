@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import pytest
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -118,3 +121,106 @@ def test_normalize_published_doc_urls_removes_index_markdown() -> None:
         "[Root](https://docs.mindroom.chat/) "
         "[Anchor](https://docs.mindroom.chat/configuration/models/#file-based-secrets)"
     )
+
+
+def test_reference_parts_follow_rendered_anchors_and_ignore_fences() -> None:
+    """Keep code examples intact and route even duplicate heading titles by their rendered IDs."""
+    generator = _load_generator()
+    page = generator.NavPage("Plugins", "plugins.md", "plugins/index.md")
+    intro = "# Plugins\n\n## Install\n\n````markdown\n```text\n## Author\n```\n````\n\n### Example\n\n"
+    author = "## Author\n\n### Example\n\n[Installation](#install)\n"
+    rendered = (
+        '<h1 id="plugins">Plugins</h1><h2 id="install">Install</h2><h3 id="example">Example</h3>'
+        '<h2 id="author">Author</h2><h3 id="example_1">Example</h3>'
+    )
+
+    files = generator._split_reference(
+        page,
+        intro + author,
+        rendered,
+        {"Author": "Write a plugin"},
+        "https://docs.example/",
+    )
+
+    index = files["page__plugins__index.md"]
+    assert "https://docs.example/plugins/" in index
+    assert "`#plugins` `#install` `#example`" in index
+    assert "`#author` `#example_1`" in index
+    assert list(files)[1:] == ["page__plugins__overview.md", "page__plugins__write-a-plugin.md"]
+    assert files["page__plugins__overview.md"].partition("\n\n")[2] == intro.removesuffix("\n")
+    assert files["page__plugins__write-a-plugin.md"].partition("\n\n")[2] == "\n" + author
+
+
+def test_split_boundary_must_still_exist() -> None:
+    """A renamed boundary must not silently merge unrelated tasks."""
+    generator = _load_generator()
+    page = generator.NavPage("Plugins", "plugins.md", "plugins/index.md")
+    with pytest.raises(AssertionError, match=r"plugins\.md.*Author"):
+        generator._split_reference(
+            page,
+            "# Plugins\n\n## Write a plugin\n",
+            '<h1 id="plugins">Plugins</h1><h2 id="write-a-plugin">Write a plugin</h2>',
+            {"Author": "Write a plugin"},
+            "https://docs.example/",
+        )
+
+
+def test_bundled_references_cover_the_entire_nav_corpus() -> None:
+    """The installed corpus has one entry point per nav page and no dropped or extra payloads."""
+    generator = _load_generator()
+    project, nav = generator._load_project_and_nav()
+    references = generator.REFERENCES_DIR
+    index = (references / "reference-index.md").read_text()
+    assert "`page__index.md`" in index
+    expected = {"reference-index.md", "llms.txt", "llms-full.txt"}
+    for page in nav:
+        name = f"page__{page.built_path.replace('/', '__')}"
+        assert f"`{name}`" in index
+        expected.add(name)
+        text = (references / name).read_text()
+        if page.source_path in {"plugins.md", "cli.md", "configuration/models.md", "tools/workflows.md"}:
+            pieces = re.findall(r"^- .*: `(page__[^`]+\.md)`$", text, re.MULTILINE)
+            assert len(pieces) > 1
+            assert len(pieces) == len(set(pieces))
+            expected.update(pieces)
+            text = "".join((references / piece).read_text().partition("\n\n")[2] for piece in pieces)
+        assert text == generator._source_page_reference(page, site_url=project["site_url"])
+    assert {file.name for file in references.iterdir()} == expected
+
+
+@pytest.mark.parametrize(
+    ("referrer", "link", "piece", "needle"),
+    [
+        ("oauth-framework__index", "plugins/#oauth-providers", "register-oauth-providers", "## OAuth providers"),
+        ("getting-started__index", "cli/#config-init", "config", "### config init"),
+        ("configuration__threads__index", "configuration/models/#reasoning-levels", "reasoning", "## Reasoning Levels"),
+        (
+            "tools__workflows__enable-start-manage-runs",
+            "tools/workflows/#saved-workflows",
+            "saved-workflows-script-runtime",
+            "## Saved Workflows",
+        ),
+        (
+            "tools__workflows__saved-workflows-script-runtime",
+            "tools/workflows/#resume-a-run",
+            "resume-interruptions-working-time",
+            "## Resume A Run",
+        ),
+    ],
+)
+def test_real_links_route_to_the_piece_that_contains_the_heading(
+    referrer: str,
+    link: str,
+    piece: str,
+    needle: str,
+) -> None:
+    """Follow canonical links and bare fragments without treating a piece as a public URL."""
+    references = _load_generator().REFERENCES_DIR
+    page, _, fragment = link.partition("#")
+    stem = f"page__{page.removesuffix('/').replace('/', '__')}"
+    source = references / f"page__{referrer}.md"
+    assert any(target in source.read_text() for target in (f"](https://docs.mindroom.chat/{link})", f"](#{fragment})"))
+    index = (references / f"{stem}__index.md").read_text()
+    route = next(entry for entry in index.split("\n\n") if f"`#{fragment}`" in entry)
+    assert f"`{stem}__{piece}.md`" in route
+    assert needle in (references / f"{stem}__{piece}.md").read_text()

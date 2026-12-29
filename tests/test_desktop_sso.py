@@ -120,18 +120,18 @@ def test_manual_sso_prints_login_url_and_accepts_callback() -> None:
 def test_sso_callback_interrupt_closes_loopback_server(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ctrl-C cancels an abandoned login and releases the loopback listener."""
     closed = False
-    original_close = desktop_sso._SsoCallbackServer.server_close
+    original_close = desktop_sso.SsoCallbackReceiver.server_close
 
-    def close_server(server: desktop_sso._SsoCallbackServer) -> None:
+    def close_server(server: desktop_sso.SsoCallbackReceiver) -> None:
         nonlocal closed
         closed = True
         original_close(server)
 
-    def interrupt(_server: desktop_sso._SsoCallbackServer) -> None:
+    def interrupt(_server: desktop_sso.SsoCallbackReceiver) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(desktop_sso._SsoCallbackServer, "server_close", close_server)
-    monkeypatch.setattr(desktop_sso._SsoCallbackServer, "handle_request", interrupt)
+    monkeypatch.setattr(desktop_sso.SsoCallbackReceiver, "server_close", close_server)
+    monkeypatch.setattr(desktop_sso.SsoCallbackReceiver, "handle_request", interrupt)
 
     with pytest.raises(KeyboardInterrupt):
         receive_sso_login_token(

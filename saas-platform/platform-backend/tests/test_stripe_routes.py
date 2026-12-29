@@ -44,6 +44,7 @@ class TestStripeRoutesEndpoints:
     ):
         """Teardown cancels any subscription without refund, so a pending account must cancel the deletion first."""
         account_pending_deletion.return_value = True
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(data=[{"deleted_at": "pending"}])
 
         response = client.post(path, json={"tier": "pro", "billing_cycle": "monthly"})
 
@@ -56,6 +57,11 @@ class TestStripeRoutesEndpoints:
         """Mock Stripe client."""
         with patch("backend.routes.stripe_routes.stripe") as mock:
             mock.api_key = "sk_test_mock"
+            mock.StripeError = stripe.StripeError
+            mock.IdempotencyError = stripe.IdempotencyError
+            mock.checkout.Session.retrieve.return_value = Mock(
+                status="open", url="https://checkout.stripe.com/pay/cs_test_123"
+            )
             yield mock
 
     @pytest.fixture
@@ -71,13 +77,14 @@ class TestStripeRoutesEndpoints:
         yield
         app.dependency_overrides.clear()
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_create_checkout_session_success(
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):
         """Test creating checkout session successfully."""
         # Setup
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
 
         # Mock pricing functions
@@ -85,10 +92,6 @@ class TestStripeRoutesEndpoints:
             patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
             patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=False),
         ):
-            mock_checkout_session = Mock()
-            mock_checkout_session.url = "https://checkout.stripe.com/pay/cs_test_123"
-            mock_stripe.checkout.Session.create.return_value = mock_checkout_session
-
             # Make request
             response = client.post("/stripe/checkout", json={"tier": "byok", "billing_cycle": "monthly"})
 
@@ -152,46 +155,32 @@ class TestStripeRoutesEndpoints:
         assert response.status_code == 500
         assert "Failed to create" in response.json()["detail"]
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_create_checkout_new_customer(
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):
         """Test creating checkout for new customer."""
-        # Setup - no existing customer
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(data={"stripe_customer_id": None})
+        binding = mock_supabase.table().select().eq().limit(1)
+        binding.execute.side_effect = [
+            Mock(data=[{"stripe_customer_id": None}]),
+            Mock(data=[{"stripe_customer_id": "cus_new_123"}]),
+            Mock(data=[{"stripe_customer_id": "cus_new_123"}]),
+        ]
+        mock_stripe.Customer.create.return_value = Mock(id="cus_new_123")
 
-        # Mock pricing functions
-        with (
-            patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
-            patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=False),
-        ):
-            # Mock customer creation
-            mock_customer = Mock()
-            mock_customer.id = "cus_new_123"
-            mock_stripe.Customer.create.return_value = mock_customer
+        response = client.post("/stripe/checkout", json={"tier": "byok", "billing_cycle": "monthly"})
 
-            # Mock checkout session
-            mock_checkout_session = Mock()
-            mock_checkout_session.url = "https://checkout.stripe.com/pay/cs_test_123"
-            mock_stripe.checkout.Session.create.return_value = mock_checkout_session
+        assert response.status_code == 200
+        assert mock_stripe.checkout.Session.create.call_args.kwargs["customer"] == "cus_new_123"
 
-            # Mock update
-            mock_supabase.table().update().eq().execute.return_value = Mock()
-
-            # Make request
-            response = client.post("/stripe/checkout", json={"tier": "byok", "billing_cycle": "monthly"})
-
-            # Verify
-            assert response.status_code == 200
-            data = response.json()
-            assert data["url"] == "https://checkout.stripe.com/pay/cs_test_123"
-
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_checkout_uses_single_flat_price(
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):
         """Test creating checkout for a flat-priced plan."""
         # Setup
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
 
         # Mock pricing functions
@@ -199,10 +188,6 @@ class TestStripeRoutesEndpoints:
             patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
             patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=False),
         ):
-            mock_checkout_session = Mock()
-            mock_checkout_session.url = "https://checkout.stripe.com/pay/cs_test_123"
-            mock_stripe.checkout.Session.create.return_value = mock_checkout_session
-
             response = client.post("/stripe/checkout", json={"tier": "pro", "billing_cycle": "monthly"})
 
             # Verify
@@ -212,6 +197,7 @@ class TestStripeRoutesEndpoints:
             call_args = mock_stripe.checkout.Session.create.call_args.kwargs
             assert call_args["line_items"] == [{"price": "price_test_123", "quantity": 1}]
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     @pytest.mark.parametrize(
         ("history", "expects_trial"),
         [
@@ -230,19 +216,47 @@ class TestStripeRoutesEndpoints:
         expects_trial: bool,
     ):
         """A cancelled trial stays in the customer's Stripe history, so checking out again starts without one."""
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = history
-        mock_stripe.checkout.Session.create.return_value = Mock(url="https://checkout.stripe.com/pay/cs_test_123")
 
-        with patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"):
+        with (
+            patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
+            patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=True),
+        ):
             response = client.post("/stripe/checkout", json={"tier": "pro", "billing_cycle": "monthly"})
 
         assert response.status_code == 200
         mock_stripe.Subscription.list.assert_called_once_with(customer="cus_test_123", status="all", limit=100)
         params = mock_stripe.checkout.Session.create.call_args.kwargs
         assert ("trial_period_days" in params["subscription_data"]) is expects_trial
+
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
+    @pytest.mark.parametrize("tier", ["byok", "hobby", "pro"])
+    @pytest.mark.parametrize("cycle", ["monthly", "yearly"])
+    def test_hosted_checkout_offers_no_trial_or_promotion_code(
+        self,
+        client: TestClient,
+        mock_supabase: MagicMock,
+        mock_stripe: Mock,
+        mock_verify_user: Mock,
+        tier: str,
+        cycle: str,
+    ) -> None:
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(data=[{"stripe_customer_id": "cus_1"}])
+        mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = []
+
+        response = client.post("/stripe/checkout", json={"tier": tier, "billing_cycle": cycle})
+
+        assert response.status_code == 200
+        params = mock_stripe.checkout.Session.create.call_args.kwargs
+        assert params["customer"] == "cus_1"
+        assert params["mode"] == "subscription"
+        assert params["line_items"] == [{"price": get_stripe_price_id(tier, cycle), "quantity": 1}]
+        assert "trial_period_days" not in params["subscription_data"]
+        assert not params.get("allow_promotion_codes")
+        assert not params.get("discounts")
 
     @pytest.mark.parametrize(
         ("status", "opens_portal"),
@@ -267,25 +281,24 @@ class TestStripeRoutesEndpoints:
         opens_portal: bool,
     ):
         """A subscription Stripe can still bill or resume must be fixed in the portal, not duplicated by a new checkout."""
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = [
             _subscription("sub_existing", status, "price_test_123")
         ]
         mock_stripe.billing_portal.Session.create.return_value = Mock(url="https://billing.stripe.com/session/x")
-        mock_stripe.checkout.Session.create.return_value = Mock(url="https://checkout.stripe.com/pay/cs_test_123")
 
         with patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"):
             response = client.post("/stripe/checkout", json={"tier": "hobby", "billing_cycle": "monthly"})
 
-        assert response.status_code == 200
+        mock_stripe.checkout.Session.create.assert_not_called()
         if opens_portal:
-            mock_stripe.checkout.Session.create.assert_not_called()
+            assert response.status_code == 200
             assert response.json()["url"] == "https://billing.stripe.com/session/x"
         else:
             mock_stripe.billing_portal.Session.create.assert_not_called()
-            assert response.json()["url"] == "https://checkout.stripe.com/pay/cs_test_123"
+            assert response.status_code == 403
 
     @pytest.mark.parametrize("status", ["trialing", "active"])
     @pytest.mark.parametrize("configuration_exists", [True, False])
@@ -304,8 +317,8 @@ class TestStripeRoutesEndpoints:
             get_stripe_price_id("pro", "monthly"),
             get_stripe_price_id("pro", "yearly"),
         )
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = [
             _subscription("sub_existing", status, hobby)
@@ -374,8 +387,8 @@ class TestStripeRoutesEndpoints:
         opens_confirmation: bool,
     ):
         """A subscriber kept on an old price upgrades like any other, judged by the plan its metadata names."""
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         metadata = {"tier": metadata_tier, "billing_cycle": "monthly"} if metadata_tier else {}
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = [
@@ -431,8 +444,8 @@ class TestStripeRoutesEndpoints:
         billing_cycle: str,
     ):
         """An unpaid or cancelling subscription is settled first, and a downgrade would credit a spent AI budget."""
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = [
             _subscription("sub_existing", status, get_stripe_price_id(current_tier, "monthly"), **cancel)
@@ -447,13 +460,14 @@ class TestStripeRoutesEndpoints:
         assert "configuration" not in session
         mock_stripe.billing_portal.Configuration.list.assert_not_called()
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_checkout_stripe_error(
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):
         """Test handling Stripe error during checkout."""
         # Setup
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
 
         # Mock pricing functions
@@ -461,7 +475,7 @@ class TestStripeRoutesEndpoints:
             patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
             patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=False),
         ):
-            mock_stripe.checkout.Session.create.side_effect = Exception("Checkout error")
+            mock_stripe.checkout.Session.create.side_effect = stripe.APIConnectionError("Checkout error")
 
             # Make request
             response = client.post("/stripe/checkout", json={"tier": "byok", "billing_cycle": "monthly"})

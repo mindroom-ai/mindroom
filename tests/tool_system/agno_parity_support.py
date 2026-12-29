@@ -86,6 +86,7 @@ _URL = "https://golden.invalid"
 DUMMY_CREDENTIALS: dict[str, dict[str, object]] = {
     "agentql": {"api_key": _KEY},
     "bitbucket": {"username": _KEY, "token": _KEY, "workspace": _KEY, "repo_slug": _KEY},
+    "boxd": {"api_key": _KEY},
     "brightdata": {"api_key": _KEY},
     "browserbase": {"api_key": _KEY, "project_id": _KEY},
     "cartesia": {"api_key": _KEY},
@@ -115,6 +116,7 @@ DUMMY_CREDENTIALS: dict[str, dict[str, object]] = {
     "tavily": {"api_key": _KEY},
     # The client rejects bot tokens without a colon.
     "telegram": {"token": "0:golden-dummy", "chat_id": _KEY},
+    "tinyfish": {"api_key": _KEY},
     "todoist": {"api_token": _KEY},
     "webex": {"access_token": _KEY},
     "whatsapp": {"access_token": _KEY, "phone_number_id": _KEY},

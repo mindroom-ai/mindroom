@@ -10,6 +10,7 @@ import shlex
 import shutil
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,19 +20,25 @@ from unittest.mock import patch
 import pytest
 
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import RuntimePaths, resolve_runtime_paths, workspace_home_identity_env
+from mindroom.constants import (
+    REDACTION_MAX_TEXT_INPUT_CHARS,
+    RuntimePaths,
+    resolve_runtime_paths,
+    workspace_home_identity_env,
+)
 from mindroom.path_confinement import MAX_READ_BYTES, sweep_generated_output
-from mindroom.shell.background_log import BackgroundLogPolicy, open_background_log
+from mindroom.redaction import REDACTED
+from mindroom.shell.background_log import BackgroundLogPolicy, BackgroundLogWriter
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.environment import _workspace_home_contract_env_from_process_env, shell_subprocess_env
 from mindroom.shell.output import (
     _CAPPED_STREAM_BURST_READS,
     _MAX_OUTPUT_BYTES,
+    _MAX_PROGRESS_REPORT_CHARS,
     ShellOutputBuffer,
     ShellOutputProgress,
     SpoolStream,
     _pace_capped_stream,
-    _progress_lines,
     drain_text_stream,
     format_auto_background_message,
 )
@@ -40,6 +47,7 @@ from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.shell.process import ManagedProcess
 from mindroom.shell.registry import BackgroundProcess, ProcessRegistry
 from mindroom.shell.runner import run_foreground
+from mindroom.shell.supervisor import bind_shell_dispatch_context
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -52,14 +60,14 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.progress import shown_progress, structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
+from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment, shell_scratch_scope
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tools.shell import (
     _shell_output_policies,
     shell_tools,
 )
-from tests.process_helpers import assert_linux_pid_not_running
+from tests.process_helpers import assert_linux_pid_not_running, fork_child_holding_stdio_script
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -136,28 +144,6 @@ async def test_shell_without_a_worker_runs_commands_when_the_config_allows_it(tm
 
     assert result == "ran-here"
     assert marker.exists()
-
-
-def _fork_child_holding_stdio_script(*, parent_stderr: str = "", parent_exit_code: int = 0) -> str:
-    return (
-        "import os\n"
-        "import pathlib\n"
-        "import signal\n"
-        "import sys\n"
-        "import time\n"
-        "stop_file = pathlib.Path(sys.argv[2])\n"
-        "def stop_child(signum, frame):\n"
-        "    stop_file.write_text('stopped', encoding='utf-8')\n"
-        "    os._exit(0)\n"
-        f"sys.stderr.write({parent_stderr!r})\n"
-        "sys.stderr.flush()\n"
-        "pid = os.fork()\n"
-        "if pid:\n"
-        "    pathlib.Path(sys.argv[1]).write_text(str(pid), encoding='utf-8')\n"
-        f"    sys.exit({parent_exit_code})\n"
-        "signal.signal(signal.SIGTERM, stop_child)\n"
-        "time.sleep(30)\n"
-    )
 
 
 async def _wait_for_pid_file(pid_file: Path) -> int:
@@ -296,23 +282,22 @@ async def test_run_shell_command_accepts_single_item_shell_command_line(tmp_path
 
 
 def test_run_shell_command_schema_accepts_string_or_string_array(tmp_path: Path) -> None:
-    """The tool schema should prefer command strings before argv lists and explain shell syntax."""
-    tool = _get_toolkit(tmp_path)
+    """Even with workers available, the ordinary schema explains command forms without asking where to run."""
+    tool = shell_tools()(runtime_paths=_make_runtime_paths(tmp_path), named_workers=True)
+    assert toolkit_function(tool, "run_worker_command") is not None
     parameters = _get_run_shell_command_function(tool).parameters
     properties = parameters["properties"]
     args_schema = properties["args"]
 
-    assert list(properties)[:4] == ["args", "tail", "kill_after", "workdir"]
+    assert list(properties) == ["args", "tail", "kill_after", "workdir"]
     assert properties["workdir"]["type"] == "string"
     assert parameters["required"] == ["args"]
-    assert "worker" not in properties
+    assert parameters["additionalProperties"] is False
     assert args_schema["anyOf"] == [
         {"type": "string"},
         {"type": "array", "items": {"type": "string"}},
     ]
-    assert args_schema["description"] == (
-        "Shell command string (preferred; cd, &&, pipes, redirects), or argv list (no shell syntax)."
-    )
+    assert all(detail in args_schema["description"] for detail in ("pipes", "redirects", "argv list"))
 
 
 @pytest.mark.asyncio
@@ -422,7 +407,7 @@ async def test_run_shell_command_returns_after_foreground_exit_with_inherited_pi
 
     pid_file = tmp_path / "child.pid"
     stop_file = tmp_path / "child.stopped"
-    command = [sys.executable, "-c", _fork_child_holding_stdio_script(), str(pid_file), str(stop_file)]
+    command = [sys.executable, "-c", fork_child_holding_stdio_script(), str(pid_file), str(stop_file)]
     started = time.perf_counter()
     task = asyncio.create_task(entrypoint(command, kill_after=10))
     child_pid: int | None = None
@@ -455,7 +440,7 @@ async def test_run_shell_command_nonzero_foreground_exit_with_inherited_pipe_chi
     command = [
         sys.executable,
         "-c",
-        _fork_child_holding_stdio_script(parent_stderr="foreground failed\n", parent_exit_code=7),
+        fork_child_holding_stdio_script(parent_stderr="foreground failed\n", parent_exit_code=7),
         str(pid_file),
         str(stop_file),
     ]
@@ -743,38 +728,62 @@ async def test_run_shell_command_workdir_uses_final_home(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("workdir", "reason"),
+    ("workdir", "args", "reason"),
     [
-        ("", "non-blank"),
-        (" \t", "non-blank"),
-        ("path\0suffix", "NUL"),
-        ("missing", "cannot use workdir 'missing'"),
-        ("regular-file", "not a directory"),
-        ("unsearchable", "not searchable"),
+        ("", "pwd", "non-blank"),
+        (" \t", "pwd", "non-blank"),
+        ("path\0suffix", "pwd", "NUL"),
+        ("missing", "pwd", "cannot use workdir 'missing'"),
+        ("regular-file", "pwd", "not a directory"),
+        ("unsearchable", "pwd", "not searchable"),
+        (None, '["pwd", 42]', "must be a shell command string or a flat list"),
     ],
 )
-async def test_run_shell_command_refuses_invalid_workdir_before_spawn(
+async def test_invalid_command_launch_does_not_install_launchers_or_spawn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    workdir: str,
+    workdir: str | None,
+    args: str,
     reason: str,
 ) -> None:
-    """Invalid directories produce a not-started tool error, including a directory lacking search permission."""
+    """Neither launch path prepares runner CLI launchers while refusing a call."""
     (tmp_path / "regular-file").touch()
     blocked = tmp_path.resolve() / "unsearchable"
     blocked.mkdir()
     access = os.access
     monkeypatch.setattr(os, "access", lambda path, mode: (path, mode) != (blocked, os.X_OK) and access(path, mode))
-    tool = shell_tools()(base_dir=tmp_path, runtime_paths=_make_runtime_paths(tmp_path), allow_without_worker=True)
+    paths = _make_runtime_paths(tmp_path, process_env={"PATH": os.defpath})
+    tool = shell_tools()(base_dir=tmp_path, runtime_paths=paths, allow_without_worker=True, in_sandbox_request=True)
+    launcher_dir = paths.storage_root / "agent_cli_bin"
 
     with patch.object(type(tool), "_command_runner") as runner, structured_tool_result() as metadata:
-        result = await tool.functions["run_shell_command"](["pwd"], kill_after=5, workdir=workdir)
+        result = await tool.functions["run_shell_command"](args, kill_after=5, workdir=workdir)
 
     assert isinstance(result, ToolOutcome)
     assert result.is_error
     assert result.content.startswith("Error:")
     assert reason in result.content
     assert metadata == {"not_started": True}
+    runner.assert_not_called()
+    assert not launcher_dir.exists()
+    with pytest.raises(ValueError, match=reason):
+        tool.command_launch(args, kill_after=5, workdir=workdir, process_environ=None)
+    assert not launcher_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_worker_shell_reports_launcher_failure(tmp_path: Path) -> None:
+    """A storage path blocked by a regular file prevents spawn and reports not_started."""
+    paths = _make_runtime_paths(tmp_path, process_env={"PATH": os.defpath})
+    paths.storage_root.touch()
+    tool = shell_tools()(base_dir=tmp_path, runtime_paths=paths, allow_without_worker=True, in_sandbox_request=True)
+    with patch.object(type(tool), "_command_runner") as runner, structured_tool_result() as metadata:
+        result = await tool.functions["run_shell_command"]("pwd")
+
+    assert isinstance(result, ToolOutcome)
+    assert result.is_error
+    assert metadata == {"not_started": True}
+    assert "agent_cli_bin" in result.content
     runner.assert_not_called()
 
 
@@ -802,6 +811,67 @@ def test_shell_disabled_registers_no_tools(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Env passthrough
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("escalate", [False, True], ids=["normal", "escalation"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["complete", "cancel"])
+async def test_foreground_shell_scratch_preparation_off_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    escalate: bool,
+    cancel: bool,
+) -> None:
+    """Scratch creation leaves the loop free, preserves call context, and finishes before cancellation escapes."""
+    tool = shell_tools()(
+        base_dir=tmp_path,
+        runtime_paths=_make_runtime_paths(tmp_path),
+        allow_without_worker=True,
+        local_sandbox="read_only" if escalate else "off",
+    )
+    name = "run_unsandboxed_shell_command" if escalate else "run_shell_command"
+    kwargs = {"justification": "Test host execution"} if escalate else {}
+    scratch = tmp_path / "scratch"
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered: asyncio.Future[bool] = loop.create_future()
+    release = threading.Event()
+    mkdir = Path.mkdir
+
+    def paused_mkdir(path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+        if path == scratch:
+            off_loop = threading.get_ident() != loop_thread
+            loop.call_soon_threadsafe(entered.set_result, off_loop)
+            # Fail directly on the old path rather than blocking the test driver.
+            if off_loop:
+                assert release.wait(timeout=10)
+        mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", paused_mkdir)
+    command = r'''printf '%s\n%s' "$TMPDIR" "$FOREGROUND_TEST_OVERLAY"'''
+    with (
+        shell_scratch_scope(scratch),
+        collected_tool_environment(ToolEnvironment(values={"FOREGROUND_TEST_OVERLAY": "synthetic"})),
+        patch.object(ManagedProcess, "spawn", wraps=ManagedProcess.spawn) as spawn,
+    ):
+        task = asyncio.create_task(tool.functions[name](command, kill_after=5, **kwargs))
+        try:
+            assert await asyncio.wait_for(asyncio.shield(entered), timeout=5), "scratch mkdir ran on the event loop"
+            if cancel:
+                task.cancel()
+                await asyncio.sleep(0)  # Deliver cancellation while mkdir is still blocked.
+                assert not task.done()
+            release.set()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                spawn.assert_not_called()
+            else:
+                assert await task == f"{scratch}\nsynthetic"
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+    assert scratch.stat().st_mode & 0o777 == 0o700
 
 
 def test_workspace_home_identity_env_builds_shell_identity_fragment(tmp_path: Path) -> None:
@@ -1104,6 +1174,7 @@ async def test_login_bash_preserves_runtime_path_after_profile_reset(tmp_path: P
         "#!/bin/sh\n"
         'if [ "$1" = "-lc" ]; then\n'
         "  export PATH=/profile/default\n"
+        '  case "$2" in *worker-env*) exit 53 ;; esac\n'
         '  exec /bin/sh -c "$2"\n'
         "fi\n"
         'exec /bin/sh "$@"\n',
@@ -1196,7 +1267,8 @@ async def test_a_progress_meter_reports_only_its_latest_state(tmp_path: Path) ->
     with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0.1), tool_progress_reporter(reports.append):
         await entrypoint(["bash", "-c", command])
 
-    assert reports[0] == "fetching\n100%"
+    assert reports[0] == "fetching\n10%\r50%\r100%"
+    assert shown_progress(reports[0]) == "fetching\n100%"
 
 
 @pytest.mark.asyncio
@@ -1218,22 +1290,59 @@ async def test_a_running_commands_output_is_reported_whole(tmp_path: Path) -> No
     assert "A" * 56 not in shown_progress(reports[0])
 
 
-def test_the_stream_that_printed_last_ends_the_report() -> None:
-    """Warnings on stderr do not hide a build's newer progress on stdout, which the live view shows as the tail."""
+@pytest.mark.parametrize("size", ["small", "combined-oversized", "newest-oversized"])
+@pytest.mark.parametrize("stderr_last", [False, True], ids=["stdout-last", "stderr-last"])
+def test_progress_keeps_whole_streams_within_the_redaction_budget(size: str, *, stderr_last: bool) -> None:
+    """Neither stream is safe to show if its sibling or the combined report cannot be inspected."""
+    budget = REDACTION_MAX_TEXT_INPUT_CHARS
+    assert budget == _MAX_PROGRESS_REPORT_CHARS
     reports: list[str] = []
-    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
-
+    stdout, stderr = (ShellOutputBuffer(max_bytes=budget * 2) for _ in range(2))
+    out, err = "step 1/2", "warning: unused variable"
+    opaque_value = "opaque-example-passphrase"
+    if size == "combined-oversized":
+        out, err = "progress\n" * 4_000 + opaque_value, "warning\n" * 4_300 + "Password:"
+    elif size == "newest-oversized":
+        prompt = "\nPassword:"
+        if stderr_last:
+            # The Stderr heading alone makes this too large.
+            out, err = opaque_value, "x" * (budget - len(prompt)) + prompt
+        else:
+            out, err = "x" * budget + prompt, opaque_value
+    writes = [(stdout, out), (stderr, err)]
     with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
         progress = ShellOutputProgress(reports.append, stdout, stderr)
-        stderr.append("".join(f"warning: unused variable {index}\n" for index in range(80)))
-        stdout.append("step 1/2\n")
-        progress.poll()
-        stderr.append("error: link failed\n")
+        for buffer, text in writes if stderr_last else reversed(writes):
+            buffer.append(text)
         progress.poll()
 
-    assert reports[0].endswith("step 1/2")
-    assert reports[0].startswith("Stderr:\nwarning: unused variable 0")
-    assert reports[1].endswith("error: link failed")
+    assert not stdout.capped
+    assert not stderr.capped
+    [report] = reports
+    assert len(report) <= budget
+    if size != "small":
+        stdout_count = f"[stdout: {len(out)} bytes printed]"
+        stderr_count = f"[stderr: {len(err)} bytes printed]"
+        assert report == (f"{stdout_count}\n{stderr_count}" if stderr_last else f"{stderr_count}\n{stdout_count}")
+        assert opaque_value not in shown_progress(report)
+    else:
+        assert report == (f"{out}\nStderr:\n{err}" if stderr_last else f"Stderr:\n{err}\nStdout:\n{out}")
+
+
+@pytest.mark.parametrize("stderr_only", [False, True], ids=["stdout-only", "stderr-only"])
+def test_newlines_alone_do_not_add_a_stream_to_progress(*, stderr_only: bool) -> None:
+    """A blank stream by itself emits nothing and does not add a heading to its intact sibling."""
+    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
+    reports: list[str] = []
+    with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
+        progress = ShellOutputProgress(reports.append, stdout, stderr)
+        stdout.append("\n")
+        stderr.append("\n")
+        progress.poll()
+        assert reports == []
+        (stderr if stderr_only else stdout).append("ready\n")
+        progress.poll()
+    assert reports == ["Stderr:\n\nready" if stderr_only else "\nready"]
 
 
 def test_a_quiet_commands_unchanged_output_is_not_read_again() -> None:
@@ -1244,7 +1353,7 @@ def test_a_quiet_commands_unchanged_output_is_not_read_again() -> None:
 
     with (
         patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0),
-        patch("mindroom.shell.output._progress_lines", wraps=_progress_lines) as read,
+        patch.object(ShellOutputBuffer, "text", autospec=True, side_effect=ShellOutputBuffer.text) as read,
     ):
         progress = ShellOutputProgress(reports.append, stdout, stderr)
         for _ in range(5):
@@ -1380,8 +1489,12 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
     log_parent.mkdir(parents=True)
     monkeypatch.setattr("mindroom.tools.shell.tempfile.gettempdir", lambda: str(tmp_path))
     paths = _make_runtime_paths(tmp_path, process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "1"})
-    tool = shell_tools()(base_dir=workspace, runtime_paths=paths, in_sandbox_request=True)
-    mount_read_only = True if read_only == "explicit" else None
+    with bind_shell_dispatch_context(
+        socket_path="",
+        process_environ=None,
+        named_execution="read_only" if read_only == "explicit" else None,
+    ):
+        tool = shell_tools()(base_dir=workspace, runtime_paths=paths, in_sandbox_request=True)
     if read_only in {"permissions", "log-parent"}:
         if os.geteuid() == 0:
             pytest.skip("root ignores directory permissions")
@@ -1397,10 +1510,7 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
     try:
         with patch("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 0.2):
             async with shell_background_scope() as scope:
-                receipt = await tool.functions["run_shell_command"](
-                    "echo before; sleep 0.5; echo after",
-                    mount_read_only=mount_read_only,
-                )
+                receipt = await tool.functions["run_shell_command"]("echo before; sleep 0.5; echo after")
                 assert scope.had_backgrounded
                 assert isinstance(receipt, str)
                 _, log = _parse_background_receipt(receipt)
@@ -1417,7 +1527,6 @@ async def test_read_only_workspace_backgrounds_with_temp_log(
         try:
             foreground = await tool.functions["run_shell_command"](
                 [sys.executable, "-c", f"print('x' * {output_size})"],
-                mount_read_only=mount_read_only,
             )
         finally:
             _active_output_request.reset(token)
@@ -1567,23 +1676,25 @@ async def test_background_log_size_cap_writes_truncation_notice_and_exit_trailer
         await registry.close_namespace("cap-test")
 
 
-def test_background_log_exact_limit_does_not_truncate_until_overflow(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_background_log_exact_limit_does_not_truncate_until_overflow(tmp_path: Path, overflow: bool) -> None:
     """Writing exactly max_bytes does not emit a truncation notice until extra bytes actually overflow."""
     policy = BackgroundLogPolicy(log_dir=str(tmp_path / "exact-limit"), max_bytes=10)
-    exact = open_background_log(policy, pid=100, handle="11111111", active_paths=set())
-    exact.write("0123456789")
-    exact.finish("\n[MindRoom: exited with code 0]\n")
-    exact_text = exact.path.read_text(encoding="utf-8")
-    assert exact_text == "0123456789\n[MindRoom: exited with code 0]\n"
-
-    overflow = open_background_log(policy, pid=101, handle="22222222", active_paths=set())
-    overflow.write("0123456789")
-    overflow.write("X")
-    overflow.finish("\n[MindRoom: exited with code 0]\n")
-    overflow_text = overflow.path.read_text(encoding="utf-8")
-    assert overflow_text.startswith("0123456789\n[Log truncated at 10 bytes limit;")
-    assert "X" not in overflow_text
-    assert overflow_text.endswith("\n[MindRoom: exited with code 0]\n")
+    log = BackgroundLogWriter(
+        policy,
+        pid=100,
+        handle="11111111",
+        active_paths=set(),
+        stdout_buf=ShellOutputBuffer(),
+        stderr_buf=ShellOutputBuffer(),
+    )
+    log.write("0123456789")
+    if overflow:
+        log.write("X")
+    log.finish("\n[MindRoom: exited with code 0]\n")
+    notice = "\n[Log truncated at 10 bytes limit; command output continues without being logged.]\n" if overflow else ""
+    assert log.path.read_text(encoding="utf-8") == f"0123456789{notice}\n[MindRoom: exited with code 0]\n"
 
 
 @pytest.mark.asyncio
@@ -1863,14 +1974,55 @@ def test_output_buffer_matches_naive_reference_trimming(
     assert buf.lines() == expected_lines
 
 
-def test_progress_lines_handles_plain_and_carriage_return_output() -> None:
-    """Plain output skips carriage-return splitting while redrawn lines still collapse to their last state."""
-    plain, redrawn = ShellOutputBuffer(), ShellOutputBuffer()
-    assert _progress_lines(plain) == ""
-    plain.append("line 1\nline 2\n\n")
-    redrawn.append("step 1\rstep 2\n10%\r50%\r100%\r\ndone\r\r\n")
-    assert _progress_lines(plain) == "line 1\nline 2"
-    assert _progress_lines(redrawn) == "step 2\n100%\ndone"
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param("API key: \rAPI_KEY: example-only-value", REDACTED, id="redrawn-api-key-label"),
+        pytest.param(
+            "fetching\n-----BEGIN PRIVATE KEY-----\rredrawn\nsecret body\n-----END PRIVATE KEY-----\nready",
+            REDACTED,
+            id="pem-opener-before-redraw",
+        ),
+    ],
+)
+def test_display_masks_credentials_across_shell_redraws(raw: str, expected: str) -> None:
+    """The shell passes the original frames to the display redactor so it can mask both kinds of redraw."""
+    stdout, stderr = ShellOutputBuffer(), ShellOutputBuffer()
+    stdout.append(raw)
+    reports: list[str] = []
+    with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
+        ShellOutputProgress(reports.append, stdout, stderr).poll()
+    assert reports == [raw]
+    assert shown_progress(reports[0]) == expected
+
+
+@pytest.mark.parametrize("rotate_by", ["bytes", "lines"])
+def test_progress_withholds_whole_retained_lines_after_rotation(rotate_by: str) -> None:
+    """Even when no partial first line survives, a multiline credential opener may have rotated out."""
+    opener = "-----BEGIN PRIVATE KEY-----\n" if rotate_by == "bytes" else "password:\n"
+    body = "sensitive body\nmore secret\n"
+    limits = {"max_bytes": len(body)} if rotate_by == "bytes" else {"max_lines": 2}
+    stdout, stderr = ShellOutputBuffer(**limits), ShellOutputBuffer()
+    stdout.append(opener + body)
+    sibling = "opaque-example-passphrase\n"
+    stderr.append(sibling)
+    assert stdout.capped
+    assert not stdout.partial_head
+    assert stdout.text() == body
+
+    reports: list[str] = []
+    with patch("mindroom.shell.output._PROGRESS_INTERVAL_SECONDS", 0):
+        progress = ShellOutputProgress(reports.append, stdout, stderr)
+        progress.poll()
+        stdout.append(body)
+        progress.poll()
+
+    printed = len(opener + body)
+    stderr_count = f"[stderr: {len(sibling)} bytes printed]"
+    assert reports == [
+        f"[stdout: {printed} bytes printed]\n{stderr_count}",
+        f"{stderr_count}\n[stdout: {printed + len(body)} bytes printed]",
+    ]
 
 
 @pytest.mark.asyncio
@@ -2042,14 +2194,20 @@ async def test_finite_bulk_writer_finishes_quickly_with_intact_tail() -> None:
 async def test_execute_tool_call_shell_outcome_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """execute_tool_call propagates shell is_error/counts_as_tool_failure across signals, refusals, stderr, and bg."""
     paths = _make_runtime_paths(tmp_path, process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"})
-    kit = get_tool_by_name("shell", paths, runs_in_worker=False, worker_target=None, tools=builtin_tool_registry())
-    fn = _get_run_shell_command_function(kit)
+    tools = builtin_tool_registry()
+    fn = _get_run_shell_command_function(
+        get_tool_by_name("shell", paths, runs_in_worker=False, worker_target=None, tools=tools),
+    )
+    with bind_shell_dispatch_context(socket_path="", process_environ=None, named_execution="named"):
+        named_fn = _get_run_shell_command_function(
+            get_tool_by_name("shell", paths, runs_in_worker=False, worker_target=None, tools=tools),
+        )
     refused_fn = _get_run_shell_command_function(_shell_for_config(tmp_path, {"allow_shell_without_worker": False}))
     ctx = ToolCallContext(run_id="r", session_id="s", user_id="@a:t", call_id="c")
 
     for target, args, flags, prefix in (
         (fn, {"args": "kill -KILL $$"}, (True, False), "Exit code -9"),
-        (fn, {"args": ["/definitely-missing-xyz"], "worker": "build"}, (True, False), "Exit code 127\nStderr:\n"),
+        (named_fn, {"args": ["/definitely-missing-xyz"]}, (True, False), "Exit code 127\nStderr:\n"),
         (fn, {"args": "echo hi", "kill_after": 0}, (True, True), "Error: kill_after"),
         (refused_fn, {"args": "echo hi"}, (True, True), "Error: Shell commands run only in a worker"),
         (fn, {"args": "echo ok; echo warn >&2"}, (False, True), "ok\nStderr:\nwarn"),
@@ -2065,7 +2223,7 @@ async def test_execute_tool_call_shell_outcome_boundaries(tmp_path: Path, monkey
 
     monkeypatch.setattr("mindroom.shell.registry.MAX_BACKGROUNDED", 0)
     async with shell_background_scope():
-        rejected = await fn.entrypoint(["bash", "-c", "sleep 30"], worker="build")
+        rejected = await named_fn.entrypoint(["bash", "-c", "sleep 30"])
     assert isinstance(rejected, ToolOutcome)
     assert (rejected.is_error, rejected.counts_as_tool_failure) == (True, True)
     assert rejected.content.startswith("Error: Too many backgrounded")

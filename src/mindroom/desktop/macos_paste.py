@@ -9,6 +9,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from mindroom.desktop.input import PASTE_FORMATS
+from mindroom.desktop.os_safety import before_input_delivery
 
 # PyObjC AppKit/Foundation exposes dynamic runtime symbols.
 # ruff: noqa: ANN401
@@ -273,6 +274,7 @@ def paste_with_clipboard(
     pasteboard = AppKit.NSPasteboard.generalPasteboard()  # ty: ignore[missing-attribute]
     initial_change_count = int(pasteboard.changeCount())
     saved_items = _snapshot_pasteboard(pasteboard)
+    before_input_delivery(posting=False)
     if int(pasteboard.changeCount()) != initial_change_count:
         msg = "The clipboard changed while preparing paste; nothing was pasted."
         raise ClipboardChangedError(msg)

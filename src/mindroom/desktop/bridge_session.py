@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -15,7 +15,7 @@ from mindroom.desktop.command_journal import controller_journal_key, desktop_jou
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.native_config import require_supported_local_access
 from mindroom.desktop.os_safety import is_protected_system_app
-from mindroom.desktop.provider import PyAutoGuiDesktopProvider
+from mindroom.desktop.provider import LocalDesktopProvider
 from mindroom.desktop.session import open_desktop_client, prepare_desktop_client
 from mindroom.desktop.shell import DesktopShell
 from mindroom.desktop.transport import DesktopTransport
@@ -28,9 +28,11 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.constants import RuntimePaths
-    from mindroom.desktop.browser_contract import BrowserProvider
+    from mindroom.desktop.browser_contract import NativeBrowserProvider
     from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
+    from mindroom.desktop.local_browser_runtime import CDPTargetClassifications
     from mindroom.desktop.native_config import NativeDesktopConfig
+    from mindroom.desktop.overlay import DesktopOverlay
     from mindroom.desktop.session import DesktopMatrixSession, DesktopOwnedSession
     from mindroom.desktop.shell import DesktopApprovalInterlock
     from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -88,7 +90,7 @@ class DesktopBridgeSession:
     """One started Desktop run; its caller supervises `workers`, and `close` stops and releases the run."""
 
     bridge: DesktopBridge
-    browser: BrowserProvider | None
+    browser: NativeBrowserProvider | None
     workers: tuple[asyncio.Task[None], ...]
     _resources: AsyncExitStack = field(repr=False)
     _deps: DesktopBridgeSessionDeps = field(default_factory=DesktopBridgeSessionDeps, repr=False)
@@ -140,8 +142,12 @@ async def start_desktop_bridge_session(
     http_headers: Mapping[str, str] | None,
     control_lease_seconds: int | None = None,
     shell_auto_approve_seconds: int | None = None,
+    preserved_controller_keys: frozenset[str] = frozenset(),
     extension_hub: BrowserExtensionHub | None = None,
+    cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
+    on_foreground_yield_changed: Callable[[bool], None] | None = None,
+    overlay_factory: Callable[[LocalDesktopProvider], DesktopOverlay] | None = None,
     deps: DesktopBridgeSessionDeps | None = None,
 ) -> DesktopBridgeSession:
     """Open Matrix, build exactly the saved capabilities, admit commands, verify the controller, then start the workers.
@@ -167,8 +173,12 @@ async def start_desktop_bridge_session(
             runtime_paths=runtime_paths,
             resources=resources,
             control_lease_expires_at_ms=lease_expires_at_ms,
+            preserved_controller_keys=preserved_controller_keys,
             extension_hub=extension_hub,
+            cdp_instances=cdp_instances,
             approval_interlock=approval_interlock,
+            on_foreground_yield_changed=on_foreground_yield_changed,
+            overlay_factory=overlay_factory,
         )
         if shell_auto_approve_seconds is not None:
             for entry in config.controllers:
@@ -196,6 +206,21 @@ async def start_desktop_bridge_session(
     return DesktopBridgeSession(bridge, browser, workers, resources, deps)
 
 
+async def _stage_installed_browser_extension() -> None:
+    from mindroom.desktop.browser_extension_install import sync_installed_browser_extension  # noqa: PLC0415
+
+    worker = asyncio.create_task(asyncio.to_thread(sync_installed_browser_extension))
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # The slot and its lock must outlive any write from this cancelled startup.
+        drained = asyncio.gather(worker, return_exceptions=True)
+        while not drained.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(drained)
+        raise
+
+
 async def _build_bridge(
     config: NativeDesktopConfig,
     *,
@@ -203,9 +228,13 @@ async def _build_bridge(
     runtime_paths: RuntimePaths,
     resources: AsyncExitStack,
     control_lease_expires_at_ms: int | None,
+    preserved_controller_keys: frozenset[str] = frozenset(),
     extension_hub: BrowserExtensionHub | None = None,
+    cdp_instances: dict[str, CDPTargetClassifications] | None = None,
     approval_interlock: DesktopApprovalInterlock | None = None,
-) -> tuple[DesktopBridge, BrowserProvider | None]:
+    on_foreground_yield_changed: Callable[[bool], None] | None = None,
+    overlay_factory: Callable[[LocalDesktopProvider], DesktopOverlay] | None = None,
+) -> tuple[DesktopBridge, NativeBrowserProvider | None]:
     """Build the saved capabilities and their bridge, registering each provider's release on `resources`.
 
     Only selected apps construct the GUI provider, so folder and shell runs need no GUI runtime; browser control needs it.
@@ -217,12 +246,17 @@ async def _build_bridge(
     if config.files.roots:
         filesystem = DesktopFilesystem(config.files.roots)
         resources.callback(filesystem.close)
-    browser: BrowserProvider | None = None
+    browser: NativeBrowserProvider | None = None
     if config.browser.enabled:
         from mindroom.desktop.local_browser import build_desktop_browser_provider  # noqa: PLC0415
 
+        extension_mode = config.browser.mode == "extension"
+        if extension_mode:
+            # Starting the relay for status or inspection must not modify the unpacked extension.
+            await _stage_installed_browser_extension()
+
         resolved_hub = extension_hub
-        if config.browser.mode == "extension" and resolved_hub is None:
+        if extension_mode and resolved_hub is None:
             from pathlib import Path  # noqa: PLC0415
 
             from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415
@@ -246,13 +280,14 @@ async def _build_bridge(
             extension_hub=resolved_hub,
             scoped_extension_cleanup=extension_hub is not None,
             filesystem=filesystem,
+            cdp_instances=cdp_instances,
         )
         resources.push_async_callback(browser.close)
     allowed_app_ids = frozenset(app_id for app_id in config.allowed_app_ids if not is_protected_system_app(app_id))
     if blocked_apps := sorted(set(config.allowed_app_ids) - allowed_app_ids):
         logger.warning("desktop_protected_security_apps_filtered", app_ids=blocked_apps)
     provider = (
-        PyAutoGuiDesktopProvider(
+        LocalDesktopProvider(
             allowed_app_ids=allowed_app_ids,
             max_screenshot_width=config.capture.max_screenshot_width,
             jpeg_quality=config.capture.jpeg_quality,
@@ -286,10 +321,13 @@ async def _build_bridge(
         filesystem=filesystem,
         shell=shell,
         approval_interlock=approval_interlock,
+        on_foreground_yield_changed=on_foreground_yield_changed,
+        preserved_controller_keys=preserved_controller_keys,
         journal_path=desktop_journal_path(runtime_paths.storage_root),
-        legacy_journal_path=runtime_paths.storage_root / "desktop_bridge" / "command_journal.json",
     )
     resources.callback(bridge.close)
+    if overlay_factory is not None and provider is not None:
+        bridge.overlay = overlay_factory(provider)
     return bridge, browser
 
 

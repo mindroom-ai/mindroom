@@ -144,16 +144,16 @@ class AgentCliClient:
             route = f"{route}?{'&'.join(params)}"
         return self._request(route, timeout=min(timeout, _HTTP_TIMEOUT_SECONDS))
 
-    def call_result(self, call_id: str, *, timeout: float = _HTTP_TIMEOUT_SECONDS) -> object:
+    def call_result(self, call_id: str) -> object:
         """Fetch and decode a referenced result, then acknowledge it to release its server buffer."""
         call_id = str(UUID(call_id))
-        with self._response(f"/api/agent-cli/calls/{call_id}/result", timeout=timeout) as response:
+        with self._response(f"/api/agent-cli/calls/{call_id}/result", timeout=_HTTP_TIMEOUT_SECONDS) as response:
             payload = _read_bounded(response, MAX_RAW_RESULT_BYTES)
         result = read_json(payload, max_bytes=MAX_RAW_RESULT_BYTES)
         with suppress(AgentCliUnavailableError, ValueError):
             self.operation(
                 {"operation": "calls.result.ack", "call_id": call_id},
-                timeout=min(timeout, _CANCEL_TIMEOUT_SECONDS),
+                timeout=_CANCEL_TIMEOUT_SECONDS,
             )
         return result
 

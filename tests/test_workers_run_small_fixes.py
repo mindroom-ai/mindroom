@@ -21,7 +21,7 @@ from mindroom.agent_cli.main import main
 from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_HEADER
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.shell.output import format_shell_completion
-from mindroom.shell.supervisor import SHELL_SUPERVISOR_SOCKET_ENV
+from mindroom.shell.supervisor import bind_shell_dispatch_context
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.sandbox_proxy import WorkerStandIns
@@ -48,11 +48,9 @@ _TEST_WORKER_TOKEN = "test-worker-token"  # noqa: S105
 
 def _shell_entrypoint(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     *,
     base_dir: Path | None = None,
 ) -> Callable[..., Coroutine[object, object, object]]:
-    monkeypatch.delenv(SHELL_SUPERVISOR_SOCKET_ENV, raising=False)
     runtime_paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
@@ -61,14 +59,15 @@ def _shell_entrypoint(
     overrides: dict[str, object] = {}
     if base_dir is not None:
         overrides["base_dir"] = str(base_dir)
-    shell = get_tool_by_name(
-        "shell",
-        runtime_paths,
-        tools=builtin_tool_registry(),
-        runs_in_worker=False,
-        worker_target=None,
-        tool_init_overrides=overrides or None,
-    )
+    with bind_shell_dispatch_context(socket_path="", process_environ=None, named_execution="named"):
+        shell = get_tool_by_name(
+            "shell",
+            runtime_paths,
+            tools=builtin_tool_registry(),
+            runs_in_worker=False,
+            worker_target=None,
+            tool_init_overrides=overrides or None,
+        )
     return shell.functions["run_shell_command"]
 
 
@@ -88,6 +87,67 @@ def _cli_with_stream(monkeypatch: pytest.MonkeyPatch, frames: list[dict[str, obj
 
     monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
     return submitted
+
+
+def test_workers_cli_catalog_and_transfer_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+) -> None:
+    """Discover only public alias metadata and don't treat an artifact error as command success."""
+    submitted = []
+
+    class Client(_NoStdin):
+        def operation(self, payload: dict[str, object]) -> dict[str, object]:
+            assert (payload["toolkit"], payload["function"]) == ("shell", "run_worker_command")
+            if payload["operation"] == "tools.describe":
+                choices = [{"const": "tools", "description": "Extra tools"}]
+                properties = {"environment": {"oneOf": choices}}
+                return {"input_schema": {"properties": properties}}
+            submitted.append(payload["arguments"])
+            return {"status": "running", "call_id": payload["call_id"]}
+
+        def stream(self, _call_id: str) -> Iterator[dict[str, object]]:
+            yield from command_frames(stdout=b"\0\xff")[:-2]
+            yield {"status": "failed", "outcome": "Command ended, but file transfer failed: missing result."}
+
+    monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
+    assert main(["workers", "list-environments"]) == 0
+    assert json.loads(capsysbinary.readouterr().out) == {"tools": "Extra tools"}
+    argv = [
+        "workers",
+        "run",
+        "w",
+        "--environment",
+        "tools",
+        "--input",
+        "one",
+        "--input",
+        "two",
+        "--output",
+        "result",
+        "--timeout",
+        "60",
+        "--tail",
+        "7",
+        "--",
+        "printf",
+        "%s",
+        "literal value",
+    ]
+    assert main(argv) != 0
+    [arguments] = submitted
+    assert arguments == {
+        "worker": "w",
+        "args": ["printf", "%s", "literal value"],
+        "environment": "tools",
+        "inputs": ["one", "two"],
+        "outputs": ["result"],
+        "kill_after": 60,
+        "tail": 7,
+    }
+    captured = capsysbinary.readouterr()
+    assert captured.out == b"\0\xff"
+    assert b"file transfer failed" in captured.err
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +178,7 @@ async def test_item7_program_that_cannot_start_exits_as_a_shell_reports_it(
     """
     (tmp_path / "not-executable.txt").write_text("hello\n")
     program = program.format(tmp_path=tmp_path)
-    shell_result = await _shell_entrypoint(tmp_path, monkeypatch)([program], worker="w1")
+    shell_result = await _shell_entrypoint(tmp_path)([program])
     assert shell_result == ToolOutcome(
         content=format_shell_completion("", f"{program}: {reason}", return_code=exit_code),
         is_error=True,
@@ -135,13 +195,12 @@ async def test_item7_program_that_cannot_start_exits_as_a_shell_reports_it(
 @pytest.mark.asyncio
 async def test_item7_missing_cwd_still_fails_as_execution_error(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A missing working directory is still an execution error (not 127 command not found)."""
     missing_dir = tmp_path / "missing-cwd"
-    run_shell = _shell_entrypoint(tmp_path, monkeypatch, base_dir=missing_dir)
+    run_shell = _shell_entrypoint(tmp_path, base_dir=missing_dir)
     with pytest.raises(ValueError, match="missing-cwd"):
-        await run_shell(["echo", "hi"], worker="w1")
+        await run_shell(["echo", "hi"])
 
 
 # ---------------------------------------------------------------------------

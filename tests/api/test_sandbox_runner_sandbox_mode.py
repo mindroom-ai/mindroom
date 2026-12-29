@@ -180,11 +180,14 @@ def sandbox_runner_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Itera
         sandbox_runner_app.state.sandbox_runner_context = None
 
 
-def _post_execute(client: TestClient, **body: Any) -> list[dict[str, Any]]:  # noqa: ANN401
+def _post_named_sandbox_shell(client: TestClient, **body: Any) -> list[dict[str, Any]]:  # noqa: ANN401
+    """Send the runner request the primary builds after admitting an explicit worker call."""
     payload = {
         "protocol": WORKER_PROTOCOL_VERSION,
         "tool_name": "shell",
         "function_name": "run_shell_command",
+        "named_shell": "named",
+        "sandbox": True,
         "worker_scope": "user_agent",
         "routing_agent_name": "code",
         "execution_identity": _IDENTITY,
@@ -226,15 +229,13 @@ def test_empty_scratch_sandbox_uses_worker_workspace_without_resolve_agent_runti
         'printf \'%s|%s|%s|%s|%s\' "$(pwd)" "$MINDROOM_AGENT_WORKSPACE" "$HOME" '
         '"${RUNNER_SECRET:-unset}:${MINDROOM_AGENT_CLI_TOKEN:-unset}" "${VIRTUAL_ENV-unset}:${PYTHONPATH-unset}"'
     )
-    frames = _post_execute(
+    frames = _post_named_sandbox_shell(
         client,
         worker_key=worker_key,
         base_dir=None,
         args=[cmd],
-        kwargs={"worker": "scratch", "sandbox": True},
         execution_env={},
         extra_env_passthrough="RUNNER_SECRET",
-        sandbox=True,
         stream_io=stream_io,
     )
     assert frames[-1]["ok"] is True, frames[-1]
@@ -246,26 +247,23 @@ def test_empty_scratch_sandbox_uses_worker_workspace_without_resolve_agent_runti
 
     if not stream_io:
         # Capped output in empty scratch keeps its inline tail rather than saving to an ephemeral path.
-        large_frames = _post_execute(
+        large_frames = _post_named_sandbox_shell(
             client,
             worker_key=worker_key,
             base_dir=None,
             args=["awk 'BEGIN { for (i=0; i<52000; i++) printf \"x\" }'"],
-            kwargs={"worker": "scratch", "sandbox": True},
-            sandbox=True,
         )
         assert large_frames[-1]["ok"] is True
         assert "Redirect command output" in large_frames[-1]["result"]
         assert large_frames[-1]["result"].endswith("x" * 51200)
         assert not (expected_workspace / "mindroom_tool_outputs").exists()
 
-    refused_frames = _post_execute(
+    refused_frames = _post_named_sandbox_shell(
         client,
         worker_key=worker_key,
         base_dir=None,
         args=["echo hi"],
-        kwargs={"worker": "scratch", "sandbox": True, "mindroom_output_path": "out.txt"},
-        sandbox=True,
+        kwargs={"mindroom_output_path": "out.txt"},
         stream_io=stream_io,
     )
     assert refused_frames[-1]["ok"] is False
@@ -317,17 +315,16 @@ def test_readonly_mount_dir_keeps_home_writable_skips_hook_and_autosave(
             '"${HOOK_LEAKED:-unset}:${RUNNER_SECRET:-unset}:${WIRE_SECRET:-unset}" '
             '"$(cat input.txt)"'
         )
-        frames = _post_execute(
+        frames = _post_named_sandbox_shell(
             client,
             worker_key=worker_key,
             base_dir="agents/code/workspace/scratch/ro_job",
             args=[cmd],
-            kwargs={"worker": "ro", "mount_dir": "scratch/ro_job", "mount_read_only": True},
+            named_shell="read_only",
             execution_env={"WIRE_SECRET": "should-be-dropped"},
             environment={"set_names": ["WIRE_SECRET"], "unset_names": [], "path_prepend": []},
             extra_env_passthrough="RUNNER_SECRET",
             tool_config_overrides={"extra_env_passthrough": "RUNNER_SECRET"},
-            sandbox=True,
             stream_io=stream_io,
         )
         assert frames[-1]["ok"] is True
@@ -344,14 +341,13 @@ def test_readonly_mount_dir_keeps_home_writable_skips_hook_and_autosave(
             assert any(frame.get("t") == "exit" and frame.get("code") == 0 for frame in frames)
 
         if not stream_io:
-            # Capped output stays inline on a read-only mount, even when the reused worker omits mount flags.
-            large_frames = _post_execute(
+            # On reuse the runner still gets the locked read-only mode, with no placement arguments.
+            large_frames = _post_named_sandbox_shell(
                 client,
                 worker_key=worker_key,
                 base_dir="agents/code/workspace/scratch/ro_job",
                 args=["awk 'BEGIN { for (i=0; i<52000; i++) printf \"x\" }'"],
-                kwargs={"worker": "ro"},
-                sandbox=True,
+                named_shell="read_only",
             )
             assert large_frames[-1]["ok"] is True
             assert "Redirect command output" in large_frames[-1]["result"]
@@ -359,13 +355,13 @@ def test_readonly_mount_dir_keeps_home_writable_skips_hook_and_autosave(
             assert not (mounted_dir / "mindroom_tool_outputs").exists()
 
         # Explicit mindroom_output_path on a read-only mount is refused cleanly on both execute and stream_io.
-        refused_frames = _post_execute(
+        refused_frames = _post_named_sandbox_shell(
             client,
             worker_key=worker_key,
             base_dir="agents/code/workspace/scratch/ro_job",
             args=["echo hi"],
-            kwargs={"worker": "ro", "mindroom_output_path": "out.txt"},
-            sandbox=True,
+            named_shell="read_only",
+            kwargs={"mindroom_output_path": "out.txt"},
             stream_io=stream_io,
         )
         assert refused_frames[-1]["ok"] is False
@@ -424,13 +420,11 @@ def test_sandbox_strips_authenticated_proxy_env_in_execute_and_stream_io(
         '"${HTTP_PROXY:-unset}" "${HTTPS_PROXY:-unset}" "${https_proxy:-unset}" '
         '"${ALL_PROXY:-unset}" "${NO_PROXY:-unset}"'
     )
-    frames = _post_execute(
+    frames = _post_named_sandbox_shell(
         client,
         worker_key=worker_key,
         base_dir=None,
         args=[cmd],
-        kwargs={"worker": "sbx-proxy", "sandbox": True},
-        sandbox=True,
         stream_io=stream_io,
     )
     assert frames[-1]["ok"] is True
@@ -463,19 +457,13 @@ def test_stream_io_sandbox_mount_dir_readonly_end_to_end(
     )
 
     outside = Path("/tmp").resolve()  # noqa: S108 - only used as an existing cwd, no files are written here.
-    frames = _post_execute(
+    frames = _post_named_sandbox_shell(
         client,
         worker_key=worker_key,
         base_dir="agents/code/workspace/ro_stream",
         args=['printf "%s|%s|%s" "$(pwd)" "$(cat "$MINDROOM_AGENT_WORKSPACE/data.txt")" "${HTTP_PROXY:-unset}"'],
-        kwargs={
-            "worker": "ro-stream",
-            "mount_dir": "ro_stream",
-            "mount_read_only": True,
-            "kill_after": 5,
-            "workdir": str(outside),
-        },
-        sandbox=True,
+        named_shell="read_only",
+        kwargs={"kill_after": 5, "workdir": str(outside)},
         stream_io=True,
     )
     assert frames[-1]["ok"] is True
@@ -496,12 +484,11 @@ def test_named_worker_reports_invalid_workdir_as_a_tool_failure(
 ) -> None:
     """The runner reports the authored directory, not the worker path, without starting the command."""
     client, storage_root = sandbox_runner_env
-    frames = _post_execute(
+    frames = _post_named_sandbox_shell(
         client,
         worker_key=named_worker_key(_NORMAL_KEY, "a" * 32),
         args=["pwd"],
-        kwargs={"worker": "bad-cwd", "kill_after": 5, "workdir": "missing-workdir"},
-        sandbox=True,
+        kwargs={"kill_after": 5, "workdir": "missing-workdir"},
         stream_io=stream_io,
         structured_result=structured,
     )
@@ -538,24 +525,20 @@ def test_sandbox_startup_manifest_mount_inode_pinning(
         sandbox_runner_app.state.sandbox_runner_context = None
         with TestClient(sandbox_runner_app) as client:
             assert client.get("/healthz").status_code == 200
-            ok_frames = _post_execute(
+            ok_frames = _post_named_sandbox_shell(
                 client,
                 worker_key=worker_key,
                 base_dir="agents/code/workspace/scratch/pinned",
                 args=["cat ok.txt"],
-                kwargs={"worker": "pin"},
-                sandbox=True,
             )
             assert ok_frames[-1]["ok"] is True
             assert ok_frames[-1]["result"].strip() == "pinned-ok"
 
-            escape_frames = _post_execute(
+            escape_frames = _post_named_sandbox_shell(
                 client,
                 worker_key=worker_key,
                 base_dir="agents/code/workspace",
                 args=["pwd"],
-                kwargs={"worker": "pin"},
-                sandbox=True,
             )
             assert escape_frames[-1]["ok"] is False
             assert escape_frames[-1]["failure_kind"] == "worker"
@@ -564,13 +547,11 @@ def test_sandbox_startup_manifest_mount_inode_pinning(
             mounted_dir.rename(saved_dir)
             mounted_dir.mkdir()
             assert os.lstat(mounted_dir).st_ino != expected_ino
-            swap_frames = _post_execute(
+            swap_frames = _post_named_sandbox_shell(
                 client,
                 worker_key=worker_key,
                 base_dir="agents/code/workspace/scratch/pinned",
                 args=["pwd"],
-                kwargs={"worker": "pin"},
-                sandbox=True,
             )
             assert swap_frames[-1]["ok"] is False
             assert swap_frames[-1]["failure_kind"] == "worker"
@@ -578,13 +559,11 @@ def test_sandbox_startup_manifest_mount_inode_pinning(
 
             mounted_dir.rmdir()
             mounted_dir.symlink_to(saved_dir)
-            link_frames = _post_execute(
+            link_frames = _post_named_sandbox_shell(
                 client,
                 worker_key=worker_key,
                 base_dir="agents/code/workspace/scratch/pinned",
                 args=["pwd"],
-                kwargs={"worker": "pin"},
-                sandbox=True,
             )
             assert link_frames[-1]["ok"] is False
             assert link_frames[-1]["failure_kind"] == "worker"
@@ -616,13 +595,11 @@ def test_writable_mount_dir_autosaves_and_refuses_explicit_output_path(
     mounted_dir.mkdir(parents=True)
     base_dir = f"agents/code/workspace/{mount_dir}"
 
-    frames = _post_execute(
+    frames = _post_named_sandbox_shell(
         client,
         worker_key=worker_key,
         base_dir=base_dir,
         args=["printf 'y%.0s' {1..2000}"],
-        kwargs={"worker": "rw", "mount_dir": mount_dir},
-        sandbox=True,
     )
     assert frames[-1]["ok"] is True
     saved = frames[-1]["result"]["mindroom_tool_output"]
@@ -632,13 +609,11 @@ def test_writable_mount_dir_autosaves_and_refuses_explicit_output_path(
     assert translated == f"{mount_dir}/{saved['path']}"
     assert (agent_workspace / translated).read_text(encoding="utf-8") == "y" * 2000
 
-    spilled = _post_execute(
+    spilled = _post_named_sandbox_shell(
         client,
         worker_key=worker_key,
         base_dir=base_dir,
         args=["awk 'BEGIN { for (i=0; i<10001; i++) print \"z\" }'"],
-        kwargs={"worker": "rw", "mount_dir": mount_dir},
-        sandbox=True,
     )[-1]
     assert spilled["ok"] is True
     receipt = spilled["result"]["mindroom_tool_output"]
@@ -655,13 +630,12 @@ def test_writable_mount_dir_autosaves_and_refuses_explicit_output_path(
     assert (agent_workspace / routed["path"]).read_bytes() == b"z\n" * 10001
 
     for stream_io in (False, True):
-        refused = _post_execute(
+        refused = _post_named_sandbox_shell(
             client,
             worker_key=worker_key,
             base_dir=base_dir,
             args=["echo hi"],
-            kwargs={"worker": "rw", "mount_dir": mount_dir, "mindroom_output_path": "out.txt"},
-            sandbox=True,
+            kwargs={"mindroom_output_path": "out.txt"},
             stream_io=stream_io,
         )
         assert refused[-1]["ok"] is False
@@ -687,24 +661,35 @@ def test_dedicated_sandbox_runner_keeps_its_pins_out_of_shell_commands(
         with TestClient(sandbox_runner_app) as client:
             runtime_paths = sandbox_runner_module.app_runtime_paths(sandbox_runner_app)
             assert sandbox_exec.runner_dedicated_worker_key(runtime_paths) == worker_key
-            mismatch = _post_execute(
+            mismatch = _post_named_sandbox_shell(
                 client,
                 worker_key=named_worker_key(_NORMAL_KEY, "7" * 32),
                 base_dir=None,
                 args=["printf unexpected"],
-                sandbox=True,
                 stream_io=stream_io,
             )[-1]
             assert (mismatch["ok"], mismatch["failure_kind"]) == (False, "tool")
             assert "is pinned to" in mismatch["error"]
 
-            refused = _post_execute(
+            # A scratch request carries the pin but needs no conversation or agent to use its own workspace.
+            frames = _post_named_sandbox_shell(
+                client,
+                worker_key=worker_key,
+                worker_scope=None,
+                routing_agent_name=None,
+                execution_identity=None,
+                args=["printf scratch-file > scratch-test && cat scratch-test"],
+                stream_io=stream_io,
+            )
+            assert frames[-1]["ok"] is True, frames[-1]
+            output = _streamed_stdout(frames) if stream_io else frames[-1]["result"]
+            assert output == "scratch-file"
+
+            refused = _post_named_sandbox_shell(
                 client,
                 worker_key=worker_key,
                 base_dir="agents/code/workspace/scratch/unpinned",
                 args=["pwd"],
-                kwargs={"worker": "unpinned", "mount_dir": "scratch/unpinned"},
-                sandbox=True,
                 stream_io=stream_io,
             )
             assert refused[-1]["ok"] is False
@@ -721,13 +706,11 @@ def test_dedicated_sandbox_runner_keeps_its_pins_out_of_shell_commands(
             assert all(name in runtime_paths.process_env for name in runner_names)
             present = "".join(f"${{{name}+x}}" for name in runner_names)
             cmd = f'test -z "{present}" && printf ok'
-            empty_ok = _post_execute(
+            empty_ok = _post_named_sandbox_shell(
                 client,
                 worker_key=worker_key,
                 base_dir=None,
                 args=[cmd],
-                kwargs={"worker": "unpinned"},
-                sandbox=True,
                 stream_io=stream_io,
             )
             assert empty_ok[-1]["ok"] is True

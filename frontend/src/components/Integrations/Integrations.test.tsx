@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   render,
   screen,
@@ -8,7 +8,12 @@ import {
   within,
 } from "@testing-library/react";
 import { Integrations } from "./Integrations";
+import type {
+  IntegrationConnectOptions,
+  IntegrationScope,
+} from "./integrations/types";
 import { useConfigStore } from "@/store/configStore";
+import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
 import type { Agent, AgentPoliciesByAgent } from "@/types/config";
 
 type ToolFixture = {
@@ -304,7 +309,11 @@ vi.mock("./integrations/index", async (importOriginal) => ({
   oauthIntegrationProvider: (providerId: string, displayName: string) => {
     mockOAuthProviderCreated(providerId, displayName);
     return {
-      connect: (scope?: unknown) => mockOAuthConnect(providerId, scope),
+      connect: (
+        scope?: IntegrationScope,
+        signal?: AbortSignal,
+        options?: IntegrationConnectOptions,
+      ) => mockOAuthConnect(providerId, scope, signal, options),
       disconnect: (scope?: unknown) => mockOAuthDisconnect(providerId, scope),
       loadStatus: (scope?: unknown) => mockOAuthLoadStatus(providerId, scope),
     };
@@ -322,6 +331,50 @@ vi.mock("./integrations/homeassistant", () => ({
     loadStatus: mockHomeAssistantLoadStatus,
   },
 }));
+
+async function connectDrivePopup(
+  driveCard: HTMLElement,
+  authorization: { flow_id?: string; completion_origin?: string } = {},
+  buttonName: "Connect" | "Edit" | "Reconnect" = "Connect",
+) {
+  const { oauthIntegrationProvider } = await vi.importActual<
+    typeof import("./integrations/index")
+  >("./integrations/index");
+  mockOAuthConnect.mockImplementationOnce(
+    (
+      id: string,
+      scope?: IntegrationScope,
+      signal?: AbortSignal,
+      options?: IntegrationConnectOptions,
+    ) =>
+      oauthIntegrationProvider(id, "Google Drive").connect(
+        scope,
+        signal,
+        options,
+      ),
+  );
+  const popup = {
+    closed: false,
+    close: vi.fn(),
+    location: { href: "about:blank" },
+  };
+  const open = vi
+    .spyOn(window, "open")
+    .mockReturnValue(popup as unknown as Window);
+  const response = Response.json({
+    auth_url: "https://accounts.example.test/auth",
+    ...authorization,
+  });
+  const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(response);
+  vi.stubGlobal("fetch", fetchMock);
+  await act(async () => {
+    fireEvent.click(
+      within(driveCard).getByRole("button", { name: buttonName }),
+    );
+  });
+  expect(open).toHaveBeenCalledOnce();
+  return { popup, fetchMock };
+}
 
 describe("Integrations", () => {
   beforeEach(() => {
@@ -346,6 +399,11 @@ describe("Integrations", () => {
     );
     useConfigStore.setState({ agents: [], agentPoliciesByAgent: {} });
   });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   it("should render integrations list", async () => {
     render(<Integrations />);
@@ -359,6 +417,44 @@ describe("Integrations", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it.each([
+    ["available", "Manage with /desktop"],
+    ["requires_config", "Pair with /desktop"],
+    ["unconfigured", "Pair with /desktop"],
+  ])(
+    "shows pairing guidance instead of credential controls for Desktop (%s)",
+    async (status, guidance) => {
+      const helperText = "Use /desktop in the agent chat to manage pairing.";
+      listTools([
+        tool({
+          name: "desktop",
+          display_name: "Matrix Desktop",
+          description: "Operate a paired computer",
+          status,
+          setup_type: "special",
+          helper_text: helperText,
+          config_fields: [
+            { name: "timeout_seconds", label: "Timeout", type: "number" },
+          ],
+        }),
+      ]);
+      const fetchMock = vi.fn<typeof fetch>();
+      vi.stubGlobal("fetch", fetchMock);
+
+      render(<Integrations />);
+
+      const card = within(await findCard("Matrix Desktop"));
+      expect(card.queryAllByRole("button")).toHaveLength(0);
+      expect(card.getByText(guidance)).toBeInTheDocument();
+      expect(card.getByText(helperText)).toBeInTheDocument();
+      if (status === "available") {
+        expect(card.getByText("Connected")).toBeInTheDocument();
+      }
+      expect(mockEnhancedConfigDialogProps).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("discloses Google data handling before connection", async () => {
     render(<Integrations />);
@@ -494,11 +590,34 @@ describe("Integrations", () => {
     );
   });
 
-  it.each([
-    ["while tools load", true],
-    ["when no tools are listed", false],
-  ])("shows built-in provider cards %s", async (_label, loading) => {
-    listTools([], { loading });
+  it("waits for the tool catalog before checking a revoked OAuth grant", async () => {
+    const detail = "Google Drive access was revoked. Reconnect to restore it.";
+    const loadDriveStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "available",
+        oauth_issue: "reauth_required",
+        helper_text: detail,
+      })
+      .mockResolvedValue({ status: "available" });
+    mockOAuthLoadStatus.mockImplementation(async (id: string) =>
+      id === "google_drive" ? loadDriveStatus() : { status: "available" },
+    );
+    listTools([], { loading: true });
+
+    const { rerender } = render(<Integrations />);
+    listTools(mockTools);
+    rerender(<Integrations />);
+
+    await screen.findByText("Weather");
+    const drive = within(await findCard("Google Drive"));
+    expect(drive.getByText(detail)).toBeInTheDocument();
+    expect(drive.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+    expect(loadDriveStatus).toHaveBeenCalledOnce();
+  });
+
+  it("shows built-in provider cards when no tools are listed", async () => {
+    listTools([]);
 
     render(<Integrations />);
 
@@ -580,6 +699,95 @@ describe("Integrations", () => {
     expect(mockOAuthLoadStatus).toHaveBeenCalledWith("acme", sharedScope);
   });
 
+  it("shows dependent tools need setup when their shared provider fails live verification", async () => {
+    oauthStatus("acme", {
+      status: "not_connected",
+      oauth_issue: "destination_mismatch",
+      oauth_has_saved_grant: true,
+    });
+    listTools([
+      { ...acmeTool("acme_files", "Acme Files"), status: "available" },
+      { ...acmeTool("acme_mail", "Acme Mail"), status: "available" },
+    ]);
+
+    render(<Integrations />);
+
+    const provider = within(await findCard("Acme"));
+    expect(provider.getByText("Needs attention")).toBeInTheDocument();
+    for (const toolName of ["Acme Files", "Acme Mail"]) {
+      const card = within(await findCard(toolName));
+      expect(card.queryAllByText("Connected")).toHaveLength(0);
+      expect(card.getByText("Requires Acme")).toBeInTheDocument();
+      expect(card.getByRole("button", { name: "Setup" })).toBeEnabled();
+    }
+  });
+
+  it.each([
+    { status_error: "Status service unavailable." },
+    { oauth_issue: "temporarily_unavailable" },
+  ])(
+    "retries shared provider status from a dependent tool card (%o)",
+    async (error) => {
+      oauthStatus("acme", { status: "not_connected", ...error });
+      listTools([
+        acmeTool("acme_files", "Acme Files"),
+        acmeTool("acme_mail", "Acme Mail"),
+      ]);
+
+      render(<Integrations />);
+
+      const card = within(await findCard("Acme Files"));
+      expect(card.getByText("Requires Acme")).toBeInTheDocument();
+      expect(
+        card.queryByRole("button", { name: "Setup" }),
+      ).not.toBeInTheDocument();
+      expect(
+        card.getByRole("button", { name: "Status unavailable" }),
+      ).toBeDisabled();
+      oauthStatus("acme", { status: "connected" });
+      fireEvent.click(card.getByRole("button", { name: "Retry status" }));
+
+      expect(
+        await card.findByRole("button", { name: "Configure" }),
+      ).toBeEnabled();
+      expect(
+        mockOAuthLoadStatus.mock.calls.filter(([id]) => id === "acme"),
+      ).toHaveLength(2);
+      expect(mockOAuthConnect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["manual_auth_configured", "environment_auth_configured"] as const)(
+    "keeps a dependent tool with %s connected when the shared provider needs attention",
+    async (configuredFallback) => {
+      oauthStatus("acme", {
+        status: "not_connected",
+        oauth_issue: "destination_mismatch",
+        oauth_has_saved_grant: true,
+      });
+      listTools([
+        {
+          ...acmeTool("acme_files", "Acme Files"),
+          status: "available",
+          [configuredFallback]: true,
+        },
+        { ...acmeTool("acme_mail", "Acme Mail"), status: "available" },
+      ]);
+
+      render(<Integrations />);
+
+      const files = within(await findCard("Acme Files"));
+      expect(files.getAllByText("Connected")).toHaveLength(2);
+      expect(files.getByRole("button", { name: "Configure" })).toBeEnabled();
+      expect(files.queryByText("Requires Acme")).not.toBeInTheDocument();
+
+      const mail = within(await findCard("Acme Mail"));
+      expect(mail.queryAllByText("Connected")).toHaveLength(0);
+      expect(mail.getByText("Requires Acme")).toBeInTheDocument();
+      expect(mail.getByRole("button", { name: "Setup" })).toBeEnabled();
+    },
+  );
+
   it("takes a discovered card's settings from the tool named after its provider", async () => {
     oauthStatus("acme", { status: "connected" });
     listTools([
@@ -651,6 +859,157 @@ describe("Integrations", () => {
       ).not.toBeInTheDocument();
     },
   );
+
+  const atlassianTool = tool({
+    name: "atlassian",
+    display_name: "Atlassian",
+    description: "Work with Jira and Confluence",
+    auth_provider: "atlassian",
+    config_fields: [
+      { name: "site_url", label: "Site URL", type: "url", required: false },
+      { name: "cloud_id", label: "Cloud ID", type: "text", required: false },
+    ],
+  });
+
+  it.each([
+    [true, "Connect"],
+    [false, "Configure client"],
+  ])(
+    "lets the dashboard manager edit the Atlassian destination without a saved grant (client configured: %s)",
+    async (clientConfigured, action) => {
+      oauthStatus("atlassian", {
+        status: "not_connected",
+        oauth_client_configured: clientConfigured,
+        oauth_client_config_service: "atlassian_oauth_client",
+        oauth_has_saved_grant: false,
+      });
+      listTools([atlassianTool]);
+
+      render(<Integrations />);
+
+      const card = within(await findCard("Atlassian"));
+      expect(card.getByRole("button", { name: action })).toBeEnabled();
+      fireEvent.click(card.getByRole("button", { name: "Edit tool settings" }));
+      expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
+        service: "atlassian",
+        configFields: atlassianTool.config_fields,
+      });
+      expect(mockOAuthConnect).not.toHaveBeenCalled();
+    },
+  );
+
+  it("offers Connect and custom setup before an OAuth client is provisioned", async () => {
+    const { oauthIntegrationProvider } = await vi.importActual<
+      typeof import("./integrations/index")
+    >("./integrations/index");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({
+        connected: false,
+        has_client_config: false,
+        can_provision_client: true,
+        client_config_service: "google_oauth_client",
+        client_config_secret_required: false,
+      }),
+    );
+    const provider = oauthIntegrationProvider("google_drive", "Google Drive");
+    mockOAuthLoadStatus.mockImplementation((id) =>
+      id === "google_drive" ? provider.loadStatus() : { status: "available" },
+    );
+
+    render(<Integrations />);
+
+    const card = within(await findCard("Google Drive"));
+    expect(
+      card.getByRole("button", { name: "Use custom client" }),
+    ).toBeEnabled();
+    fireEvent.click(card.getByRole("button", { name: "Connect" }));
+    expect(mockOAuthConnect).toHaveBeenCalledTimes(1);
+    expect(mockEnhancedConfigDialogProps).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        card.getByRole("button", { name: "Use custom client" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(card.getByRole("button", { name: "Use custom client" }));
+    expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
+      service: "google_oauth_client",
+      configFields: [
+        expect.objectContaining({ name: "client_id", required: true }),
+        expect.objectContaining({
+          name: "client_secret",
+          required: false,
+          requiredWhenFieldChanges: null,
+          placeholder: "Optional for public OAuth clients",
+        }),
+      ],
+    });
+  });
+
+  it("lets the dashboard manager edit the Atlassian destination or disconnect the saved grant", async () => {
+    const detail =
+      "This account can access several Atlassian sites. Configure a site URL or cloud ID.";
+    const { oauthIntegrationProvider } = await vi.importActual<
+      typeof import("./integrations/index")
+    >("./integrations/index");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({
+        connected: false,
+        has_client_config: true,
+        has_custom_client_config: true,
+        client_config_service: "atlassian_oauth_client",
+        has_saved_grant: true,
+        issue: "destination_mismatch",
+        issue_detail: detail,
+      }),
+    );
+    const provider = oauthIntegrationProvider("atlassian", "Atlassian");
+    mockOAuthLoadStatus.mockImplementation((id) =>
+      id === "atlassian" ? provider.loadStatus() : { status: "available" },
+    );
+    listTools([atlassianTool]);
+
+    render(<Integrations />);
+
+    const card = within(await findCard("Atlassian"));
+    expect(card.getByText(detail)).toBeInTheDocument();
+    expect(card.getByText("Needs attention")).toBeInTheDocument();
+    expect(card.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+    expect(card.getByRole("button", { name: "Edit client" })).toBeEnabled();
+    fireEvent.click(card.getByRole("button", { name: "Edit tool settings" }));
+    expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
+      service: "atlassian",
+      configFields: atlassianTool.config_fields,
+    });
+    expect(mockOAuthConnect).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    fireEvent.click(card.getByRole("button", { name: "Disconnect" }));
+    await waitFor(() => {
+      expect(mockOAuthDisconnect).toHaveBeenCalledExactlyOnceWith(
+        "atlassian",
+        sharedScope,
+      );
+    });
+  });
+
+  it("offers status retry for a temporarily unavailable connection with no error copy", async () => {
+    oauthStatus("google_drive", {
+      status: "not_connected",
+      oauth_issue: "temporarily_unavailable",
+      oauth_has_saved_grant: true,
+      status_error: "",
+    });
+    render(<Integrations />);
+
+    const card = within(await findCard("Google Drive"));
+    expect(card.getByText("Status error")).toBeInTheDocument();
+    expect(card.getByRole("button", { name: "Retry status" })).toBeEnabled();
+    expect(
+      card.getByRole("button", { name: "Status unavailable" }),
+    ).toBeDisabled();
+    expect(
+      card.queryByRole("button", { name: "Reconnect" }),
+    ).not.toBeInTheDocument();
+  });
 
   it("keeps cards mounted, and keyboard focus inside them, while statuses reload", async () => {
     oauthStatus("acme_drive", {
@@ -1521,6 +1880,8 @@ describe("Integrations", () => {
       expect(mockOAuthConnect).toHaveBeenCalledExactlyOnceWith(
         "google_drive",
         privateScope,
+        expect.any(AbortSignal),
+        { reauthorize: false },
       );
     });
     expect(mockOAuthLoadStatus).toHaveBeenCalledWith(
@@ -1533,6 +1894,183 @@ describe("Integrations", () => {
       }),
     );
   });
+
+  it.each([
+    [false, "Connect", "Edit tool settings"],
+    [true, "Disconnect", "Edit"],
+  ])(
+    "only offers writable OAuth tool settings in a private scope (connected: %s)",
+    async (connected, connectionAction, editAction) => {
+      const { oauthIntegrationProvider } = await vi.importActual<
+        typeof import("./integrations/index")
+      >("./integrations/index");
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) =>
+        Response.json({
+          connected,
+          has_client_config: true,
+          tool_config_service: String(url).startsWith("/api/oauth/atlassian/")
+            ? "atlassian"
+            : null,
+        }),
+      );
+      mockOAuthLoadStatus.mockImplementation((id, scope) =>
+        id === "atlassian" || id === "google_cloud"
+          ? oauthIntegrationProvider(id, id).loadStatus(scope)
+          : { status: "available" },
+      );
+      const bigQuery = googleCloudTool(
+        "google_bigquery",
+        "BigQuery",
+        "project_id",
+      );
+      listTools([atlassianTool, bigQuery]);
+      useConfigStore.setState(privateAgentState);
+
+      render(<Integrations />);
+
+      const sharedCloud = within(await findCard("Google Cloud"));
+      expect(
+        sharedCloud.getByRole("button", { name: editAction }),
+      ).toBeEnabled();
+      await selectScope("Private Agent");
+
+      const cloud = within(await findCard("Google Cloud"));
+      expect(cloud.queryByRole("button", { name: editAction })).toBeNull();
+      expect(
+        cloud.getByRole("button", { name: connectionAction }),
+      ).toBeEnabled();
+
+      const atlassian = within(await findCard("Atlassian"));
+      fireEvent.click(atlassian.getByRole("button", { name: editAction }));
+      expect(mockEnhancedConfigDialogProps).toHaveBeenLastCalledWith({
+        service: "atlassian",
+        configFields: atlassianTool.config_fields,
+      });
+      expect(mockOAuthConnect).not.toHaveBeenCalled();
+    },
+  );
+
+  it("cancels the pending OAuth popup when leaving Tools without reloading or showing an error", async () => {
+    const { unmount } = render(<Integrations />);
+    const driveCard = await findCard("Google Drive");
+    mockOAuthLoadStatus.mockClear();
+
+    vi.useFakeTimers();
+    const { popup } = await connectDrivePopup(driveCard);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    const signal: AbortSignal = mockOAuthConnect.mock.calls[0][2];
+    expect(signal.aborted).toBe(false);
+
+    await act(async () => unmount());
+
+    expect(signal.aborted).toBe(true);
+    expect(popup.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
+    expect(mockToast).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { action: "Edit", status: { status: "connected" } },
+    {
+      action: "Reconnect",
+      status: {
+        status: "available",
+        oauth_issue: "destination_mismatch",
+        oauth_has_saved_grant: true,
+      },
+    },
+  ] as const)(
+    "keeps a $action popup pending on focus return until the new OAuth flow answers",
+    async ({ action, status }) => {
+      const broadcast = mockOAuthBroadcast();
+      oauthStatus("google_drive", status);
+      render(<Integrations />);
+      const driveCard = await findCard("Google Drive");
+      const button = within(driveCard).getByRole("button", { name: action });
+      mockOAuthLoadStatus.mockClear();
+      const { popup, fetchMock } = await connectDrivePopup(
+        driveCard,
+        { flow_id: "new-flow" },
+        action,
+      );
+
+      // The status endpoint would report the old connection, not this flow's outcome.
+      fetchMock.mockResolvedValueOnce(Response.json({ connected: true }));
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(popup.close).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(button).toBeDisabled();
+      expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
+
+      act(() => broadcast.send("google_drive", "cancelled", "old-flow"));
+      expect(button).toBeDisabled();
+      await act(async () =>
+        broadcast.send("google_drive", "connected", "new-flow"),
+      );
+      expect(button).toBeEnabled();
+      expect(mockOAuthLoadStatus).toHaveBeenCalledWith(
+        "google_drive",
+        sharedScope,
+      );
+      expect(popup.close).not.toHaveBeenCalled();
+      expect(mockToast).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "reloads Tools after late sign-in (split origin: %s)",
+    async (splitOrigin) => {
+      const broadcast = mockOAuthBroadcast();
+      render(<Integrations />);
+      const driveCard = await findCard("Google Drive");
+      mockOAuthLoadStatus.mockClear();
+      vi.useFakeTimers();
+      const { popup, fetchMock } = await connectDrivePopup(driveCard, {
+        flow_id: "drive-flow",
+        completion_origin: splitOrigin
+          ? "https://backend.example.test"
+          : window.location.origin,
+      });
+
+      fetchMock.mockResolvedValueOnce(Response.json({ connected: false }));
+      await act(async () => {
+        popup.closed = true;
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(mockToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Action Failed",
+          description: "Google Drive authorization was cancelled",
+        }),
+      );
+      expect(
+        within(driveCard).getByRole("button", { name: "Connect" }),
+      ).toBeEnabled();
+      expect(mockOAuthLoadStatus).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(1);
+
+      oauthStatus("google_drive", { status: "connected" });
+      await act(async () => {
+        if (splitOrigin) {
+          fetchMock.mockResolvedValueOnce(Response.json({ connected: true }));
+          window.dispatchEvent(new Event("focus"));
+        } else {
+          broadcast.send("google_drive", "connected", "drive-flow");
+        }
+      });
+      expect(mockOAuthLoadStatus).toHaveBeenCalledWith(
+        "google_drive",
+        sharedScope,
+      );
+      expect(
+        within(driveCard).getByRole("button", { name: "Disconnect" }),
+      ).toBeEnabled();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
   it("disconnects a scoped OAuth connection for the selected agent", async () => {
     oauthStatus("google_drive", { status: "connected" });
@@ -1644,7 +2182,12 @@ describe("Integrations", () => {
     );
 
     await waitFor(() => {
-      expect(mockOAuthConnect).toHaveBeenCalledWith("acme_drive", sharedScope);
+      expect(mockOAuthConnect).toHaveBeenCalledWith(
+        "acme_drive",
+        sharedScope,
+        expect.any(AbortSignal),
+        { reauthorize: false },
+      );
     });
     // The card reloads its status once the connection flow finishes.
     await waitFor(() => {
@@ -1663,6 +2206,9 @@ describe("Integrations", () => {
     expect(
       within(githubCard).getByRole("button", { name: "Connect with GitHub" }),
     ).toBeInTheDocument();
+    expect(
+      within(githubCard).queryByRole("button", { name: "Edit tool settings" }),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(
       within(githubCard).getByRole("button", { name: "Use access token" }),
@@ -1672,6 +2218,26 @@ describe("Integrations", () => {
       expect(screen.getByText("Enhanced Config Dialog")).toBeInTheDocument();
       expect(screen.getByText("Service: github")).toBeInTheDocument();
     });
+    expect(mockOAuthConnect).not.toHaveBeenCalled();
+  });
+
+  it("offers Reconnect and one settings action when GitHub needs attention", async () => {
+    oauthStatus("github", {
+      status: "available",
+      oauth_issue: "reauth_required",
+    });
+    listTools([githubTool()]);
+    render(<Integrations />);
+
+    const card = within(await findCard("GitHub"));
+    expect(
+      card.getByRole("button", { name: "Reconnect with GitHub" }),
+    ).toBeEnabled();
+    expect(
+      card.queryByRole("button", { name: "Edit tool settings" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(card.getByRole("button", { name: "Use access token" }));
+    expect(await screen.findByText("Service: github")).toBeInTheDocument();
     expect(mockOAuthConnect).not.toHaveBeenCalled();
   });
 

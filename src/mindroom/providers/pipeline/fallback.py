@@ -2,9 +2,13 @@
 
 The chain wraps the full request pipeline of each model, so every model keeps its own retries, media fallback,
 idle limit, and request log. A failure after the caller received output or a hosted tool committed is final, as is
-any failure another model would repeat (invalid request, context-window overflow, safeguard refusal, cancellation).
+any failure another model would repeat (invalid request, context-window overflow, enterprise DLP, cancellation).
 A failure that names when its limit resets moves that route to the end of the chain until then; an uncommitted
-``ProviderUnavailable`` failure without a reset hint cools that route down for a short default window.
+failure without a reset hint cools that route down for a short default window if the provider was unavailable or
+Codex's included usage was verified exhausted. Repeating model output does not need to affect the next request.
+A safeguard refusal never starts a cooldown. Within the same model loop, later requests prefer routes that have
+not refused, while keeping routes that have refused available as a last resort within their cooldown tier.
+Pre-send Codex exhaustion does not replace a pending safeguard refusal.
 """
 
 from __future__ import annotations
@@ -12,23 +16,36 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.llm.errors import (
     PROVIDER_LOGIN_REQUIRED,
+    SAFEGUARD_REFUSAL,
+    STREAM_DEGENERATE,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
+    ContextWindowExceeded,
+    ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
+    RequiredInputUnavailableError,
     fails_over,
 )
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     DeferredTools,
     ModelSelected,
+    ReasoningDelta,
+    ReasoningReset,
     ReportedUsage,
+    StreamProgress,
     StructuredOutput,
+    TextDelta,
+    ToolCallReady,
     TurnCompleted,
-    commits_attempt,
+    UsageReported,
     json_output_prompt,
 )
 from mindroom.logging_config import get_logger
@@ -37,10 +54,13 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import Set as AbstractSet
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["ChainModel", "clear_cooldowns_for_scope", "fallback_stream"]
+__all__ = ["ChainModel", "FallbackEligibility", "clear_cooldowns_for_scope", "fallback_stream"]
+
+type FallbackEligibility = Callable[[str], bool]
 
 logger = get_logger(__name__)
 
@@ -51,12 +71,13 @@ _UNAVAILABLE_COOLDOWN_SECONDS = 120.0
 
 @dataclass(frozen=True, slots=True)
 class ChainModel:
-    """One fallback model: its configured reference, context window, provider builder, and cooldown key."""
+    """A model eligible on the selected route, built lazily with a per-account cooldown key."""
 
     name: str
     context_window: int | None
     build: Callable[[], ModelProvider]
     cooldown_key: str
+    connection: str | None = None
 
 
 def _follows_fallback(messages: Sequence[Message]) -> bool:
@@ -73,17 +94,27 @@ def _primary_request(request: ModelRequest) -> ModelRequest:
     Keeps the primary's own ``native_compaction`` checkpoint intact: foreign Responses IDs and encrypted items are
     already rejected per message via ``meta.fallback_model``.
     """
-    return replace(request, portable_replay=True) if _follows_fallback(request.messages) else request
+    if _follows_fallback(request.messages):
+        return replace(request, portable_replay=True, refused_routes=None)
+    return replace(request, refused_routes=None) if request.refused_routes is not None else request
 
 
 def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest:
     """Return ``request`` without the state only the first model's route can replay."""
+    # A lazy fallback may require strict continuation. Durable peer input still follows the normal fit rules.
+    if (
+        request.optional_tail_id is not None
+        and not request.requires_optional_tail
+        and any(message.id == request.optional_tail_id and message.ephemeral for message in reversed(request.messages))
+    ):
+        request = request.without_optional_tail()
     return replace(
         request,
         native_compaction=None,
         portable_replay=True,
         strip_encrypted_replay=True,
         fallback_model=model_name,
+        refused_routes=None,
         retry_budget=None,
         prompt_hold=None,
         prompt_hold_pin=None,
@@ -117,9 +148,14 @@ def _with_structured_output_prompt(
 
 
 def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) -> None:
+    if _is_refusal(error):
+        return
     if (hint := error.retry_after_seconds) is not None and hint > 0:
         cooldown_seconds = hint
-    elif not committed and isinstance(error, ProviderUnavailable):
+    elif not committed and (
+        isinstance(error, CodexIncludedUsageExhausted)
+        or (isinstance(error, ProviderUnavailable) and error.code != STREAM_DEGENERATE)
+    ):
         cooldown_seconds = _UNAVAILABLE_COOLDOWN_SECONDS
     else:
         return
@@ -149,6 +185,7 @@ def _log_fallback(failure: tuple[str, ProviderError] | None, *, to_model: str) -
         to_model=to_model,
         error_type=type(error).__name__,
         error_code=error.code,
+        provider_code=redact_sensitive_text(error.provider_code, max_length=120) if error.provider_code else None,
         status_code=error.status_code,
         provider=error.provider,
         error=redact_sensitive_text(str(error), max_length=500),
@@ -164,7 +201,7 @@ async def _sendable(
     request: ModelRequest,
     *,
     primary_structured_output: StructuredOutput,
-) -> tuple[ModelProvider, ModelRequest] | None:
+) -> tuple[ModelProvider, ModelRequest] | Literal["context_window"] | None:
     """Return a fallback's provider and compatible request, or None when it cannot take the request.
 
     A fallback that cannot be built or sized, such as one whose SDK is missing, is skipped like one the request does
@@ -185,6 +222,11 @@ async def _sendable(
             to_mode=provider.capabilities.structured_output,
         )
         fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
+        if not fits and sent.optional_tail_id is not None and not sent.requires_optional_tail:
+            sent = sent.without_optional_tail()
+            fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
+    except ModelStageError:
+        raise
     except Exception as error:
         logger.warning(
             "model_fallback_skipped",
@@ -196,96 +238,202 @@ async def _sendable(
         return None
     if not fits:
         logger.warning("model_fallback_skipped", model=member.name, reason="context_window")
-        return None
+        return "context_window"
     return provider, sent
+
+
+def _check_terminal_context_rejection(event: TurnCompleted, provider: ModelProvider, usage: ReportedUsage) -> None:
+    """Handle an empty provider context stop like a raised context error, retaining the attempt's usage."""
+    message = event.message
+    if not event.context_window_exceeded or message.get_content_string().strip() or message.tool_calls:
+        return
+    if message.metrics.reported and (usage.pending is not None or usage.settled is None):
+        usage.observe(UsageReported(message.metrics, final=False))
+    msg = "Model stopped with model_context_window_exceeded before completing the response"
+    raise ContextWindowExceeded(msg, provider=provider.identity.provider, provider_code=event.raw_stop_reason)
+
+
+def _fallback_turn(event: TurnCompleted, model_name: str, *, omitted_optional_tail: bool) -> TurnCompleted:
+    meta = event.message.meta
+    event.message.meta = replace(meta, attempt_rewritten=True, fallback_model=model_name, request_identity=None)
+    return replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
 
 
 def _in_turn(
     primary: ChainModel,
     chain: Sequence[ChainModel],
-    *,
-    allow_fallback: Callable[[str], bool] | None,
+    refused_routes: AbstractSet[str] | None = None,
 ) -> list[ChainModel]:
-    """Return ``primary`` and eligible ``chain`` members in order, those cooling down after the rest."""
-    members = [primary, *(member for member in chain if allow_fallback is None or allow_fallback(member.name))]
+    """Keep configured order within each cooldown tier, with loop-local refusals last in that tier."""
+    members = [primary, *chain]
     now = time.monotonic()
-    cooling = [member for member in members if _COOLDOWN_UNTIL.get(member.cooldown_key, 0.0) > now]
-    if cooling:
-        logger.debug("model_fallback_cooldown", model=primary.name, cooling=[member.name for member in cooling])
-    return [member for member in members if member not in cooling] + cooling
+    cooling_keys = {member.cooldown_key for member in members if _COOLDOWN_UNTIL.get(member.cooldown_key, 0.0) > now}
+    demoted_keys = set(refused_routes) if refused_routes else set()
+    if cooling_keys:
+        cooling = [member.name for member in members if member.cooldown_key in cooling_keys]
+        logger.debug("model_fallback_cooldown", model=primary.name, cooling=cooling)
+    non_cooling_refusals = demoted_keys - cooling_keys
+    refused = [member.name for member in members if member.cooldown_key in non_cooling_refusals]
+    if refused:
+        logger.debug("model_fallback_sticky_refusal", model=primary.name, refused=refused)
+    return sorted(members, key=lambda m: (m.cooldown_key in cooling_keys, m.cooldown_key in demoted_keys))
 
 
-async def fallback_stream(  # noqa: C901 - one linear loop over attempts and their stream events
+def _is_refusal(error: ProviderError) -> bool:
+    return isinstance(error, ModelSafeguardRefusal) or error.code == SAFEGUARD_REFUSAL
+
+
+async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop over attempts and their stream events
     inner: ModelProvider,
     request: ModelRequest,
     *,
     model_name: str,
     chain: Sequence[ChainModel],
     cooldown_key: str,
-    allow_fallback: Callable[[str], bool] | None = None,
+    connection: str | None = None,
+    allow_fallback: FallbackEligibility | None = None,
 ) -> AsyncIterator[StreamEvent]:
-    """Stream ``request`` on ``inner`` (``model_name``), then on eligible ``chain`` members while models fail over.
+    """Stream ``request`` on ``inner`` for ``model_name``, then on eligible ``chain`` members while models fail over.
 
     With ``transient_retries="caller"`` (such as compaction summaries), retryable errors defer to the caller's retry
-    loop while non-retryable availability errors (quota, credentials) fail over immediately; ``"fallback"`` advances
-    immediately on retryable errors too. Warm-cache-only and native compaction requests use only the primary,
-    even if the cooldown would put another model first. Fallback turns are marked so later requests never reuse
-    foreign continuation or encrypted replay state.
+    loop. Warm-cache-only and native compaction requests use only the primary, regardless of cooldown or earlier
+    refusals. Other requests can carry loop-local refusal memory, demoting routes until they succeed again without
+    starting a global cooldown. Fallback turns are marked so later requests never reuse foreign continuation or
+    encrypted replay state. A context rejection before output excludes the route for a continuation whose new input
+    cannot be omitted.
     """
-    primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
+    if not request.overrides.allow_fallbacks:
+        events = inner.stream(_primary_request(request))
+        async with closing_async_stream(events):
+            async for event in events:
+                yield event
+        return
+
+    primary = ChainModel(model_name, None, lambda: inner, cooldown_key, connection)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
-    members = [primary] if pinned else _in_turn(primary, chain, allow_fallback=allow_fallback)
+    members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
     login_required_provider = None
+    login_required_connection = None
+    excluded_by_size = False
+    saw_reasoning = False
     for member in members:
         is_fallback = member is not primary
+        if is_fallback and allow_fallback is not None and not allow_fallback(member.name):
+            continue
         target = (
             await _sendable(member, request, primary_structured_output=inner.capabilities.structured_output)
             if is_fallback
             else (inner, _primary_request(request))
         )
-        if target is None:
+        if target is None or target == "context_window":
+            excluded_by_size |= target == "context_window"
             continue
         provider, sent = target
-        _log_fallback(failure, to_model=member.name)
-        committed = False
+        selected = ModelSelected(
+            identity=provider.identity,
+            model_name=member.name,
+            capabilities=provider.capabilities,
+            login_required_provider=login_required_provider if is_fallback else None,
+            login_required_connection=login_required_connection if is_fallback else None,
+        )
+        selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
+        committed_output = committed_tool = False
         usage = ReportedUsage()
         try:
-            yield ModelSelected(
-                identity=provider.identity,
-                model_name=member.name,
-                capabilities=provider.capabilities,
-                login_required_provider=login_required_provider if is_fallback else None,
-            )
             events = provider.stream(sent)
             async with closing_async_stream(events):
                 async for event in events:
+                    if selection:
+                        _log_fallback(failure, to_model=member.name)
+                        for transition in selection:
+                            yield transition
+                        selection = ()
+                        saw_reasoning = False
                     usage.observe(event)
-                    committed = committed or commits_attempt(event)
-                    if is_fallback and isinstance(event, TurnCompleted):
-                        event.message.meta = replace(
-                            event.message.meta,
-                            attempt_rewritten=True,
-                            fallback_model=member.name,
-                        )
-                    yield event
-        except ProviderError as error:
+                    if isinstance(event, TextDelta):
+                        committed_output |= bool(event.text)
+                    elif isinstance(event, StreamProgress):
+                        committed_output |= event.commits
+                    elif isinstance(event, ToolCallReady):
+                        committed_tool = True
+                    elif isinstance(event, ReasoningDelta):
+                        saw_reasoning |= bool(event.text)
+                    if (
+                        not pinned
+                        and sent.requires_optional_tail
+                        and not (committed_output or committed_tool)
+                        and isinstance(event, TurnCompleted)
+                    ):
+                        _check_terminal_context_rejection(event, provider, usage)
+                    if not is_fallback or not isinstance(event, TurnCompleted):
+                        yield event
+                        continue
+                    yield _fallback_turn(
+                        event,
+                        member.name,
+                        omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
+                    )
+        except (AIPolicyError, ProviderError) as error:
+            # A fallback denied before its first event never took over from the preceding route.
+            if isinstance(error, AIPolicyError) and is_fallback and selection:
+                continue
+            # A pre-send Codex denial can also come from the cooling primary.
+            if (
+                selection
+                and isinstance(error, CodexIncludedUsageExhausted)
+                and failure is not None
+                and _is_refusal(failure[1])
+            ):
+                _remember_reset(member.cooldown_key, error)
+                if saw_reasoning:
+                    yield ReasoningReset()
+                    saw_reasoning = False
+                continue
+            if selection:
+                _log_fallback(failure, to_model=member.name)
+                for transition in selection:
+                    yield transition
+                saw_reasoning = False
+            if isinstance(error, AIPolicyError):
+                raise
+            # Local tool calls are only executed once a completed turn accepts them.
+            refusal = _is_refusal(error)
+            committed = committed_output or (committed_tool and not refusal)
+            if isinstance(error, ModelSafeguardRefusal) and error.usage.reported and usage.received is None:
+                yield UsageReported(error.usage)
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
-            can_fail_over = not pinned and fails_over(error) and not defer_transient
+            rejects_required_input = request.requires_optional_tail and isinstance(error, ContextWindowExceeded)
+            can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))
             if can_fail_over:
                 _remember_reset(member.cooldown_key, error, committed=committed)
             if committed or not can_fail_over:
                 raise
+            if refusal and request.refused_routes is not None:
+                request.refused_routes.add(member.cooldown_key)
+            excluded_by_size |= rejects_required_input
             failure = (member.name, error)
-            if isinstance(error, AuthenticationFailed) and error.code == PROVIDER_LOGIN_REQUIRED:
-                login_required_provider = login_required_provider or error.provider
+            if (
+                login_required_provider is None
+                and isinstance(error, AuthenticationFailed)
+                and error.code == PROVIDER_LOGIN_REQUIRED
+            ):
+                login_required_provider = error.provider
+                login_required_connection = member.connection
         else:
             _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
+            if not pinned and request.refused_routes is not None:
+                request.refused_routes.discard(member.cooldown_key)
             return
         if (report := usage.settle()) is not None:
             yield report
-    # The request's own model is never skipped, so a failure ends the chain.
+    # The request's own model is skipped only after another route failed, so a failure ends the chain.
     assert failure is not None
+    if request.requires_optional_tail and excluded_by_size:
+        if saw_reasoning:
+            yield ReasoningReset()
+        msg = "No model route could serve the continuation with its required input."
+        raise RequiredInputUnavailableError(msg) from failure[1]
     raise failure[1]

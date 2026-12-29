@@ -16,7 +16,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools
-from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, delegation_outcome
+from mindroom.delegation.background import _job_acknowledgers, delegation_outcome
 from mindroom.delegation.state import DelegationChild
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.history.run_checkpoint import checkpoint_hooks
@@ -43,6 +43,7 @@ from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import AdaptedToolkit
+from mindroom.workflow_constants import JOB_ACKNOWLEDGED_BY_KEY
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.scripted_agent_helpers import ProcessCrash
@@ -165,14 +166,16 @@ async def test_interrupted_unconfirmed_result_is_retrieved_after_runtime_reconst
             storage_factory=unavailable_storage,
         )
 
+        prompt = "Retrieve retained work"
+
         async def interrupted_attempt(
             _run: TurnRunState,
-            state: TurnContinuationRunState,
+            _state: TurnContinuationRunState,
         ) -> AsyncIterator[AttemptResolved]:
             response = await run_job_turn(
                 controls,
                 interrupted_model,
-                state.active_prompt,
+                prompt,
                 run_id="interrupted",
                 session_id=context.session_id,
                 store=interrupted_storage,
@@ -190,7 +193,7 @@ async def test_interrupted_unconfirmed_result_is_retrieved_after_runtime_reconst
             interrupted_task = asyncio.create_task(
                 _drive_jobs_turn(
                     interrupted_attempt,
-                    prompt="Retrieve retained work",
+                    prompt=prompt,
                     load_scope=lambda: crash_scope,
                     entity_label="leader",
                     session_id=context.session_id,
@@ -402,7 +405,7 @@ async def test_crash_after_checkpoint_preserves_mid_turn_consumption_across_rest
 
         deleg = await lookup(restored, "deleg-1", owner=owner, depth=0)
         assert deleg.consumed
-        assert deleg.adapter[ACKNOWLEDGED_BY] == "scheduled-run"
+        assert deleg.adapter[JOB_ACKNOWLEDGED_BY_KEY] == "scheduled-run"
         assert restored.retained_jobs() == ()
         assert _job_acknowledgers(await restored.delegation_jobs(("deleg-1",))) == {"deleg-1": "scheduled-run"}
 

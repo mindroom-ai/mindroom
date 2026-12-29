@@ -19,7 +19,7 @@ from mindroom.tool_system.tool_function import ToolValue
 from mindroom.worker_computer import mcp_provider
 from mindroom.worker_computer.mcp_catalog import browser_mcp_catalog
 from mindroom.worker_computer.mcp_provider import WorkerBrowserMCP
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 _OUTPUT_FUNCTIONS = [
     "browser_console_messages",

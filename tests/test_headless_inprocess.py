@@ -414,7 +414,7 @@ async def test_workflow_direct_tools_and_agent_nodes_share_the_detached_grants(
 from mindroom.workflow import agent, tool
 
 def main(args):
-    return [tool('workspace_api', 'workspace_read'), agent('Read', agent='helper', minimal=True)]
+    return [tool('workspace_api', 'workspace_read'), agent('Read', agent_name='helper', minimal=True)]
 """,
     )
     assert result.state == WorkflowRunState.COMPLETED, result.error

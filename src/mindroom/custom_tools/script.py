@@ -9,6 +9,7 @@ from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.script_runs.manager import ScriptRunLimits, ScriptRunManagerError
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.settings import ToolConfigOverrideError, validate_script_allowed_tools
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
@@ -43,8 +44,8 @@ class ScriptTools(Toolkit):
         max_tool_calls_per_minute: int = 30,
         max_runtime_hours: float = 24,
     ) -> None:
-        self.limits = ScriptRunLimits(
-            allowed_tools=_normalized_allowed_tools(allowed_tools),
+        self._allowed_tools = allowed_tools
+        self._limits = ScriptRunLimits(
             max_concurrent_runs=max_concurrent_runs,
             max_tool_calls_per_minute=max_tool_calls_per_minute,
             max_runtime_hours=max_runtime_hours,
@@ -53,6 +54,12 @@ class ScriptTools(Toolkit):
             name="script",
             tools=[self.script_read, self.script_write],
         )
+
+    @property
+    def limits(self) -> ScriptRunLimits:
+        """Resolve the allowlist for launch without affecting inspection or cancellation."""
+        names = validate_script_allowed_tools(self._allowed_tools)
+        return replace(self._limits, allowed_tools=tuple(dict.fromkeys(names or ())) or None)
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Omit unused meta-schema fields on fast script status queries and small control responses."""
@@ -161,7 +168,7 @@ class ScriptTools(Toolkit):
                 return _payload("ok", action="run", run=_public_run(run))
             run = await manager.cancel(context, run_id=resolved_run_id, force=False if force is None else force)
             return _payload("ok", action="cancel", run=_public_run(run))
-        except ScriptRunManagerError as exc:
+        except (ScriptRunManagerError, ToolConfigOverrideError) as exc:
             return _payload("error", message=str(exc))
 
 
@@ -203,8 +210,3 @@ def _public_run(run: ScriptRunRecord) -> dict[str, object]:
         "max_runtime_seconds": run.max_runtime_seconds,
         "grants": [{"toolkit_name": grant.toolkit_name, "function_name": grant.function_name} for grant in run.grants],
     }
-
-
-def _normalized_allowed_tools(allowed_tools: list[str] | None) -> tuple[str, ...] | None:
-    normalized = (name.strip() for name in allowed_tools or ())
-    return tuple(dict.fromkeys(name for name in normalized if name)) or None

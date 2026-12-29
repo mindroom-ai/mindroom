@@ -33,15 +33,15 @@ from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    plant_workspace_entry,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.plugins import plant_workspace_entry
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -958,7 +958,7 @@ def test_list_templates_examines_only_the_first_workspace_entries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """However many entries worker code plants, one listing examines a bounded number of them."""
-    monkeypatch.setattr(skills_module, "_MAX_WORKSPACE_SKILL_SCANNED_ENTRIES", 4)
+    monkeypatch.setattr(skills_module, "_MAX_SKILL_SCANNED_ENTRIES", 4)
     config = _config(tmp_path)
     tool = _todo(config)
     for index in range(10):
@@ -1000,7 +1000,7 @@ def test_list_templates_hides_builtins_that_unlisted_workspace_templates_replace
     tool = _todo(config)
     if unlisted == "unscanned":
         # The entry scan stops before reaching the template, as when worker code fills the window with other entries.
-        monkeypatch.setattr(skills_module, "_MAX_WORKSPACE_SKILL_SCANNED_ENTRIES", 0)
+        monkeypatch.setattr(skills_module, "_MAX_SKILL_SCANNED_ENTRIES", 0)
         _write_workspace_template(config, "mindroom-dev", _template_text("mindroom-dev", "  - title: Workspace todo\n"))
     else:
         _write_workspace_template(config, "mindroom-dev", 'name: mindroom-dev\nversion: "1"\ntodos: [\n')

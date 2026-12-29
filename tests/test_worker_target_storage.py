@@ -16,7 +16,7 @@ from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement
-from tests.conftest import bind_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -144,6 +144,11 @@ _MALFORMED: dict[str, Callable[[dict[str, Any]], object]] = {
     "an unknown identity channel": lambda stored: _identity(stored, channel="email"),
     "an unknown identity field": lambda stored: _identity(stored, extra=None),
     "a placement that is not an object": lambda stored: {**stored, "placement": "c" * 32},
+    "thread without a resolved root": lambda stored: _identity(
+        {**stored, "placement": {"thread": True}},
+        resolved_thread_id=None,
+    ),
+    "thread with a supplied key": lambda stored: {**stored, "placement": {"thread": True, "key": "another"}},
     "an unknown placement field": lambda stored: _placement(stored, extra=None),
     "a subagent ID that is not one": lambda stored: _placement(stored, subagent_id="C" * 32),
     "an unknown resource profile": lambda stored: _placement(stored, resource_profile="huge"),

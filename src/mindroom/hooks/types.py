@@ -37,6 +37,8 @@ __all__ = [
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_AFTER_ANSWER",
+    "EVENT_TURN_BEFORE_REQUEST",
     "EVENT_TURN_ENDED",
     "EVENT_TURN_PAUSED",
     "EVENT_TURN_RESOLVE_PLAN",
@@ -50,11 +52,14 @@ __all__ = [
     "HookCallback",
     "HookMatrixAdmin",
     "HookMessageSender",
+    "HookRoomStateEventsQuerier",
     "HookRoomStatePutter",
     "HookRoomStateQuerier",
+    "HookRoomStateSnapshotQuerier",
     "HookScope",
     "ModelSelectionSource",
     "RegisteredHook",
+    "RoomStateEvent",
     "TurnAgentMode",
     "TurnOutcome",
     "TurnPlan",
@@ -92,6 +97,8 @@ EVENT_TOOL_RESULT_TRANSFORM = "tool:result_transform"
 EVENT_TOOL_ENVIRONMENT = "tool:environment"
 EVENT_CONTACT_BEFORE_SEND = "contact:before_send"
 EVENT_JUDGMENT_COMPLETED = "judgment:completed"
+EVENT_TURN_BEFORE_REQUEST = "turn:before_request"
+EVENT_TURN_AFTER_ANSWER = "turn:after_answer"
 EVENT_TURN_RESOLVE_PLAN = "turn:resolve_plan"
 EVENT_TURN_STARTED = "turn:started"
 EVENT_TURN_PAUSED = "turn:paused"
@@ -126,6 +133,8 @@ _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
     EVENT_TOOL_ENVIRONMENT: 200,
     EVENT_CONTACT_BEFORE_SEND: 10000,
     EVENT_JUDGMENT_COMPLETED: 500,
+    EVENT_TURN_BEFORE_REQUEST: 30000,
+    EVENT_TURN_AFTER_ANSWER: 30000,
     EVENT_TURN_RESOLVE_PLAN: 250,
     EVENT_TURN_STARTED: 2000,
     EVENT_TURN_PAUSED: 3000,
@@ -323,6 +332,23 @@ class HookMatrixAdmin(Protocol):
         """Write one room state event."""
 
 
+@dataclass(frozen=True, slots=True)
+class RoomStateEvent:
+    """Matrix room state with its homeserver-supplied sender and optional event metadata."""
+
+    event_type: str
+    state_key: str
+    sender: str
+    content: dict[str, Any]
+    event_id: str | None = None
+    origin_server_ts: int | None = None
+
+
+type HookRoomStateEventsQuerier = Callable[[str, str], Awaitable[dict[str, RoomStateEvent] | None]]
+type HookRoomStateSnapshotQuerier = Callable[
+    [str, tuple[str, ...]],
+    Awaitable[dict[str, dict[str, RoomStateEvent]] | None],
+]
 type HookRoomStateQuerier = Callable[
     [str, str, str | None],
     Awaitable[dict[str, Any] | None],
@@ -375,10 +401,10 @@ def default_timeout_ms_for_event(event_name: str) -> int:
     return _DEFAULT_EVENT_TIMEOUT_MS.get(event_name, _DEFAULT_CUSTOM_EVENT_TIMEOUT_MS)
 
 
-def validate_event_name(event_name: str) -> str:
-    """Validate one hook event name and return the normalized value."""
+def validate_event_name(event_name: str, *, allow_builtin: bool = True) -> str:
+    """Validate and normalize a hook name, allowing only custom names when emitting a custom event."""
     normalized = event_name.strip()
-    if normalized in BUILTIN_EVENT_NAMES:
+    if allow_builtin and normalized in BUILTIN_EVENT_NAMES:
         return normalized
     if not _EVENT_NAME_PATTERN.fullmatch(normalized):
         msg = f"Invalid hook event name: {event_name!r}"

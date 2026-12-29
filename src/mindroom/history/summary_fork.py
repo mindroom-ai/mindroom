@@ -1,10 +1,8 @@
-"""Cache-warm fork compaction eligibility, prompt construction, basis verification, and frame memoization."""
+"""Cache-warm fork compaction eligibility, prompt construction, and basis verification."""
 
 from __future__ import annotations
 
-import threading
 import time
-from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -12,31 +10,22 @@ from mindroom.history.policy import fork_input_limit_tokens
 from mindroom.history.request_messages import request_layout, scope_history_messages
 from mindroom.history.summary_message import compaction_summary_text, is_scope_summary
 from mindroom.history.types import replayed_summary_text
-from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.errors import WarmCacheUnavailableError
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, render_transient_context
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import is_v2_stamp, message_digest
 from mindroom.native_compaction import checkpoint_items
+from mindroom.providers.names import is_unpinned_openrouter_route
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
-    from pathlib import Path
 
     from mindroom.history.request_size import RequestSizer
     from mindroom.history.types import HistoryScope, ScopeSummary
     from mindroom.llm.prompt_cache import PromptCacheReason
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
-
-type WarmFrameKey = tuple[Path, str, str]
-
-_MAX_WARM_FRAMES = 256
-_DEFAULT_ON_SEND = ModelRequest(messages=()).on_send
-
-_WARM_FRAMES_LOCK = threading.Lock()
-_WARM_FRAMES: OrderedDict[WarmFrameKey, tuple[ModelRequest, tuple[Message, ...]]] = OrderedDict()
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,62 +44,6 @@ class SummaryFork:
     def input_limit_tokens(self) -> int:
         """Return the input budget of the warm model after reserve and sizing safety margin."""
         return fork_input_limit_tokens(self.context_window, self.reserve_tokens)
-
-
-def warm_frame_key(storage_path: Path, scope: HistoryScope, session_id: str) -> WarmFrameKey:
-    """Return the warm-frame lookup key for one scope session."""
-    return (storage_path, scope.key, session_id)
-
-
-def remember_fork_frame(
-    key: WarmFrameKey,
-    request: ModelRequest,
-    system_messages: Sequence[Message] | None = None,
-) -> None:
-    """Store a message-free request template and leading system messages for live ``/compact``.
-
-    When ``system_messages`` is omitted, extracts leading ``role == "system"`` messages from ``request.messages``.
-    """
-    if system_messages is None:
-        leading = next((i for i, msg in enumerate(request.messages) if msg.role != "system"), len(request.messages))
-        system = tuple(request.messages[:leading])
-    else:
-        system = tuple(system_messages)
-    clean = replace(
-        request,
-        messages=(),
-        retry_budget=None,
-        on_send=_DEFAULT_ON_SEND,
-        prompt_hold_pin=None,
-        provider_call_sink=None,
-    )
-    with _WARM_FRAMES_LOCK:
-        _WARM_FRAMES[key] = (clean, system)
-        _WARM_FRAMES.move_to_end(key)
-        while len(_WARM_FRAMES) > _MAX_WARM_FRAMES:
-            _WARM_FRAMES.popitem(last=False)
-
-
-def has_fork_frame(key: WarmFrameKey) -> bool:
-    """Check whether a frame exists without refreshing its eviction order."""
-    with _WARM_FRAMES_LOCK:
-        return key in _WARM_FRAMES
-
-
-def lookup_fork_frame(key: WarmFrameKey) -> tuple[ModelRequest, tuple[Message, ...]] | None:
-    """Return ``(template, system_messages)`` for ``key`` when present."""
-    with _WARM_FRAMES_LOCK:
-        entry = _WARM_FRAMES.get(key)
-        if entry is None:
-            return None
-        _WARM_FRAMES.move_to_end(key)
-        return entry
-
-
-def _clear_fork_frames() -> None:
-    """Drop all remembered fork frames."""
-    with _WARM_FRAMES_LOCK:
-        _WARM_FRAMES.clear()
 
 
 def build_scope_fork(
@@ -290,12 +223,16 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
     hold_pin = list(base.prompt_hold_pin or ()) if base.prompt_hold is not None else None
     return replace(
         base,
+        messages=tuple(message for message in base.messages if not message.ephemeral),
         overrides=replace(
             base.overrides,
             transient_retries="caller",
+            allow_fallbacks=False,
             warm_cache_only=base.overrides.warm_cache_only or warm_only,
         ),
         prompt_hold_pin=hold_pin,
+        refused_routes=None,
+        rejected_inline_files=None,
         retry_budget=None,
     )
 
@@ -310,8 +247,10 @@ def pin_warm_dispatch(
     answer = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
     if answer.meta.fallback_model is not None or answering_identity(answer, model.identity) != model.identity:
         return None, "different_model"
-    context = answer.metrics.context
-    if context is not None and not (context.cache_read_tokens or context.cache_write_tokens):
+    # Aggregate counts cannot size the context, but zero cache activity still rules out a warm fork.
+    usage = answer.metrics
+    cache = usage.tokens if usage.context_unavailable else usage.context
+    if cache is not None and not (cache.cache_read_tokens or cache.cache_write_tokens):
         return None, "cache_not_populated"
     policy = model.capabilities.prompt_cache
     activity = prompt_activity_window(answer)
@@ -335,12 +274,7 @@ def pin_warm_dispatch(
             raise WarmCacheUnavailableError(reason)
         # OpenRouter can select a different model independently of MindRoom's fallback chain.
         model_id = model.identity.id
-        if (
-            body.get("model", model_id) != model_id
-            or model_id.startswith("openrouter/")
-            or "@preset/" in model_id
-            or any(key in body for key in ("models", "fallbacks", "route", "preset"))
-        ):
+        if body.get("model", model_id) != model_id or is_unpinned_openrouter_route(model_id, body):
             reason = "model_not_pinned"
             raise WarmCacheUnavailableError(reason)
         await request.on_send(body)
@@ -368,14 +302,9 @@ def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
 
 __all__ = [
     "SummaryFork",
-    "WarmFrameKey",
     "build_scope_fork",
     "compaction_fork_request",
-    "has_fork_frame",
     "holds_fold_basis",
-    "lookup_fork_frame",
     "pin_warm_dispatch",
     "prepare_fork_request",
-    "remember_fork_frame",
-    "warm_frame_key",
 ]

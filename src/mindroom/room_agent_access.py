@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.plugin_http import RoomPower
     from mindroom.tool_system.agent_tools import AgentTools
+    from mindroom.tool_system.placement import ToolPlacement
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
 __all__ = [
@@ -112,9 +113,16 @@ def _agent_user_ids(room_id: str, config: Config, runtime_paths: RuntimePaths) -
     return user_ids
 
 
-async def joined_room_members(connection: HTTPConnection, user_id: str, room_id: str) -> Mapping[str, str | None]:
-    """Return the authoritative joined roster, only to a user who belongs to it."""
-    read_members = ensure_app_state(connection.app).room_members
+async def joined_room_members(
+    connection: HTTPConnection,
+    user_id: str,
+    room_id: str,
+    *,
+    for_listing: bool = False,
+) -> Mapping[str, str | None]:
+    """Return the authoritative joined roster to a member, skipping crypto refresh for listings."""
+    state = ensure_app_state(connection.app)
+    read_members = state.room_members_for_listing if for_listing else state.room_members
     if read_members is None:
         raise HTTPException(503, "Room membership is unavailable.")
     members = await read_members(room_id)
@@ -251,17 +259,21 @@ class AgentWorkspace:
 def _toolkit_host(
     agent_tools: AgentTools,
     tool_name: str,
-    runtime_paths: RuntimePaths,
-) -> Literal["primary", "workspace_worker", "scratch_worker"]:
+    placement: ToolPlacement,
+) -> Literal["primary", "workspace_worker", "scratch_worker"] | None:
     """Return where the agent's calls of ``tool_name`` run, as its turns place them.
 
     ``primary`` is the primary process; ``workspace_worker`` a worker that mounts the agent's workspace: a dedicated
     Docker or Kubernetes worker, or the shared ``static_runner`` where ``MINDROOM_STATIC_RUNNER_AGENT_STORAGE`` says it
     mounts the agents' storage; ``scratch_worker`` the shared runner otherwise, which sees only its own storage.
+    None means scratch mode excludes that ordinary toolkit.
     """
-    if not agent_tools.runs_in_worker(tool_name, tool_placement(runtime_paths, agent_tools.tools)):
+    routed = agent_tools.ordinary_tool_route(tool_name, placement)
+    if routed is None:
+        return None
+    if not routed:
         return "primary"
-    if worker_mounts_agent_workspace(runtime_paths):
+    if worker_mounts_agent_workspace(placement.runtime_paths):
         return "workspace_worker"
     return "scratch_worker"
 
@@ -281,6 +293,7 @@ def _workspace(
     workspace = storage.workspace(config, runtime_paths)
     tools = config_plugins(config, runtime_paths).tools
     agent_tools = resolve_agent_tools(config, name, tools)
+    placement = tool_placement(runtime_paths, tools)
     # Each toolkit's settings, as the agent's turn builds it, decide which of its functions it offers, and its
     # declarations whether one of them writes files or runs code.
     path_toolkits: dict[str, bool] = {}
@@ -292,15 +305,18 @@ def _workspace(
         # Code a toolkit runs works in the workspace whatever paths the toolkit takes.
         if metadata is None or (metadata.file_access is ToolFileAccess.NONE and not metadata.executes_code):
             continue
+        host = _toolkit_host(agent_tools, entry.name, placement)
+        if host is None:
+            continue
         # A toolkit whose functions only its build could tell offers what it builds.
         functions, writes = agent_tools.functions_for(entry, runtime_paths, storage.execution.worker_target)
         if functions is not None and not functions:
             continue
         # On a runner that sees only its own storage, a toolkit writes there, not in the workspace.
-        path_toolkits[entry.name] = writes and _toolkit_host(agent_tools, entry.name, runtime_paths) != "scratch_worker"
+        path_toolkits[entry.name] = writes and host != "scratch_worker"
     # A terminal runs only beside a worker's shell commands (its only function); people type in it where that worker
     # sees the workspace, and get it only as far as the agent's config allows.
-    shell = _toolkit_host(agent_tools, "shell", runtime_paths) if "shell" in path_toolkits else None
+    shell = _toolkit_host(agent_tools, "shell", placement) if "shell" in path_toolkits else None
     terminal = config.agents[name].terminals
     if shell in (None, "primary"):
         terminal = "none"

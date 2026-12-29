@@ -146,6 +146,7 @@ async def _load_service_statuses_for_target(
                 request,
                 oauth.dashboard_oauth_context(request, provider.id, agent_name=target.agent_name),
                 refresh=False,
+                offer_client_setup=True,
             ),
             reuse_target=lambda provider: _oauth_reuse_target(request, target, worker_target, provider),
         )
@@ -346,7 +347,7 @@ async def connect_service_account(
     broker never uses a requester's own account unless the service opts in.
     """
     *_scope, provider = _config_service_provider(request, name, agent_name, connecting=True)
-    return await oauth.start_connect(request, provider.id, agent_name=agent_name)
+    return await oauth.start_connect(request, provider.id, agent_name=agent_name, egress_flow=True)
 
 
 @router.post("/services/{name}/disconnect")

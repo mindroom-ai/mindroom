@@ -15,7 +15,7 @@ from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.typing import typing_indicator
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
-from tests.conftest import TEST_ACCESS_TOKEN
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -115,7 +115,6 @@ async def test_process_shutdown_releases_typing_without_new_matrix_request() -> 
     task = inbox.track_inbox_response(
         hold_typing(),
         name="test_process_shutdown_typing",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(entered.wait(), timeout=1.0)

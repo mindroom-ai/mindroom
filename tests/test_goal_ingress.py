@@ -1,4 +1,4 @@
-"""The goal modifier is recognized without rewriting a human source or becoming a command."""
+"""Recognize goal commands and model-bearing tasks without rewriting human sources."""
 
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ from mindroom.dispatch_source import (
 )
 from mindroom.turn_record import SourceDisposition
 from mindroom.turns.facts import IngressFacts, source_disposition_for
-from tests.conftest import drain_coalescing
 from tests.fakes.scripted_model import answer, calls, tool_call
+from tests.support.turn_inputs import drain_coalescing
 from tests.test_reply_endings_characterization import _SOURCE, _dispatch_room_message, _turn
 
 if TYPE_CHECKING:
@@ -43,6 +43,7 @@ _NAMES = ("Research Expert", "Research", "Code")
         (" !goal inspect this  ", SourceDisposition.GOAL),
         ("  /goal  ", SourceDisposition.GOAL_USAGE),
         ("!goal", SourceDisposition.GOAL_USAGE),
+        ("/goal edit foo", SourceDisposition.GOAL_USAGE),
         ("@Code /goal\n\t", SourceDisposition.GOAL_USAGE),
         ("/goalkeeper", None),
         ("/goal/task", None),
@@ -57,12 +58,12 @@ _NAMES = ("Research Expert", "Research", "Code")
 def test_goal_invocation(message: str, expected: SourceDisposition | None) -> None:
     """Recognize a full modifier token after any known mentions and the voice prefix."""
     assert source_disposition_for(replace(_HUMAN, mention_names=_NAMES), message) is expected
-    if expected is not None:
+    if expected is SourceDisposition.GOAL:
         assert command_parser.parse(message, _NAMES) is None
 
 
-def test_goal_is_documented_without_being_a_command() -> None:
-    """Help advertises the modifier without registering a command."""
+def test_builtin_goal_command_is_documented() -> None:
+    """Help advertises the built-in command and its completion tool."""
     assert "/goal <task>" in get_command_help()
     assert "complete_goal" in get_command_help("goal")
 
@@ -73,7 +74,9 @@ def test_goal_is_documented_without_being_a_command() -> None:
 )
 def test_human_source_can_request_goal(kind: str) -> None:
     """All authored input modalities use the same modifier."""
-    assert source_disposition_for(replace(_HUMAN, source_kind=kind), "/goal inspect") is SourceDisposition.GOAL
+    facts = replace(_HUMAN, source_kind=kind)
+    assert source_disposition_for(facts, "/goal inspect") is SourceDisposition.GOAL
+    assert source_disposition_for(facts, "/goal clear") is SourceDisposition.GOAL_USAGE
 
 
 @pytest.mark.parametrize(
@@ -105,7 +108,7 @@ async def test_model_sees_authored_goal_verbatim(tmp_path: Path, monkeypatch: py
         monkeypatch,
         streaming=False,
         seed_source=False,
-        scripts={"default": [calls(tool_call("complete_goal", "finish")), answer("Done.")]},
+        scripts={"default": [calls(tool_call("complete_goal", "finish", status="achieved")), answer("Done.")]},
     )
     await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": task})
     await drain_coalescing(turn.bot)

@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from mindroom.bot import AgentBot
-from mindroom.constants import STREAM_STATUS_KEY, STREAM_STATUS_PENDING
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.final_delivery import Failed, FailureCause, FinalDeliveryOutcome, TurnProgress
 from mindroom.matrix.client_delivery import (
@@ -18,6 +17,7 @@ from mindroom.matrix.client_delivery import (
     MatrixDeliveryFailureKind,
     MatrixSendOutcome,
 )
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_PENDING
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
 from mindroom.reply_presentation import decode_presentation, render_body
@@ -32,14 +32,11 @@ from tests.ai_user_id_helpers import (
     _set_gateway_method,
 )
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import (
-    _make_room_get_event_response,
-    bind_runtime_paths,
-    patch_response_runner_module,
-    unwrap_extracted_collaborator,
-)
 from tests.reply_span_helpers import seed_finished_reply
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, attempt_in_place
+from tests.runtime_fixture_helpers import _make_room_get_event_response, bind_runtime_paths
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

@@ -20,7 +20,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
@@ -86,7 +86,6 @@ class Harness:
         self.monkeypatch.setattr(tool_module, "send_invite_mail", send)
         self.monkeypatch.setattr(tool_module, "smtp_configured", lambda _paths: self.smtp)
         self.monkeypatch.setattr(tool_module, "get_room_name", AsyncMock(return_value="Project"))
-        self.monkeypatch.setattr(tool_module, "room_encryption_enabled", AsyncMock(return_value=False))
         self.monkeypatch.setattr(tool_module, "refused_room_kind", AsyncMock(return_value=None))
 
     async def call(self, function: str, requester: str, *args: str, room_id: str = ROOM) -> str:

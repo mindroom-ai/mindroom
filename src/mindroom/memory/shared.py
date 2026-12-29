@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from asyncio import AbstractEventLoop
     from pathlib import Path
 
 __all__ = [
@@ -22,6 +24,7 @@ __all__ = [
     "MemoryResult",
     "MemorySearchOutcome",
     "ScopedMemoryCrud",
+    "daily_memory_refresh_loop",
     "new_memory_id",
 ]
 
@@ -112,8 +115,15 @@ class MemoryEntrypointContext:
 FILE_MEMORY_ENTRYPOINT = "MEMORY.md"
 FILE_MEMORY_ENTRYPOINT_HEADER = "# Memory"
 FILE_MEMORY_DAILY_DIR = "memory"
-FILE_MEMORY_ENTRY_PATTERN = re.compile(r"^- \[id=(?P<id>[^\]]+)\]\s*(?P<memory>.+?)\s*$")
+# Lock in the last non-whitespace character on the line. For an all-whitespace
+# body, the old lazy group captured the last character other than a newline.
+FILE_MEMORY_ENTRY_PATTERN = re.compile(
+    r"^- \[id=(?P<id>[^\]]++)\]\s*(?P<memory>(?=\S)(?>.*\S)|[^\n](?=\n*+\Z))\s*+\Z",
+)
 FILE_MEMORY_PATH_ID_PATTERN = re.compile(r"^file:(?P<path>[^:]+):(?P<line>\d+)$")
+
+# An off-loop daily append uses its caller's loop to schedule semantic refresh.
+daily_memory_refresh_loop: ContextVar[AbstractEventLoop | None] = ContextVar("daily_memory_refresh_loop", default=None)
 
 
 def new_memory_id() -> str:

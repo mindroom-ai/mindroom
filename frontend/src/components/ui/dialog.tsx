@@ -3,12 +3,13 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { scopedPortal } from "./portal-scope";
 
 const Dialog = DialogPrimitive.Root;
 
 const DialogTrigger = DialogPrimitive.Trigger;
 
-const DialogPortal = DialogPrimitive.Portal;
+const DialogPortal = scopedPortal(DialogPrimitive.Portal);
 
 const DialogClose = DialogPrimitive.Close;
 
@@ -29,10 +30,19 @@ DialogOverlay.displayName = DialogPrimitive.Overlay.displayName;
 
 const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>
+  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
+    closeLabel?: string;
+  }
 >(
   (
-    { className, children, onOpenAutoFocus, onCloseAutoFocus, ...props },
+    {
+      className,
+      children,
+      onOpenAutoFocus,
+      onCloseAutoFocus,
+      closeLabel = "Close",
+      ...props
+    },
     ref,
   ) => {
     // Radix gives focus back only to a DialogTrigger, which a dialog opened from
@@ -64,9 +74,9 @@ const DialogContent = React.forwardRef<
           {...props}
         >
           {children}
-          <DialogPrimitive.Close className="absolute right-1 top-1 inline-flex h-11 w-11 items-center justify-center rounded-md opacity-70 ring-offset-background transition-opacity hover:bg-secondary hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none">
+          <DialogPrimitive.Close className="absolute end-1 top-1 inline-flex h-11 w-11 items-center justify-center rounded-md opacity-70 ring-offset-background transition-opacity hover:bg-secondary hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none">
             <X className="h-4 w-4" />
-            <span className="sr-only">Close</span>
+            <span className="sr-only">{closeLabel}</span>
           </DialogPrimitive.Close>
         </DialogPrimitive.Content>
       </DialogPortal>
@@ -83,7 +93,7 @@ const DialogHeader = ({
     className={cn(
       "flex flex-col space-y-1.5 text-center sm:text-left",
       className,
-      "pr-12",
+      "pe-12",
     )}
     {...props}
   />

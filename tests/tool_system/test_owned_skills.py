@@ -12,13 +12,11 @@ import pytest
 import mindroom.tool_system.skills as skills_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import resolve_runtime_paths
 from mindroom.tool_system.invocation import ToolArgumentError, ToolCallContext, execute_tool_call, parse_tool_arguments
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.skills import (
     SKILL_FUNCTION_NAMES,
     SkillsToolkit,
-    _configured_skill_file,
     build_skills_toolkit,
 )
 from mindroom.tool_system.tool_access import tool_definition
@@ -57,14 +55,11 @@ def _build(
     configured: list[str] | None = None,
     output_files: bool = False,
 ) -> SkillsToolkit:
-    storage = tmp_path / "storage"
     config = Config(agents={AGENT_NAME: AgentConfig(display_name="Assistant", role="", skills=configured or [])})
-    runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=storage, process_env={})
     with patch.object(skills_module, "default_skill_roots", return_value=[tmp_path / "global"]):
         toolkit = build_skills_toolkit(
             AGENT_NAME,
             config,
-            runtime_paths,
             workspace_root=_workspace(tmp_path),
             output_file_policy=ToolOutputFilePolicy(workspace_root=_workspace(tmp_path)) if output_files else None,
             plugin_skill_roots=(),
@@ -124,7 +119,7 @@ def test_the_prompt_block_equals_the_prompt_golden(tmp_path: Path) -> None:
 
 
 def test_the_prompt_block_names_no_scripts_or_references(tmp_path: Path) -> None:
-    """A skill's files are listed by ``skill(action="instructions", ...)``, so a new file leaves the system prompt unchanged."""
+    """A skill's files are listed by ``skill(name=...)``, so a new file leaves the system prompt unchanged."""
     skills_root = _workspace(tmp_path) / "skills"
     tooling = _write_skill(skills_root, "tooling", "Uses scripts.")
     _write_file(tooling / "scripts" / "run.sh", "#!/bin/sh\n")
@@ -167,7 +162,7 @@ def _functions(toolkit: SkillsToolkit) -> dict[str, ToolFunction]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("workspace_skill", [True, False], ids=["workspace", "configured"])
 async def test_scripts_are_read_and_never_run(tmp_path: Path, workspace_skill: bool) -> None:
-    """skill(action="script") returns a listed script's text, and a call that asks to run it fails without running it."""
+    """skill(name, path) returns a script's text, and a call that asks to run it fails without running it."""
     root = _workspace(tmp_path) / "skills" if workspace_skill else tmp_path / "global"
     skill_dir = _write_skill(root, "scripted", "Scripted skill")
     marker = tmp_path / "script-ran"
@@ -176,147 +171,92 @@ async def test_scripts_are_read_and_never_run(tmp_path: Path, workspace_skill: b
     (skill_dir / "scripts" / "hello.sh").chmod(0o755)
     function = _functions(_build(tmp_path, configured=None if workspace_skill else ["scripted"]))["skill"]
 
-    assert set(function.parameters["properties"]) == {"action", "name", "path"}
-    assert await _call(function, {"action": "script", "name": "scripted", "path": "hello.sh"}) == (
+    assert set(function.parameters["properties"]) == {"name", "path"}
+    assert await _call(function, {"name": "scripted", "path": "scripts/hello.sh"}) == (
         False,
-        {"skill_name": "scripted", "script_path": "hello.sh", "content": script},
+        {"skill_name": "scripted", "path": "scripts/hello.sh", "content": script},
     )
     failed, _ = await _call(
         function,
-        {"action": "script", "name": "scripted", "path": "hello.sh", "execute": True},
+        {"name": "scripted", "path": "scripts/hello.sh", "execute": True},
     )
     assert failed
     assert not marker.exists()
 
 
 @pytest.mark.asyncio
-async def test_workspace_files_are_read_without_following_links(tmp_path: Path) -> None:
-    """A workspace skill's listed files are read through no-follow descriptors, so links swapped in are refused."""
-    skill_dir = _write_skill(_workspace(tmp_path) / "skills", "docs", "Docs skill")
-    references = skill_dir / "references"
-    _write_file(references / "guide.md", "own guide")
-    _write_file(references / "swapped.md", "own swapped")
-    secret = tmp_path / "victim.md"
-    secret.write_text("victim-only note", encoding="utf-8")
-    (references / "planted.md").symlink_to(secret)
-    os.mkfifo(references / "pipe.md")
-    toolkit = _build(tmp_path)
-    [skill] = [skill for skill in toolkit.skills if skill.name == "docs"]
-    assert skill.references == ("guide.md", "swapped.md")
-    (references / "swapped.md").unlink()
-    (references / "swapped.md").symlink_to(secret)
-    function = _functions(toolkit)["skill"]
-
-    assert await _call(function, {"action": "reference", "name": "docs", "path": "guide.md"}) == (
-        False,
-        {"skill_name": "docs", "reference_path": "guide.md", "content": "own guide"},
-    )
-    _, swapped = await _call(function, {"action": "reference", "name": "docs", "path": "swapped.md"})
-    assert swapped == {
-        "skill_name": "docs",
-        "reference_path": "swapped.md",
-        "error": "Error reading workspace skill file swapped.md: OSError",
+@pytest.mark.parametrize("workspace_skill", [True, False], ids=["workspace", "configured-linked-root"])
+async def test_no_follow_reads_and_lazy_listing(tmp_path: Path, workspace_skill: bool) -> None:
+    """Allow a linked operator root, but never follow a symlink at a support file or directory."""
+    root = _workspace(tmp_path) / "skills" if workspace_skill else tmp_path / "elsewhere"
+    skill_dir = _write_skill(root, "docs", "Docs skill")
+    if not workspace_skill:
+        (tmp_path / "global").mkdir()
+        (tmp_path / "global/docs").symlink_to(skill_dir, target_is_directory=True)
+    files = {
+        "notes.md": "Own notes.",
+        "references/deep/guide.md": "Own guide.",
+        "assets/template.json": "{}",
+        "references/swapped.md": "Replace me.",
     }
-    _, planted = await _call(function, {"action": "reference", "name": "docs", "path": "planted.md"})
-    assert planted == {
-        "error": "Reference 'planted.md' not found in skill 'docs'",
-        "available_references": ["guide.md", "swapped.md"],
-    }
+    for path, text in files.items():
+        _write_file(skill_dir / path, text)
+    _write_file(skill_dir / ".hidden/notes.md", "Hidden.")
+    _write_file(skill_dir / "__pycache__/notes.md", "Cache.")
+    function = _functions(_build(tmp_path, configured=None if workspace_skill else ["docs"]))["skill"]
+    _, first = await _call(function, {"name": "docs"})
+    assert first["files"] == sorted(files)
+    (skill_dir / "references/swapped.md").unlink()
+    _write_file(tmp_path / "victim.md", "Victim-only note.")
+    (skill_dir / "references/swapped.md").symlink_to(tmp_path / "victim.md")
+    (skill_dir / "linked-dir").symlink_to(tmp_path, target_is_directory=True)
+    (skill_dir / "internal.md").symlink_to(skill_dir / "notes.md")
+    os.mkfifo(skill_dir / "pipe")
+    del files["references/swapped.md"]
 
-
-@pytest.mark.asyncio
-async def test_configured_skill_files_linked_outside_their_directory_are_refused(tmp_path: Path) -> None:
-    """Configured skills are read by path, and a listed file that resolves outside its directory is refused."""
-    skill_dir = _write_skill(tmp_path / "global", "shared", "Configured skill")
-    secret = tmp_path / "secret.md"
-    secret.write_text("operator secret", encoding="utf-8")
-    _write_file(skill_dir / "references" / "guide.md", "shared guide")
-    (skill_dir / "references" / "outside.md").symlink_to(secret)
-    function = _functions(_build(tmp_path, configured=["shared"]))["skill"]
-
-    assert await _call(function, {"action": "reference", "name": "shared", "path": "guide.md"}) == (
-        False,
-        {"skill_name": "shared", "reference_path": "guide.md", "content": "shared guide"},
-    )
-    assert await _call(function, {"action": "reference", "name": "shared", "path": "outside.md"}) == (
-        False,
-        {"error": "Invalid reference path: 'outside.md'", "skill_name": "shared"},
-    )
+    _, instructions = await _call(function, {"name": "docs", "path": "./SKILL.md"})
+    assert instructions["content"] == (skill_dir / "SKILL.md").read_text()
+    assert instructions["files"] == sorted(files)
+    assert "files_truncated" not in instructions
+    for path, text in files.items():
+        assert await _call(function, {"name": "docs", "path": f"./{path}"}) == (
+            False,
+            {"skill_name": "docs", "path": path, "content": text},
+        )
+    for path in ("references/swapped.md", "linked-dir/victim.md", "internal.md", "pipe"):
+        _, refused = await _call(function, {"name": "docs", "path": path})
+        assert "error" in refused
+        assert "content" not in refused
 
 
 @pytest.mark.parametrize(
-    ("subpath", "expected"),
+    "path",
     [
-        ("guide.md", "guide.md"),
-        ("nested/guide.md", "nested/guide.md"),
-        ("./nested/../guide.md", "guide.md"),
-        ("nested\\guide.md", "nested/guide.md"),
-        ("guide.md. ", "guide.md"),
-        # Fullwidth letters that NFKC folds to "guide.md".
-        ("\uff47\uff55\uff49\uff44\uff45.md", "guide.md"),
-        ("../outside.md", None),
-        ("nested/../../outside.md", None),
-        ("..", None),
-        ("/etc/passwd", None),
-        ("C:/guide.md", None),
-        ("C:guide.md", None),
-        ("\\\\server\\share", None),
-        ("nested/CON", None),
-        ("nul.txt", None),
-        ("guide\x00.md", None),
-        ("line\nbreak.md", None),
-        ("   ", None),
-        ("...", None),
+        "./",
+        "../notes.md",
+        "refs/../notes.md",
+        "/notes.md",
+        "C:/notes.md",
+        "C:notes.md",
+        "\\\\host\\path",
+        "refs\\notes.md",
+        "refs/CON",
+        "refs/CONIN$",
+        "nul.txt",
+        "guide\x00.md",
+        "line\nbreak.md",
+        "   ",
+        ".hidden/notes.md",
+        "refs/__pycache__/notes.md",
+        "refs//notes.md",
+        "refs/notes.md/",
     ],
 )
-def test_configured_skill_paths_resolve_inside_the_skill(tmp_path: Path, subpath: str, expected: str | None) -> None:
-    """A configured skill accepts and resolves exactly the file paths main's skills loader accepted."""
-    directory = tmp_path / "skill" / "references"
-    (directory / "nested").mkdir(parents=True)
-
-    assert _configured_skill_file(directory, subpath) == (None if expected is None else directory.resolve() / expected)
-
-
-@pytest.mark.asyncio
-async def test_skill_functions_answer_unknown_skills_and_files_with_their_listing(tmp_path: Path) -> None:
-    """Unknown skills, missing paths, and unlisted files are answered with what the model can ask for instead."""
-    skill_dir = _write_skill(_workspace(tmp_path) / "skills", "docs", "Docs skill")
-    _write_file(skill_dir / "scripts" / "run.sh", "#!/bin/sh\n")
-    functions = _functions(_build(tmp_path))
-
-    assert await _call(functions["skill"], {"action": "instructions", "name": "other"}) == (
-        False,
-        {"error": "Skill 'other' not found", "available_skills": "docs"},
-    )
-    assert await _call(functions["skill"], {"action": "instructions", "name": "docs", "path": "run.sh"}) == (
-        False,
-        {
-            "error": "Parameter 'path' must be omitted when action is 'instructions'",
-            "skill_name": "docs",
-        },
-    )
-    assert await _call(functions["skill"], {"action": "script", "name": "docs"}) == (
-        False,
-        {
-            "error": "A path is required to read a script from skill 'docs'",
-            "skill_name": "docs",
-            "available_scripts": ["run.sh"],
-        },
-    )
-    assert await _call(functions["skill"], {"action": "script", "name": "docs", "path": "other.sh"}) == (
-        False,
-        {"error": "Script 'other.sh' not found in skill 'docs'", "available_scripts": ["run.sh"]},
-    )
-    assert await _call(functions["skill"], {"action": "instructions", "name": "docs"}) == (
-        False,
-        {
-            "skill_name": "docs",
-            "description": "Docs skill",
-            "instructions": "Follow the steps.",
-            "available_scripts": ["run.sh"],
-            "available_references": [],
-        },
-    )
+def test_skill_paths_refuse_unsafe_segments(tmp_path: Path, path: str) -> None:
+    """Reject unsafe paths before attempting to open them, even when they could resolve safely."""
+    _write_skill(_workspace(tmp_path) / "skills", "docs", "Docs skill")
+    error = json.loads(_build(tmp_path).skill("docs", path))["error"]
+    assert "safe POSIX path segments" in error
 
 
 @pytest.mark.asyncio
@@ -328,26 +268,12 @@ async def test_workspace_loads_record_usage_and_configured_skills_do_not(tmp_pat
     functions = _functions(_build(tmp_path, configured=["shared"]))
     usage_path = workspace_skills / ".usage.json"
 
-    await _call(functions["skill"], {"action": "reference", "name": "local", "path": "notes.md"})
+    await _call(functions["skill"], {"name": "local", "path": "references/notes.md"})
     read = json.loads(usage_path.read_text(encoding="utf-8"))["local"]["last_used_at"]
-    await _call(functions["skill"], {"action": "instructions", "name": "local"})
-    await _call(functions["skill"], {"action": "instructions", "name": "shared"})
+    await _call(functions["skill"], {"name": "local"})
+    await _call(functions["skill"], {"name": "shared"})
 
     usage = json.loads(usage_path.read_text(encoding="utf-8"))
     assert usage["local"]["last_used_at"] > read
     assert "shared" not in usage
     assert not (tmp_path / "global" / ".usage.json").exists()
-
-
-def test_a_workspace_skill_wins_its_name_over_a_default_root_skill(tmp_path: Path) -> None:
-    """Of two skills that share a name, the workspace's is the one offered, not the default root's."""
-    _write_skill(_workspace(tmp_path) / "skills", "alpha", "Workspace alpha")
-    _write_skill(tmp_path / "global", "alpha", "Default alpha")
-
-    toolkit = _build(tmp_path, configured=["alpha"])
-
-    [skill] = [skill for skill in toolkit.skills if skill.name == "alpha"]
-    assert (skill.description, skill.source_path) == (
-        "Workspace alpha",
-        (_workspace(tmp_path) / "skills" / "alpha").resolve(),
-    )

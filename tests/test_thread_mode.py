@@ -21,7 +21,6 @@ from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    ROUTE_EVENT_TYPE,
     ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
     resolve_runtime_paths,
@@ -40,6 +39,7 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.room_settings import MODEL, THREAD_MODE, refresh_room_setting, resolve_room_setting
 from mindroom.router.relay import execute_router_relay
@@ -64,21 +64,23 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.event_journal.models import ConversationPage
 
-from tests.conftest import (
-    TEST_PASSWORD,
+from tests.room_settings_helpers import RoomStateHomeserver, set_room_model_override
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    delivered_matrix_event,
-    install_runtime_journal_support,
-    install_send_response_mock,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
+)
+from tests.streaming_helpers import FakeReplyRecords
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_event
+from tests.support.turn_deps import (
+    install_runtime_journal_support,
     sync_bot_runtime_state,
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
 )
-from tests.room_settings_helpers import RoomStateHomeserver, set_room_model_override
-from tests.streaming_helpers import FakeReplyRecords
+from tests.support.turn_mocks import install_send_response_mock
 from tests.threading_helpers import seed_thread_history
 
 

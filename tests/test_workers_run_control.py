@@ -42,8 +42,9 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.sandbox_proxy import _make_progress_sink
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.workers.models import WorkerReadyProgress
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test
 from tests.minimal_agent_fixtures import capture_bash_batch
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
 from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
@@ -62,8 +63,10 @@ async def _make_owner(
     run_shell_command,
     *,
     turn_id: str = "turn",
+    worker_function=None,
 ) -> tuple[LiveTurnTools, str]:
-    catalog = await _catalog(tmp_path / turn_id, [_toolkit("shell", run_shell_command)])
+    commands = (run_shell_command,) if worker_function is None else (run_shell_command, worker_function)
+    catalog = await _catalog(tmp_path / turn_id, [_toolkit("shell", *commands)])
     catalog.store = create_agent_state_storage("helper", tmp_path / turn_id)
 
     async def authorize(key, arguments) -> None:
@@ -213,7 +216,11 @@ async def test_a_cancel_after_the_reader_left_still_waits_for_the_call_to_end(tm
             raise
         return args
 
-    owner, token = await _make_owner(tmp_path, run_shell_command)
+    async def run_worker_command(worker: str, args: str) -> str:
+        assert worker == "w"
+        return await run_shell_command(args)
+
+    owner, token = await _make_owner(tmp_path, run_shell_command, worker_function=run_worker_command)
     try:
         async with response_cli_lifetime():
             await capture_bash_batch(owner, ("outer-1", {"command": "outer"}))
@@ -231,8 +238,8 @@ async def test_a_cancel_after_the_reader_left_still_waits_for_the_call_to_end(tm
                     "operation": "tools.call",
                     "call_id": call_id,
                     "toolkit": "shell",
-                    "function": "run_shell_command",
-                    "arguments": {"args": "long"},
+                    "function": "run_worker_command",
+                    "arguments": {"worker": "w", "args": "long"},
                     "stream": True,
                 }
                 assert (
@@ -266,7 +273,11 @@ async def test_a_stream_that_was_asked_for_but_never_read_does_not_keep_its_call
         await asyncio.Event().wait()
         return args
 
-    owner, token = await _make_owner(tmp_path, run_shell_command)
+    async def run_worker_command(worker: str, args: str) -> str:
+        assert worker == "w"
+        return await run_shell_command(args)
+
+    owner, token = await _make_owner(tmp_path, run_shell_command, worker_function=run_worker_command)
     try:
         async with response_cli_lifetime():
             await capture_bash_batch(owner, ("outer-1", {"command": "outer"}))
@@ -284,8 +295,8 @@ async def test_a_stream_that_was_asked_for_but_never_read_does_not_keep_its_call
                     "operation": "tools.call",
                     "call_id": call_id,
                     "toolkit": "shell",
-                    "function": "run_shell_command",
-                    "arguments": {"args": "long"},
+                    "function": "run_worker_command",
+                    "arguments": {"worker": "w", "args": "long"},
                     "stream": True,
                 }
                 assert (
@@ -1037,7 +1048,7 @@ def test_cli_output_save_failure_exits_255_with_call_id(
     submitted: list[str] = []
     result = format_shell_completion("finished", None, return_code=0)
     policy = ToolOutputFilePolicy(tmp_path, max_bytes=1, auto_save_threshold_bytes=1)
-    outcome = project_cli_result(f"[worker: w]\n{result}", policy, "run_shell_command")
+    outcome = project_cli_result(f"[worker: w]\n{result}", policy, ToolKey("shell", "run_worker_command"))
 
     class Client:
         def operation(self, payload):
@@ -1450,7 +1461,7 @@ async def test_cancel_during_approval_is_deferred_and_approving_the_card_runs_no
 
     from mindroom.event_journal.approval_calls import CallKey  # noqa: PLC0415
     from mindroom.final_delivery import TurnProgress  # noqa: PLC0415
-    from tests.conftest import unwrap_extracted_collaborator  # noqa: PLC0415
+    from tests.support.turn_deps import unwrap_extracted_collaborator  # noqa: PLC0415
     from tests.test_response_runner_focused import (  # noqa: PLC0415
         _admit_approval_source,
         _bot,

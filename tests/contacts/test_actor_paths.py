@@ -19,7 +19,6 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED, EVENT_REACTION_RECEIVED
 from tests.bot_helpers import _hook_plugin, _room_file_event, dispatch_reaction_durably
-from tests.conftest import drain_coalescing, install_generate_response_mock
 from tests.contacts.test_admission import ADMIN, CAROL, CONTACT_ROOM, _agent, _contact, _event, _setup
 from tests.contacts.test_matrix_message_policy import (  # noqa: F401 - _reset_rate_limit is an autouse pytest fixture
     _call,
@@ -29,6 +28,8 @@ from tests.contacts.test_matrix_message_policy import (  # noqa: F401 - _reset_r
     _sent,
 )
 from tests.contacts.test_turns import _bot, _contact_room
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_generate_response_mock
 from tests.test_generated_agents import CO_OWNER, OWNER
 
 if TYPE_CHECKING:

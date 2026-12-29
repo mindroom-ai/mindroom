@@ -162,14 +162,16 @@ class MessageMetrics(_Counts):
     reported, but its duration times only the attempt that finished.
 
     ``context`` holds the input, cache read, and cache write counters of the context the request held, each one
-    reported, a zero one too, for a route whose billed counters can describe more than that context. Claude reports it
-    on every response: a response native compaction ran in bills every iteration, while its final iteration alone
-    describes the active context. A request whose usage sums retried attempts keeps the answering attempt's.
+    reported, a zero one too, for a route whose billed counters can describe more than that context. For example,
+    Claude bills every iteration of a native compaction response, while only the final sampling iteration describes
+    the active context. ``context_unavailable`` means billed counts cannot stand in for a context report.
+    A request whose usage sums retried attempts keeps the answering attempt's context evidence.
     """
 
     duration: float | None = None
     time_to_first_token: float | None = None
     context: TokenCounts | None = None
+    context_unavailable: bool = False
     decode_duration: float | None = None
     decode_output_tokens: int = 0
 
@@ -183,6 +185,7 @@ class MessageMetrics(_Counts):
                 self.time_to_first_token if self.time_to_first_token is not None else other.time_to_first_token
             ),
             context=other.context,
+            context_unavailable=other.context_unavailable,
             decode_duration=decode_duration,
             decode_output_tokens=decode_tokens,
         )
@@ -239,7 +242,7 @@ class RunMetrics(_Counts):
     """Usage one run accumulated over all its requests, with a per-model breakdown in ``details``.
 
     ``duration`` covers the same work as the counters: every leg of a run that paused and resumed. A team turn's
-    usage keeps its leader's duration, since its members run inside the leader's run (``teams.runtime.team_usage``).
+    usage keeps its leader's duration, since its members run inside the leader's run (``usage.turn``).
     """
 
     time_to_first_token: float | None = None
@@ -324,6 +327,14 @@ class RequestUsage:
     model: ModelProvenance | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Decoded[T]:
+    """Usable evidence and whether any required or present evidence was lost."""
+
+    value: T
+    complete: bool = True
+
+
 type ProviderCallOutcome = Literal["completed", "failed", "interrupted"]
 
 
@@ -334,7 +345,10 @@ class ProviderCall:
     ``started_at`` is the dispatch time in Unix epoch seconds; durations are in milliseconds. An interrupted
     attempt can report tokens even without completing; ``tokens=None`` means no usage was reported.
     ``cost_usd`` prices this attempt alone; ``cost_unknown`` marks incomplete spend. ``node_name`` identifies
-    its workflow node when applicable.
+    its workflow node when applicable. ``request_tokens`` holds known billable requests within a dispatch whose
+    adapter may bundle several. Any remaining tokens are aggregate usage; None means no breakdown was recorded.
+    ``codex_usage_scope`` is optional, opaque retained attribution, not a requester or account ID.
+    ``claude_explicit_profile`` marks an explicitly selected Claude Code login without identifying it.
     """
 
     provider_attempt_id: str
@@ -352,20 +366,25 @@ class ProviderCall:
     cost_usd: float | None = None
     cost_unknown: bool = False
     node_name: str | None = None
+    request_tokens: tuple[TokenCounts, ...] | None = None
+    codex_usage_scope: str | None = field(default=None, repr=False)
+    claude_explicit_profile: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return the compact JSON shape, keeping zero timings and counters."""
-        return {
-            key: value
-            for key, value in asdict(self).items()
-            if value is not None and (key != "cost_unknown" or value is not False)
-        }
+        return {key: value for key, value in asdict(self).items() if value is not None and value is not False}
 
     @classmethod
-    def from_dict(cls, data: object) -> Self | None:
-        """Read a stored attempt, ignoring unknown fields and skipping malformed attempts."""
+    def from_dict(cls, data: object, *, strict_request_tokens: bool = False) -> Self | None:
+        """Read the usable part of a stored attempt, or reject a damaged request breakdown in strict mode."""
+        decoded = cls.decode(data)
+        return decoded.value if decoded.complete or not strict_request_tokens else None
+
+    @classmethod
+    def decode(cls, data: object) -> Decoded[Self | None]:
+        """Keep aggregate usage if only the request breakdown was lost."""
         if not isinstance(data, dict):
-            return None
+            return Decoded(None, False)
         values = _known_fields(cls, data)
         if (
             values.get("outcome") not in ("completed", "failed", "interrupted")
@@ -379,23 +398,43 @@ class ProviderCall:
                 for name in ("model_name", "model_id", "run_id", "parent_run_id", "workflow_run_id", "node_name")
             )
         ):
-            return None
+            return Decoded(None, False)
         for name in ("started_at", "duration_ms", "time_to_first_token_ms", "cost_usd"):
             value = values.get(name)
             if name in ("time_to_first_token_ms", "cost_usd") and value is None:
                 continue
             minimum = -float_info.max if name == "started_at" else 0
             if isinstance(value, bool) or not isinstance(value, int | float) or not minimum <= value <= float_info.max:
-                return None
+                return Decoded(None, False)
             values[name] = float(value)
         if (tokens := values.get("tokens")) is not None:
-            if not isinstance(tokens, dict):
-                return None
-            counts = _known_fields(TokenCounts, tokens)
-            if any(type(count) is not int or count < 0 for count in counts.values()):
-                return None
-            values["tokens"] = TokenCounts(**counts)
-        return cls(**values)
+            if (counts := _read_call_counts(tokens)) is None:
+                return Decoded(None, False)
+            values["tokens"] = counts
+        # Damaged optional private attribution must not discard usage needed by aggregate budgets.
+        if not isinstance(values.get("codex_usage_scope"), str):
+            values.pop("codex_usage_scope", None)
+        values["claude_explicit_profile"] = values.get("claude_explicit_profile") is True
+        invalid = False
+        if (requests := values.get("request_tokens")) is not None:
+            decoded = tuple(map(_read_call_counts, requests)) if isinstance(requests, list | tuple) else (None,)
+            known = tuple(counts for counts in decoded if counts is not None)
+            invalid = len(known) != len(decoded) or (
+                isinstance(tokens := values.get("tokens"), TokenCounts)
+                and any(count < 0 for count in (tokens - sum(known, TokenCounts())).to_dict().values())
+            )
+            # Best-effort readers still keep the attempt's aggregate usage.
+            values["request_tokens"] = () if invalid else known
+        return Decoded(cls(**values), not invalid)
+
+
+def _read_call_counts(value: object) -> TokenCounts | None:
+    if not isinstance(value, dict):
+        return None
+    counts = _known_fields(TokenCounts, value)
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        return None
+    return TokenCounts(**counts)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -418,8 +457,8 @@ class HelperUsage:
     does not list it. ``provider_calls`` lists dispatched attempts separately, including failed or interrupted ones.
     ``voice`` is set for a live voice session, which is billed by duration and lists no requests.
     ``created_at`` defaults to when the value is built, which is when a helper prompt finished; Mem0 dates it by its
-    first call, voice transcription by when its request was sent, a helper run by its start, a live voice or realtime
-    call by its start, and a compaction summary by when it was stored.
+    first call, voice transcription by when its request was sent, a live voice or realtime call by its start, and a
+    compaction summary by when it was stored.
     """
 
     run_id: str
@@ -443,6 +482,7 @@ def _count_model(totals: list[ModelMetrics], entry: ModelMetrics) -> None:
 
 __all__ = [
     "TOKEN_FIELDS",
+    "Decoded",
     "HelperUsage",
     "MessageMetrics",
     "ModelMetrics",

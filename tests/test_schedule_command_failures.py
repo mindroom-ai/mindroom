@@ -21,8 +21,8 @@ from mindroom.message_target import MessageTarget
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow
 from tests.authorization_helpers import make_test_command_handler_context
-from tests.conftest import bind_runtime_paths, make_matrix_client_mock
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock
 from tests.scheduling_helpers import (
     SCHEDULE_WRITER_ID,
     schedule_runtime_paths,
@@ -140,7 +140,9 @@ async def test_cancel_whose_task_cannot_be_read(
 ) -> None:
     """A cancellation whose task read fails or raises says why, and changes nothing."""
     client = make_matrix_client_mock()
-    client.room_get_state_event = AsyncMock(side_effect=[failure])
+    client.room_get_state_event = AsyncMock(
+        side_effect=[nio.RoomGetStateEventError("missing slot", "M_NOT_FOUND"), failure],
+    )
     serve_task_state_events(client)
 
     reply = await _reply(tmp_path, f"!cancel_schedule {TASK_ID}", client=client)

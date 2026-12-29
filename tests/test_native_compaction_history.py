@@ -44,7 +44,6 @@ from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import persist_native_after_checkpoint, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
-from mindroom.history.summary_fork import remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import (
     CompactionLifecycleFailure,
@@ -54,6 +53,7 @@ from mindroom.history.types import (
     ScopeSummary,
     with_force_compaction,
 )
+from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
@@ -85,7 +85,6 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage, c
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.agent_loop.helpers import run_loop, spec
-from tests.conftest import install_model_providers, request_frame, runtime_paths_for, seed_session
 from tests.fakes.scripted_model import tool_call
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
@@ -114,6 +113,10 @@ from tests.providers.anthropic_family_support import (
 from tests.providers.bare_adapter import bare_adapter
 from tests.providers.golden_support import Wire, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, responses_adapter
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import request_frame
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -580,7 +583,7 @@ async def test_proxy_replay_budget_counts_tokens_and_discards_stored_chain(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["normal", "manual", "bounded", "custom_summary", "disabled", "built_in", "scheduled"],
+    ["normal", "manual", "bounded", "custom_summary", "disabled", "built_in", "scheduled", "ephemeral"],
 )
 @pytest.mark.parametrize("authored_claude", [False, True])
 async def test_native_activation_respects_history_policy(
@@ -634,6 +637,12 @@ async def test_native_activation_respects_history_policy(
         config,
         ScopeSessionContext(_SCOPE, db, session, "session", storage_factory=lambda: db),
         allow_native_compaction=case != "scheduled",
+        frame=replace(
+            _FRAME,
+            turn=replace(_FRAME.turn, transient=(Message(role="user", content="goal", ephemeral=True),)),
+        )
+        if case == "ephemeral"
+        else _FRAME,
     )
 
     native = prepared.native_history
@@ -2101,7 +2110,7 @@ async def test_portable_fold_starts_strictly_after_readable_after_checkpoint(
     assert chunk is not None
     assert chunk.included_runs == runs
     served = fallback_model if refusal else model
-    assert chunk.model.model is served
+    assert chunk.model_id == served.identity.id
     summary_input = str(served.requests[0].messages[-1].content)
     assert _SIGNED["content"] in summary_input
     assert "Answer already consumed" not in summary_input

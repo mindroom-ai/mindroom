@@ -15,9 +15,8 @@ import typer
 
 from mindroom.cli.setup_wizard import PROVIDER_CHOICES
 from mindroom.constants import RuntimeEnvFileError, ensure_writable_config_path, runtime_matrix_homeserver
-from mindroom.origins import with_api_port
+from mindroom.origins import is_loopback_host, with_api_port
 
-from .api import is_loopback_host
 from .banner import make_banner
 from .config import (
     DEFAULT_API_HOST,
@@ -27,7 +26,7 @@ from .config import (
     config_app,
     console,
     create_first_run_config,
-    ensure_worker_dashboard_api_key,
+    ensure_dashboard_api_key,
     format_validation_errors,
     load_config_quiet,
     print_config_search_locations,
@@ -43,6 +42,7 @@ from .config_bundle import (
 from .config_reload import config_check_applied, config_fingerprint
 from .debug_report import debug_report
 from .desktop import desktop_app
+from .headless import app as headless_app
 from .help_format import PanelOrderedGroup, apply_help_theme, examples
 from .interactive import confirm, section, terminal_is_interactive
 from .local_stack import local_stack_setup
@@ -50,6 +50,7 @@ from .migrate import config_migrate
 from .plugins import plugins_app
 from .response_activity import check_active_responses
 from .service import require_login_service, service_app, start_login_service
+from .skills import skills_app
 from .trigger import trigger_app
 
 if TYPE_CHECKING:
@@ -110,11 +111,13 @@ config_app.command("check-applied", rich_help_panel="Deployment")(config_check_a
 app.add_typer(config_app, name="config", rich_help_panel="Configure")
 app.add_typer(plugins_app, name="plugins", rich_help_panel="Configure")
 app.add_typer(avatars_app, name="avatars", rich_help_panel="Configure")
+app.add_typer(skills_app, name="skills", rich_help_panel="Configure")
 app.add_typer(service_app, name="service", rich_help_panel="Keep running")
 app.add_typer(desktop_app, name="desktop", rich_help_panel="Desktop")
 app.add_typer(threads_app, name="threads", rich_help_panel="Troubleshoot")
 app.add_typer(journal_app, name="journal", rich_help_panel="Troubleshoot")
 app.add_typer(trigger_app, name="trigger", rich_help_panel="Automation")
+app.add_typer(headless_app, name="headless", rich_help_panel="Automation")
 app.command(rich_help_panel="Automation")(check_active_responses)
 app.command("debug-report", rich_help_panel="Troubleshoot")(debug_report)
 
@@ -135,9 +138,10 @@ def version() -> None:
         ("mindroom run --provider anthropic", "Skip the provider question on first run"),
         ("mindroom run --service", "Run in the background at login"),
         ("mindroom run --no-api", "Start without the dashboard"),
+        ("mindroom run --no-matrix", "Serve only API turns, without Matrix"),
     ),
 )
-def run(
+def run(  # noqa: C901 - first-run setup and option validation
     provider: str | None = typer.Option(
         None,
         "--provider",
@@ -183,6 +187,7 @@ def run(
         help="Start the bundled dashboard/API server alongside the bot",
         rich_help_panel="Dashboard",
     ),
+    no_matrix: bool = typer.Option(False, "--no-matrix", help="Serve the API without Matrix pairing, bots, or rooms"),
     api_port: int = typer.Option(
         DEFAULT_API_PORT,
         "--api-port",
@@ -218,7 +223,11 @@ def run(
     When no config exists, MindRoom creates a starter config, asking for the Matrix server (defaulting to MindRoom Chat) and model provider in a terminal, or using mindroom.chat and --provider without one.
     An install using hosted or local provisioning that is not paired yet pairs this machine with your account, and a first run in a terminal offers to keep running in the background at login (see --service).
     MindRoom then creates the agent accounts and rooms from config.yaml, keeps room memberships in sync, and starts the dashboard and API (disable with --no-api).
+    Use --no-matrix to skip Matrix setup and run the API without bots or rooms.
     """
+    if no_matrix and (not api or service):
+        typer.echo(f"--no-matrix cannot be combined with {'--no-api' if not api else '--service'}.", err=True)
+        raise typer.Exit(2)
     if bootstrap_config_bundle_revision is not None and bootstrap_config_bundle is None:
         typer.echo("--bootstrap-config-bundle-revision requires --bootstrap-config-bundle.", err=True)
         raise typer.Exit(2)
@@ -227,6 +236,7 @@ def run(
         config_path is None
         and storage_path is None
         and api
+        and not no_matrix
         and api_host == DEFAULT_API_HOST
         and api_port == DEFAULT_API_PORT
         and api_socket_holder is None
@@ -241,24 +251,24 @@ def run(
     # Fail before setup and pairing ask a person for anything when this machine cannot run the service.
     service_manager = require_login_service() if service else None
     console.print(make_banner())
-    if bootstrap_config_bundle is not None:
-        initialize_runtime_bundle(bootstrap_config_bundle, config_path, storage_path, bootstrap_config_bundle_revision)
-
     from mindroom.matrix.provisioning_env import local_pairing_required  # noqa: PLC0415
 
+    if bootstrap_config_bundle is not None:
+        initialize_runtime_bundle(bootstrap_config_bundle, config_path, storage_path, bootstrap_config_bundle_revision)
     runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
+    _require_compatible_storage(runtime_paths)
     interactive = terminal_is_interactive()
     first_run = not ensure_writable_config_path(runtime_paths=runtime_paths) and (interactive or provider is not None)
     if first_run:
         try:
-            create_first_run_config(runtime_paths, provider=provider, interactive=interactive)
+            create_first_run_config(runtime_paths, provider=provider, interactive=interactive, no_matrix=no_matrix)
         except (OSError, ValueError) as exc:
             print_literal("[red]Error:[/red] ", exc)
             raise typer.Exit(1) from None
         # Pick up the new config and .env before pairing and startup.
         runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
     runtime_paths = with_api_port(
-        _protect_dashboard_from_workers(runtime_paths, config_path, storage_path),
+        _prepare_dashboard_auth(runtime_paths, config_path, storage_path, api_host=api_host if api else None),
         api_port,
     )
     # Report a broken config or missing model keys before any pairing waits for a human.
@@ -268,7 +278,7 @@ def run(
         check_env_keys(config, runtime_paths=runtime_paths)
     paired = False
     try:
-        if local_pairing_required(runtime_paths):
+        if not no_matrix and local_pairing_required(runtime_paths):
             paired = True
             import mindroom.cli.connect as cli_connect  # noqa: PLC0415
             from mindroom.api.startup_probes import serve_startup_probes  # noqa: PLC0415
@@ -312,26 +322,42 @@ def run(
             api_host=api_host,
             api_socket_holder=api_socket_holder,
             runtime_paths=None if paired else runtime_paths,
+            no_matrix=no_matrix,
         ),
     )
 
 
-def _protect_dashboard_from_workers(
+def _require_compatible_storage(runtime_paths: RuntimePaths) -> None:
+    from mindroom.storage_format import StorageFormatError, check_storage_format  # noqa: PLC0415
+
+    try:
+        check_storage_format(runtime_paths)
+    except StorageFormatError as exc:
+        print_literal("[red]Error:[/red] ", exc)
+        raise typer.Exit(1) from None
+
+
+def _prepare_dashboard_auth(
     runtime_paths: RuntimePaths,
     config_path: Path | None,
     storage_path: Path | None,
+    *,
+    api_host: str | None,
 ) -> RuntimePaths:
-    """Give the dashboard API a generated key when dedicated workers could reach it, then reload that runtime."""
+    """Validate dashboard auth and pick up a generated key before starting the API."""
     from mindroom.api.auth import dashboard_requires_credential  # noqa: PLC0415  # lazy: FastAPI import
 
     try:
-        dashboard_has_credential = dashboard_requires_credential(runtime_paths)
+        if runtime_paths.config_path.exists() and ensure_dashboard_api_key(
+            runtime_paths,
+            dashboard_has_credential=dashboard_requires_credential(runtime_paths),
+            non_loopback=api_host is not None and not is_loopback_host(api_host),
+        ):
+            return activate_cli_runtime(path=config_path, storage_path=storage_path)
     except ValueError as exc:
         # Refuse dashboard auth settings MindRoom cannot serve, such as a dashboard URL without trusted upstream auth.
         print_literal("[red]Error:[/red] ", exc)
         raise typer.Exit(1) from None
-    if ensure_worker_dashboard_api_key(runtime_paths, dashboard_has_credential=dashboard_has_credential):
-        return activate_cli_runtime(path=config_path, storage_path=storage_path)
     return runtime_paths
 
 
@@ -368,6 +394,7 @@ async def _run(
     api_host: str,
     api_socket_holder: Path | None = None,
     runtime_paths: RuntimePaths | None = None,
+    no_matrix: bool = False,
 ) -> None:
     """Run the multi-agent system with friendly error handling."""
     from mindroom.startup_errors import (  # noqa: PLC0415
@@ -378,7 +405,15 @@ async def _run(
 
     if runtime_paths is None:
         # Links, OAuth callbacks, the OpenID audience, and the server Chat finds then name the port the API serves on.
-        runtime_paths = with_api_port(activate_cli_runtime(path=config_path, storage_path=storage_path), api_port)
+        runtime_paths = with_api_port(
+            _prepare_dashboard_auth(
+                activate_cli_runtime(path=config_path, storage_path=storage_path),
+                config_path,
+                storage_path,
+                api_host=api_host if api else None,
+            ),
+            api_port,
+        )
         # Validate again: pairing may have rewritten .env or owner placeholders in the config.
         _load_active_config_or_exit(runtime_paths)
 
@@ -407,6 +442,7 @@ async def _run(
             api_port=api_port,
             api_host=api_host,
             api_socket_holder=api_socket_holder,
+            no_matrix=no_matrix,
         )
     except KeyboardInterrupt:
         console.print("\nStopped")

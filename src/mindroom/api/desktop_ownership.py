@@ -13,7 +13,7 @@ from mindroom.desktop.configuration import desktop_pairing_error, desktop_pairin
 from mindroom.entity_resolution import MissingManagedEntityAccountError, current_entity_id
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.matrix_openid import MatrixOpenIDError, verify_unbound_matrix_openid
-from mindroom.requester_identity import is_human_requester_id
+from mindroom.requester_identity import is_historical_managed_entity_id, is_human_requester_id
 
 if TYPE_CHECKING:
     from mindroom.api.app_state import EmbeddedRuntime
@@ -41,7 +41,11 @@ class OwnedDesktopAgentsResponse(BaseModel):
 
 
 def _require_human_requester(user_id: str, config: Config, paths: RuntimePaths) -> None:
-    if has_agent_username(user_id) or not is_human_requester_id(user_id, config, paths):
+    if (
+        has_agent_username(user_id)
+        or is_historical_managed_entity_id(user_id, config, paths)
+        or not is_human_requester_id(user_id, config, paths)
+    ):
         raise HTTPException(403, "Only human Matrix accounts can discover owned Desktop agents.")
 
 

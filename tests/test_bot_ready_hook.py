@@ -46,22 +46,19 @@ from mindroom.tool_system.plugins import config_plugins
 from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    delivered_matrix_event,
-    install_bots,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    orchestrator_runtime_paths,
-    runtime_paths_for,
-    start_call_manager,
-    test_runtime_paths,
-)
 from tests.journal_helpers import membership_position
 from tests.journal_membership_helpers import admit_room_membership
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import install_bots, orchestrator_runtime_paths
+from tests.support.delivery import delivered_matrix_event, start_call_manager
+from tests.support.turn_deps import install_runtime_journal_support
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -249,29 +246,35 @@ async def test_turn_recovery_cleans_ledger_after_reading_unsettled_sources(tmp_p
         side_effect=lambda: (call_order.append("unsettled"), unsettled_source_event_ids)[1],
     )
     bot._turn_store.cleanup = AsyncMock(side_effect=lambda **_kwargs: call_order.append("cleanup"))
+    bot._reply_runtime.forget_finished = AsyncMock(side_effect=lambda: call_order.append("forget"))
 
     await bot.recover_pending_turn_journal_events()
+    await bot.recover_pending_turn_journal_events()
 
-    assert call_order == ["recover", "unsettled", "cleanup"]
-    bot._journal_dispatcher.drain_once.assert_awaited_once_with()
+    assert call_order == ["recover", "unsettled", "cleanup", "forget", "recover"]
     bot._turn_store.cleanup.assert_awaited_once_with(
         unsettled_source_event_ids=unsettled_source_event_ids,
     )
 
 
 @pytest.mark.asyncio
-async def test_turn_recovery_propagates_post_recovery_cleanup_failure(tmp_path: Path) -> None:
-    """Ledger pruning failure must remain visible to the orchestrator retry owner."""
+async def test_turn_recovery_retries_failed_startup_cleanup(tmp_path: Path) -> None:
+    """A cleanup that fails must remain visible to recovery and be retried before the gate closes."""
     bot = _agent_bot(tmp_path)
     bot._journal_dispatcher.drain_once = AsyncMock(return_value=0)
     bot._journal_dispatcher.unsettled_event_ids = AsyncMock(return_value=frozenset())
-    bot._turn_store.cleanup = AsyncMock(side_effect=OSError("disk unavailable"))
+    bot._turn_store.cleanup = AsyncMock()
+    bot._reply_runtime.forget_finished = AsyncMock(side_effect=[OSError("disk unavailable"), 0, 0])
 
     with pytest.raises(OSError, match="disk unavailable"):
         await bot.recover_pending_turn_journal_events()
 
-    bot._journal_dispatcher.drain_once.assert_awaited_once_with()
-    bot._turn_store.cleanup.assert_awaited_once_with(unsettled_source_event_ids=frozenset())
+    await bot.recover_pending_turn_journal_events()
+    await bot.recover_pending_turn_journal_events()
+
+    assert bot._journal_dispatcher.drain_once.await_count == 3
+    assert bot._turn_store.cleanup.await_count == 2
+    assert bot._reply_runtime.forget_finished.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -343,33 +346,49 @@ async def test_running_bot_ready_hook_leaves_the_shutdown_budget_to_reply_cleanu
     """Stopping cancels a bot:ready hook still running at once, so the replies drained after it keep their time."""
     bot = _agent_bot(tmp_path)
     bot.client = AsyncMock()
-    entered = asyncio.Event()
-    cancelled = asyncio.Event()
+    entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    @hook(EVENT_BOT_READY)
+    # The hook's own timeout must not fire within the pytest watchdog.
+    @hook(EVENT_BOT_READY, timeout_ms=120_000)
     async def on_ready(_ctx: AgentLifecycleContext) -> None:
         entered.set()
         try:
-            await asyncio.Event().wait()
+            await release.wait()
         except asyncio.CancelledError:
             cancelled.set()
             raise
 
+    async def wait_after_hook_cancel(*, owner: object, **_kwargs: object) -> bool:
+        # Prove shutdown has already requested cancellation; the wait's timeout would cancel the hook too.
+        assert hook_task.cancelling() or hook_task.cancelled(), "shutdown must cancel bot:ready before waiting"
+        return await wait_for_background_tasks(timeout=None, owner=owner)
+
+    def drain_after_hook_cancel(**_kwargs: object) -> bool:
+        assert cancelled.is_set(), "bot:ready callback did not receive cancellation before reply cleanup began"
+        assert hook_task.cancelled(), "bot:ready hook was still running when reply cleanup began"
+        return True
+
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_plugin("test-plugin", [on_ready])])
-    drain = AsyncMock(return_value=True)
+    drain = AsyncMock(side_effect=drain_after_hook_cancel)
 
     with (
         patch("mindroom.bot.mark_matrix_sync_success", return_value=datetime.now(UTC)),
+        patch("mindroom.runtime_shutdown.time", monotonic=lambda: 0.0),
+        patch("mindroom.bot.wait_for_background_tasks", new=wait_after_hook_cancel),
         patch.object(bot._response_runner.inbox, "drain_inbox_responses", drain),
     ):
-        await _complete_frame(bot)
-        await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-        bot._sync_shutdown_budget = ShutdownBudget.start(1.0)
-        await bot.prepare_for_sync_shutdown()
+        try:
+            await _complete_frame(bot)
+            hook_task = bot._bot_ready_hooks_task
+            assert hook_task is not None
+            await asyncio.wait_for(entered.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            bot._sync_shutdown_budget = ShutdownBudget.start(1.0)
+            await bot.prepare_for_sync_shutdown()
+        finally:
+            release.set()
+            await wait_for_background_tasks(owner=bot._runtime_view)
 
-    assert cancelled.is_set()
-    # The drain gets half of what is left of the 1 s budget; a hook waited for would have left it nothing.
-    assert drain.await_args.kwargs["cancel_after_seconds"] > 0.25
+    drain.assert_awaited_once_with(cancel_after_seconds=0.5, shutdown_intent=ANY)
 
 
 @pytest.mark.asyncio
@@ -437,7 +456,7 @@ async def test_bot_observes_room_members_only_while_its_receive_loop_has_caught_
     monkeypatch.setattr("mindroom.orchestration.runtime.retry_delay_seconds", lambda *_args, **_kwargs: 17)
     monkeypatch.setattr("mindroom.orchestration.runtime.asyncio.sleep", retry_sleep)
 
-    await asyncio.wait_for(sync_forever_with_restart(bot, max_retries=2), 5)
+    await asyncio.wait_for(sync_forever_with_restart(bot), 5)
 
     own_id = [bot.matrix_id.full_id]
     assert observers == {
@@ -555,9 +574,12 @@ async def test_shutdown_entry_closes_the_bots_observation_before_any_teardown(
     in_frame, release_frame, in_stop_hook, release_stop_hook = (asyncio.Event() for _ in range(4))
     stopping: asyncio.Task[None] | None = None
 
-    async def held_room_update(_rooms: object) -> None:
+    run_side_effects = bot._run_sync_response_side_effects
+
+    async def held_side_effects(**kwargs: bool) -> None:
         in_frame.set()
         await release_frame.wait()
+        await run_side_effects(**kwargs)
 
     async def held_stop_hook(*_args: object, **_kwargs: object) -> None:
         in_stop_hook.set()
@@ -566,7 +588,7 @@ async def test_shutdown_entry_closes_the_bots_observation_before_any_teardown(
     with patch("mindroom.bot.mark_matrix_sync_success", return_value=datetime.now(UTC)):
         if state == "open":
             await _complete_frame(bot)
-        with patch.object(bot._room_lifecycle, "observe_trusted_sync_rooms", held_room_update):
+        with patch.object(bot, "_run_sync_response_side_effects", held_side_effects):
             frame = asyncio.create_task(_complete_frame(bot))
             try:
                 await asyncio.wait_for(in_frame.wait(), 5)

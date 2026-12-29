@@ -22,8 +22,8 @@ from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.requester_identity import is_platform_administrator
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.delegation_helpers import _delegate_runtime_context
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, PERSONAL_TEMPLATE, _created, _load, _personal
 
 if TYPE_CHECKING:

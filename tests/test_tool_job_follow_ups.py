@@ -9,6 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import nio
 import pytest
 
@@ -19,7 +20,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.contacts import ContactsConfig
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentInstance
-from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.parent_updates import undelivered_updates
@@ -35,7 +36,9 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
+from mindroom.llm.messages import Message
 from mindroom.matrix.provenance import stamped
+from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator, _Conversation
@@ -62,7 +65,7 @@ from mindroom.tool_jobs.follow_ups import (
     follow_up_key,
 )
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
-from mindroom.tool_jobs.notices import JobNotices, job_notice_context, turn_start_job_context_messages
+from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook, turn_start_job_context_messages
 from mindroom.tool_jobs.runtime import (
     JOB_TURN_RESTRICTIONS_KEY,
     BackgroundOutcome,
@@ -82,22 +85,23 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from mindroom.turn_store import TurnClaim
+from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.access_schema_support import with_current_room_member_access
+from tests.auxiliary_shell_helpers import route_scratch, scratch_config, scratch_runtime_paths
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import (
-    install_model_providers,
-    make_pending_event,
-    make_turn_context,
-    message_origin,
-    patch_response_runner_module,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing, _target
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_pending_event, message_origin
+from tests.support.turn_mocks import install_model_providers, make_turn_context, patch_response_runner_module
+from tests.test_named_workers import _FakeBackend, _retired
+from tests.test_sandbox_proxy import _recording_client_class
 from tests.tool_job_helpers import (
     awaiting_approval,
     completed_delegation_job,
+    intercept_job_saves,
     job_context,
     job_coordinator,
     job_owner,
@@ -118,6 +122,7 @@ if TYPE_CHECKING:
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_turn import ResponseTurnContext, TurnRunState
     from mindroom.tool_jobs.runtime import ToolJobRuntime
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 pytestmark = pytest.mark.asyncio
@@ -154,18 +159,9 @@ async def _drive_jobs_turn(
         user_message=prompt,
         unexpected_error_text=str,
     )
-    continuation = TurnContinuationRunState.initial(
-        prompt=prompt,
-        model_prompt=None,
-        current_timestamp_ms=None,
-        current_prompt_is_structured=False,
-        current_event_id=None,
-        run_id="run-1",
-        continuation_model_prompt_tail="",
-    )
-    ctx = replace(make_turn_context(**ctx_overrides), background_tool_jobs=True)
+    ctx = replace(make_turn_context(**ctx_overrides), background_tool_jobs=True, run_id="run-1")
     return "".join(
-        [chunk async for chunk in stream_response_turn(ctx, adapter, TurnSinks(), continuation=continuation)],
+        [chunk async for chunk in stream_response_turn(ctx, adapter, TurnSinks())],
     )
 
 
@@ -237,6 +233,49 @@ async def test_jobs_ending_together_share_one_follow_up(tmp_path: Path) -> None:
         jobs = [job for job in runtime.retained_jobs() if job.job_id in {"job_a", "job_b"}]
         assert follow_up_id == _follow_up_event_id(key, jobs, 1)
         assert _follow_up_streak(follow_up_id) == 1
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_services_never_enter_follow_up_or_held_queue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
+) -> None:
+    """Neither clean exit nor crash recovery queues services, even those started at the follow-up limit."""
+    runtime = await tool_job_runtime(tmp_path)
+    key = _key(job_owner())
+
+    def lose_outcome(job: dict[str, object], _payload: object) -> None:
+        if restart and job["status"] == "completed":
+            msg = "process died before saving outcome"
+            raise OSError(msg)
+
+    with monkeypatch.context() as patch_save:
+        intercept_job_saves(patch_save, before=lose_outcome)
+        for streak in (0, _FOLLOW_UP_LIMIT):
+            await _ended(
+                runtime,
+                f"service-{streak}",
+                BackgroundOutcome("completed", "server exited"),
+                source_event_id=_follow_up_event_id(key, [], streak),
+                adapter={"service": True},
+            )
+    if restart:
+        await runtime.close_journal()
+        runtime = await tool_job_runtime(tmp_path)
+        await runtime.recover()
+    try:
+        status = "interrupted" if restart else "completed"
+        assert [(job.status, job.is_service) for job in runtime.retained_jobs()] == [(status, True)] * 2
+        assert runtime.follow_up_candidate_revisions() == {}
+        bot = _admitting_bot()
+        with patch(_SEND, AsyncMock()) as send:
+            await job_coordinator(tmp_path, runtime, bot)._admit_follow_ups(runtime)
+            bot.admit_job_follow_up.assert_not_awaited()
+            send.assert_not_awaited()
     finally:
         await runtime.shutdown()
 
@@ -320,7 +359,7 @@ async def test_a_silent_triggers_jobs_get_a_silent_follow_up(tmp_path: Path) -> 
         request = runner._job_follow_up_request(key, follow_up_id)
         assert request.response_envelope.origin.silent
         assert request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP
-        assert request.quiet
+        assert request.allows_no_report
         assert request.prompt == bot.config.get_prompt("BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT")
         _wait_for_next_turn(runner, key, requester_id=key.requester_id)
         assert await runner._follow_up_due(request)
@@ -817,6 +856,59 @@ async def test_a_job_ending_with_no_reply_running_posts_one_follow_up(tmp_path: 
         await runtime.shutdown()
 
 
+@pytest.mark.parametrize("deny_tools", [False, True])
+async def test_job_follow_up_can_run_and_retire_auxiliary_scratch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deny_tools: bool,
+) -> None:
+    """The follow-up owns its scratch, and restrictions inherited from the job still control access."""
+    paths = scratch_runtime_paths(tmp_path)
+    config = with_current_room_member_access(scratch_config())
+    config.agents["general"] = config.agents.pop("code")
+    config.agents["general"].rooms = ["!room:localhost"]
+    config = bind_runtime_paths(config, paths)
+    config.defaults.allow_shell_without_worker = True
+    bot = _bot(tmp_path, config=config, runtime_paths=paths)
+    await bot._take_over_replies()
+    unique_room_send_responses(bot.client)
+    key = _runner_key(bot)
+    runtime = await _runner_runtime(bot, tmp_path)
+    coordinator = bot.orchestrator._tool_job_runtime
+    coordinator.publish_authorizer()
+    register_background_runtime(paths, runtime)
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    posts = []
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
+    model = ScriptedModel(
+        [calls(tool_call("run_worker_command", "named", worker="build", args="true")), answer("Done")],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    try:
+        owner = _runner_owner(key)
+        with tool_runtime_context(
+            replace(job_context(tmp_path, owner), turn_restrictions=TurnRestrictions(no_tools=deny_tools)),
+        ):
+            await _ended(runtime, "work", BackgroundOutcome("completed", "done"), owner=owner)
+        event = await _follow_up(bot.journal_principal(), key, "job-follow-up:1")
+        with (
+            idle_worker_cleanup_owner(auxiliary_scratch=True),
+            patch_response_runner_module(
+                should_use_streaming=AsyncMock(return_value=True),
+                typing_indicator=_noop_typing,
+            ),
+        ):
+            await unwrap_extracted_collaborator(bot._response_runner)._run_job_follow_up(event)
+        reply = await bot.journal_principal().replies.for_sources((event.event_id,))
+        assert reply is not None
+        assert len(posts) == (0 if deny_tools else 1), model.requests
+        assert await _retired(backend) == [spec.worker_key for spec in backend.specs]
+    finally:
+        coordinator.release_instance()
+        await runtime.shutdown()
+
+
 @pytest.mark.parametrize(
     ("job_policies", "late_policy", "admitted_policy", "turn_policy"),
     [
@@ -1057,7 +1149,7 @@ async def test_a_teams_follow_up_runs_as_the_team(tmp_path: Path) -> None:
     key = replace(_runner_key(bot), recipient="crew")
     request = runner._job_follow_up_request(key, "job-follow-up:1")
     with patch.object(runner, "generate_team_response_helper", team_response):
-        assert await runner._generate_job_follow_up(request) == Owned()
+        assert await runner.generate_owner_response(request) == Owned()
     team_response.assert_awaited_once()
     assert team_response.await_args.args == (request,)
     assert team_response.await_args.kwargs["member_names"] == ["general"]
@@ -1082,7 +1174,7 @@ async def test_a_follow_up_waits_for_the_running_reply_and_skips_what_it_collect
         await runtime.acknowledge_wait("work", collected.claim)
         request = runner._job_follow_up_request(key, "job-follow-up:1")
         # Nothing claimed a reply for it, so its source settles.
-        assert await runner._generate_job_follow_up(request) == Unclaimed(UnclaimedReason.NOT_DUE)
+        assert await runner.generate_owner_response(request) == Unclaimed(UnclaimedReason.NOT_DUE)
         await runner._run_job_follow_up(event)
         assert await bot._reply_runtime.store.replies.for_sources(("job-follow-up:1",)) is None
         assert not await bot.journal_principal().is_pending("job-follow-up:1")
@@ -1168,7 +1260,7 @@ async def test_an_open_reply_holds_its_ended_jobs_until_it_ends(  # noqa: PLR091
             if not capped:
                 event = await _follow_up(principal, key, "job-follow-up:already-admitted")
                 request = runner._job_follow_up_request(key, event.event_id)
-                assert await runner._generate_job_follow_up(request) == Unclaimed(UnclaimedReason.NOT_DUE)
+                assert await runner.generate_owner_response(request) == Unclaimed(UnclaimedReason.NOT_DUE)
 
                 await _ended(
                     runtime,
@@ -1236,6 +1328,8 @@ async def test_ended_jobs_of_a_lost_reply_are_visible_to_its_replay(tmp_path: Pa
             runtime_paths=bot.runtime_paths,
             membership=None if viewer == "no_store" else principal,
         )
+        if viewer in {"other", "no_span"}:
+            await _start_wait_target(runtime, owner)
         async with bot._reply_runtime.span_scope() as slot:
             if viewer in {"replay", "other"}:
                 source = "$human" if viewer == "replay" else "$other"
@@ -1245,6 +1339,8 @@ async def test_ended_jobs_of_a_lost_reply_are_visible_to_its_replay(tmp_path: Pa
                 assert (current.reply_id == reply.reply_id) == (viewer == "replay")
                 slot.handle = SpanHandle(bot._reply_runtime, live, current, Presentation())
             with tool_runtime_context(context), job_notice_context(JobNotices()):
+                if viewer in {"other", "no_span"}:
+                    await _assert_wait_does_not_wake(context)
                 notes = await turn_start_job_context_messages()
                 result = await JobTools(bot.runtime_paths).job(action="collect")
         if viewer in {"replay", "no_store"}:
@@ -1453,6 +1549,23 @@ async def test_follow_up_replay_keeps_tighter_restrictions_from_a_collected_late
         await reopened.close()
 
 
+async def _start_wait_target(runtime: ToolJobRuntime, owner: ToolExecutionIdentity) -> None:
+    async def blocked() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    await start_job(runtime, "pending", tool_name="pending", depth=0, adapter={}, owner=owner, operation=blocked)
+
+
+async def _assert_wait_does_not_wake(context: ToolRuntimeContext) -> None:
+    result = await JobTools(context.runtime_paths).job(action="wait", job_id="pending", wait_timeout=0)
+    message = Message(role="tool", content=str(result), tool_name="job")
+    await job_notice_hook(context.recipient)([message], [message])
+    handle = json.loads(message.get_content_string())
+    assert handle["status"] == "running"
+    assert {"wake_reason", "notices"}.isdisjoint(handle)
+
+
 async def test_running_follow_up_leaves_a_newly_stricter_job_unread(tmp_path: Path) -> None:
     """After the turn's policy is bound, a new stricter job waits for a future turn rather than leaking results."""
     bot = _bot(tmp_path)
@@ -1472,9 +1585,11 @@ async def test_running_follow_up_leaves_a_newly_stricter_job_unread(tmp_path: Pa
             owner=owner,
             adapter={JOB_TURN_RESTRICTIONS_KEY: _BOTH.to_dict()},
         )
+        await _start_wait_target(runtime, owner)
         context = replace(job_context(tmp_path, owner), membership_turn_id=source_id)
         tools = JobTools(bot.runtime_paths)
         with tool_runtime_context(context), job_notice_context(JobNotices()):
+            await _assert_wait_does_not_wake(context)
             assert await turn_start_job_context_messages() == ()
             assert await tools.job(action="collect") == "No ended background jobs."
             with pytest.raises(JobUnavailableError):
@@ -1745,7 +1860,7 @@ async def test_follow_up_yields_while_human_turn_prepares_before_lock(tmp_path: 
                 assert lifecycle.has_waiting_messages_from(target, key.requester_id)
                 follow_up_request = runner._job_follow_up_request(key, "job-follow-up:1", blocker=blocker)
                 assert not await runner._follow_up_due(follow_up_request)
-                assert await runner._generate_job_follow_up(follow_up_request) == Unclaimed(UnclaimedReason.NOT_DUE)
+                assert await runner.generate_owner_response(follow_up_request) == Unclaimed(UnclaimedReason.NOT_DUE)
                 assert prompts == []
                 assert notice.active
             finally:

@@ -5,6 +5,9 @@ Open it in a browser at [chat.mindroom.chat](https://chat.mindroom.chat), or sel
 On macOS, open it inside the [macOS App](https://docs.mindroom.chat/installation/macos-app/) or install the standalone MindRoom Chat desktop app from that app's **Overview** screen.
 On iPhone, iPad, and Apple silicon Macs, use the native client described in the [iOS App](https://docs.mindroom.chat/ios/) guide.
 
+In MindRoom Chat for macOS (Apple silicon), pair your Mac from an agent's room with **Give Mac Access**, then manage computer access in **Settings → This Mac**.
+There, enable **Browser Control** with the [MindRoom Browser Control](https://chromewebstore.google.com/detail/mindroom-browser-control/fhemaejefdfpeohidegklmbpbnbbinij) extension; see [Use the Signed-In Browser Profile](https://docs.mindroom.chat/tools/desktop/#use-the-signed-in-browser-profile).
+
 ## Navigation and Layout
 
 By default, the left rail shows **Home**, **Direct Messages**, **Activity**, your Matrix **Spaces**, and your account menu (and **Settings**) pinned at the bottom.
@@ -13,12 +16,15 @@ The **Threads** view lists threads across rooms under **Mine**, **Following**, a
 The **Activity** bell shows mentions, replies, and items waiting on you.
 Press `Cmd+\` (`Ctrl+\` on Linux and Windows) to show or hide the room list sidebar.
 
+Choose **Archive Room** from the room menu to hide a room from your list without leaving it.
+In **Settings → Archived Rooms**, select the room name to open it or choose **Restore Room** to bring it back to the list.
+
 Inside a room, the header's **Compact view** toggle switches between **Compact** (thread cards with status, tag, and people filters) and **Threads** (room roots in timeline order with thread chips); room-level **Jump to Time** opens a flat **Classic** timeline (inside an open thread it jumps within that thread), from which **Compact view** returns to **Compact**.
 Rooms and direct messages with an agent open in **Compact** by default (or **Threads** when the room's agents answer in the main timeline), rooms without agents default to **Threads**, and human-only direct messages stay in **Threads** with no view switcher.
 Selecting a thread opens its dedicated thread view; press `Option+Right` (`Alt+Right` on Linux and Windows) to enter the focused thread and `Option+Left` (`Alt+Left`) to return to the room view.
 
-Press `Cmd+K` (`Ctrl+K`) to open **Search and commands** and jump to rooms, threads, people, messages, spaces, or actions such as toggling light/dark theme or resolving the active thread.
-Press `Cmd+Shift+F` (`Ctrl+Shift+F`) to open **Search and commands** on its **Messages** tab, then select **See all results** after typing a query to open **Message Search** with room and sort filters; Matrix homeservers cannot search encrypted rooms.
+Press `Cmd+K` (`Ctrl+K`) to open the command palette and jump to rooms, threads, people, messages, spaces, or actions such as toggling light/dark theme or resolving the active thread.
+Press `Cmd+Shift+F` (`Ctrl+Shift+F`) to open the command palette on its **Messages** tab, then select **See all results** after typing a query to open **Message Search** with room and sort filters; Matrix homeservers cannot search encrypted rooms.
 
 On desktop, rooms display one resizable right-hand side panel at a time beside the conversation; **Computer**, **Canvas**, **Sub-agents**, and a docked **Call** (or its live transcript) can fold to the edge or expand to fill the room, while **Members** toggles from the room header without that fold/fill frame.
 On phones, side panels cover the conversation instead of sitting beside it, and calls stay in the room panel rather than floating.
@@ -48,14 +54,16 @@ On phones and tablets with a hardware keyboard, `Enter` inserts a new line and `
 
 ## Working with Conversations and Replies
 
-<video controls playsinline preload="metadata" aria-label="The Reply details panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
+<video controls playsinline preload="metadata" aria-label="The Reply stats panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="https://github.com/user-attachments/assets/5aeea956-92af-4bb6-aa9a-9cd8da1820d6">
   <source src="https://github.com/user-attachments/assets/f0eb0ba5-78cc-46c8-a3b6-c2534fdcbb9d" type="video/mp4">
 </video>
 
 - **Thread forks:** Inside an open thread, choose **Fork from here** on a message or **Fork thread** in **Thread options**, then send the first message in the draft to create a new thread inheriting history up to that point; see [Forked Threads](https://docs.mindroom.chat/configuration/threads/#forked-threads).
 - **Thread organization:** From **Thread options**, use **Edit tags**, **Resolve** or **Reopen thread** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), **Snooze** or **Unsnooze**, **Pin thread**, and **Edit summary** or **Regenerate summary**; see [Thread Exports](https://docs.mindroom.chat/thread-exports/) for exporting thread history.
-- **Streaming and stopping:** Active replies stream live with a stop button to cancel mid-turn; reasoning and tool calls stay collapsed by default and can be expanded in place (**Show tool calls** in **Settings** > **Chats** or the room/thread menu shows tool calls automatically). When a completed reply has text or media before its last tool call and an answer after it, everything up through the last tool call (reasoning, tool calls, and earlier output) folds into a **Worked for …** toggle above the final answer; see [Streaming Responses](https://docs.mindroom.chat/streaming/) and [Stop Button](https://docs.mindroom.chat/chat-commands/#stop-button).
-- **Reply details:** Open **Reply details** on an agent reply to inspect the model, token counts (input, cached, output), context window usage, time to first token, cost for that reply and the conversation so far, and technical IDs; see [Usage Tracking](https://docs.mindroom.chat/usage/).
+- **Streaming and stopping:** Active replies stream live with a stop button to cancel mid-turn; reasoning and tool calls stay collapsed by default and can be expanded in place.
+  Turn on **Show Tool Calls** in **Settings** > **Agents & servers** to show tool calls automatically, or change it in the room or thread menu.
+  When a completed reply has text or media before its last tool call and an answer after it, everything up through the last tool call (reasoning, tool calls, and earlier output) folds into a **Worked for …** toggle above the final answer; see [Streaming Responses](https://docs.mindroom.chat/streaming/) and [Stop Button](https://docs.mindroom.chat/chat-commands/#stop-button).
+- **Reply stats:** Open **Reply stats** on an agent reply to inspect the model, token counts (input, cached, output), context window usage, time to first token, cost for that reply and the conversation so far, and technical IDs; see [Usage Tracking](https://docs.mindroom.chat/usage/).
 - **Interactive questions:** When an agent asks a multiple-choice question, click an emoji reaction or type the option number to answer; see [Interactive Q&A](https://docs.mindroom.chat/interactive/).
 - **Tool approvals:** Pending tool calls appear as approval cards with **Approve** and **Deny** actions (eligible cards offer **Approve once** alongside timed auto-approval durations); see [Tool Approval](https://docs.mindroom.chat/tool-approval/).
 - **Bug reports:** When bug report admins are configured, **Report a bug** in a message's menu opens a consent dialog and leaves encrypted-room message text out unless you opt in to **Include message text**; without configured admins, **Download bug report** (shown when **Developer Tools** is enabled) saves the full bundle locally without that dialog or redaction — see [Bug Reports](https://docs.mindroom.chat/bug-reports/).
@@ -79,6 +87,7 @@ On Apple devices, `Cmd` is `⌘` and `Option` is `⌥`.
 | Focus previous / next thread | `Cmd+Option+Up` / `Cmd+Option+Down` | `Ctrl+Alt+Up` / `Ctrl+Alt+Down` |
 | Enter / leave thread | `Option+Right` / `Option+Left` | `Alt+Right` / `Alt+Left` |
 | Resolve or reopen thread | `Cmd+Shift+Enter` | `Ctrl+Shift+Enter` |
+| Undo thread resolve | `Cmd+Z` | `Ctrl+Z` |
 | Mark as read and go to composer | `Esc` | `Esc` |
 | Send / new line (desktop) | `Enter` / `Shift+Enter` | `Enter` / `Shift+Enter` |
 | Send / new line (phone / tablet hardware keyboard) | `Cmd+Enter` / `Enter` | `Ctrl+Enter` / `Enter` |

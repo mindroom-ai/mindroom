@@ -8,7 +8,6 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -17,10 +16,9 @@ from tests.access_schema_support import with_responder_access
 from tests.delegation_helpers import (
     ScriptedAgents,
     _runtime_paths,
-    _saved_approval_calls,
     approval_calls_for,
     approval_executor,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
     resume,
 )
@@ -41,9 +39,9 @@ async def test_delegating_run_is_stored_without_replayed_history(
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
 ) -> None:
-    """The stored parent row keeps its own turn only, also when the delegation driver finishes it after a pause."""
+    """The stored parent row keeps its own turn only, also when a policy approval pauses it."""
     paths = _runtime_paths(tmp_path)
-    config = native_delegation_config(
+    config = inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
             "child": AgentConfig(display_name="Child"),
@@ -90,7 +88,6 @@ async def test_delegating_run_is_stored_without_replayed_history(
     assert isinstance(stored, RunRecord)
     assert stored.status is RunStatus.completed
     assert stored.metadata is not None
-    assert DELEGATION_STATE_KEY in stored.metadata
     assert [message.content for message in stored.messages if message.from_history] == []
     own_turn = [message.content for message in stored.messages if message.role in {"user", "assistant"}]
     assert own_turn[-1] == "Parent done"
@@ -109,7 +106,7 @@ async def test_delegating_team_run_is_stored_without_replayed_history(
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
 ) -> None:
-    """A team whose member delegates stores its own turn only, also when the delegation driver finishes it after a pause."""
+    """A team whose member delegates stores its own turn only, also when a policy approval pauses it."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
@@ -137,7 +134,11 @@ async def test_delegating_team_run_is_stored_without_replayed_history(
         result = await team.resume(
             raised.value.paused,
             approved=False,
-            approvals=_saved_approval_calls(DelegationState.from_metadata(mid_row.metadata)),
+            approvals=approval_calls_for(
+                raised.value.paused,
+                default_agent="writer",
+                toolkit_names={"run_subagent": "delegate"},
+            ),
         )
         assert isinstance(result, CompletedApprovalRun)
     else:
@@ -146,7 +147,6 @@ async def test_delegating_team_run_is_stored_without_replayed_history(
     stored, members = team.stored_runs(run_id="run-2")
     assert stored.status is RunStatus.completed
     assert stored.metadata is not None
-    assert DELEGATION_STATE_KEY in stored.metadata
     assert [member.agent_id for member in members] == ["writer"]
     for row in (stored, *stored.member_responses, *members):
         assert [message.content for message in row.messages or [] if message.from_history] == []

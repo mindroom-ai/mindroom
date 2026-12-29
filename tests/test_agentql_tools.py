@@ -6,11 +6,13 @@ import importlib
 import json
 import os
 import socket
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Barrier
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol, Self, cast
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit
 
 import pytest
@@ -23,10 +25,10 @@ from mindroom.credentials.manager import CredentialsManager, save_scoped_credent
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
-from mindroom.tools.agentql import agentql_tools
+from mindroom.tools.agentql import _ensure_agentql_playwright_stealth_compat, agentql_tools
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from mindroom.tool_system.authoring import Toolkit
@@ -34,6 +36,122 @@ if TYPE_CHECKING:
 
 _CUSTOM_QUERY = "{ title links[] { href label } metadata { count enabled missing } }"
 _URL = "https://example.org/source"
+_TF_STEALTH_INIT = "from playwright_stealth.stealth import StealthConfig, stealth_async, stealth_sync\n"
+_V2_STEALTH_INIT = "from playwright_stealth.stealth import Stealth, ALL_EVASIONS_DISABLED_KWARGS\n"
+_V2_STEALTH = "class Stealth: pass\nALL_EVASIONS_DISABLED_KWARGS = {'example': False}\n"
+
+
+@pytest.fixture
+def stealth_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Isolate real imports of the fixture package from the installed wheels."""
+
+    def loaded_modules() -> list[str]:
+        return [name for name in sys.modules if name == "playwright_stealth" or name.startswith("playwright_stealth.")]
+
+    for name in loaded_modules():
+        monkeypatch.delitem(sys.modules, name)
+    package = tmp_path / "playwright_stealth"
+    package.mkdir()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        yield package
+    finally:
+        for name in loaded_modules():
+            sys.modules.pop(name)
+
+
+def _write_stealth_package(package: Path, init_source: str, stealth_source: str) -> None:
+    (package / "__init__.py").write_text(init_source)
+    (package / "stealth.py").write_text(stealth_source)
+    importlib.invalidate_caches()
+
+
+@pytest.mark.asyncio
+async def test_agentql_recovers_tf_init_with_v2_stealth(stealth_package: Path) -> None:
+    """Keep Crawl4AI's v2 exports and build working legacy helpers from the tf wheel's remaining files."""
+    _write_stealth_package(stealth_package, _TF_STEALTH_INIT, _V2_STEALTH)
+    (stealth_package / "core.py").write_text(
+        "class BrowserType:\n"
+        "    CHROME = 'chrome'\n"
+        "class StealthConfig:\n"
+        "    browser_type = BrowserType.CHROME\n"
+        "    def enabled_scripts(self, properties):\n"
+        "        return ['script one', 'script two']\n",
+    )
+    (stealth_package / "properties.py").write_text(
+        "class Properties:\n"
+        "    def __init__(self, browser_type):\n"
+        "        self.browser_type = browser_type\n"
+        "    def as_dict(self):\n"
+        "        return {'header': {'User-Agent': self.browser_type}}\n",
+    )
+
+    _ensure_agentql_playwright_stealth_compat()
+    package = importlib.import_module("playwright_stealth")
+
+    assert package.stealth is importlib.import_module("playwright_stealth.stealth")
+    assert package.Stealth is package.stealth.Stealth
+    assert package.ALL_EVASIONS_DISABLED_KWARGS is package.stealth.ALL_EVASIONS_DISABLED_KWARGS
+    assert package.StealthConfig is importlib.import_module("playwright_stealth.core").StealthConfig
+
+    sync_page = Mock(spec=["set_extra_http_headers", "add_init_script"])
+    async_page = SimpleNamespace(set_extra_http_headers=AsyncMock(), add_init_script=AsyncMock())
+    package.stealth_sync(sync_page)
+    await package.stealth_async(async_page, package.StealthConfig())
+
+    sync_page.set_extra_http_headers.assert_called_once_with({"User-Agent": "chrome"})
+    sync_page.add_init_script.assert_called_once_with("script one\nscript two")
+    async_page.set_extra_http_headers.assert_awaited_once_with({"User-Agent": "chrome"})
+    async_page.add_init_script.assert_awaited_once_with("script one\nscript two")
+
+
+def test_agentql_recovers_v2_init_with_tf_stealth(stealth_package: Path) -> None:
+    """Re-export the legacy API directly without importing core or properties."""
+    _write_stealth_package(
+        stealth_package,
+        _V2_STEALTH_INIT,
+        "class StealthConfig: pass\nasync def stealth_async(page): pass\ndef stealth_sync(page): pass\n",
+    )
+
+    _ensure_agentql_playwright_stealth_compat()
+    package = importlib.import_module("playwright_stealth")
+
+    assert package.StealthConfig is package.stealth.StealthConfig
+    assert package.stealth_async is package.stealth.stealth_async
+    assert package.stealth_sync is package.stealth.stealth_sync
+
+
+def test_agentql_removes_recovered_package_when_tf_core_is_missing(stealth_package: Path) -> None:
+    """Do not leave a half-initialized package behind when installing the legacy API fails."""
+    _write_stealth_package(stealth_package, _TF_STEALTH_INIT, _V2_STEALTH)
+
+    with pytest.raises(ImportError) as error:
+        _ensure_agentql_playwright_stealth_compat()
+
+    assert error.value.name == "playwright_stealth.core"
+    assert "playwright_stealth" not in sys.modules
+
+
+def test_agentql_does_not_recover_missing_stealth_dependency(stealth_package: Path) -> None:
+    """Propagate a genuine missing dependency instead of treating it as a torn install."""
+    _write_stealth_package(stealth_package, _TF_STEALTH_INIT, "import agentql_fixture_missing_dependency\n")
+
+    with pytest.raises(ModuleNotFoundError) as error:
+        _ensure_agentql_playwright_stealth_compat()
+
+    assert error.value.name == "agentql_fixture_missing_dependency"
+    assert "playwright_stealth" not in sys.modules
+    assert "playwright_stealth.stealth" not in sys.modules
+
+
+def test_agentql_does_not_recover_unrelated_stealth_import_error(stealth_package: Path) -> None:
+    """Do not skip the initializer for a missing export unrelated to the wheel collision."""
+    _write_stealth_package(stealth_package, "from playwright_stealth.stealth import unrelated_export\n", _V2_STEALTH)
+
+    with pytest.raises(ImportError, match="cannot import name 'unrelated_export'"):
+        _ensure_agentql_playwright_stealth_compat()
+
+    assert "playwright_stealth" not in sys.modules
 
 
 class _SDKConfig(Protocol):

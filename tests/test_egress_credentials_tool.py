@@ -43,6 +43,7 @@ from mindroom.event_journal.approval_calls import ApprovalDecision, tool_job_run
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.runs import RunStatus
+from mindroom.matrix.authenticated_user import MatrixDeviceAddress
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.credential_store import _oauth_credential_database_path
@@ -62,18 +63,17 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.approval_card_helpers import wait_for_pending_card
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import (
-    approval_manager_for_test,
-    bind_runtime_paths,
-    handle_card_response_for_test,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-)
 from tests.egress_broker.conftest import account_store, allow_oauth_reuse, connect_account, worker_target
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.oauth_test_utils import corrupt_oauth_credential_payload
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+)
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
@@ -1190,6 +1190,7 @@ async def test_request_posts_card_and_returns_saved(tmp_path: Path) -> None:
     request_id = _request_id(card)
     pending = secret_request_registry().claim(request_id, room_id=_ROOM, now=time.time())
     assert pending is not None
+    assert pending.asking_device == MatrixDeviceAddress(context.client.user_id, context.client.device_id)
     secret_request_registry().resolve(request_id, "saved")
     result = json.loads(await task)
 
@@ -1679,6 +1680,44 @@ async def test_stop_withdraws_the_card_of_a_background_job(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reply", [True, False], ids=["reply-stop", "task-cancel"])
+async def test_a_stopped_job_card_refuses_claims_before_wait_cleanup(tmp_path: Path, stop_reply: bool) -> None:
+    """Admission closes even while the runtime lock prevents the human wait from unwinding."""
+    tool, context = _asking(tmp_path)
+    runtime = await _published_job_runtime(context)
+    registry = secret_request_registry()
+
+    async def ask() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", await tool.request_secret("github", _REASON))
+
+    try:
+        await _start_reply_job(runtime, context, ask)
+        await asyncio.wait_for(wait_for_status(runtime, "ask", "awaiting_approval"), JOB_TEST_TIMEOUT)
+        request_id = _request_id(_sent(context)[0])
+        entry = runtime._entries["ask"]
+        task = entry.task
+        assert task is not None
+        async with runtime._lock:
+            stop = asyncio.create_task(runtime.cancel_stopped_reply("reply")) if stop_reply else None
+            if not stop_reply:
+                task.cancel()
+            await asyncio.sleep(0)  # Let Stop mark the control or cancellation reach the waiting call.
+            assert not entry.control.cancelled
+            assert entry.control.reply_stopped if stop_reply else task.cancelling()
+            claimed = registry.claim(request_id, room_id=_ROOM, now=time.time())
+            if claimed is not None:
+                registry.release(request_id)  # Do not leave the drain waiting for an answer on regression.
+        if stop is not None:
+            await asyncio.wait_for(stop, JOB_TEST_TIMEOUT)
+        await asyncio.wait_for(_sends(context, 2), JOB_TEST_TIMEOUT)
+    finally:
+        await runtime.shutdown()
+
+    assert claimed is None
+    _final_card(context, "expired")
+
+
+@pytest.mark.asyncio
 async def test_a_save_that_fails_after_expiry_ends_the_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Once the claimed answer's save fails and gives the claim back, nobody can answer, so the card expires at once."""
     monkeypatch.setattr(secret_requests_module, "SECRET_REQUEST_TTL_SECONDS", 0.2)
@@ -1715,6 +1754,31 @@ async def test_an_answer_saving_as_the_wait_ends_is_not_expired(
 
     assert result["status"] == "saved"
     assert _final_card(context, "saved")["body"] == "🔑 GitHub key saved."
+
+
+@pytest.mark.asyncio
+async def test_stop_drains_a_claim_before_the_card_reaches_a_final_state(tmp_path: Path) -> None:
+    """Repeated cancellation doesn't discard a card or mark it expired while its accepted answer is being saved."""
+    tool, context = _asking(tmp_path)
+    task = _start(tool, context)
+    request_id = _request_id(await _posted_card(context, task))
+    registry = secret_request_registry()
+    pending = registry.claim(request_id, room_id=_ROOM, now=time.time())
+    assert pending is not None
+    try:
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not pending.outcome.done()
+        assert not task.done()
+        assert len(_sent(context)) == 1
+    finally:
+        registry.resolve(request_id, "saved")
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    _final_card(context, "saved")
+    assert registry.claim(request_id, room_id=_ROOM, now=time.time()) is None
 
 
 @pytest.mark.asyncio
@@ -1953,7 +2017,6 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         cards=cards,
         send_approval_delivery=send,
         prepare_approval_event=AsyncMock(side_effect=lambda _room, _thread, content, _sender: content),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
         sender_bot=lambda _entity, _room: object(),
     )
     monkeypatch.setattr(approval_manager, "get_approval_store", lambda: approvals)
@@ -2064,6 +2127,8 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
 @pytest.mark.parametrize(
     ("case", "patch", "message"),
     [
+        ("disabled", _EDIT, "API-key"),
+        ("own", {"enabled": False}, "only"),
         ("own", {"rules": []}, "only"),
         ("own", {"preset": "openai"}, "only"),
         ("own", {"restrict_to_rules": "false"}, "boolean"),
@@ -2107,6 +2172,9 @@ async def test_refused_service_edits_never_ask_or_write(
     )
     manager = get_runtime_credentials_manager(context.runtime_paths)
     target = worker_target()
+    if case == "disabled":
+        _save_mine(manager, "github-acme", {**_GITHUB_ACME, "enabled": False}, {})
+        assert "github-acme" not in _statuses(_list(tool, context))
     if case in {"own", "inline", "shadowed"}:
         _save_mine(manager, "github-acme", _GITHUB_ACME, {})
     if case == "foreign":

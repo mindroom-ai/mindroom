@@ -247,6 +247,9 @@ def _parse_link_pages(link_header: str | None) -> tuple[int | None, int | None]:
 async def _build_get_result(response: httpx.Response, request_etag: str | None, max_bytes: int) -> GitHubGetResult:
     headers = {name.lower(): value for name, value in response.headers.items()}
     if response.status_code == 304:
+        # Let HTTPX finish the empty stream and release the socket, without decoding or buffering a body.
+        if not response.is_stream_consumed:
+            await anext(response.aiter_raw(), None)
         return GitHubGetResult(304, headers.get("etag") or request_etag, None, headers, False, None)
     if (body := await read_bounded_body(response, max_bytes)) is None:
         msg = f"GitHub API response exceeded {max_bytes} bytes"

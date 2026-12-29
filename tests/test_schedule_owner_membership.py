@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -29,10 +28,11 @@ from mindroom.scheduling import tasks as scheduling
 from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import RecurringOccurrence, _RecurringCheckpoint
+from mindroom.scheduling.slots import schedule_address
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from tests.conftest import install_bots, make_conversation_reader_mock, make_matrix_client_mock
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.scheduling_helpers import (
     run_cron_task,
     run_once_task,
@@ -44,6 +44,7 @@ from tests.scheduling_helpers import (
     serve_full_room_state,
     serve_task_state_events,
 )
+from tests.support.config_reload import install_bots
 from tests.tool_approval_helpers import scheduled_call_approvals
 
 if TYPE_CHECKING:
@@ -54,9 +55,8 @@ if TYPE_CHECKING:
 
 
 _SCHEDULE_WRITER = "@router:server"
-# Eight characters, because `schedule_task` takes the first 8 characters of a uuid,
-# so the fake room and the `uuid4` patch agree.
 _TASK_ID = "owner123"
+_SLOT_ID = "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"
 
 
 @pytest.fixture
@@ -72,6 +72,7 @@ def _owner_schedule(
     created_by: str | None = "@alice:server",
     writer: str = _SCHEDULE_WRITER,
     pre_approved_call: bool = False,
+    task_id: str = _TASK_ID,
 ) -> tuple[AsyncMock, scheduling.ScheduledWorkflow, dict[str, Any]]:
     workflow = scheduling.ScheduledWorkflow(
         schedule_type=schedule_type,
@@ -83,8 +84,9 @@ def _owner_schedule(
         created_by=created_by,
         pre_approved_call=pre_approved_call,
     )
+    address = schedule_address(task_id)
     state: dict[str, Any] = {
-        "task_id": _TASK_ID,
+        "task_id": task_id,
         "workflow": workflow.model_dump_json(),
         "status": "pending",
         "created_at": "2026-09-01T00:00:00+00:00",
@@ -104,13 +106,13 @@ def _owner_schedule(
                 return membership
             content = membership
         else:
-            assert event_type == "com.mindroom.scheduled.task"
-            assert state_key == _TASK_ID
+            if (event_type, state_key) != address or not state:
+                return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
             content = state.copy()
         return nio.RoomGetStateEventResponse(content, event_type, state_key, room_id)
 
     async def write_state(room_id: str, event_type: str, state_key: str, content: dict[str, Any]) -> object:
-        assert (room_id, event_type, state_key) == ("!test:server", "com.mindroom.scheduled.task", _TASK_ID)
+        assert (room_id, event_type, state_key) == ("!test:server", *address)
         state.clear()
         state.update(content)
         return nio.RoomPutStateResponse("$state", room_id)
@@ -766,7 +768,9 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
         [{"membership": "leave"}],
         schedule_type=schedule_type,
         writer=_ALIAS_SCHEDULE_WRITER,
+        task_id=_SLOT_ID,
     )
+    state.clear()
     client.user_id = _ALIAS_SCHEDULE_WRITER
     config, runtime_paths = _alias_schedule_config(tmp_path)
     config.agents["helper"].rooms = ["!test:server"]
@@ -801,7 +805,7 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
         raise asyncio.CancelledError
 
     monkeypatch.setattr(scheduling_executor, "execute_scheduled_workflow", deliver)
-    monkeypatch.setattr(uuid, "uuid4", lambda: _TASK_ID)
+    monkeypatch.setattr(scheduling, "new_slot_task_id", lambda: _SLOT_ID)
     journal = EventJournalStore.open_sqlite(tmp_path / "schedule-journal.sqlite3")
     principal = journal.principal("@router:server")
     reader = ConversationReader(
@@ -833,8 +837,8 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
             new_thread=False,
             **timing_kwargs,
         )
-        assert f"**Task ID:** `{_TASK_ID}`" in response, response
-        _runner, task = orchestrator.scheduled_tasks._runners[_TASK_ID]
+        assert f"**Task ID:** `{_SLOT_ID}`" in response, response
+        _runner, task = orchestrator.scheduled_tasks._runners[_SLOT_ID]
         await asyncio.wait_for(alias_lookup_started.wait(), timeout=2)
 
         updated_config = config.model_copy(deep=True)
@@ -923,7 +927,7 @@ def test_router_owned_task_goes_to_an_eligible_joined_agent(
     """A legacy task goes to the first joined mention, or the lowest joined agent ID without a mention."""
     room = ownership.room_from_state(_OWNER_ROOM, reader, _owner_room_state(members))
 
-    owner = ownership.legacy_router_task_owner(room, _owner_workflow(), agent_ids=candidates)
+    owner = next(ownership.legacy_router_task_candidates(room, _owner_workflow(), agent_ids=candidates), None)
 
     assert owner == _BETA
 
@@ -937,5 +941,5 @@ def test_router_owned_task_with_no_agent_is_skipped() -> None:
     muted_state[0]["content"]["events_default"] = 50
     muted = ownership.room_from_state(_OWNER_ROOM, _ROUTER_ID, muted_state)
 
-    assert ownership.legacy_router_task_owner(router_only, workflow, agent_ids=candidates) is None
-    assert ownership.legacy_router_task_owner(muted, workflow, agent_ids=candidates) is None
+    assert not list(ownership.legacy_router_task_candidates(router_only, workflow, agent_ids=candidates))
+    assert not list(ownership.legacy_router_task_candidates(muted, workflow, agent_ids=candidates))

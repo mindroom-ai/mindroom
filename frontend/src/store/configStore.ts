@@ -601,9 +601,8 @@ interface ConfigState {
   // Whether the committed config is composed from multiple files via !include,
   // in which case structured saves are rejected by the backend.
   configUsesIncludes: boolean;
-  // Whether the saved event_journal names a database other than the one this
-  // process has open. Saving it is accepted and changes nothing until a
-  // restart, so the editor has to say so.
+  // Whether any saved setting differs from the value in use until restart.
+  configPendingRestart: boolean;
   configJournalPendingRestart: boolean;
   // UI-only backup so a draft private toggle can restore the prior explicit worker_scope
   // until the draft is either saved successfully or toggled back off.
@@ -734,6 +733,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   diagnostics: [],
   syncStatus: "disconnected",
   configUsesIncludes: false,
+  configPendingRestart: false,
   configJournalPendingRestart: false,
   privateWorkerScopeBackups: {},
 
@@ -757,6 +757,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         generation,
         usesIncludes,
         pendingRestart,
+        journalPendingRestart,
       } = await configService.loadConfig();
       const normalizedConfig: Config = {
         ...loadedConfig,
@@ -781,6 +782,14 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       if (latestState.loadConfigRequestId != loadConfigRequestId) {
         return;
       }
+      const committedLoad = {
+        committedGeneration: generation,
+        loadedConfig: normalizedConfig,
+        isLoading: false,
+        configUsesIncludes: usesIncludes,
+        configPendingRestart: pendingRestart,
+        configJournalPendingRestart: journalPendingRestart,
+      };
       // An edited structured draft stays; an edited recovery draft is replaced.
       if (
         draftEdited(latestState) &&
@@ -788,12 +797,8 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         latestState.recoveryConfigSource == null
       ) {
         set({
-          committedGeneration: generation,
-          loadedConfig: normalizedConfig,
-          isLoading: false,
+          ...committedLoad,
           diagnostics: retainedDraftDiagnostics(latestState.diagnostics),
-          configUsesIncludes: usesIncludes,
-          configJournalPendingRestart: pendingRestart,
         });
         return;
       }
@@ -801,8 +806,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       const nextDraft = nextDraftVersion(latestState.draftVersion);
 
       set({
-        committedGeneration: generation,
-        loadedConfig: normalizedConfig,
+        ...committedLoad,
         config: normalizedConfig,
         recoveryConfigSource: null,
         recoveryConfigSourceOriginal: null,
@@ -813,13 +817,10 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         agentPoliciesByAgent,
         agentPoliciesStale,
         agentPoliciesRequestId: nextAgentPoliciesRequestId,
-        isLoading: false,
         syncStatus: "synced",
         isDirty: false,
         dirtyRoots: [],
         diagnostics,
-        configUsesIncludes: usesIncludes,
-        configJournalPendingRestart: pendingRestart,
         privateWorkerScopeBackups: {},
       });
     } catch (error) {
@@ -1031,16 +1032,22 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         updatedConfig,
         committedGeneration,
       );
-      if (get().saveConfigRequestId != saveConfigRequestId) {
+      const currentState = get();
+      // A superseded save can still supply the latest base for the next save.
+      const acceptedBase =
+        currentState.committedGeneration == null ||
+        generation > currentState.committedGeneration
+          ? { committedGeneration: generation, loadedConfig: updatedConfig }
+          : null;
+      if (currentState.saveConfigRequestId != saveConfigRequestId) {
+        if (acceptedBase) set(acceptedBase);
         return { status: "stale" };
       }
-      const currentState = get();
       const draftChangedSinceSaveStarted =
         currentState.draftVersion !== draftVersion;
       if (draftChangedSinceSaveStarted) {
         set({
-          committedGeneration: generation,
-          loadedConfig: updatedConfig,
+          ...acceptedBase,
           isLoading: false,
           syncStatus: draftSyncStatus(currentState),
         });
@@ -1051,8 +1058,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       }
       const syncedCollections = deriveConfigCollections(updatedConfig);
       set({
-        committedGeneration: generation,
-        loadedConfig: updatedConfig,
+        ...acceptedBase,
         config: updatedConfig,
         agents: syncedCollections.agents,
         teams: syncedCollections.teams,

@@ -45,6 +45,7 @@ REPLACE = "replace"
 _NAME_CHARS = 80
 _MATRIX_INTEGER_DIGITS = len(str(MAX_CANONICAL_JSON_INTEGER))
 _TEXT_CHARS = 200
+_DESCRIPTION_CHARS = 300
 # How many of its newest log lines a snapshot shows: a client that adds a delta's lines keeps as many.
 LOG_LINES = 20
 MESSAGE_LINES = 50
@@ -159,7 +160,8 @@ def node_label(kind: str, args: Mapping[str, object], name: object = None) -> st
         text = name or args.get("prompt") or (args.get("message") if kind == "turn" else None) or args.get("question")
     if not text:
         if kind == "tool":
-            text = f"{args.get('toolkit')}.{args.get('function')}"
+            toolkit, function = args.get("toolkit"), args.get("function")
+            text = f"{toolkit}.{function}" if toolkit else function
         elif kind == "send" and args.get("to"):
             text = f"send -> {args.get('to')}"
         elif kind == "state" and args.get("op"):
@@ -172,6 +174,16 @@ def node_label(kind: str, args: Mapping[str, object], name: object = None) -> st
 def redacted_title(title: str | None) -> str | None:
     """Return a room-safe workflow title or node name, redacted and capped at 80 characters."""
     return redact_sensitive_text(title, max_length=_NAME_CHARS) if title else None
+
+
+def _redacted_text(value: str | None, *, max_length: int) -> str | None:
+    """Return room-safe, single-line workflow text."""
+    if not value or not value.strip():
+        return None
+    # Shell credentials and other patterns need their original line boundaries.
+    redacted = redact_sensitive_text(value)
+    single_line = " ".join(redacted.split())
+    return redact_sensitive_text(single_line, max_length=max_length) if single_line else None
 
 
 def projected_cost_usd(turn_costs: Sequence[float], open_agents: int, spent: float) -> float:
@@ -203,6 +215,7 @@ def graph_meta(
     usage: Mapping[str, object],
     *,
     large: bool,
+    show_status: bool = True,
 ) -> dict[str, object]:
     """Return what every frame says about its run; the counts are of every current call, shown or not."""
     calls = [node for node in nodes if not node.stale and node.kind != "group"]
@@ -211,7 +224,7 @@ def graph_meta(
         state = _display_state(node)
         counts["indeterminate" if state is WorkflowNodeState.INDETERMINATE else _bucket(state)] += 1
         counts["cached"] += node.cached and node.state is WorkflowNodeState.COMPLETED
-    return {
+    meta: dict[str, object] = {
         "agent": run.agent_name,
         "thread_id": run.thread_root_event_id,
         "title": redacted_title(run.title),
@@ -225,6 +238,15 @@ def graph_meta(
         "counts": counts,
         "usage": {name: usage[name] for name in (*_USAGE, "attempt_cost_usd", "projected_cost_usd", "cost_unknown")},
     }
+    if (description := _redacted_text(run.description, max_length=_DESCRIPTION_CHARS)) is not None:
+        meta["description"] = description
+    if (
+        show_status
+        and run.state not in TERMINAL_RUN_STATES
+        and (status_text := _redacted_text(run.status_text, max_length=_TEXT_CHARS)) is not None
+    ):
+        meta["status_text"] = status_text
+    return meta
 
 
 def _natural_number(value: object) -> int | None:
@@ -301,7 +323,7 @@ def graph_rows(
     one, how many calls of that run are in each state. A call's error is cut to 200 characters.
     """
     current = [node for node in nodes if not node.stale]
-    ids: dict[str | None, str] = {node.key: f"n{node.seq}" for node in current}
+    ids: dict[str | None, str] = {node.key: node.public_id for node in current}
     phases = list(dict.fromkeys(node.phase for node in current if node.phase))
     phase_index: dict[str | None, int] = {phase: i for i, phase in enumerate(phases)}
     group_nodes = {node.key: node for node in current if node.kind == "group"}

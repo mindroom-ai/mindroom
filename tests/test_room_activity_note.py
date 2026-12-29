@@ -16,17 +16,16 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ToolConfigEntry
 from mindroom.config.resolution import room_activity
 from mindroom.config.room_activity import AgentRoomActivityConfig, RoomActivityConfig
-from mindroom.hooks.enrichment import is_transient_context
-from mindroom.llm.messages import stable_serialize
+from mindroom.llm.messages import is_transient_context, stable_serialize
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.room_activity.note import (
     _room_activity_note,
     room_activity_context_message,
 )
-from tests.conftest import make_turn_context, make_visible_message
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.history_helpers import _make_config
+from tests.support.turn_mocks import make_turn_context, make_visible_message
 from tests.test_event_journal_store import OTHER_ROOM, ROOM, admit, summary_notice, text
 
 if TYPE_CHECKING:

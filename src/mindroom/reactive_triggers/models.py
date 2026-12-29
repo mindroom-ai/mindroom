@@ -21,6 +21,7 @@ from pydantic import (
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold, reject_disabled_judgment
 
 __all__ = [
+    "FAILURE_NOTICE_THRESHOLD",
     "TRIGGER_ID_PATTERN",
     "DisabledReason",
     "ExternalEventSourceSpec",
@@ -46,6 +47,7 @@ __all__ = [
     "generate_trigger_id",
 ]
 
+FAILURE_NOTICE_THRESHOLD = 2
 TRIGGER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -296,6 +298,7 @@ class TriggerTargetSpec(BaseModel):
     thread_key_from_event: bool = False
     reopen_on_fire: bool = False
     silent: bool = False
+    draft_only: bool = False
     prompt: str = Field(min_length=1, max_length=4000)
 
     @field_validator("agent", "room_id", "prompt")
@@ -313,6 +316,9 @@ class TriggerTargetSpec(BaseModel):
     @model_validator(mode="after")
     def validate_thread_placement(self) -> TriggerTargetSpec:
         """Reject conflicting thread placement options."""
+        if self.draft_only and (self.silent or not self.reopen_on_fire):
+            msg = "Draft-only triggers require silent=False and reopen_on_fire=True."
+            raise ValueError(msg)
         if self.silent and self.new_thread:
             msg = "Silent triggers cannot use new_thread=True; target a fixed thread or the room timeline instead."
             raise ValueError(msg)
@@ -411,6 +417,7 @@ class TriggerEvent(BaseModel):
     verified_source_kind: Literal["github", "hmac", "ed25519"] | None = None
     # Only denials cross the queue, never a GitHub scope from an observed message.
     denied_capabilities: tuple[str, ...] = ()
+    no_tools: bool = False
 
     @field_validator("thread_key")
     @classmethod
@@ -466,6 +473,7 @@ class ScriptCheckCheckpoint(BaseModel):
     state: dict[str, Any] = Field(default_factory=dict)
     next_poll_at: float | None = Field(default=None, allow_inf_nan=False)
     consecutive_errors: int = Field(default=0, ge=0)
+    auto_wake_count: int = Field(default=0, ge=0)
     last_error_code: str | None = None
     last_error_message: str | None = None
     active_error_streak_id: str | None = None
@@ -484,6 +492,7 @@ class TriggerHealthNoticeRecord(BaseModel):
     streak_id: str
     error_code: str
     error_message: str | None
+    delivery_mode: Literal["passive", "auto_wake", "passive_capped"] = "passive"
     failure_sent_at: float | None
     recovered_at: float | None
     attempt_count: int

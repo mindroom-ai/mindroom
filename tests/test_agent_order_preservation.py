@@ -15,8 +15,9 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.teams.formation import TeamOutcome, decide_team_formation
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import analyze_message_mentions, get_agents_in_thread
-from tests.conftest import bind_runtime_paths, make_visible_message, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import actual_entity_usernames, entity_ids, entity_name_for_id, persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import make_visible_message
 
 
 @pytest.fixture

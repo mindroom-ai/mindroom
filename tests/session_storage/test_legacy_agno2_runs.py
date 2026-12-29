@@ -23,9 +23,9 @@ from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, agno_ru
 from mindroom.session_storage.legacy_compaction_state import adopt_summary_rows
 from mindroom.session_storage.legacy_conversion_backup import ConversionSpaceError
 from mindroom.session_storage.store import ConversationStore
-from tests.conftest import create_agno_2_sessions_db
 from tests.session_storage.agno_layout import recorded_owner
 from tests.session_storage.goldens import golden_stores
+from tests.support.sessions import create_agno_2_sessions_db
 
 if TYPE_CHECKING:
     from pathlib import Path

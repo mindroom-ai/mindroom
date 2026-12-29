@@ -14,8 +14,8 @@ import pytest
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 
 from mindroom.credentials.manager import CredentialsManager
-from mindroom.custom_tools import atlassian_client
 from mindroom.custom_tools.atlassian import AtlassianTools
+from mindroom.oauth import atlassian_sites
 from mindroom.oauth.atlassian import atlassian_function_names, atlassian_oauth_provider
 from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot_sync, resolve_oauth_credential_context
 from mindroom.tool_system.declarations import ToolFileAccess
@@ -968,7 +968,7 @@ async def test_api_errors_keep_messages_but_drop_bodies_urls_and_tokens(
 @pytest.mark.asyncio
 async def test_http_client_bounds_each_operation_and_never_follows_redirects() -> None:
     """The production client times out each operation and leaves every redirect to the caller."""
-    async with atlassian_client._new_http_client() as client:
+    async with atlassian_sites.new_http_client() as client:
         assert client.timeout == httpx.Timeout(20.0)
         assert client.follow_redirects is False
 
@@ -1016,7 +1016,7 @@ async def test_api_response_bodies_are_bounded(
     """A body over the cap is never buffered whole; a failed call then reports its status without messages."""
     tool, gateway = _connected(tmp_path, monkeypatch)
     # Large enough for site discovery, small enough for the oversized bodies below.
-    monkeypatch.setattr(atlassian_client, "_MAX_JSON_RESPONSE_BYTES", 1024)
+    monkeypatch.setattr(atlassian_sites, "MAX_JSON_RESPONSE_BYTES", 1024)
     gateway.route(
         "GET",
         gateway_url("jira", "/rest/api/3/issue/PROJ-1"),
@@ -1038,7 +1038,7 @@ async def test_api_response_bodies_are_bounded(
 async def test_api_calls_have_an_overall_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A body that keeps trickling in cannot hold a call open past the deadline."""
     tool, gateway = _connected(tmp_path, monkeypatch)
-    monkeypatch.setattr(atlassian_client, "_REQUEST_DEADLINE_SECONDS", 0.05)
+    monkeypatch.setattr(atlassian_sites, "_REQUEST_DEADLINE_SECONDS", 0.05)
 
     async def trickle() -> AsyncIterator[bytes]:
         yield b"{"

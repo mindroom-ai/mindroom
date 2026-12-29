@@ -51,14 +51,14 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtim
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    message_origin,
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import Generator

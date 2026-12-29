@@ -18,7 +18,8 @@ mindroom config validate --path /path/to/config.yaml
 
 Every section rejects keys MindRoom does not define, except free-form maps such as a plugin's `settings`, `memory.llm.config`, and `voice.stt.extra_kwargs`, so a misspelled key fails validation and startup with an error that names its location, for example `memory → embedder → config → base_url: Unknown key 'base_url': remove it or correct its spelling`.
 
-Edits to `config.yaml` apply by hot reload without restarting MindRoom, except [event journal](https://docs.mindroom.chat/deployment/storage/#event-journal) changes and turning [background tool jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) on or off or changing their excluded toolkits, which need a restart.
+Most edits to `config.yaml` apply by hot reload without restarting MindRoom.
+Restart MindRoom to change the [event journal](https://docs.mindroom.chat/deployment/storage/#event-journal), [session or workflow database settings](https://docs.mindroom.chat/deployment/storage/#postgresql-for-sessions-and-workflows), or to turn [background tool jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) on or off or change their excluded toolkits.
 Edits to an agent's or team's own settings, such as `instructions`, `model`, `tools`, or a team's `mode`, apply from its next reply without restarting it.
 Changing `display_name` or `accept_invites`, an agent's `private` settings, whether an agent has the `desktop` tool, or which MCP tools it has restarts that agent or team.
 Removing an agent or team makes it leave its rooms, except direct messages, when the reload applies.
@@ -36,7 +37,7 @@ This configuration runs one agent in a `lobby` room, with `ANTHROPIC_API_KEY` se
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
 
 agents:
   assistant:
@@ -62,6 +63,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) |
 | `defaults` | Fallback values for agent settings and global-only behavior | [Agents — Defaults](https://docs.mindroom.chat/configuration/agents/#defaults) |
 | `memory` | Memory backends and embedder | [Memory](https://docs.mindroom.chat/memory/) |
+| `recall` | Opt-in embedding service for Chat history search | [Find Anything Embeddings](https://docs.mindroom.chat/memory/#find-anything-embeddings) |
 | `knowledge_bases` | File-backed knowledge bases | [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
 | `reranker` | Optional reranker for knowledge search results and, with `memory.search.rerank`, memory searches | [Reranking](https://docs.mindroom.chat/knowledge/#reranking) |
 | `knowledge_graph` | Graph of facts built from agents' conversations | [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) |
@@ -87,8 +89,12 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `personal_agents` | Templates that give each onboarded user their own agent | [Personal Agents](https://docs.mindroom.chat/personal-agents/#personal-agents) |
 | `budgets` | Default monthly spending cap per user and the fallback model | [Budgets](https://docs.mindroom.chat/budgets/) |
 | `prompts` | Built-in prompt overrides | [Built-In Prompt Overrides](#built-in-prompt-overrides) |
+| `matrix_user` | Encrypted rooms for personal agents acting as their owners | [Matrix user tools](https://docs.mindroom.chat/tools/matrix-and-attachments/#encrypted-rooms) |
 | `matrix_sync` | Matrix sync transport and limits | [Matrix Sync](https://docs.mindroom.chat/matrix/#matrix-sync) |
 | `event_journal` | Storage for the Matrix event journal | [Event Journal](https://docs.mindroom.chat/deployment/storage/#event-journal) |
+| `database` | Shared PostgreSQL defaults for session history and workflow runs | [PostgreSQL for sessions and workflows](https://docs.mindroom.chat/deployment/storage/#postgresql-for-sessions-and-workflows) |
+| `session_storage` | Storage for conversation history and usage | [Conversation history and usage](https://docs.mindroom.chat/deployment/storage/#conversation-history-and-usage) |
+| `workflow_runs` | Storage for workflow runs | [Workflow runs](https://docs.mindroom.chat/deployment/storage/#workflow-runs) |
 | `debug` | Provider request logging | [Debug Logging](https://docs.mindroom.chat/deployment/operational-log-events/#debug-logging) |
 | `mindroom_user` | Internal MindRoom user account | [Internal User](https://docs.mindroom.chat/matrix/#internal-user) |
 
@@ -231,6 +237,7 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | `MINDROOM_STORAGE_PATH` | Data storage directory | `mindroom_data/` next to config |
 | `MINDROOM_CONTROL_STATE_PATH` | Separate root for the primary's [control state](https://docs.mindroom.chat/deployment/storage/#data-persistence); relative paths resolve from the config directory | `control_state/` under `MINDROOM_STORAGE_PATH` |
 | `MINDROOM_SESSION_STORAGE_PATH` | Separate root for agent and team session databases; relative paths resolve from the config directory, and other state stays under `MINDROOM_STORAGE_PATH` (see [Storage](https://docs.mindroom.chat/deployment/storage/)) | `MINDROOM_STORAGE_PATH` |
+| `MINDROOM_DATABASE_URL` | Default [PostgreSQL connection URL for sessions and workflows](https://docs.mindroom.chat/deployment/storage/#postgresql-for-sessions-and-workflows) | _(unset)_ |
 | `MINDROOM_CONFIG_TEMPLATE` | File copied to the config path when `config.yaml` does not exist, used by Docker images to seed config | _(unset)_ |
 | `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` | Key for encrypted-at-rest credential files (see [Credential Storage Encryption](https://docs.mindroom.chat/oauth-framework/#credential-storage-encryption)) | _(unset)_ |
 | `LOG_LEVEL` | Logging level for `mindroom run` (`DEBUG`, `INFO`, `WARNING`, `ERROR`); `mindroom run --log-level` takes precedence | `INFO` |
@@ -243,13 +250,14 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `MATRIX_HOMESERVER` | Matrix homeserver URL; use the default URL for hosted pairing or your own URL for self-hosting | `https://mindroom.chat` |
+| `MATRIX_PUBLIC_HOMESERVER` | Browser-facing homeserver URL when the runtime uses an internal address; used for [personal Matrix login](https://docs.mindroom.chat/connections-portal/#matrix-account) and [Desktop pairing](https://docs.mindroom.chat/tools/desktop/) | `MINDROOM_DESKTOP_MATRIX_HOMESERVER` if set, otherwise unset |
 | `MATRIX_SERVER_NAME` | Server name for federation | _(derived from homeserver)_ |
 | `MATRIX_SSL_VERIFY` | Set to `false` for a dev or self-signed homeserver; it covers `MATRIX_HOMESERVER` and its MatrixRTC voice-call requests, never the provisioning service or other homeservers (see [TLS Trust](https://docs.mindroom.chat/matrix/#tls-trust)) | `true` |
-| `MATRIX_REGISTRATION_TOKEN` | Registration token for creating managed agent accounts on a self-hosted homeserver | _(unset)_ |
+| `MATRIX_REGISTRATION_TOKEN` | Registration token for creating managed agent accounts on a self-hosted homeserver. MindRoom sends a token loaded from `.env` only to the `MATRIX_HOMESERVER` configured there (or its default); to use a different homeserver, export `MATRIX_REGISTRATION_TOKEN` in the process environment or update `.env`. | _(unset)_ |
 | `MATRIX_REGISTRATION_SHARED_SECRET`, `MATRIX_REGISTRATION_SHARED_SECRET_FILE` | Synapse shared registration secret, or a file containing it, for creating managed agent accounts without pairing | _(unset)_ |
 | `MATRIX_MANAGED_ACCOUNT_AUTH` | `password` or `appservice` authentication for accounts MindRoom creates and operates (see [Agent Users](https://docs.mindroom.chat/matrix/#agent-users)) | `password` |
 | `MATRIX_APPSERVICE_TOKEN`, `MATRIX_APPSERVICE_TOKEN_FILE` | Application-service token, or a file containing it, used when `MATRIX_MANAGED_ACCOUNT_AUTH=appservice` | _(unset)_ |
-| `MATRIX_USER_APPSERVICE_TOKEN`, `MATRIX_USER_APPSERVICE_TOKEN_FILE` | Token of a separate application service, or a file containing it, that lets a personal agent's [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) tool act as its owner | _(unset)_ |
+| `MATRIX_USER_APPSERVICE_TOKEN`, `MATRIX_USER_APPSERVICE_TOKEN_FILE` | Token of a separate application service, or a file containing it, that lets [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) act as the local human requester when they have no saved Matrix login | _(unset)_ |
 | `MINDROOM_MATRIX_HOMESERVER_STARTUP_TIMEOUT_SECONDS` | Seconds to wait at startup for the homeserver to respond (`0` waits indefinitely); a certificate verification failure stops startup immediately | _(wait indefinitely)_ |
 | `MINDROOM_MATRIX_SYNC_STARTUP_TIMEOUT_SECONDS` | Positive seconds allowed for the first Matrix sync response | `600` |
 | `MINDROOM_MATRIX_INGESTION_GRACE_SECONDS` | Positive seconds the sync watchdog and `/api/health` keep waiting while event catch-up is still making progress; set it above the deployment's observed healthy catch-up time | `600` |
@@ -270,12 +278,14 @@ Provider keys from the environment or `.env` also supply shared credentials, as 
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `MINDROOM_API_KEY` | API key for dashboard/API requests; `mindroom config init` and first-run `mindroom run` add a generated key to `.env` when it has none; unset or empty means open access | _(none)_ |
+| `MINDROOM_API_KEY` | API key for dashboard/API requests; an explicit `MINDROOM_API_KEY=` **in `.env`** keeps standalone access open if no other credential is set. A blank process variable, such as the one Docker Compose can pass through, does not opt out. | Generated by `mindroom config init`, or by `mindroom run` when binding beyond loopback without other dashboard authentication and no key is set |
+| `MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD` | Set by the Helm `allowUnauthenticatedPrimary` option to skip automatic key generation for non-loopback binds. Does not disable existing authentication or key generation for dedicated workers. | `false` |
 | `MINDROOM_PORT` | Port in the default OAuth callback URL, the default [Connections token audience](https://docs.mindroom.chat/connections-portal/#token-binding), and the address MindRoom Chat finds when `MINDROOM_PUBLIC_URL` is unset, also read by deployment tooling; it does not set the API server's bind port, which is `mindroom run --api-port`, and when unset it follows that port | the `--api-port` port, `8765` by default |
 | `MINDROOM_DASHBOARD_URL` | Origin, HTTPS or HTTP on a local address, where administrators open the dashboard when another app owns `/` on `MINDROOM_PUBLIC_URL`; prerequisites and effects are in [Dashboard On Its Own Host](https://docs.mindroom.chat/deployment/trusted-upstream-auth/#dashboard-on-its-own-host) | _(unset: the dashboard is at `/` on the public origin)_ |
 | `MINDROOM_DASHBOARD_ALLOWED_HOSTS` | Comma-separated extra host names that unauthenticated dashboard or `/v1` requests may address (see [Authorization](https://docs.mindroom.chat/authorization/#unauthenticated-dashboard-host-names)) | _(none)_ |
 | `MINDROOM_DASHBOARD_CORS_ALLOWED_ORIGINS` | Comma-separated origins allowed credentialed dashboard CORS responses; cookie and trusted-upstream mutations still require the app's own origin, or `MINDROOM_DASHBOARD_URL` on that host | `http://localhost:3003`, `http://localhost:5173`, `http://127.0.0.1:3003`, `http://127.0.0.1:5173`, or the hosted public origins when `MINDROOM_PUBLIC_URL` is set |
 | `MINDROOM_DASHBOARD_CORS_ALLOW_ALL_ORIGINS` | `true` allows every dashboard API origin while disabling credentialed CORS responses; without dashboard authentication, origins outside `MINDROOM_DASHBOARD_ALLOWED_HOSTS` are still refused | _(unset)_ |
+| `MINDROOM_MATRIX_HTTP_ENABLED` | Set to `false` (or any nonblank value other than `1`, `true`, `yes`, or `on`, ignoring case and surrounding whitespace) and restart MindRoom to stop serving the client API over Matrix messages; MindRoom Chat then needs a reachable direct API address (for example, behind an HTTPS reverse proxy or access gateway) | `true` (blank values count as unset) |
 | `MINDROOM_ENABLE_API_DOCS` | `false` hides the generated API docs at `/docs`, `/redoc`, and `/openapi.json` | `true` (`false` on hosted platform instances) |
 | `OPENAI_COMPAT_API_KEYS` | Comma-separated API keys for `/v1/*` requests (see [OpenAI-Compatible API](https://docs.mindroom.chat/openai-api/)) | _(none; `/v1` is locked without this or the flag below)_ |
 | `OPENAI_COMPAT_ALLOW_UNAUTHENTICATED` | `true` allows unauthenticated `/v1/*` access for local development only | _(unset)_ |

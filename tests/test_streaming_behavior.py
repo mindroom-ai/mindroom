@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,12 +22,6 @@ from mindroom import interactive
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig, StreamingConfig
-from mindroom.constants import (
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    STREAM_VISIBLE_BODY_KEY,
-)
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.interrupted_replay import (
@@ -36,8 +31,8 @@ from mindroom.history.interrupted_replay import (
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.live_frames.publisher import LivePublisher
-from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
-from mindroom.llm.provider import TextDelta
+from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content, edit_message_result
 from mindroom.matrix.identity import MatrixID
@@ -46,6 +41,13 @@ from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import (
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    STREAM_VISIBLE_BODY_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import (
     _CANCELLED_RESPONSE_NOTE,
@@ -68,7 +70,6 @@ from mindroom.streaming import (
     PausePresentationError,
     StreamCompletion,
     StreamingDeliveryError,
-    StreamingPresentation,
     _DeliveryRequest,
     _drive_stream_delivery,
     _flush_phase_boundary_if_needed,
@@ -82,6 +83,7 @@ from mindroom.thread_utils import RoomMentionAnalysis
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
+    StreamingPresentation,
     StructuredStreamChunk,
     ToolTraceEntry,
     build_tool_trace_content,
@@ -93,24 +95,20 @@ from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker
 from mindroom.workers.models import WorkerReadyProgress
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import _matrix_room, make_test_agent_bot
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    message_origin,
-    patch_response_runner_module,
-    push_stream_chunk,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-)
 from tests.identity_helpers import persist_entity_accounts
 from tests.response_attempt_helpers import install_direct_response_admission
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.streaming_helpers import FakeReplyRecords, reply_hooks
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.delivery import push_stream_chunk
+from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
+from tests.support.turn_inputs import drain_coalescing, message_origin, request_envelope
+from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -694,11 +692,12 @@ class TestStreamingBehavior:
         assert content["m.relates_to"]["event_id"] == "$stream_123"
 
     @pytest.mark.asyncio
-    async def test_oversized_nonterminal_sidecar_edits_are_rate_limited(self) -> None:
-        """Oversized in-progress edits should not burst sidecar uploads while final still sends."""
+    @pytest.mark.parametrize("live", [True, False], ids=["live", "ordinary"])
+    async def test_oversized_nonterminal_sidecar_edits_are_rate_limited(self, *, live: bool) -> None:
+        """Only live streams throttle preparation after a veto; ordinary streams can immediately send a shrink."""
         mock_client = _make_matrix_client_mock()
-        now = {"value": 100.0}
-        delivered_edits: list[dict[str, object]] = []
+        now = 100.0
+        delivered_edits: list[dict[str, Any]] = []
 
         async def delivered_edit(
             _client: nio.AsyncClient,
@@ -719,33 +718,62 @@ class TestStreamingBehavior:
             target=MessageTarget.resolve("!test:localhost", "$thread_123", "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
+            event_id="$stream_123",
+            update_interval=5.0,
+            interval_ramp_seconds=0.0,
             **FakeReplyRecords().hooks(),
         )
-        streaming.event_id = "$stream_123"
         streaming.accumulated_text = "x" * 40000
+        publisher = LivePublisher(client=mock_client, room_id=streaming.room_id, seq=0) if live else None
+        streaming.live = publisher
 
         with (
-            patch("mindroom.matrix.large_messages.monotonic", side_effect=lambda: now["value"]),
+            patch("mindroom.streaming.time.time", side_effect=lambda: now),
+            patch("mindroom.matrix.large_messages.monotonic", side_effect=lambda: now),
             patch("mindroom.streaming.edit_message_result", new=mock_edit),
+            patch.object(streaming, "_prepare_delivery_async", wraps=streaming._prepare_delivery_async) as prepare,
         ):
-            assert await streaming._send_or_edit_message(mock_client)
-            assert mock_edit.await_count == 1
-            # Every oversized edit exceeds 27 KB, so its size-proportional
-            # interval always outlasts the 5 s floor.
+            assert await streaming._send_or_edit_message(mock_client, boundary_refresh=True)
+            ack = streaming._acknowledged_progress
             interval = calculate_event_size(delivered_edits[0]) / 4096
-            assert interval > 5.0
-
-            now["value"] = 100.0 + interval - 1.0
-            streaming.accumulated_text += "y"
-            streaming._count_text_mutation(1)
-            assert await streaming._send_or_edit_message(mock_client)
+            veto_at = now = 100.0 + interval - 1.0
+            if publisher is not None:
+                publisher.seq = 1
+            streaming._append_incremental_text("y")
+            capture = asyncio.get_running_loop().create_future()
+            await streaming._throttled_send(mock_client, capture_completions=(capture,))
             assert mock_edit.await_count == 1
+            assert capture.done()
+            assert capture.result() is None
+            assert streaming.last_delta_at == veto_at
+            assert streaming.last_boundary_refresh_at == 100.0
+            assert streaming._acknowledged_progress is ack
+            assert streaming._committed_live_seq == (0 if live else -1)
+            assert streaming.chars_since_last_update == 1
+            assert streaming.has_uncommitted_presentation()
 
-            now["value"] = 100.0 + interval
-            streaming.accumulated_text += "z"
-            streaming._count_text_mutation(1)
-            assert await streaming._send_or_edit_message(mock_client)
+            if publisher is not None:
+                for offset in (0.5, 1.0, 2.0):
+                    now = veto_at + offset
+                    publisher.seq += 1
+                    streaming._append_incremental_text("z")
+                    await streaming._throttled_send(mock_client)
+                assert prepare.await_count == 2
+                assert mock_edit.await_count == 1
+                assert streaming.last_update == veto_at
+                now = veto_at + streaming.update_interval
+            else:
+                assert streaming.last_update == 100.0
+                now = veto_at + 0.5  # Still under the global cooldown.
+                streaming.accumulated_text = "Short replacement"
+            await streaming._throttled_send(mock_client)
+
+            assert prepare.await_count == 3
             assert mock_edit.await_count == 2
+            assert streaming.completion().acknowledged_body == streaming.accumulated_text
+            assert not streaming.has_uncommitted_presentation()
+            if publisher is not None:
+                assert delivered_edits[-1]["m.new_content"][LIVE_CHECKPOINT_KEY] == publisher.checkpoint()
 
     @pytest.mark.asyncio
     async def test_rate_limited_oversized_nonterminal_edit_resolves_capture_completion(self) -> None:
@@ -1125,6 +1153,66 @@ class TestStreamingBehavior:
         allow_send_to_finish.set()
         await consume_task
         await _finish_delivery(delivery_queue, delivery_task)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("parent_is_shown", [True, False], ids=["handoff", "unshown-parent"])
+    async def test_handoff_refreshes_recent_edit_while_sibling_is_quiet(self, parent_is_shown: bool) -> None:
+        """Drain each delivery separately, without any new progress from the quiet sibling."""
+        client = _sending_client_mock()
+        streaming = _StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
+            target=MessageTarget.resolve("!test:localhost", None, "$original"),
+            config=self.config,
+            runtime_paths=runtime_paths_for(self.config),
+            show_tool_calls=True,
+            **reply_hooks(),
+        )
+        streaming.event_id = "$answer"
+        outer = ReportedCall("outer", "run_shell_command", {})
+        unrelated = ReportedCall("unrelated", outer.tool_name, {})
+        nested = ReportedCall("child", "demo", {})
+        sibling = ReportedCall("sibling", "quiet", {})
+        origin = ToolCallOrigin(
+            parent_bash_call_id=outer.tool_call_id if parent_is_shown else "unshown",
+            toolkit_name="demo",
+        )
+        job_id = "a" * 16
+
+        async def deliver(*events: ToolStarted | ToolCompleted) -> None:
+            await _consume_streaming_chunks_for_test(client, _aiter(*events), streaming)
+
+        with patch("mindroom.streaming.time.time", return_value=100.0) as clock:
+            await deliver(ToolStarted(outer), ToolStarted(unrelated), ToolStarted(nested, origin), ToolStarted(sibling))
+            assert client.room_send.await_count == 1
+            assert _shown_body(client.room_send.await_args.kwargs["content"]).count("⏳") == 4
+
+            # The owning shell waits a long time; the unshown-parent case must refresh even within throttle.
+            clock.return_value = 200.0 if parent_is_shown else 100.01
+            await deliver(ToolCompleted(replace(nested, background_job_id=job_id), origin))
+            assert client.room_send.await_count == 2
+            edit = client.room_send.await_args.kwargs["content"]
+            assert _shown_body(edit).count("⏳") == 3
+            events = edit["m.new_content"][TOOL_TRACE_CONTENT_KEY]["events"]
+            assert events[0]["type"] == "tool_call_started"
+            assert events[2]["background_job_id"] == job_id
+
+            clock.return_value += 0.01
+            await deliver(ToolCompleted(replace(unrelated, result="Finished")))
+            assert client.room_send.await_count == 2
+            await deliver(ToolCompleted(replace(outer, result="Foreground wait returned")))
+
+        assert client.room_send.await_count == (3 if parent_is_shown else 2)
+        if parent_is_shown:
+            edit = client.room_send.await_args.kwargs["content"]
+            assert _shown_body(edit).count("⏳") == 1
+            events = edit["m.new_content"][TOOL_TRACE_CONTENT_KEY]["events"]
+            assert [(event["tool_call_id"], event["type"]) for event in events] == [
+                ("outer", "tool_call_completed"),
+                ("unrelated", "tool_call_completed"),
+                ("child", "tool_call_completed"),
+                ("sibling", "tool_call_started"),
+            ]
+            assert events[2]["background_job_id"] == job_id
 
     @pytest.mark.asyncio
     async def test_visible_tool_start_burst_coalesces_to_one_nonterminal_send(self) -> None:
@@ -2596,7 +2684,6 @@ class TestStreamingBehavior:
         response_task = inbox.track_inbox_response(
             run_stream(),
             name="test_process_shutdown_stream",
-            recovery_proof_ready=lambda: False,
             room_id="!room:example.org",
         )
         with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
@@ -3109,20 +3196,26 @@ class TestStreamingBehavior:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("accepted", [True, False], ids=["landed", "failed"])
-    async def test_progress_checkpoint_tracks_the_edit_that_landed(self, *, accepted: bool) -> None:
+    async def test_progress_checkpoint_tracks_the_edit_that_landed(self, *, accepted: bool) -> None:  # noqa: PLR0915
         """While edit A waits for Matrix, buffered B cannot change A's checkpoint or watermark."""
         client = _make_matrix_client_mock()
         entered = asyncio.Event()
         release = asyncio.Event()
         records = FakeReplyRecords()
         visible: list[str] = []
-        sent_entry = _call("search_web")
-        sent_state = {"steps": ["A"]}
+        retained: list[Sequence[ToolTraceEntry]] = []
+        sent_steps = ["A"]
+        sent_entry = ToolTraceEntry(
+            "tool_call_started",
+            "search_web",
+            call=ReportedCall("call-1", "search_web", {"steps": sent_steps}),
+        )
 
-        def note_visible(body: str, _trace: Sequence[ToolTraceEntry]) -> None:
+        def note_visible(body: str, trace: Sequence[ToolTraceEntry]) -> None:
             assert records.writes[-1].kind == "progress_delivered"
             assert streaming.committed_presentation().acknowledged_body == body
             visible.append(body)
+            retained.append(trace)
 
         streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
@@ -3136,7 +3229,7 @@ class TestStreamingBehavior:
         )
         live = LivePublisher(client=client, room_id=streaming.room_id, seq=7)
         streaming.live = live
-        streaming.presentation_state = sent_state
+        streaming.presentation_state = {"steps": sent_steps}
         streaming._presentation.append_tool_trace(sent_entry)
         streaming.apply_chunk("A")
 
@@ -3180,10 +3273,20 @@ class TestStreamingBehavior:
             streaming.require_committed_presentation()
         # Neither the captured write-ahead trace nor the caller's state aliases the checkpoint.
         render_body(records.writes[0].progress.presentation)[1][0].tool_name = "changed after delivery"
-        sent_state["steps"].append("changed after delivery")
-        assert streaming.committed_presentation() == (
-            StreamingPresentation("A", "A", (sent_entry,), {"steps": ["A"]}) if accepted else StreamingPresentation("")
-        )
+        sent_steps.append("source only")
+        if not accepted:
+            assert streaming.committed_presentation() == StreamingPresentation("")
+            return
+        retained_call = retained[0][0].call
+        assert retained_call is not None
+        assert retained_call.tool_args == {"steps": ["A"]}
+        retained_call.tool_args["steps"].append("callback only")
+        committed = streaming.committed_presentation()
+        assert committed == StreamingPresentation("A", "A", (sent_entry,), {"steps": ["A"]})
+        committed_call = committed.tool_trace[0].call
+        assert committed_call is not None
+        assert committed_call.tool_args == {"steps": ["A"]}
+        assert sent_steps == ["A", "source only"]
 
     @pytest.mark.asyncio
     async def test_empty_progress_completes_capture_without_a_write(self) -> None:
@@ -4995,3 +5098,37 @@ async def test_streaming_tool_calls_only_progress_edit_sends_thinking_placeholde
         new_content=prepared.content,
         new_text=prepared.display_text,
     )
+
+
+@pytest.mark.asyncio
+async def test_reasoning_reset_discards_only_the_unfinished_tool_step(tmp_path: Path) -> None:
+    """A live reset removes the aborted text and its elapsed time, not earlier tool-step reasoning."""
+    config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
+    streaming = _StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
+        target=MessageTarget.resolve("!room:localhost", None, "$src"),
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        show_tool_calls=True,
+        **reply_hooks(),
+    )
+    call = ToolExecution(tool_call_id="call-1", tool_name="read", tool_args={}, result="ok").call
+
+    async def chunks() -> AsyncIterator[object]:
+        yield ReasoningDelta("Inspect 🔎")
+        yield ToolStarted(call)
+        yield ToolCompleted(call)
+        committed = streaming._reasoning_content()
+        yield ReasoningDelta("Discard this thought", started_at=time.monotonic() - 100)
+        assert streaming.reasoning_text == "Inspect 🔎\n\nDiscard this thought"
+        yield ReasoningReset()
+        assert streaming._reasoning_content() == committed
+        yield ReasoningDelta("Fallback thought")
+        yield TextDelta("Answer")
+
+    await _consume_streaming_chunks_for_test(_sending_client_mock(), chunks(), streaming)
+
+    content = streaming._reasoning_content()
+    assert content is not None
+    assert content["text"] == "Inspect 🔎\n\nFallback thought"
+    assert [(segment["start"], segment["after_tool"]) for segment in content["segments"]] == [(0, 0), (12, 1)]

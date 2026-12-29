@@ -11,11 +11,9 @@ from unittest.mock import AsyncMock, MagicMock
 import nio
 
 from mindroom.ai_run_metadata import model_payload
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY, STREAM_STATUS_KEY
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -24,28 +22,32 @@ from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, Usage
 from mindroom.llm.usage import MessageMetrics
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.providers.identity import model_identity
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    initialize_approval_store_for_test,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _target
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.approvals import initialize_approval_store_for_test
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import (
+    install_runtime_journal_support,
+    unwrap_extracted_collaborator,
+    wrap_extracted_collaborators,
+)
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
@@ -370,7 +372,6 @@ def install_approval_store(turn: TurnHarness) -> None:
         resolve_approval_delivery=AsyncMock(return_value=None),
         cards=turn.bot._journal_store.principal("router@shared"),
         sender_bot=lambda _entity_name, _room_id: object(),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
 
 
@@ -457,7 +458,6 @@ __all__ = [
     "register_echo_tool",
     "running_task",
     "setup_turn",
-    "shutdown_approval_runtime",
     "stop_reply",
     "stream_status",
     "streaming_metadata_config",

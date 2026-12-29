@@ -18,7 +18,7 @@ from mindroom.contacts.store import (
     update_contacts,
 )
 from mindroom.turn_restrictions import _MALFORMED_TURN_RESTRICTIONS
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

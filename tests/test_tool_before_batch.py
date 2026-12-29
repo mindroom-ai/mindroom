@@ -22,8 +22,9 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import FailingTool, RunRecord, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics
 from tests.agent_loop.helpers import add, context, echo, gated, run_loop, run_record, spec, toolkit
-from tests.conftest import bind_runtime_paths, publish_hook_plugin, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.plugins import publish_hook_plugin
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -351,7 +352,7 @@ async def test_cancelling_an_active_wave_records_later_waves_as_never_executed()
     assert (first.result, first.is_error) == (None, None)
     assert later.result == "Tool call not executed because the run was cancelled before this stage."
     assert (later.is_error, later.counts_as_tool_failure) == (True, False)
-    assert (later.requires_confirmation, later.external_execution_required, later.approval_type) == (False, False, None)
+    assert (later.requires_confirmation, later.approval_type) == (False, None)
     assert not record.requirements
 
 

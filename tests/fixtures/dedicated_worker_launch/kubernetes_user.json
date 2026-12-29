@@ -24,6 +24,7 @@
           "mindroom.ai/last-started-at": "10.0",
           "mindroom.ai/failure-reason": "",
           "mindroom.ai/template-hash": "84a69febca137beb5bb3eed56201a6626b8680d2bbc9f3f898bf47955682022c",
+          "mindroom.ai/workspace-sources-hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
           "mindroom.ai/workspace-template-hash": "84a69febca137beb5bb3eed56201a6626b8680d2bbc9f3f898bf47955682022c",
           "mindroom.ai/private-agent-names": "[\"mind\"]"
         }
@@ -343,6 +344,7 @@
             "mindroom.ai/last-started-at": "10.0",
             "mindroom.ai/failure-reason": "",
             "mindroom.ai/template-hash": "84a69febca137beb5bb3eed56201a6626b8680d2bbc9f3f898bf47955682022c",
+            "mindroom.ai/workspace-sources-hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
             "mindroom.ai/workspace-template-hash": "84a69febca137beb5bb3eed56201a6626b8680d2bbc9f3f898bf47955682022c",
             "mindroom.ai/private-agent-names": "[\"mind\"]"
           }

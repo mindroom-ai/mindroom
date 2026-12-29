@@ -6,7 +6,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.access import ResponderAccessConfig
 from tests.access_schema_support import membership_config
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 
 def test_authorization_check_uses_updated_config(tmp_path: Path) -> None:

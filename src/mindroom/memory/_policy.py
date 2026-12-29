@@ -81,25 +81,32 @@ def team_scope(scope_user_id: str, runtime_paths: RuntimePaths) -> MemoryScope:
     return MemoryScope(scope_user_id, team_memory_root(runtime_paths) / _scope_dir_name(scope_user_id))
 
 
-def caller_memory_backend(config: Config, caller: str | Sequence[str]) -> MemoryBackend:
-    """Return an agent's memory backend, or a team's: file when all members use file, none when all use none, else mem0."""
+def caller_memory_backend(
+    config: Config,
+    caller: str | Sequence[str],
+    *,
+    team_name: str | None = None,
+) -> MemoryBackend:
+    """Resolve an agent or team's selector; only a mixture of built-ins defaults to Mem0."""
     if isinstance(caller, str):
         return memory_backend(config, caller)
-    config.assert_team_agents_supported(list(caller))
-    return team_memory_backend(config, caller)
+    config.assert_team_agents_supported(list(caller), team_name=team_name)
+    return team_memory_backend(config, caller, team_name=team_name)
 
 
 def team_user_ids(agent_name: str, config: Config) -> list[str]:
     """Return the scope IDs of the configured teams an agent belongs to, one per member set, which it reads too.
 
+    Teams kept only for offline config validation do not have a readable scope until all members are available.
     A member reads every team's memory through its own backend, so a team's older memories stay readable after a
     teammate's backend change sends the team's new memories to another backend.
     """
     scope_user_ids: dict[str, None] = {}
     for team_name, team_config in config.teams.items():
-        if agent_name in team_config.agents:
-            config.assert_team_agents_supported(team_config.agents, team_name=team_name)
-            scope_user_ids[team_user_id(team_config.agents)] = None
+        if agent_name not in team_config.agents or config.team_has_unexpanded_members(team_config):
+            continue
+        config.assert_team_agents_supported(team_config.agents, team_name=team_name)
+        scope_user_ids[team_user_id(team_config.agents)] = None
     return list(scope_user_ids)
 
 

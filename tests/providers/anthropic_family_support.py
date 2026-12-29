@@ -85,10 +85,10 @@ async def run_golden(fixture: dict[str, Any], root: Path) -> Replay:
 
 
 ROUTE_CONFIGS: dict[str, dict[str, Any]] = {
-    "anthropic": {"provider": "anthropic", "id": "claude-sonnet-5-5", "api_key": "test-key"},
+    "anthropic": {"provider": "anthropic", "id": "claude-sonnet-5-6", "api_key": "test-key"},
     "vertexai_claude": {
         "provider": "vertexai_claude",
-        "id": "claude-sonnet-5-5",
+        "id": "claude-sonnet-5-6",
         "extra_kwargs": {"project_id": "test-project", "region": "us-east5"},
     },
     "bedrock_claude": {
@@ -111,7 +111,7 @@ def claude_message(
         "id": "msg_test",
         "type": "message",
         "role": "assistant",
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "content": blocks,
         "stop_reason": stop_reason,
         "stop_sequence": None,

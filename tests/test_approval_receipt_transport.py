@@ -27,7 +27,8 @@ from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.event_journal.views import ApprovalDeliveryView
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient
-from mindroom.matrix.large_messages import content_fits_normal_event
+from mindroom.matrix.large_messages import fits_one_event
+from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -39,10 +40,12 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import approval_manager_for_test, handle_card_response_for_test, message_origin, test_runtime_paths
 from tests.contacts.test_tools import CAROL, _setup
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test, undecryptable_target
+from tests.support.turn_inputs import message_origin
 from tests.test_generated_agents import OWNER
 
 _ROOM = "!room:example.org"
@@ -51,11 +54,11 @@ _CODE = "code@@mindroom_code:example.org"
 _BOOKS = "router@@mindroom_router:example.org"
 
 
-def _bot(name: str, *, device: str | None = None) -> MagicMock:
+def _bot(name: str) -> MagicMock:
     """Return a running bot of one entity whose own client is joined to the room, which it was never invited to."""
     client = MagicMock(spec=nio.AsyncClient)
     client.user_id = f"@mindroom_{name}:example.org"
-    client.device_id = device or f"{name}-device"
+    client.device_id = f"{name}-device"
     client.rooms = {_ROOM: MagicMock()}
     return MagicMock(
         agent_name=name,
@@ -119,26 +122,25 @@ async def test_card_is_sent_by_asking_agent(sending_clients: list[nio.AsyncClien
     """The bot of the account a card records sends the card and its terminal edit, with another bot in the room."""
     bots = {"other": _bot("other"), "code": _bot("code")}
 
-    send, _resolve, device_id = await _transport(bots).pinned_delivery("card-1")
+    send, _resolve = await _transport(bots).pinned_delivery("card-1")
     await send(_delivery(edits_event_id=edits_event_id))
 
     assert sending_clients == [bots["code"].client]
-    assert device_id == "code-device"
 
 
 @pytest.mark.asyncio
-async def test_delivery_goes_out_through_the_client_pinned_with_its_device(
+async def test_delivery_goes_out_through_the_client_pinned_before_its_claim(
     sending_clients: list[nio.AsyncClient],
 ) -> None:
-    """A client that replaces the sender's after the device was named for the claim does not send the delivery."""
-    bots = {"code": _bot("code", device="device-a")}
+    """A client that replaces the sender's after the delivery was pinned does not send it."""
+    bots = {"code": _bot("code")}
     pinned = bots["code"].client
 
-    send, _resolve, device_id = await _transport(bots).pinned_delivery("card-1")
-    bots["code"] = _bot("code", device="device-b")
+    send, _resolve = await _transport(bots).pinned_delivery("card-1")
+    bots["code"] = _bot("code")
     await send(_delivery())
 
-    assert (device_id, sending_clients) == ("device-a", [pinned])
+    assert sending_clients == [pinned]
 
 
 @pytest.mark.asyncio
@@ -233,29 +235,28 @@ async def journal(tmp_path: Path) -> AsyncIterator[EventJournalStore]:
 
 
 @pytest.mark.asyncio
-async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_device_change(
+@pytest.mark.parametrize("wire_type", [_CARD_TYPE, "m.room.message"])
+async def test_stale_approval_sent_in_a_restricted_turn_is_adopted_without_a_resend(
     journal: EventJournalStore,
+    wire_type: str,
 ) -> None:
     """Reconcile the actual wire payload against the frozen card after a lost acknowledgement."""
     cards = journal.principal(_BOOKS)
     # Include metadata on the already-frozen row to detect fresh stamping even when the raw floor is fixed.
     card = _reservation()
     card = replace(card, payload={**card.payload, TURN_RESTRICTIONS_KEY: {"denied": [SLACK_WRITE_CAPABILITY]}})
+    if wire_type == "m.room.message":
+        card = replace(card, payload={**card.payload, "msgtype": "m.notice", TOOL_APPROVAL_CONTENT_KEY: True})
     assert await _reserve_card(cards, card) is not None
     claimed = await cards.claim_matrix_delivery(delivery_id=card.delivery_id, stage=DeliveryStage.INITIAL)
     assert claimed is not None
     sender = "@mindroom_code:example.org"
     bots = {"code": _bot("code")}
     transport = _transport(bots, cards=cards)
-    original = MindRoomAsyncClient("https://example.org", sender, device_id="original")
+    original = MindRoomAsyncClient("https://example.org", sender, device_id="code-device")
     original.rooms[_ROOM] = nio.MatrixRoom(_ROOM, sender)
     bots["code"].client = original
-    send, _, device = await transport.pinned_delivery(card.delivery_id)
-    await cards.record_matrix_delivery_device(
-        delivery_id=card.delivery_id,
-        stage=DeliveryStage.INITIAL,
-        device_id=device,
-    )
+    send, _ = await transport.pinned_delivery(card.delivery_id)
 
     with (
         patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$card", _ROOM)) as room_send,
@@ -266,7 +267,7 @@ async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_devic
         assert await send(claimed) == "$card"
     room_send.assert_awaited_once_with(
         room_id=_ROOM,
-        message_type=_CARD_TYPE,
+        message_type=wire_type,
         content=claimed.payload,
         tx_id=claimed.transaction_id,
         ignore_unverified_devices=True,
@@ -277,31 +278,38 @@ async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_devic
             "room_id": _ROOM,
             "sender": sender,
             "origin_server_ts": 1000,
-            "type": _CARD_TYPE,
+            "type": wire_type,
             "content": room_send.await_args.kwargs["content"],
         },
     )
     assert isinstance(wire_event, nio.Event)
 
-    bots["code"] = _bot("code", device="replacement")
-    replacement = bots["code"].client
-    replacement.room_messages.return_value = nio.RoomMessagesResponse(
+    # Leaving a room does not advance this account's epoch, so the test ends the card's membership itself.
+    await journal.backend.write(
+        lambda transaction: transaction.execute(
+            "UPDATE room_membership SET membership_epoch = membership_epoch + 1 WHERE principal_id = ? AND room_id = ?",
+            (cards.principal_id, _ROOM),
+        ),
+    )
+    assert await cards.membership_epoch(_ROOM) == claimed.membership_epoch + 1
+    bots["code"] = _bot("code")
+    recovering = bots["code"].client
+    recovering.room_messages.return_value = nio.RoomMessagesResponse(
         room_id=_ROOM,
         chunk=[wire_event],
         start="start",
         end=None,
     )
-    send, resolve, device = await transport.pinned_delivery(card.delivery_id)
-    worker = MatrixDeliveryWorker(
-        store=cards,
-        send=send,
-        event_type=_CARD_TYPE,
-        sending_device_id=device,
-        resolve_delivered=resolve,
-    )
+    send, resolve = await transport.pinned_delivery(card.delivery_id)
+    worker = MatrixDeliveryWorker(store=cards, send=send, event_type=_CARD_TYPE, resolve_delivered=resolve)
     assert await worker.flush(delivery_id=card.delivery_id, stage=DeliveryStage.INITIAL) == "$card"
-    replacement.room_messages.assert_awaited_once()
-    replacement.room_send.assert_not_awaited()
+
+    stored = await cards.load_matrix_delivery(delivery_id=card.delivery_id, stage=DeliveryStage.INITIAL)
+    assert stored is not None
+    assert stored.acknowledged_event_id == "$card"
+    assert not stored.retired
+    recovering.room_messages.assert_awaited_once()
+    recovering.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -332,6 +340,33 @@ def _card_event(sender: str) -> MagicMock:
         pytest.param("$card", {"content": {"approval_id": "card\x00id"}}, id="nul"),
         pytest.param("$card", {"content": {"approval_id": "card\ud800id"}}, id="surrogate"),
         pytest.param("$card", {"type": "m.room.message"}, id="not-a-card"),
+        pytest.param(
+            "$card",
+            {
+                "type": "m.room.message",
+                "content": {"msgtype": "m.text", TOOL_APPROVAL_CONTENT_KEY: True, "approval_id": "card-1"},
+            },
+            id="marked-text",
+        ),
+        *(
+            pytest.param(
+                "$card",
+                {
+                    "type": wire_type,
+                    "content": {
+                        "approval_id": "card-1",
+                        **(
+                            {"msgtype": "m.notice", TOOL_APPROVAL_CONTENT_KEY: True}
+                            if wire_type == "m.room.message"
+                            else {}
+                        ),
+                        "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+                    },
+                },
+                id=f"edit-{wire_type}",
+            )
+            for wire_type in (_CARD_TYPE, "m.room.message")
+        ),
         pytest.param("$other", {}, id="wrong-event"),
         pytest.param("$card", {"room_id": "!other:example.org"}, id="wrong-room"),
         pytest.param("$card", {"room_id": []}, id="malformed-room"),
@@ -397,6 +432,47 @@ async def test_click_is_verified_by_the_sender_when_another_account_cannot_read_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wire_type", [_CARD_TYPE, "m.room.message"])
+async def test_click_is_verified_by_the_sender_when_another_account_cannot_decrypt_the_card(wire_type: str) -> None:
+    """The sender can still verify its card after another joined bot fetched only ciphertext."""
+    bots = {"other": _bot("other"), "code": _bot("code")}
+    bots["other"].client.room_get_event = AsyncMock(return_value=undecryptable_target(_ROOM, "$card"))
+    card = _card_event(bots["code"].client.user_id)
+    if wire_type == "m.room.message":
+        card.event.source["type"] = wire_type
+        card.event.source["content"].update(msgtype="m.notice", **{TOOL_APPROVAL_CONTENT_KEY: True})
+    bots["code"].client.room_get_event = AsyncMock(return_value=card)
+
+    assert await _transport(bots).resolve_approval_action_delivery(_ROOM, "$card") == "card-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [None, "M_FORBIDDEN", "M_NOT_FOUND"])
+async def test_undecryptable_target_is_not_claimed(refusal: str | None) -> None:
+    """A fetched encrypted target is not an approval, even if another bot is refused access."""
+    bots = {"code": _bot("code")}
+    bots["code"].client.room_get_event = AsyncMock(return_value=undecryptable_target(_ROOM, "$card"))
+    if refusal is not None:
+        bots["other"] = _bot("other")
+        bots["other"].client.room_get_event = AsyncMock(return_value=nio.RoomGetEventError("unavailable", refusal))
+
+    assert await _transport(bots).resolve_approval_action_delivery(_ROOM, "$card") is None
+
+
+@pytest.mark.asyncio
+async def test_undecryptable_target_does_not_mask_another_bots_transient_failure() -> None:
+    """A joined bot whose fetch failed transiently may be able to decrypt the card on retry."""
+    bots = {"other": _bot("other"), "code": _bot("code")}
+    bots["other"].client.room_get_event = AsyncMock(
+        return_value=nio.RoomGetEventError("rate limited", status_code="M_LIMIT_EXCEEDED"),
+    )
+    bots["code"].client.room_get_event = AsyncMock(return_value=undecryptable_target(_ROOM, "$card"))
+
+    with pytest.raises(ToolApprovalTransportError, match="M_LIMIT_EXCEEDED"):
+        await _transport(bots).resolve_approval_action_delivery(_ROOM, "$card")
+
+
+@pytest.mark.asyncio
 async def test_click_is_verified_while_the_fleet_changes_under_the_readers() -> None:
     """A bot replaced while one account reads the event does not stop the card's sender from verifying it."""
     bots = {"other": _bot("other"), "code": _bot("code")}
@@ -419,7 +495,7 @@ async def test_approval_works_in_room_with_one_agent_and_no_owner(sending_client
     content = {"approval_id": "card-1", "body": "Approval required"}
 
     assert await transport.prepare_approval_event(_ROOM, None, content, "code") == content
-    send, _resolve, _device_id = await transport.pinned_delivery("card-1")
+    send, _resolve = await transport.pinned_delivery("card-1")
     assert await send(_delivery()) == "$event-1"
     assert sending_clients == [bots["code"].client]
 
@@ -464,26 +540,65 @@ async def test_a_sender_removed_while_its_card_is_prepared_leaves_no_card(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wire_type", [_CARD_TYPE, "m.room.message"])
 async def test_restart_edits_card_through_its_recorded_sender(
     tmp_path: Path,
     journal: EventJournalStore,
-    sending_clients: list[nio.AsyncClient],
+    wire_type: str,
 ) -> None:
-    """After a restart the terminal edit of a decided card goes out through the account that sent the card."""
+    """A pending card can be answered after restart, using the same sender and wire type for its edit."""
     cards = journal.principal(_BOOKS)
     before = {"other": _bot("other"), "code": _bot("code")}
-    after = {"other": _bot("other"), "code": _bot("code", device="code-device-2")}
+    after = {"other": _bot("other"), "code": _bot("code")}
+    for bots, event_id in ((before, "$card"), (after, "$edit")):
+        client = bots["code"].client
+        client.rooms[_ROOM] = nio.MatrixRoom(_ROOM, client.user_id)
+        client.room_send.return_value = nio.RoomSendResponse(event_id, _ROOM)
     managers = [_manager(tmp_path, bots, cards) for bots in (before, after)]
+    card = _reservation()
+    if wire_type == "m.room.message":
+        card = replace(
+            card,
+            payload={
+                **card.payload,
+                "tool_name": "shell",
+                "msgtype": "m.notice",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "<p>Pending</p>",
+                TOOL_APPROVAL_CONTENT_KEY: True,
+            },
+        )
     try:
-        call = await _reserve_card(cards)
+        call = await _reserve_card(cards, card)
         assert call is not None
         assert (await managers[0].recover_cards_on_startup()).complete
         await managers[0].shutdown()
-        await cards.approvals.resolve_approval_call(call, requested_status="denied", reason="No.")
 
         assert (await managers[1].recover_cards_on_startup()).complete
+        after["code"].client.room_send.assert_not_awaited()
+        result = await handle_card_response_for_test(
+            managers[1],
+            room_id=_ROOM,
+            sender_id=card.approver_user_id,
+            card_event_id="$card",
+            status="denied",
+            reason="No.",
+            authorize_responder=lambda name: name == "code",
+        )
+        assert result.recorded_status == "denied"
 
-        assert sending_clients == [before["code"].client, after["code"].client]
+        initial = before["code"].client.room_send.await_args.kwargs
+        edit = after["code"].client.room_send.await_args.kwargs
+        assert initial["message_type"] == edit["message_type"] == wire_type
+        assert edit["content"]["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$card"}
+        replacement = edit["content"]["m.new_content"]
+        assert replacement["status"] == "denied"
+        if wire_type == "m.room.message":
+            assert replacement[TOOL_APPROVAL_CONTENT_KEY] is True
+            assert replacement["body"] == replacement["formatted_body"] == "❌ Denied: shell — No."
+        else:
+            assert TOOL_APPROVAL_CONTENT_KEY not in replacement
+            assert all("m.mentions" not in content for content in (initial["content"], edit["content"], replacement))
     finally:
         for manager in managers:
             await manager.shutdown()
@@ -573,7 +688,7 @@ async def test_recovery_without_the_senders_client_leaves_a_fresh_card_unattempt
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("named_target", [True, False], ids=["named-agent", "unnamed-person"])
-async def test_contacts_request_card_preserves_only_a_resolved_display_label(
+async def test_contacts_request_card_preserves_only_a_resolved_display_label(  # noqa: PLR0915 - full card lifecycle
     tmp_path: Path,
     journal: EventJournalStore,
     monkeypatch: pytest.MonkeyPatch,
@@ -593,7 +708,7 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(
     manager = ApprovalManager(paths, _transport({agent: bot}, cards=cards), cards=cards, config_getter=lambda: config)
     monkeypatch.setattr("mindroom.approval.manager._MANAGER", manager)
     target = current_entity_id("mind_bob", paths).full_id if named_target else CAROL
-    args = {"action": "request", "target": target, "reason": "Say hi " + "sk-" + "Ab3Z" * 6}
+    args = {"action": "request", "target": target, "reason": "Say <hi> & " + "sk-" + "Ab3Z" * 6 + " to @room"}
     toolkit = adapt_toolkit(ContactsTools(agent), key="contacts")
     write = next(function for function in toolkit.functions if function.name == "contacts_write")
     tool = write.planned_execution("contact-request", args)
@@ -642,6 +757,18 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(
             retry_sources=lambda _room, _sources: None,
         )
         initial = bot.client.room_send.await_args.kwargs["content"]
+        assert bot.client.room_send.await_args.kwargs["message_type"] == "m.room.message"
+        assert initial["msgtype"] == "m.notice"
+        assert initial[TOOL_APPROVAL_CONTENT_KEY] is True
+        assert initial["format"] == "org.matrix.custom.html"
+        assert "Say <hi> & ⟦secret-1⟧" in initial["body"]
+        assert "Say &lt;hi&gt; &amp; ⟦secret-1⟧" in initial["formatted_body"]
+        assert "@room" in initial["body"]
+        assert initial["m.mentions"] == {}
+        assert "<pre><code>" in initial["formatted_body"]
+        instructions = "React ✅ to approve or ❌ to deny · Reply to this message to deny with a reason"
+        assert initial["body"].endswith(f"\n\n{instructions}")
+        assert initial["formatted_body"].endswith(f"<p>{instructions}</p>")
         pending = await cards.load_matrix_delivery(delivery_id=initial["approval_id"], stage=DeliveryStage.INITIAL)
         assert pending is not None
         result = await handle_card_response_for_test(
@@ -658,10 +785,13 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(
         assert settled is not None
         assert settled.calls[0].decision is ApprovalDecision.APPROVED
         assert settled.calls[0].binds_arguments(args)
-        resolved = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
+        edit = bot.client.room_send.await_args.kwargs["content"]
+        assert edit["m.mentions"] == {}
+        resolved = edit["m.new_content"]
+        assert resolved["m.mentions"] == {}
         assert resolved["status"] == "approved"
         for content in (pending.payload, initial, resolved):
-            assert content["arguments"] == {**args, "reason": "Say hi \u27e6secret-1\u27e7"}
+            assert content["arguments"] == {**args, "reason": "Say <hi> & ⟦secret-1⟧ to @room"}
             if named_target:
                 assert content["argument_labels"] == {"target": "Bob's Mind"}
             else:
@@ -1017,7 +1147,6 @@ async def test_timed_card_offloads_complete_arguments_before_receipt_enrichment(
         "auto_approve_options": [300, 600, 1800],
         "approvable": True,
     }
-    assert content_fits_normal_event(content)
     encrypted_file = {
         "url": "mxc://example.org/arguments",
         "key": {"k": "key"},
@@ -1029,7 +1158,8 @@ async def test_timed_card_offloads_complete_arguments_before_receipt_enrichment(
     }
     upload = AsyncMock(return_value=("mxc://example.org/arguments", encrypted_file))
     monkeypatch.setattr("mindroom.approval.transport.upload_json_sidecar", upload)
-    client = MagicMock(spec=nio.AsyncClient)
+    client = MagicMock(spec=nio.AsyncClient, olm=None, device_id="DEVICE")
+    assert fits_one_event(client, _ROOM, content, room_encrypted=False)
 
     prepared = await _offload_oversized_full_arguments(client, "!room:example.org", content)
 
@@ -1039,18 +1169,52 @@ async def test_timed_card_offloads_complete_arguments_before_receipt_enrichment(
     assert prepared["full_arguments_file"] == encrypted_file
     assert "full_arguments_url" not in prepared
     assert prepared["approvable"] is True
-    assert content_fits_normal_event({**prepared, "approval_provenance": {"evidence": "x" * 4_000}})
+    receipt = {**prepared, "approval_provenance": {"evidence": "x" * 4_000}}
+    assert fits_one_event(client, _ROOM, receipt, room_encrypted=True)
 
 
 @pytest.mark.asyncio
-async def test_card_with_unavailable_argument_evidence_is_not_approvable() -> None:
-    """A local failure offloading arguments leaves a card that cannot be approved."""
-    client = AsyncMock(spec=nio.AsyncClient)
+@pytest.mark.parametrize("size", [70_000, 2_000_001], ids=["upload-failed", "over-full-argument-budget"])
+async def test_card_with_unavailable_argument_evidence_is_not_approvable(
+    tmp_path: Path,
+    journal: EventJournalStore,
+    size: int,
+) -> None:
+    """Only denial is offered when there is no complete argument evidence, including after upload failure."""
+    bots = {"code": _bot("code")}
+    client = bots["code"].client
+    client.rooms[_ROOM] = nio.MatrixRoom(_ROOM, client.user_id)
+    client.olm = None
     client.upload.side_effect = nio.LocalProtocolError("local transport detail")
-    preview = {"arguments": {"input": "sample"}, "arguments_truncated": True}
-    content = {**preview, "full_arguments": {"input": "x" * 70_000}, "approvable": True}
-
-    prepared = await _offload_oversized_full_arguments(client, _ROOM, content)
-
-    assert prepared == {**preview, "approvable": False}
-    client.upload.assert_awaited_once()
+    manager = _manager(tmp_path, bots, journal.principal(_BOOKS))
+    try:
+        card = await manager.prepare_reply_card(
+            approval_id="card-1",
+            continuation_id="paused",
+            continuation_generation=0,
+            entity_name="code",
+            response_event_id="$waiting",
+            tool_call_id="call-1",
+            tool_name="write_file",
+            arguments={"input": "x" * size},
+            room_id=_ROOM,
+            requester_id="@alice:example.org",
+            approver_user_id="@alice:example.org",
+            expires_at_ns=time.time_ns() + 60_000_000_000,
+            agent_name="code",
+            thread_id=None,
+            grant_operation=None,
+        )
+        assert card is not None
+        assert card.approvable is False
+        assert card.payload["approvable"] is False
+        assert "full_arguments" not in card.payload
+        instruction = (
+            "Full arguments are unavailable; this call can't be approved · "
+            "React ❌ to deny · Reply to this message to deny with a reason"
+        )
+        assert card.payload["body"].endswith(f"\n\n{instruction}")
+        assert card.payload["formatted_body"].endswith(f"<p>{instruction}</p>")
+        assert client.upload.await_count == int(size == 70_000)
+    finally:
+        await manager.shutdown()

@@ -19,29 +19,14 @@ import nio
 from aiohttp import ClientConnectionError
 
 from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
     ATTACHMENT_IDS_KEY,
-    CALL_TRANSCRIPT_CONTENT_KEY,
-    EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    NONTERMINAL_STREAM_STATUSES,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    REASONING_CONTENT_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SCHEDULED_MODEL_KEY,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_VISIBLE_BODY_KEY,
-    STREAM_WARMUP_SUFFIX_KEY,
-    SUPPRESS_PUSH_KEY,
-    TODO_POKE_CONTENT_KEY,
-    TOOL_TRACE_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_SOURCE_EVENT_ID_KEY,
@@ -62,7 +47,24 @@ from mindroom.matrix.media import (
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.utf16 import utf16_length
+from mindroom.matrix_content_keys import (
+    CALL_TRANSCRIPT_CONTENT_KEY,
+    EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
+    INLINE_MEDIA_CONTENT_KEY,
+    NONTERMINAL_STREAM_STATUSES,
+    REASONING_CONTENT_KEY,
+    SCHEDULED_HISTORY_LIMIT_KEY,
+    SCHEDULED_MODEL_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_VISIBLE_BODY_KEY,
+    STREAM_WARMUP_SUFFIX_KEY,
+    SUPPRESS_PUSH_KEY,
+    TODO_POKE_CONTENT_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.matrix_identifiers import has_agent_username
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import has_placeholder_body, html_block_spans, tool_markers_out_of_text
 
 if TYPE_CHECKING:
@@ -73,7 +75,6 @@ __all__ = [
     "MatrixEventTooLargeError",
     "MatrixSidecarUploadError",
     "calculate_event_size",
-    "content_fits_normal_event",
     "fit_reasoning_to_ordinary_event",
     "fit_silent_run_content",
     "fits_one_event",
@@ -393,6 +394,8 @@ def fit_silent_run_content(
 def _trim_audit_trace_field(trace: dict[str, Any], field_name: str) -> None:
     """Remove optional detail without discarding the calls it describes."""
     for entry in trace.get("events", ()):
+        if field_name == "tool_call_id" and entry.get("background_job_id") is not None:
+            continue  # A handoff is not a valid trace entry without its call ID.
         if field_name in entry:
             del entry[field_name]
             entry["truncated"] = trace["content_truncated"] = True
@@ -460,18 +463,25 @@ def should_send_oversized_nonterminal_streaming_edit(
     if not isinstance(source_content, dict) or not _is_nonterminal_stream_content(source_content):
         return True
 
-    event_size = calculate_event_size(edit_content)
-    if event_size <= EDIT_MESSAGE_SIZE_LIMIT:
-        return True
-    if REASONING_CONTENT_KEY in source_content:
-        # Reasoning is cut to fit an edit that is ordinary without it, so only the rest can make one oversized. An
-        # oversized edit carries a bounded part of it, which its size paces as the upload it is.
-        without_reasoning = {key: value for key, value in edit_content.items() if key != REASONING_CONTENT_KEY}
-        without_reasoning["m.new_content"] = {
+    has_reasoning = REASONING_CONTENT_KEY in source_content
+    measured_content = edit_content
+    if has_reasoning:
+        # Delivery cuts reasoning to fit an edit that is ordinary without it.
+        measured_content = {key: value for key, value in edit_content.items() if key != REASONING_CONTENT_KEY}
+        measured_content["m.new_content"] = {
             key: value for key, value in source_content.items() if key != REASONING_CONTENT_KEY
         }
-        if calculate_event_size(without_reasoning) <= EDIT_MESSAGE_SIZE_LIMIT:
-            return True
+    event_size = calculate_event_size(measured_content)
+    if event_size <= EDIT_MESSAGE_SIZE_LIMIT:
+        return True
+
+    key = (room_id, original_event_id)
+    now = monotonic()
+    _prune_expired_oversized_nonterminal_streaming_edit_rate_limits(now)
+    if key in _oversized_nonterminal_streaming_edit_next_allowed_at:
+        return False
+
+    if has_reasoning:
         reasoning = source_content[REASONING_CONTENT_KEY]
         text = reasoning.get("text") if isinstance(reasoning, dict) else None
         if isinstance(text, str) and len(text) > _PROGRESS_SIDECAR_REASONING_CHARACTERS:
@@ -482,14 +492,9 @@ def should_send_oversized_nonterminal_streaming_edit(
             if isinstance(segments, list):
                 end = utf16_length(kept)
                 reasoning["segments"] = [segment for segment in segments if segment["start"] < end]
-        without_reasoning["m.new_content"][REASONING_CONTENT_KEY] = reasoning
-        event_size = calculate_event_size(without_reasoning)
+        measured_content["m.new_content"][REASONING_CONTENT_KEY] = reasoning
+        event_size = calculate_event_size(measured_content)
 
-    key = (room_id, original_event_id)
-    now = monotonic()
-    _prune_expired_oversized_nonterminal_streaming_edit_rate_limits(now)
-    if key in _oversized_nonterminal_streaming_edit_next_allowed_at:
-        return False
     # Each allowed oversized edit uploads a fresh full-content sidecar, so the
     # wait grows with its size and bounds the average upload rate per stream.
     min_interval = max(
@@ -755,11 +760,6 @@ def sidecar_upload_is_usable(
         return False
 
     return not room_encrypted or _sidecar_upload_has_encrypted_metadata(mxc_uri, file_info)
-
-
-def content_fits_normal_event(content: dict[str, Any]) -> bool:
-    """Return whether one content payload fits a normal Matrix event send."""
-    return calculate_event_size(content) <= _NORMAL_MESSAGE_LIMIT
 
 
 def fit_reasoning_to_ordinary_event(

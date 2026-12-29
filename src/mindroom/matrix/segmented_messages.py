@@ -13,17 +13,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.constants import (
+from mindroom.matrix.inline_media import copy_referenced_inline_media
+from mindroom.matrix.large_messages import calculate_event_size, is_edit_message
+from mindroom.matrix.message_builder import build_thread_relation, markdown_to_html
+from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     INLINE_MEDIA_CONTENT_KEY,
     REASONING_CONTENT_KEY,
+    REPLY_ID_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
 )
-from mindroom.matrix.inline_media import copy_referenced_inline_media
-from mindroom.matrix.large_messages import calculate_event_size, is_edit_message
-from mindroom.matrix.message_builder import build_thread_relation, markdown_to_html
 from mindroom.tool_system.events import (
     ToolTraceEntry,
     build_tool_trace_content,
@@ -214,8 +215,9 @@ def _continuation_content(
         build_thread_relation(thread_id, latest_thread_event_id=reply_to_event_id or thread_id) if thread_id else None
     )
     content = _rich_text_content(source, body, relation=relation, enable_footnotes=enable_footnotes)
-    # The reply's compactions are shown once, on its first segment.
+    # Compactions and the original reply binding belong on the primary only.
     content.pop(COMPACTIONS_CONTENT_KEY, None)
+    content.pop(REPLY_ID_CONTENT_KEY, None)
     # Continuations belong to an already-created reply and must not auto-reopen a resolved thread.
     content[RESOLVED_IN_TURN_KEY] = True
     return content

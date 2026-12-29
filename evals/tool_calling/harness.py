@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.model_loop import EndRun, LoopHooks, LoopState, RequestDecision, SendRequest
-from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
-from mindroom.agent_loop.run import own_model_messages, run_agent
+from mindroom.agent_loop.model_loop import LoopHooks, LoopState, ModelCallBudget, SendRequest
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
+from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agents import create_agent
 from mindroom.config.runtime import validate_config_with_runtime
@@ -42,10 +42,19 @@ from mindroom.tool_system.toolkits import model_arguments
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, build_tool_execution_identity
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
-from .cases import CallTrace, EvalCase, parse_future_iso_seconds, seed_workspace
+from .cases import (
+    TAB_URL,
+    UNRESOLVED_THREAD,
+    CallTrace,
+    DiscoveryJourney,
+    EvalCase,
+    lists_unresolved_threads,
+    parse_future_iso_seconds,
+    seed_workspace,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.llm.provider import Capabilities, DeferredTools, ModelProvider
@@ -77,7 +86,7 @@ _PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 _BASE_ENV = {"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1", "PYTHONDONTWRITEBYTECODE": "1", **dict.fromkeys(_PROXY_KEYS, "")}
 _REQ_A = frozenset({"browser_read", "browser_control", "show_canvas", "workflow_read", "workflow_write", "thread_tags"})
 _REQ_B = frozenset({"scheduler", "memory", "skill", "run_shell_command", "view_file", "attachment"})
-_REQUIRED_SURFACE = _REQ_A | _REQ_B | {"matrix_message", "tool_search", "call_tool"}
+_REQUIRED_SURFACE = _REQ_A | _REQ_B | {"matrix_message", "tool_search", "call_tool", "find_ui", "open_ui"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +104,7 @@ class CaseResult:
     output_tokens: int
     elapsed_s: float
     error: str | None = None
+    journey_failure: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,16 +241,19 @@ def _stateful_stub(name: str, action: str, kw: Mapping[str, Any], state: dict[st
         elif action == "untag":
             tags.pop(str(kw["tag"]), None)
         extra: dict[str, Any] = {"tags": dict(tags)} if action == "list" else {"tag": kw["tag"]}
+        if lists_unresolved_threads(kw):
+            extra = {"include_untagged": True, "threads": {UNRESOLVED_THREAD: {}}}
         return {"status": "ok", "tool": "thread_tags", "action": action, **extra}
     wf_run = {"run_id": "wf_01", "title": "nightly-smoke", "status": "completed"}
     if name == "workflow_read":
         return {"runs": [wf_run], "saved": []} if action == "list" else {"status": "ok", "action": action, **wf_run}
     if name == "workflow_write":
         return {"status": "ok", "action": action, **wf_run}
+    tabs = [{"targetId": "tab_1", "title": "Beacon Status", "url": TAB_URL}] if action == "tabs" else []
     stubs: dict[str, dict[str, Any]] = {
         "show_canvas": {"status": "ok", "tool": "chat_ui", "action": "show_canvas", "event_id": "$canvas_eval_1"},
         "scheduler": {"status": "ok", "tool": "scheduler", "action": action, "task_id": "task_eval_1"},
-        "browser_read": {"status": "ok", "action": action, "tabs": []},
+        "browser_read": {"status": "ok", "action": action, "tabs": tabs},
         "browser_control": {"status": "ok", "action": action, "targetId": "tab_1", "url": kw.get("targetUrl") or ""},
         "matrix_message": {"status": "ok", "tool": "matrix_message", "action": action, "event_id": "$msg_eval_1"},
         "matrix_room": {"status": "ok", "room_id": "!room:localhost", "thread_id": "$thread", "name": "Eval Room"},
@@ -248,7 +261,7 @@ def _stateful_stub(name: str, action: str, kw: Mapping[str, Any], state: dict[st
     return stubs.get(name, {"status": "ok", "tool": name})
 
 
-def _validate_and_stub(call: ToolCall, workspace: Path, state: dict[str, Any]) -> str:
+async def _validate_and_stub(call: ToolCall, call_next: ToolNext, workspace: Path, state: dict[str, Any]) -> object:
     kw = model_arguments(call.arguments, call.function)
     sig, props = inspect.signature(call.function.entrypoint), call.function.parameters.get("properties", {})
     out = "mindroom_output_path"
@@ -265,6 +278,8 @@ def _validate_and_stub(call: ToolCall, workspace: Path, state: dict[str, Any]) -
     name = call.function.name
     action = str(bind_kw.get("action") or "")
     _check_semantics(name, action, bind_kw, workspace)
+    if name == "find_ui":
+        return await call_next(bind_kw)
     return json.dumps(_stateful_stub(name, action, bind_kw, state))
 
 
@@ -282,7 +297,7 @@ def _is_error_result(text: str, resolved_name: str) -> bool:
     )
 
 
-def _parse_raw_args(fn: object) -> dict[str, Any]:
+def _parse_raw_args(fn: object, *, strict: bool = False) -> dict[str, Any]:
     if not isinstance(fn, Mapping):
         return {}
     raw = fn.get("arguments")
@@ -290,6 +305,9 @@ def _parse_raw_args(fn: object) -> dict[str, Any]:
         return raw
     if not (isinstance(raw, str) and raw.strip()):
         return {}
+    if strict:
+        parsed = _try_json(raw)
+        return parsed if isinstance(parsed, dict) else {"_raw": raw[:160]}
     return call_arguments(fn) or ({} if _try_json(raw) in ({}, []) else {"_raw": raw[:160]})
 
 
@@ -411,17 +429,46 @@ def _collect_traces(
         kind = classify_failure(raw_name, name, args, is_error=is_err, result_text=text, function=fn, deferred=deferred)
         if kind is not None:
             counts[kind] += 1
-        traces.append(CallTrace(turn, raw_name, raw_args, name, args, failed, kind, text[:220]))
+        discovered = (
+            tuple(_discovered_schemas(text, functions)) if raw_name == name == "tool_search" and not failed else ()
+        )
+        traces.append(CallTrace(turn, raw_name, raw_args, name, args, failed, kind, text[:220], discovered))
     return tuple(traces), dict(sorted(counts.items()))
 
 
-def _verify_case(case: EvalCase, ws: Path, calls: Sequence[CallTrace], err: str | None) -> tuple[bool, str | None]:
+def _discovered_schemas(text: str, functions: Mapping[str, ToolFunction]) -> Iterator[str]:
+    payload = _try_json(text)
+    matches = payload.get("matches") if isinstance(payload, dict) else None
+    for item in matches if isinstance(matches, list) else ():
+        if (
+            isinstance(item, dict)
+            and isinstance(name := item.get("name"), str)
+            and name in functions
+            and item.get("parameters") == functions[name].parameters
+        ):
+            yield name
+
+
+def _verify_case(
+    case: EvalCase,
+    ws: Path,
+    calls: Sequence[CallTrace],
+    err: str | None,
+    record: AnyRunRecord | None,
+) -> tuple[bool, str | None, str | None]:
     if err is not None:
-        return False, err
+        return False, err, None
     try:
-        return case.verify(ws, calls), None
+        if isinstance(verifier := case.verify, DiscoveryJourney):
+            final = record.messages[-1] if record and record.messages else None
+            answer = final.authored_text() if final and final.role == "assistant" and not final.tool_calls else ""
+            tools = record.tools if record else None
+            result = next((c.result or "" for c in tools or () if c.tool_name == verifier.tool), "")
+            failure = verifier.failure(calls, result, answer)
+            return failure is None, None, failure
+        return verifier(ws, calls), None, None
     except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
+        return False, f"{type(exc).__name__}: {exc}", None
 
 
 async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: int = 5) -> CaseResult:
@@ -434,14 +481,13 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
         ctx = RunContext(run_id=cid, session=UnstoredSession(cid), user_id="@user:localhost", model_name="default")
         raw_history: list[tuple[str, int, str, dict[str, Any]]] = []
         batch_raw: dict[str, str] = {}
-        current_turn = [0]
+        current_turn = 0
         mem = {"mem_1": "Staging retries use fixed 1s backoff."}
         stub_state: dict[str, Any] = {"tags": {"backend": {}}, "memories": mem, "attachments": {}}
 
-        async def before_req(state: LoopState) -> RequestDecision:
-            if state.request_index >= max_turns:
-                return EndRun()
-            current_turn[0] = state.request_index + 1
+        async def before_req(state: LoopState) -> SendRequest:
+            nonlocal current_turn
+            current_turn = state.request_index + 1
             return SendRequest()
 
         def rewrite_calls(calls: list[dict[str, Any]], fns: Mapping[str, ToolFunction]) -> list[dict[str, Any]]:
@@ -449,7 +495,8 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
             for tc in calls:
                 call_id, fn = str(tc.get("id") or ""), tc.get("function")
                 raw_name = str(fn.get("name") or "") if isinstance(fn, Mapping) else ""
-                raw_history.append((call_id, current_turn[0], raw_name, _parse_raw_args(fn)))
+                strict = raw_name == "call_tool" and isinstance(case.verify, DiscoveryJourney)
+                raw_history.append((call_id, current_turn, raw_name, _parse_raw_args(fn, strict=strict)))
                 batch_raw[call_id] = raw_name
             return resolve_call_tool_calls(calls, fns) if deferred.portable else calls
 
@@ -457,12 +504,27 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
         async def middleware(call: ToolCall, call_next: ToolNext) -> object:
             raw = batch_raw.get(call.context.call_id, call.function.name)
             _need(not (deferred.portable and raw in deferred.names), f"Tool '{raw}' is deferred; use call_tool.")
+            if isinstance(case.verify, DiscoveryJourney):
+                _need(
+                    call.function.name in {"tool_search", case.verify.tool},
+                    "This journey only allows the requested read.",
+                )
+                _need(call.arguments.get("mindroom_output_path") is None, "This journey does not redirect output.")
+                if call.function.name == "thread_tags":
+                    _need(call.arguments.get("action") == "list", "This journey does not change tags.")
             is_real = call.function.toolkit in _REAL_TOOLKITS or call.function.name == "view_file"
-            return await call_next(call.arguments) if is_real else _validate_and_stub(call, workspace, stub_state)
+            return (
+                await call_next(call.arguments)
+                if is_real
+                else await _validate_and_stub(call, call_next, workspace, stub_state)
+            )
 
+        output_limit = OutputLimitPolicy()
         hooks = LoopHooks(
             before_request=(before_req,),
-            answer_tool_calls=output_limit_policy(),
+            model_call_budget=ModelCallBudget(max_turns),
+            answer_tool_calls=output_limit.answer_tool_calls,
+            retry_empty_output=output_limit.retry_empty_output,
             rewrite_tool_calls=rewrite_calls,
             tool_middleware=(middleware,),
         )
@@ -478,12 +540,25 @@ async def evaluate_case(case: EvalCase, provider: ModelProvider, *, max_turns: i
 
         calls, fc = _collect_traces(record, raw_history, spec.functions, deferred)
         mis = sum(fc.values())
-        passed, err = _verify_case(case, workspace, calls, err)
+        passed, err, journey_failure = _verify_case(case, workspace, calls, err, record)
         tok = record.metrics.tokens if record and record.metrics else None
-        turns = len(own_model_messages(record)) if record else current_turn[0]
+        turns = (record.model_calls or 0) if record else current_turn
         in_t, out_t = (tok.input_tokens, tok.output_tokens) if tok else (0, 0)
         dt = round(time.monotonic() - started, 3)
-        return CaseResult(case.case_id, passed, passed and not mis, turns, mis, fc, calls, in_t, out_t, dt, err)
+        return CaseResult(
+            case.case_id,
+            passed,
+            passed and not mis,
+            turns,
+            mis,
+            fc,
+            calls,
+            in_t,
+            out_t,
+            dt,
+            err,
+            journey_failure,
+        )
 
 
 async def evaluate_model(

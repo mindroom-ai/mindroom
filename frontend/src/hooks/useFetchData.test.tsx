@@ -112,7 +112,13 @@ describe("useFetchData", () => {
 
   it("ignores stale refetch callbacks after the fetcher changes", async () => {
     const firstFetcher = vi.fn().mockResolvedValue("shared");
-    const secondFetcher = vi.fn().mockResolvedValue("scoped");
+    let resolveSecondFetch: ((value: string) => void) | undefined;
+    const secondFetcher = vi.fn(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveSecondFetch = resolve;
+        }),
+    );
 
     const { result, rerender } = renderHook(
       ({ fetcher }: { fetcher: () => Promise<string> }) =>
@@ -128,6 +134,12 @@ describe("useFetchData", () => {
     const staleRefetch = result.current.refetch;
 
     rerender({ fetcher: secondFetcher });
+    expect(result.current.data).toBe("default");
+    expect(result.current.loading).toBe(true);
+
+    await act(async () => {
+      resolveSecondFetch?.("scoped");
+    });
 
     await waitFor(() => {
       expect(result.current.data).toBe("scoped");

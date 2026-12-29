@@ -29,7 +29,7 @@ from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from mindroom.tool_system.tool_function import AdaptedToolkit
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
 from tests.terminal.conftest import IDENTITY, agent_toolkit, primary_paths
 from tests.tool_approval_helpers import gated_functions
 
@@ -73,6 +73,27 @@ async def _open(functions: dict[str, ToolFunction]) -> str:
     opened = await _call(functions["terminal_write"], action="open")
     assert opened.startswith("Opened terminal ")
     return opened.removeprefix("Opened terminal ").removesuffix(".")
+
+
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+async def test_terminal_resolution_only_prepares_workspaces_for_available_workers(
+    tmp_path: Path,
+    *,
+    scratch: bool,
+) -> None:
+    """Worker-only shell terminals cannot create a workspace when ordinary workers are unavailable."""
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=env)
+    config = _config(paths, ["shell"])
+    config.agents["code"].worker_tools = ["shell"]
+    root = agent_workspace_root_path(paths.storage_root, "code")
+    assert not root.exists()
+
+    terminals = agent_terminals("code", config, paths, IDENTITY, create=True)
+
+    assert (terminals is None, root.exists()) == (scratch, not scratch)
 
 
 async def test_an_agent_runs_commands_types_keys_reads_and_lists_its_terminals(tmp_path: Path, runner: str) -> None:

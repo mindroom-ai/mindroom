@@ -11,7 +11,7 @@ from mindroom.config.main import Config
 from mindroom.constants import ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
 from mindroom.dispatch_handoff import payload_metadata_from_source
 from mindroom.thread_utils import RoomMentionAnalysis, analyze_message_mentions
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

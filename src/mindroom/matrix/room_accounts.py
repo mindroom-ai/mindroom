@@ -9,6 +9,7 @@ from weakref import WeakValueDictionary
 
 import nio
 
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import get_room_members
@@ -66,7 +67,13 @@ async def reconcile_room_accounts(
             members = await get_room_members(writer, room_id, failure_level=failure_level)
             if members is None:
                 return False
-            content = {"accounts": sorted(members & prepared_entity_names_by_user_id(config, runtime_paths).keys())}
+            prepared = prepared_entity_names_by_user_id(config, runtime_paths)
+            accounts = sorted(members & prepared.keys())
+            content: dict[str, str | list[str]] = {"accounts": accounts}
+            for user_id in accounts:
+                if prepared[user_id] == ROUTER_AGENT_NAME:
+                    content["owner_user_id"] = user_id
+                    break
             phase = "state_get"
             response = await writer.room_get_state_event(room_id, event_type, state_key=writer.user_id)
             not_found = (

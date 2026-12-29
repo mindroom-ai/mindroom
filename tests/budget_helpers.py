@@ -1,8 +1,8 @@
-"""Seed real budget monitors with month-to-date spend."""
+"""Fixtures for monthly and run-scoped cost budget tests."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.budgets.spend import SpendSnapshot, month_bounds
@@ -11,6 +11,13 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.constants import RuntimePaths
+
+COUNT_SCHEMA = {"type": "object", "required": ["count"], "properties": {"count": {"type": "integer"}}}
+
+
+def priced_model(name: str = "scripted") -> dict[str, Any]:
+    """Return an OpenAI model config that costs one dollar per million input or output tokens."""
+    return {"provider": "openai", "id": name, "pricing": {"input": 1, "output": 1}}
 
 
 def set_month_spend(monitor: BudgetMonitor, spend_usd: Mapping[str, float]) -> None:

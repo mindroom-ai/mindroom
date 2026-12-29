@@ -42,6 +42,8 @@ class AuthSource(StrEnum):
     TRUSTED_UPSTREAM = "trusted_upstream"
     # A Connections session from a Matrix OpenID sign-in.
     MATRIX_OPENID = "matrix_openid"
+    # A separate Chat bearer accepted only by personal Connections data handlers.
+    CONNECTIONS_BEARER = "connections_bearer"
 
 
 @dataclass(frozen=True)
@@ -59,7 +61,7 @@ class AuthUser:
         A signed-in Matrix user acts as themselves, never as the owner; an operator login (standalone or hosted
         platform) acts as the configured owner, else as its own login id.
         """
-        if self.source in {AuthSource.TRUSTED_UPSTREAM, AuthSource.MATRIX_OPENID}:
+        if self.source in {AuthSource.TRUSTED_UPSTREAM, AuthSource.MATRIX_OPENID, AuthSource.CONNECTIONS_BEARER}:
             return try_parse_historical_matrix_user_id(self.matrix_user_id)
         return runtime_paths.env_value(OWNER_MATRIX_USER_ID_ENV) or self.user_id
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -12,9 +13,10 @@ import nio
 import pytest
 
 from mindroom.approval import manager as approval_manager
+from mindroom.approval.card_actions import MatrixApprovalAction, shutdown_approval_runtime
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
 from mindroom.approval.manager import ApprovalActionResult
-from mindroom.approval.tool_approval import MatrixApprovalAction, shutdown_approval_runtime
+from mindroom.approval.transport import ApprovalMatrixTransport
 from mindroom.coalescing.batch import PendingEvent, PreparedTurn, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -23,7 +25,8 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND
+from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
+from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.models import (
     AdmissionResult,
     DepartureSource,
@@ -41,6 +44,7 @@ from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.ingress_validation import IngressValidator
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.thread_history_result import thread_history_result
+from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.request import ResponseRequest
@@ -48,9 +52,11 @@ from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.response_turn import PausedAttempt
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
+from mindroom.tool_approval_grants import ScheduledCallBinding
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from mindroom.turn_record import TurnRecord, canonicalize_turn_record
+from mindroom.turn_origin import TurnIntent, TurnTrust
+from mindroom.turn_record import TurnRecord
 from mindroom.turns.interactive_selection import InteractiveSelectionDispatch
 from tests.approval_continuation_helpers import approval_continuation
 from tests.bot_helpers import (
@@ -62,34 +68,36 @@ from tests.bot_helpers import (
 from tests.bot_helpers import (
     dispatch_reaction_durably as _dispatch_reaction,
 )
-from tests.conftest import (
-    activate_interactive_prompt,
-    approval_transport_for_test,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    install_relation_lookup,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    record_turn_answered,
-    replace_interactive_selection_handlers,
-    replace_reaction_dispatcher_deps,
-    replace_turn_deps,
-    request_envelope,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import ReportTools, ScriptedAgents, registered_report_tool, respond
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_helpers import admit_dispatch_event
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
 from tests.room_settings_helpers import set_room_thread_mode_override
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
+from tests.support.approvals import (
+    approval_transport_for_test,
+    handle_card_response_for_test,
+    initialize_approval_store_for_test,
+    undecryptable_target,
+)
+from tests.support.delivery import install_relation_lookup
+from tests.support.turn_deps import (
+    replace_interactive_selection_handlers,
+    replace_reaction_dispatcher_deps,
+    replace_turn_deps,
+    unwrap_extracted_collaborator,
+)
+from tests.support.turn_inputs import activate_interactive_prompt, make_ingress_facts, request_envelope
+from tests.support.turn_mocks import record_turn_answered
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
 
+    from mindroom.approval.manager import ApprovalManager
     from mindroom.bot import AgentBot
+    from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.hooks.context import ReactionReceivedContext
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.response_sources import SourceFate
@@ -122,7 +130,12 @@ def _approval_reply_event(
             "content": {
                 "msgtype": "m.text",
                 "body": "Deny it.",
-                "m.relates_to": {"m.in_reply_to": {"event_id": "$approval"}},
+                "m.relates_to": {
+                    "rel_type": "m.thread",
+                    "event_id": "$thread",
+                    "is_falling_back": False,
+                    "m.in_reply_to": {"event_id": "$approval"},
+                },
             },
         },
     )
@@ -153,6 +166,7 @@ def _reaction_event(
     *,
     sender: str = "@user:localhost",
     timestamp: int = 1,
+    target: str | None = None,
 ) -> nio.ReactionEvent:
     event = nio.Event.parse_event(
         {
@@ -163,7 +177,7 @@ def _reaction_event(
             "content": {
                 "m.relates_to": {
                     "rel_type": "m.annotation",
-                    "event_id": "$approval" if key == "✅" else "$response",
+                    "event_id": target or ("$approval" if key in ("✅", "✅\ufe0f") else "$response"),
                     "key": key,
                 },
             },
@@ -185,6 +199,47 @@ def _message_event(event_id: str) -> nio.RoomMessageText:
     )
     assert isinstance(event, nio.RoomMessageText)
     return event
+
+
+async def _send_scheduled_approval_card(
+    manager: ApprovalManager,
+    cards: ApprovalDeliveryView,
+    binding: ScheduledCallBinding,
+    sender_principal_id: str,
+    *,
+    legacy: bool,
+) -> str:
+    """Request a new card or send a legacy card frozen before the upgrade."""
+    if not legacy:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=binding.requester_id,
+            scheduled_for_text="in one minute",
+            any_arguments_offered=False,
+        )
+        return "m.room.message"
+
+    assert await cards.approvals.reserve_scheduled_call_approval(
+        binding=binding,
+        card=ApprovalCardReservation(
+            delivery_id=f"scheduled-approval:{binding.task_id}",
+            tool_call_id=binding.task_id,
+            event_type=TOOL_APPROVAL_CONTENT_KEY,
+            payload={
+                "body": "Approval required",
+                "tool_name": binding.tool_name,
+                "status": "pending",
+                "scheduled_task_id": binding.task_id,
+                "approval_target": "scheduled_call",
+            },
+            approver_user_id=binding.requester_id,
+            approvable=True,
+            sender_principal_id=sender_principal_id,
+        ),
+        any_arguments_offered=False,
+    )
+    assert (await manager.recover_cards_on_startup()).complete
+    return TOOL_APPROVAL_CONTENT_KEY
 
 
 def _claimed_test_selection(
@@ -225,7 +280,11 @@ async def _start_selection_response(
     selection, _target = _claimed_test_selection(bot, room_id=target.room_id)
     await selections._start_interactive_selection(
         nio.MatrixRoom(target.room_id, bot.matrix_id.full_id),
-        InteractiveSelectionDispatch(selection=selection, response_target=target),
+        InteractiveSelectionDispatch(
+            selection=selection,
+            response_target=target,
+            answer_source_kind=INTERACTIVE_SELECTION_SOURCE_KIND,
+        ),
         facts=make_ingress_facts(
             "@user:localhost",
             source_kind=INTERACTIVE_SELECTION_SOURCE_KIND,
@@ -584,6 +643,7 @@ class TestAgentBot(AgentBotTestBase):
         with _mock_interactive_claim(bot, selection):
             await _dispatch_reaction(bot, room, event)
 
+        await bot._coalescing_gate.drain_all()
         await bot._response_runner.inbox.drain_inbox_responses()
         assert seen == []
         assert event.event_id not in bot._journal_dispatcher._deferred_reaction_ids
@@ -753,10 +813,12 @@ class TestAgentBot(AgentBotTestBase):
         execute = AsyncMock(side_effect=(OSError("pending write failed"), None))
         with patch.object(bot._interactive_selections, "_execute_admitted_interactive_selection", new=execute):
             await _dispatch_reaction(bot, room, event)
+            await bot._coalescing_gate.drain_all()
             await bot._response_runner.inbox.drain_inbox_responses()
             assert event.event_id in await bot._journal_dispatcher.unsettled_event_ids()
 
             await bot._journal_dispatcher.drain_once()
+            await bot._coalescing_gate.drain_all()
             await bot._response_runner.inbox.drain_inbox_responses()
             bot._journal_dispatcher.start()
             try:
@@ -810,6 +872,7 @@ class TestAgentBot(AgentBotTestBase):
             new=AsyncMock(side_effect=OSError("pending write failed")),
         ):
             await _dispatch_reaction(bot, room, event)
+            await bot._coalescing_gate.drain_all()
             await bot._response_runner.inbox.drain_inbox_responses()
 
         await admit_room_membership(bot.journal_principal(), room.room_id, "leave", source=DepartureSource.LOCAL)
@@ -1130,16 +1193,18 @@ class TestAgentBot(AgentBotTestBase):
         await asyncio.wait_for(preparation_started.wait(), timeout=1.0)
         assert bot._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
 
-        assert await bot._response_runner.inbox.drain_inbox_responses(cancel_after_seconds=0.01) is False
+        # This checks reservation release, not millisecond shutdown latency.
+        # Allow cancellation to finish.
+        assert await bot._response_runner.inbox.drain_inbox_responses(cancel_after_seconds=1.0) is False
         assert not bot._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
 
     @pytest.mark.asyncio
-    async def test_interactive_selection_recovery_proof_allows_orderly_shutdown(
+    async def test_orderly_shutdown_leaves_an_interrupted_selection_pending(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
-        """An active selection response proves recovery once its turn is durable, so orderly shutdown drains cleanly."""
+        """Orderly shutdown ends an active selection response and leaves its source for the next process."""
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         preparation_started = asyncio.Event()
@@ -1169,61 +1234,10 @@ class TestAgentBot(AgentBotTestBase):
         await _start_selection_response(bot, prepare_forever, target=target)
         await asyncio.wait_for(preparation_started.wait(), timeout=1.0)
 
-        [(task, ownership)] = list(bot._response_runner.inbox._inbox_response_tasks.items())
-        assert task.get_name() == "interactive_selection_response:$reaction"
-        proof = ownership.recovery_proof_ready
-
-        async def proof_ready() -> bool:
-            result = proof()
-            assert not isinstance(result, bool)
-            return await result
-
-        # Pending journal source is already recoverable before persistence.
-        assert await proof_ready() is True
-
-        selection, _ = _claimed_test_selection(bot, room_id=target.room_id)
-        selection_turn = bot._interactive_selections._selection_turn_record(
-            selection,
-            facts=make_ingress_facts(
-                "@user:localhost",
-                source_kind=INTERACTIVE_SELECTION_SOURCE_KIND,
-                requester_user_id="@user:localhost",
-            ),
-            source_event_id="$reaction",
-            response_target=target,
-        )
-        pending_turn = await bot._turn_store.record_pending_turn(selection_turn)
-        assert pending_turn is not None
-        assert pending_turn.record.turn_key is not None
-        assert (
-            await journal.enqueue_final_answer(
-                delivery_id="$reaction",
-                room_id=target.room_id,
-                thread_id=target.resolved_thread_id or "$reaction",
-                payload={"msgtype": "m.text", "body": "answer"},
-                turn_key=pending_turn.record.turn_key,
-            )
-            is not None
-        )
-        await journal.claim_matrix_delivery(delivery_id="$reaction", stage=DeliveryStage.FINAL)
-        await journal.acknowledge_matrix_delivery(
-            delivery_id="$reaction",
-            stage=DeliveryStage.FINAL,
-            event_id="$ack-response:localhost",
-            delivered_projections=(),
-        )
-        # Once settled and acknowledged without a completed turn record, proof stays False.
-        assert await proof_ready() is False
-
-        await bot._turn_store.record_responded_turn(
-            canonicalize_turn_record(pending_turn.record, response_event_id="$ack-response:localhost"),
-            room_id=target.room_id,
-        )
-        assert await proof_ready() is True
-
         bot._response_runner.inbox.begin_process_shutdown()
-        assert await bot._response_runner.inbox.finish_process_shutdown_recovery(timeout_seconds=1.0) is True
+        await bot._response_runner.inbox.finish_process_shutdown(timeout_seconds=1.0)
         assert not bot._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
+        assert await journal.is_pending("$reaction")
 
     @pytest.mark.asyncio
     async def test_interactive_postresponse_settlement_failure_does_not_run_prestart_cleanup(
@@ -1413,14 +1427,12 @@ class TestAgentBot(AgentBotTestBase):
         response_task = bot._response_runner.inbox.track_inbox_response(
             response_owner(),
             name="test_interactive_claim_owner",
-            recovery_proof_ready=lambda: False,
             source_event_ids=("$reaction",),
             room_id="!room:example.org",
         )
         ordinary_response_task = bot._response_runner.inbox.track_inbox_response(
             ordinary_response(),
             name="test_ordinary_response",
-            recovery_proof_ready=lambda: False,
             room_id="!room:example.org",
         )
         await response_started.wait()
@@ -1479,7 +1491,6 @@ class TestAgentBot(AgentBotTestBase):
                     sender="@user:localhost",
                     origin_server_ts=ordinal,
                     content={"body": "run it"},
-                    replaces_event_id=None,
                     redacts_event_id=None,
                 ),
             )
@@ -1521,7 +1532,11 @@ class TestAgentBot(AgentBotTestBase):
                 await bot._response_runner.inbox.wait_for_source_owned_inbox_responses()
                 assert "$source" not in bot._journal_dispatcher._worker._deferred
 
-    @pytest.mark.parametrize("requires_human", [False, True], ids=["automatic", "human"])
+    @pytest.mark.parametrize(
+        ("requires_human", "thread_workers", "disable_thread_workers"),
+        [(False, False, False), (True, True, False), (True, True, True)],
+        ids=["automatic", "thread-worker-kept", "thread-worker-disabled"],
+    )
     @pytest.mark.asyncio
     async def test_persisted_pause_resumes_once_in_fresh_bot_runtime(  # noqa: PLR0915 - full restart boundary
         self,
@@ -1530,17 +1545,24 @@ class TestAgentBot(AgentBotTestBase):
         monkeypatch: pytest.MonkeyPatch,
         report_tool: type[ReportTools],
         requires_human: bool,
+        thread_workers: bool,
+        disable_thread_workers: bool,
     ) -> None:
         """A fresh bot must execute the persisted tool once after policy or card consent."""
         config = self._config_for_storage(tmp_path)
         config.agents[mock_agent_user.agent_name].tools = [ToolConfigEntry(name="report")]
+        config.agents[mock_agent_user.agent_name].thread_workers = thread_workers
         config.tool_approval = ToolApprovalConfig(
             rules=[ApprovalRuleConfig(match="write_report", action="require_approval")],
         )
         # The gated call pauses the reply, which only a reply without background tool jobs does.
         config.background_tool_jobs.enabled = False
         runtime_paths = runtime_paths_for(config)
-        target = MessageTarget.resolve("!test:localhost", None, "$source")
+        runtime_paths = replace(
+            runtime_paths,
+            process_env={**runtime_paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"},
+        )
+        target = MessageTarget.resolve("!test:localhost", "$thread" if thread_workers else None, "$source")
         identity = ToolExecutionIdentity(
             channel="matrix",
             agent_name=mock_agent_user.agent_name,
@@ -1590,12 +1612,11 @@ class TestAgentBot(AgentBotTestBase):
                 resolve_approval_delivery=AsyncMock(return_value=None),
                 cards=first._journal_store.principal(router_principal_id),
                 sender_bot=lambda _entity_name, _room_id: object(),
-                sender_device_id=AsyncMock(return_value="DEVICE"),
             )
         source = InboundEvent(
             event_id="$source",
             room_id="!test:localhost",
-            thread_id=None,
+            thread_id=target.source_thread_id,
             kind=EventKind.MESSAGE,
             event_class=EventClass.ACTIONABLE,
             sender="@user:localhost",
@@ -1605,11 +1626,10 @@ class TestAgentBot(AgentBotTestBase):
         projected = ProjectedEvent(
             event_id="$source",
             room_id="!test:localhost",
-            thread_id=None,
+            thread_id=target.source_thread_id,
             sender="@user:localhost",
             origin_server_ts=1,
             content={"body": "exercise the tool"},
-            replaces_event_id=None,
             redacts_event_id=None,
         )
         assert await first.journal_principal().admit(source, projected)
@@ -1648,6 +1668,9 @@ class TestAgentBot(AgentBotTestBase):
         assert persisted is not None
         assert persisted.state == ("waiting" if requires_human else "ready")
 
+        if disable_thread_workers:
+            config = config.model_copy(deep=True)
+            config.agents[mock_agent_user.agent_name].thread_workers = False
         restarted = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         restarted.client = make_matrix_client_mock(user_id=mock_agent_user.user_id)
         restarted.client.room_send.return_value = nio.RoomSendResponse("$final", "!test:localhost")
@@ -1666,7 +1689,6 @@ class TestAgentBot(AgentBotTestBase):
                 resolve_approval_delivery=AsyncMock(return_value=None),
                 cards=restarted._journal_store.principal(router_principal_id),
                 sender_bot=lambda _entity_name, _room_id: object(),
-                sender_device_id=AsyncMock(return_value="DEVICE"),
                 wake_continuation_sources=AsyncMock(
                     side_effect=lambda _entity_name, room_id, source_ids: restarted.retry_approval_sources(
                         room_id,
@@ -1692,8 +1714,11 @@ class TestAgentBot(AgentBotTestBase):
             await drain_restarted_runtime()
 
         remaining = await restarted.journal_principal().approvals.approval_continuation_for_source("$source")
-        assert report_tool.written == ["written"], remaining
-        assert model.turns == []
+        assert report_tool.written == ([] if disable_thread_workers else ["written"]), remaining
+        if disable_thread_workers:
+            assert "thread worker placement changed" in str(restarted.client.room_send.await_args_list)
+        else:
+            assert model.turns == []
         assert remaining is None
         assert not await restarted.journal_principal().is_pending("$source")
 
@@ -1720,7 +1745,6 @@ class TestAgentBot(AgentBotTestBase):
                 bot._response_runner.inbox.track_inbox_response(
                     response_owner(),
                     name="test_late_interactive_claim_owner",
-                    recovery_proof_ready=lambda: False,
                     source_event_ids=("$reaction",),
                     room_id="!room:example.org",
                 ),
@@ -2025,8 +2049,14 @@ class TestAgentBot(AgentBotTestBase):
             assert len(captured_requests) == 1
             request = captured_requests[0]
             assert request.user_id == owner_id
-            assert request.response_envelope.origin.transport_sender_id == bridge_id
-            assert request.response_envelope.origin.requester_id == owner_id
+            origin = request.response_envelope.origin
+            assert origin.transport_sender_id == bridge_id
+            assert origin.requester_id == owner_id
+            assert origin.intent is TurnIntent.USER_MESSAGE
+            assert origin.trust is TurnTrust.EXTERNAL
+            assert origin.source_kind == MESSAGE_SOURCE_KIND
+            assert origin.may_answer_interactive_prompt
+            assert origin.speaker_id is None
         finally:
             await bot._response_runner.inbox.drain_inbox_responses()
 
@@ -2192,6 +2222,52 @@ class TestAgentBot(AgentBotTestBase):
             assert warning.call_args.args == ("unverifiable_approval_action_ignored",)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", [EventKind.MESSAGE, EventKind.REACTION], ids=["reply", "reaction"])
+    async def test_undecryptable_approval_lookup_does_not_block_the_room_lane(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: EventKind,
+    ) -> None:
+        """An ordinary reply or checkmark to an encrypted target still reaches its ordinary ingress path."""
+        config = self._config_for_storage(tmp_path)
+        runtime_paths = runtime_paths_for(config)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
+        room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id, encrypted=True)
+        client = make_matrix_client_mock(user_id=bot.matrix_id.full_id)
+        client.rooms[room.room_id] = room
+        client.room_get_event = AsyncMock(return_value=undecryptable_target(room.room_id, "$approval"))
+        bot.client = client
+        bot.running = True
+        cards = bot._journal_store.principal("router@shared")
+        transport = ApprovalMatrixTransport(
+            bots=lambda: {bot.agent_name: bot},
+            room_poster=lambda _: bot,
+            cards=lambda: cards,
+        )
+        approval_manager.initialize_approval_store(runtime_paths, transport=transport, cards=cards, recovery=None)
+        dispatch_text = AsyncMock(return_value=TurnDispatchOutcome.INTENTIONALLY_IGNORED)
+        monkeypatch.setattr(bot._turn_ingress, "_dispatch_prepared_text_like_ingress", dispatch_text)
+        reactions = _install_reaction_recorder(bot)
+        event = _approval_reply_event() if kind is EventKind.MESSAGE else _reaction_event("✅", "$checkmark")
+        later = _message_event("$later-message")
+
+        try:
+            await admit_dispatch_event(bot._journal_dispatcher, room, event, kind, EventClass.ACTIONABLE)
+            await admit_dispatch_event(bot._journal_dispatcher, room, later, EventKind.MESSAGE, EventClass.ACTIONABLE)
+            await bot._journal_dispatcher.drain_once()
+        finally:
+            await bot._journal_dispatcher.stop()
+            await shutdown_approval_runtime()
+
+        assert await bot._journal_dispatcher.store.pending() == ()
+        text_events = [call.kwargs["prepared_event"].event_id for call in dispatch_text.await_args_list]
+        assert text_events == ([event.event_id, later.event_id] if kind is EventKind.MESSAGE else [later.event_id])
+        assert reactions == ([event.event_id] if kind is EventKind.REACTION else [])
+        client.room_get_event.assert_any_await(room.room_id, "$approval")
+
+    @pytest.mark.asyncio
     @pytest.mark.usefixtures("enforce_turn_authorization")
     async def test_interrupted_approval_reply_replay_cannot_become_ai_input(
         self,
@@ -2278,10 +2354,12 @@ class TestAgentBot(AgentBotTestBase):
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("enforce_turn_authorization")
+    @pytest.mark.parametrize("key", ["✅", "❌\ufe0f"])
     async def test_interrupted_approval_reaction_replay_cannot_become_hook_input(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        key: str,
     ) -> None:
         """A reaction claimed by approval handling must never fall through to hooks."""
         legacy_config = self._config_for_storage(tmp_path)
@@ -2306,7 +2384,7 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(router_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock()
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        event = _reaction_event("✅", "$approval-reaction")
+        event = _reaction_event(key, "$approval-reaction", target="$approval")
         failure = RuntimeError("crash after approval reaction side effect")
 
         async def fail_after_claim(**kwargs: object) -> ApprovalActionResult:
@@ -2341,6 +2419,8 @@ class TestAgentBot(AgentBotTestBase):
             authorize_responder: Callable[[str], bool] | None = None,
         ) -> ApprovalActionResult:
             assert before_consume is None
+            assert _action.status == ("approved" if key == "✅" else "denied")
+            assert _action.reason is None
             assert authorize_responder is not None
             assert authorize_responder("calculator") is False
             return ApprovalActionResult(consumed=False)
@@ -2471,10 +2551,12 @@ class TestAgentBot(AgentBotTestBase):
         assert await restarted._journal_dispatcher.store.pending() == ()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["👍", "❌"])
     async def test_interrupted_interactive_reaction_replays_only_its_durable_consumer(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        key: str,
     ) -> None:
         """An interactive claim must survive a crash before turn handoff completes."""
         config = self._config_for_storage(tmp_path)
@@ -2482,11 +2564,11 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock()
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        event = _reaction_event("👍", "$interactive-reaction", timestamp=2_000)
+        event = _reaction_event(key, "$interactive-reaction", timestamp=2_000)
         selection = InteractiveSelection(
             question_event_id="$response",
             question_text="Choose",
-            selection_key="👍",
+            selection_key=key,
             selected_label="Chosen",
             selected_value="chosen",
             thread_id=None,
@@ -2528,24 +2610,28 @@ class TestAgentBot(AgentBotTestBase):
         unexpected_hooks = _install_reaction_recorder(restarted)
         replace_interactive_selection_handlers(restarted, handle=AsyncMock(return_value=False))
         await restarted._journal_dispatcher.drain_once()
+        await restarted._coalescing_gate.drain_all()
         await restarted._response_runner.inbox.drain_inbox_responses()
 
         assert unexpected_hooks == []
         assert await restarted._journal_dispatcher.store.pending() == ()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["👍", "❌", "❌\ufe0f"])
     async def test_interrupted_hook_reaction_replays_hooks_without_reentering_builtins(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        key: str,
     ) -> None:
         """A claimed generic hook keeps at-least-once delivery without reclassification."""
         config = self._config_for_storage(tmp_path)
         runtime_paths = runtime_paths_for(config)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock()
+        bot.client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(_message_event("$response").source)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        event = _reaction_event("👍", "$hook-reaction")
+        event = _reaction_event(key, "$hook-reaction")
         emissions: list[str] = []
 
         @hook(EVENT_REACTION_RECEIVED)
@@ -2655,10 +2741,141 @@ class TestAgentBot(AgentBotTestBase):
         assert await restarted._journal_dispatcher.store.pending() == ()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("enforce_turn_authorization")
+    @pytest.mark.parametrize(
+        ("key", "legacy"),
+        [("✅\ufe0f", False), ("❌", False), ("❌\ufe0f", False), ("❌", True), ("❌\ufe0f", True)],
+        ids=["approve", "deny", "deny-element", "deny-legacy", "deny-legacy-element"],
+    )
+    async def test_card_reaction_records_a_decision_and_edits_the_card(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        key: str,
+        *,
+        legacy: bool,
+    ) -> None:
+        """Send a real card and pass Element's reaction through the durable dispatcher to its resolution."""
+        requester_id = "@user:localhost"
+        other_id = "@other:localhost"
+        config = self._config_for_storage(tmp_path)
+        config.agents[mock_agent_user.agent_name].access = ResponderAccessConfig(users=[requester_id, other_id])
+        runtime_paths = runtime_paths_for(config)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
+        room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
+        client = make_matrix_client_mock(user_id=bot.matrix_id.full_id)
+        client.rooms[room.room_id] = room
+        client.room_send.side_effect = [
+            nio.RoomSendResponse("$approval", room.room_id),
+            nio.RoomSendResponse("$approval-edit", room.room_id),
+        ]
+        bot.client = client
+        bot.running = True
+        cards = bot._journal_store.principal("router@@mindroom_router:localhost")
+        transport = ApprovalMatrixTransport(
+            bots=lambda: {bot.agent_name: bot},
+            room_poster=lambda _: bot,
+            cards=lambda: cards,
+        )
+        manager = approval_manager.initialize_approval_store(
+            runtime_paths,
+            transport=transport,
+            cards=cards,
+            recovery=None,
+        )
+        binding = ScheduledCallBinding(
+            task_id="task-1",
+            room_id=room.room_id,
+            thread_id="$thread",
+            requester_id=requester_id,
+            agent_name=bot.agent_name,
+            toolkit_name="calculator",
+            tool_name="calculate",
+            arguments_json='{"expression":"2 + 2"}',
+            workflow_digest="workflow",
+            execute_at_ns=time.time_ns() + 60_000_000_000,
+        )
+        try:
+            wire_type = await _send_scheduled_approval_card(
+                manager,
+                cards,
+                binding,
+                bot.journal_principal().principal_id,
+                legacy=legacy,
+            )
+            sent = client.room_send.await_args.kwargs
+            assert sent["message_type"] == wire_type
+            assert (sent["content"].get(TOOL_APPROVAL_CONTENT_KEY) is True) is not legacy
+            if not legacy:
+                assert sent["content"]["msgtype"] == "m.notice"
+            client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
+                {
+                    **_message_event("$approval").source,
+                    "type": wire_type,
+                    "sender": client.user_id,
+                    "content": sent["content"],
+                },
+            )
+
+            approve = key.startswith("✅")
+            if not approve:
+                await _dispatch_reaction(
+                    bot,
+                    room,
+                    _reaction_event(key, "$other-reaction", sender=other_id, target="$approval"),
+                )
+                assert client.room_send.await_count == 1
+                assert (
+                    await manager.arm_scheduled_call_approval(
+                        binding.task_id,
+                        binding.workflow_digest,
+                        any_arguments_allowed=False,
+                    )
+                    == "unarmed"
+                )
+
+            await _dispatch_reaction(
+                bot,
+                room,
+                _reaction_event(key, "$decision", sender=requester_id, target="$approval"),
+            )
+
+            call = await manager.scheduled_call(binding.task_id)
+            assert call is not None
+            assert call.approved_scope == ("exact_arguments" if approve else None)
+            assert await manager.arm_scheduled_call_approval(
+                binding.task_id,
+                binding.workflow_digest,
+                any_arguments_allowed=False,
+            ) == ("armed" if approve else "denied")
+            if not approve:
+                assert (
+                    await manager.claim_scheduled_call(
+                        call,
+                        arguments_json=binding.arguments_json,
+                        approver_user_id=requester_id,
+                    )
+                    == "not_approved"
+                )
+            assert client.room_send.await_count == 2
+            edit = client.room_send.await_args.kwargs
+            assert edit["message_type"] == wire_type
+            assert edit["content"]["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$approval"}
+            replacement = edit["content"]["m.new_content"]
+            assert replacement["status"] == ("approved" if approve else "denied")
+            assert (replacement.get(TOOL_APPROVAL_CONTENT_KEY) is True) is not legacy
+            assert "resolution_reason" not in replacement
+        finally:
+            await bot._journal_dispatcher.stop()
+            await shutdown_approval_runtime()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["✅", "✅\ufe0f"], ids=["bare", "element"])
     async def test_checkmark_reaction_reaches_approval_manager_with_card_id_and_sender(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        key: str,
     ) -> None:
         """Checkmark reactions should dispatch approval actions to the manager."""
         config = self._config_for_storage(tmp_path)
@@ -2667,7 +2884,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock()
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         event = MagicMock(spec=nio.ReactionEvent)
-        event.key = "✅"
+        event.key = key
         event.reacts_to = "$approval"
         event.sender = "@user:localhost"
         event.event_id = "$reaction"

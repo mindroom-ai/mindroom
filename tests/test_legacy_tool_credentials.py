@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import base64
 import os
+import stat
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.legacy_tool_credentials import migrate_tool_credential_defaults
-from mindroom.credentials.manager import _reset_credentials_manager_cache, get_runtime_credentials_manager
+from mindroom.credentials.manager import (
+    CredentialsManager,
+    _reset_credentials_manager_cache,
+    get_runtime_credentials_manager,
+)
 from mindroom.orchestration import storage_preparation
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
+from mindroom.storage_format import finalize_storage_format
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -65,6 +72,71 @@ async def test_startup_drops_saved_daytona_verify_ssl_false_once(tmp_path: Path,
     await migrate_tool_credential_defaults(runtime_paths)
 
     assert primary.load_credentials("daytona") == {**migrated, "verify_ssl": False}
+
+
+@pytest.mark.asyncio
+async def test_existing_tool_cleanup_receipts_do_not_open_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unconverged boots still write private receipts; converged boots check them without store hardening."""
+    paths = _runtime(tmp_path)
+    await migrate_tool_credential_defaults(paths)
+    directory = paths.storage_root / "credentials"
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    receipts = list(directory.glob(".*.json"))
+    assert len(receipts) == 2
+    assert all(stat.S_IMODE(receipt.stat().st_mode) == 0o600 for receipt in receipts)
+    _reset_credentials_manager_cache()
+
+    def unexpected_open(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("receipt check opened the credentials manager")
+
+    monkeypatch.setattr(CredentialsManager, "__init__", unexpected_open)
+    await migrate_tool_credential_defaults(paths)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+@pytest.mark.asyncio
+async def test_existing_tool_cleanup_receipts_survive_credentials_directory_repair(tmp_path: Path) -> None:
+    """Repair a restored directory with no search bit and honor its existing receipts."""
+    paths = _runtime(tmp_path)
+    await migrate_tool_credential_defaults(paths)
+    directory = paths.storage_root / "credentials"
+    receipts = {path: path.stat().st_ino for path in directory.glob(".*.json")}
+    assert len(receipts) == 2
+    _reset_credentials_manager_cache()
+
+    directory.chmod(0o600)
+    try:
+        await migrate_tool_credential_defaults(paths)
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert {path: path.stat().st_ino for path in receipts} == receipts
+    finally:
+        directory.chmod(0o700)
+
+
+@pytest.mark.asyncio
+async def test_current_startup_fails_if_credentials_cannot_be_secured_after_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Readable receipts do not permit an insecure credential directory on an already-current volume."""
+    paths = _runtime(tmp_path)
+    await migrate_tool_credential_defaults(paths)
+    statuses = finalize_storage_format(paths)
+    assert statuses[0].v2_converged
+    _reset_credentials_manager_cache()
+    start_probes = Mock()
+
+    def fail_to_harden(*_args: object, **_kwargs: object) -> None:
+        assert start_probes.called
+        msg = "Cannot secure credential path"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(CredentialsManager, "__init__", fail_to_harden)
+    with pytest.raises(PermissionError, match="Cannot secure credential path"):
+        await storage_preparation.prepare_runtime_storage(paths, start_probes=start_probes, initial_statuses=statuses)
 
 
 @pytest.mark.asyncio
@@ -185,7 +257,7 @@ async def test_startup_cleans_up_before_credentials_are_used(
     """Startup runs the cleanup before any credential work."""
     runtime_paths = _runtime(tmp_path)
 
-    async def cleanup(paths: RuntimePaths) -> None:
+    async def cleanup(paths: RuntimePaths, **_kwargs: object) -> None:
         assert paths == runtime_paths
         raise _CleanupRanError
 

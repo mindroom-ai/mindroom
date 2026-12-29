@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sys
 import threading
 import time
 from collections import OrderedDict, UserList
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from PIL import Image
 
-from mindroom.desktop import macos_imageio
+from mindroom.desktop import macos_imageio, macos_input, macos_secure_input, macos_skylight
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
+    AccessibilityActionOutcomeUnknownError,
     AccessibilityCapture,
     AccessibilityElement,
     AccessibilityError,
@@ -27,6 +29,7 @@ from mindroom.desktop.accessibility import (
     DesktopApp,
     DesktopRect,
     DesktopWindowInfo,
+    InputDestination,
     KeyboardTarget,
     _MacAccessibilityBackend,
     _ScreenshotOnlyAccessibilityBackend,
@@ -37,11 +40,15 @@ from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.displays import DisplayGeometry
 from mindroom.desktop.input import normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
+from mindroom.desktop.macos_event_source import PhysicalInputConflict
+from mindroom.desktop.macos_input_monitor import PhysicalInputMonitor
+from mindroom.desktop.macos_secure_input import SecureInputState
 from mindroom.desktop.os_safety import (
-    _MINDROOM_SYNTHETIC_EVENT_USER_DATA,
     _PROTECTED_SECURITY_APP_IDS,
+    MINDROOM_SYNTHETIC_EVENT_USER_DATA,
     SCREEN_LOCKED_ERROR,
     USER_INTERRUPTED_ERROR,
+    DesktopGUIError,
     DisplaySleepAssertion,
     EscapeInterruptMonitor,
     _is_physical_escape_event,
@@ -54,7 +61,7 @@ from mindroom.desktop.os_safety import (
     tag_macos_synthetic_event,
 )
 from mindroom.desktop.protocol import DESKTOP_APP_ACTIONS, DESKTOP_COMMAND_EVENT_TYPE, DesktopCommand, DesktopResponse
-from mindroom.desktop.provider import DesktopProviderError, PyAutoGuiDesktopProvider
+from mindroom.desktop.provider import DesktopProviderError, LocalDesktopProvider
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from tests.desktop_helpers import (
     APP_ID,
@@ -63,12 +70,16 @@ from tests.desktop_helpers import (
     STATE,
     WINDOW,
     FakeProvider,
+    SyntheticDesktopBridge,
     _command,
+    virtual_ax_clock,
 )
+from tests.desktop_helpers import synthetic_macos_input as synthetic_macos_input  # noqa: PLC0414
 from tests.test_desktop_accessibility import (
     FakeMacServices,
     FakeRunningApplication,
     FakeWorkspace,
+    _fake_mac_backend,
 )
 
 _CONTROLLER = PinnedMatrixDevice("@cloud:example.org", "CLOUD", "cloud-fingerprint")
@@ -362,7 +373,7 @@ async def test_bridge_blocks_protected_apps_in_saved_and_computer_scopes(
     """Even when in the saved selection, protected apps stay off the list and every direct action is refused."""
     transport = _stub_bridge_transport(monkeypatch)
     provider = FakeProvider(running_apps=[DesktopApp(blocked_app, "Security UI", True)])
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=provider,
         policy=DesktopBridgePolicy(
@@ -406,7 +417,7 @@ async def test_bridge_blocks_primary_screen_screenshot_and_input_when_protected_
     visible_protected: str | None = None
     monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: visible_protected)
     provider = FakeProvider()
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=provider,
         policy=DesktopBridgePolicy(
@@ -460,6 +471,7 @@ async def test_bridge_blocks_primary_screen_screenshot_and_input_when_protected_
 
 def test_provider_and_accessibility_block_primary_screen_capture_and_input(monkeypatch: pytest.MonkeyPatch) -> None:
     """Direct provider and accessibility primary-screen guards block capture, clicks, and mid-typing keyboard input."""
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     visible_protected: str | None = None
     monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: visible_protected)
 
@@ -471,19 +483,19 @@ def test_provider_and_accessibility_block_primary_screen_capture_and_input(monke
     with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*com\.apple\.Passwords"):
         backend.prepare_capture(PRIMARY_SCREEN_APP_ID, state.state_id)
     with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*com\.apple\.Passwords"):
-        backend.prepare_fallback(PRIMARY_SCREEN_APP_ID, state.state_id)
+        backend.prepare_fallback(InputDestination(PRIMARY_SCREEN_APP_ID, state.state_id))
     with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*com\.apple\.Passwords"):
-        backend.prepare_keyboard(PRIMARY_SCREEN_APP_ID, state.state_id)
+        backend.prepare_keyboard(InputDestination(PRIMARY_SCREEN_APP_ID, state.state_id))
 
     # 2. Keyboard guard fails mid-input if a security prompt appears after prepare_keyboard succeeded.
     visible_protected = None
-    kb_target = backend.prepare_keyboard(PRIMARY_SCREEN_APP_ID, state.state_id)
+    kb_target = backend.prepare_keyboard(InputDestination(PRIMARY_SCREEN_APP_ID, state.state_id))
     kb_target.guard()
     visible_protected = "com.apple.LocalAuthentication.UIAgent"
     with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*LocalAuthentication\.UIAgent"):
         kb_target.guard()
 
-    # 3. PyAutoGuiDesktopProvider.screenshot fails closed even on post-capture TOCTOU (security prompt pops during grab).
+    # 3. LocalDesktopProvider.screenshot fails closed even on post-capture TOCTOU (security prompt pops during grab).
     visible_protected = None
 
     def _capture_triggers_prompt() -> Image.Image:
@@ -491,19 +503,12 @@ def test_provider_and_accessibility_block_primary_screen_capture_and_input(monke
         visible_protected = "com.apple.SecurityAgent"
         return Image.new("RGB", (800, 600), color="white")
 
-    fake_pyautogui = SimpleNamespace(
-        FAILSAFE=True,
-        size=lambda: SimpleNamespace(width=800, height=600),
-        screenshot=_capture_triggers_prompt,
-        click=lambda **_kw: None,
-        press=lambda *_a: None,
-        write=lambda *_a, **_kw: None,
-    )
-    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
+    local_input = SimpleNamespace(screen_size=lambda: (800, 600), capture=_capture_triggers_prompt)
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
-    provider = PyAutoGuiDesktopProvider(
+    provider = LocalDesktopProvider(
         allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
         accessibility_backend=backend,
+        local_input=local_input,
     )
     with pytest.raises(DesktopProviderError, match=r"Primary-screen access is blocked.*com\.apple\.SecurityAgent"):
         provider.screenshot(app_id=PRIMARY_SCREEN_APP_ID, state_id=state.state_id)
@@ -556,7 +561,7 @@ async def test_bridge_fails_fast_when_screen_is_locked(monkeypatch: pytest.Monke
     locked = False
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
     provider = FakeProvider()
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=provider,
         policy=DesktopBridgePolicy(
@@ -687,17 +692,15 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
         def click_element(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             click_count: int = 1,
-            modifiers: list[str] | tuple[str, ...] = (),
+            modifiers: Sequence[str] = (),
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             events.append("click_element")
             super().click_element(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
@@ -710,7 +713,7 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
             msg = "launch failed"
             raise DesktopProviderError(msg)
 
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=_RecordingProvider(),
         policy=DesktopBridgePolicy(
@@ -900,7 +903,7 @@ async def test_bridge_redacts_ax_observations_before_returning_to_model(
             self.state_count += 1
             return replace(secret_state, state_id=f"state-secret-{self.state_count}")
 
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=_SecretProvider(),
         policy=DesktopBridgePolicy(
@@ -957,6 +960,7 @@ def _fake_escape_quartz(
     tls = threading.local()
     loop_stops: dict[str, threading.Event] = {}
     invalidated_events: dict[str, threading.Event] = {}
+    taps: dict[str, SimpleNamespace] = {}
     state: dict[str, object] = {
         "callbacks": [],
         "tap_options": [],
@@ -967,15 +971,23 @@ def _fake_escape_quartz(
         "stopped": [],
     }
 
-    def _create_tap(_tap: int, _place: int, opt: int, _mask: int, callback: object, _ref: object) -> object | None:
+    def _create_tap(point: int, _place: int, opt: int, mask: int, callback: object, _ref: object) -> object | None:
         nonlocal tap_counter
-        state["tap_options"].append(opt)  # type: ignore[union-attr]
+        state["tap_options"].append((point, opt))  # type: ignore[union-attr]
         if not tap_available:
             return None
         with counter_lock:
             tap_counter += 1
             idx = tap_counter
         tap_id = f"fake-tap-{idx}"
+        taps[tap_id] = SimpleNamespace(
+            eventTapID=idx,
+            tappingProcess=os.getpid(),
+            tapPoint=point,
+            options=opt,
+            eventsOfInterest=mask,
+            enabled=True,
+        )
         tls.idx = idx
         invalidated_events[tap_id] = threading.Event()
         state["callbacks"].append(callback)  # type: ignore[union-attr]
@@ -999,14 +1011,21 @@ def _fake_escape_quartz(
             loop_stops[loop_id].set()
 
     def _invalidate(tap: str) -> None:
+        taps.pop(tap)
         state["invalidated"].append(tap)  # type: ignore[union-attr]
-        if tap in invalidated_events:
-            invalidated_events[tap].set()
+        invalidated_events[tap].set()
+
+    def _enable(tap: str, enabled: bool) -> None:
+        taps[tap].enabled = enabled
+        state["tap_enabled"].append((tap, enabled))  # type: ignore[union-attr]
 
     quartz = SimpleNamespace(
+        taps=taps,
         kCGHIDEventTap=0,
+        kCGSessionEventTap=1,
         kCGHeadInsertEventTap=0,
         kCGEventTapOptionDefault=0,
+        kCGEventTapOptionListenOnly=1,
         kCGEventKeyDown=10,
         kCGKeyboardEventKeycode=9,
         kCGEventSourceUserData=42,
@@ -1017,6 +1036,8 @@ def _fake_escape_quartz(
         kCGEventTapDisabledByUserInput=0xFFFFFFFF,
         kCFRunLoopCommonModes="common",
         CGEventMaskBit=lambda kind: 1 << kind,
+        CGPreflightListenEventAccess=lambda: True,
+        CGGetEventTapList=lambda *_: (0, tuple(taps.values()), len(taps)),
         CGEventTapCreate=_create_tap,
         CFMachPortCreateRunLoopSource=lambda _alloc, tap, _order: f"source-{tap}",
         CFRunLoopGetCurrent=_get_current,
@@ -1024,7 +1045,8 @@ def _fake_escape_quartz(
         CFRunLoopRemoveSource=lambda _loop, source, _mode: state["removed"].append(source),  # type: ignore[union-attr]
         CFRunLoopRun=_run,
         CFRunLoopStop=_stop,
-        CGEventTapEnable=lambda tap, enabled: state["tap_enabled"].append((tap, enabled)),  # type: ignore[union-attr]
+        CGEventTapEnable=_enable,
+        CGEventTapIsEnabled=lambda tap: taps[tap].enabled,
         CFMachPortInvalidate=_invalidate,
         CGEventGetIntegerValueField=lambda ev, field_id: ev.get(field_id, 0),
         CGEventSetIntegerValueField=lambda ev, field_id, value: ev.__setitem__(field_id, value),
@@ -1041,10 +1063,10 @@ def test_is_physical_escape_event_filters_synthetic_and_non_escape() -> None:
     # Tagged synthetic Esc is ignored.
     tagged_esc = dict(physical_esc)
     tag_macos_synthetic_event(quartz, tagged_esc)
-    assert tagged_esc[42] == _MINDROOM_SYNTHETIC_EVENT_USER_DATA
+    assert tagged_esc[42] == MINDROOM_SYNTHETIC_EVENT_USER_DATA
     assert _is_physical_escape_event(quartz, quartz.kCGEventKeyDown, tagged_esc, own_pid=9999) is False
 
-    # Same-PID synthetic Esc (e.g. pyautogui) is ignored.
+    # Same-PID synthetic Esc is ignored.
     assert (
         _is_physical_escape_event(quartz, quartz.kCGEventKeyDown, {9: 53, 42: 0, 41: 9999, 45: 1}, own_pid=9999)
         is False
@@ -1060,10 +1082,10 @@ def test_is_physical_escape_event_filters_synthetic_and_non_escape() -> None:
     assert _is_physical_escape_event(quartz, 11, physical_esc, own_pid=9999) is False
 
 
-def test_escape_interrupt_monitor_default_tap_debounce_restart_race_and_unavailable(
+def test_escape_interrupt_monitor_passive_tap_debounce_restart_race_and_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Monitor uses Default pass-through tap, debounces, survives rapid stop/restart without clobbering, and no-ops if unavailable."""
+    """Only listen at the non-root session tap, debouncing and discarding callbacks from previous generations."""
     now = 10.0
     fired: list[float] = []
     gate1 = threading.Event()
@@ -1078,7 +1100,7 @@ def test_escape_interrupt_monitor_default_tap_debounce_restart_race_and_unavaila
     )
 
     assert monitor.start() is True
-    assert state["tap_options"] == [quartz.kCGEventTapOptionDefault]
+    assert state["tap_options"] == [(quartz.kCGSessionEventTap, quartz.kCGEventTapOptionListenOnly)]
     cb1 = state["callbacks"][0]  # type: ignore[index]
     assert callable(cb1)
 
@@ -1156,17 +1178,15 @@ def _make_escape_bridge(
         def click_element(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             click_count: int = 1,
-            modifiers: list[str] | tuple[str, ...] = (),
+            modifiers: Sequence[str] = (),
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             armed_during_click.append(bool(bridge_ref[0].local_status()["escape_kill_switch_armed"]))
             super().click_element(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
@@ -1176,7 +1196,7 @@ def _make_escape_bridge(
                 captured_callback[0]()
 
     provider = _InterruptingProvider()
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=provider,
         policy=DesktopBridgePolicy(
@@ -1343,25 +1363,29 @@ def test_escape_interrupt_monitor_callback_never_swallows_event_on_exception() -
     quartz.CGEventTapEnable = _boom_enable
     sentinel_timeout = object()
     assert cb(None, quartz.kCGEventTapDisabledByTimeout, sentinel_timeout, None) is sentinel_timeout
+    assert not monitor.armed
     monitor.stop(wait=True)
 
 
 def _make_macos_chunked_input_bridge(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    allowed_app_ids: frozenset[str] = frozenset({APP_ID}),
 ) -> tuple[DesktopBridge, list[object]]:
-    """Build a DesktopBridge backed by a real PyAutoGuiDesktopProvider on simulated macOS."""
+    """Build a DesktopBridge backed by a real LocalDesktopProvider on simulated macOS."""
     captured_callback: list[object] = []
 
-    class _FakeMonitor(EscapeInterruptMonitor):
-        def start(self) -> bool:
-            return True
+    clock = virtual_ax_clock(monkeypatch)
+    api, _ = _fake_escape_quartz()
+    api.CGEventSourceSecondsSinceLastEventType = lambda *_: 999.0
+    monkeypatch.setattr("mindroom.desktop.macos_input_monitor.detect_physical_input_conflict", lambda **_: None)
 
-        def stop(self, *, wait: bool = False) -> None:
-            del wait
+    def fake_monitor(callback: Callable[[], None]) -> PhysicalInputMonitor:
+        captured_callback.append(callback)
+        return PhysicalInputMonitor(callback, quartz_loader=lambda: api, monotonic_clock=clock)
 
     class _FakeMacAccessibility:
         def __init__(self) -> None:
-            self.all_apps = False
             self._count = 0
 
         def availability(self) -> dict[str, object]:
@@ -1378,24 +1402,18 @@ def _make_macos_chunked_input_bridge(
 
         def prepare_keyboard(
             self,
-            app_id: str,
-            _state_id: str,
-            *,
-            allow_window_fallback: bool = False,
+            destination: InputDestination,
         ) -> KeyboardTarget:
-            del allow_window_fallback
+            app_id = destination.app_id
             if app_id == PRIMARY_SCREEN_APP_ID:
                 return KeyboardTarget(guard=lambda: None, process_id=None, window_id=None, window=None)
             return KeyboardTarget(guard=lambda: None, process_id=42, window_id=77, window=WINDOW)
 
         def prepare_fallback(
             self,
-            app_id: str,
-            _state_id: str,
-            *,
-            allow_window_fallback: bool = False,
+            destination: InputDestination,
         ) -> AccessibilityCapture:
-            del allow_window_fallback
+            app_id = destination.app_id
             if app_id == PRIMARY_SCREEN_APP_ID:
                 return AccessibilityCapture(
                     replace(STATE, app_id=app_id, window_id=None),
@@ -1404,46 +1422,458 @@ def _make_macos_chunked_input_bridge(
                 )
             return AccessibilityCapture(replace(STATE, app_id=app_id, window_id=77), process_id=42, window_id=77)
 
-    fake_pyautogui = SimpleNamespace(
-        FAILSAFE=True,
-        PAUSE=0.0,
-        size=lambda: SimpleNamespace(width=1920, height=1080),
-        position=lambda: SimpleNamespace(x=0, y=0),
-        screenshot=lambda: Image.new("RGB", (1920, 1080), color="white"),
-    )
-    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: SecureInputState(enabled=False))
+    monkeypatch.setattr("mindroom.desktop.provider.detect_physical_input_conflict", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         "mindroom.desktop.provider._macos_window_id",
         lambda _pid, _region, *, expected_window_id=None: 77 if expected_window_id is None else expected_window_id,
     )
-    monkeypatch.setattr("mindroom.desktop.macos_input.time.sleep", lambda _delay: None)
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.time",
+        SimpleNamespace(monotonic=time.monotonic, sleep=lambda _delay: None),
+    )
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.activate_without_raise", lambda *_args: True)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.post_to_pid", lambda *_args, **_kw: False)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.set_integer_field", lambda *_args: False)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.set_window_location", lambda *_args: True)
     monkeypatch.setattr("mindroom.desktop.macos_input.macos_skylight.window_location_is_window_local", lambda: False)
 
-    provider = PyAutoGuiDesktopProvider(
-        allowed_app_ids=frozenset({APP_ID}),
+    provider = LocalDesktopProvider(
+        allowed_app_ids=allowed_app_ids,
         accessibility_backend=_FakeMacAccessibility(),  # type: ignore[arg-type]
     )
     provider._display_geometry = lambda: (DisplayGeometry("primary", DesktopRect(0, 0, 1920, 1080), 1920, 1080),)
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=provider,
         policy=DesktopBridgePolicy(
             controller=_CONTROLLER,
             allowed_requester_ids=frozenset({"@alice:example.org"}),
             allowed_agent_names=frozenset({"computer"}),
-            allowed_app_ids=frozenset({APP_ID}),
+            allowed_app_ids=allowed_app_ids,
         ),
         clock=lambda: NOW_SECONDS,
-        escape_monitor_factory=lambda cb: (captured_callback.append(cb), _FakeMonitor(cb))[1],
+        monotonic_clock=clock,
+        escape_monitor_factory=fake_monitor,
     )
     bridge.grant_local_control(computer=True)
     return bridge, captured_callback
+
+
+def _watch_system_wide_focus(
+    monkeypatch: pytest.MonkeyPatch,
+    services: FakeMacServices,
+    on_focus: Callable[[], None],
+) -> None:
+    services.attributes["system-wide"] = {services.kAXFocusedUIElementAttribute: "button"}
+    copy_attribute = services.AXUIElementCopyAttributeValue
+
+    def watch_focus(reference: object, attribute: str, unused: object) -> tuple[int, object | None]:
+        if reference == "system-wide" and attribute == services.kAXFocusedUIElementAttribute:
+            on_focus()
+        return copy_attribute(reference, attribute, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCreateSystemWide", lambda: "system-wide", raising=False)
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", watch_focus)
+
+
+def _assert_typing_blocked(response: DesktopResponse, reason: str, *, input_posted: bool) -> None:
+    if input_posted:
+        assert response.ok
+        assert response.result["action_outcome"] == "unknown"
+        warning = str(response.result["warning"])
+        assert reason in warning
+        assert "do not repeat" in warning
+    else:
+        assert not response.ok
+        assert response.error == reason
+        assert response.result["action_outcome"] == "not_sent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("lease_expires", [False, True], ids=["active-lease", "expired-lease"])
+async def test_portable_typing_rechecks_control_lease_between_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    lease_expires: bool,
+) -> None:
+    """A valid lease sends all text; expiry after the first write prevents sending the suffix."""
+    transport = _stub_bridge_transport(monkeypatch)
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", platform)
+    now = NOW_SECONDS
+    writes: list[str] = []
+
+    def type_chunks(text: str, *, before_chunk: Callable[[], None]) -> None:
+        nonlocal now
+        for offset in range(0, len(text), 32):
+            before_chunk()
+            writes.append(text[offset : offset + 32])
+            if lease_expires and len(writes) == 1:
+                now += 60
+
+    local_input = SimpleNamespace(
+        screen_size=lambda: (1920, 1080),
+        capture=lambda: pytest.fail("Tree-only typing must not capture the screen"),
+        type_text=type_chunks,
+    )
+    allowed_app_ids = frozenset({PRIMARY_SCREEN_APP_ID})
+    bridge = SyntheticDesktopBridge(
+        client=object(),
+        provider=LocalDesktopProvider(allowed_app_ids=allowed_app_ids, local_input=local_input),
+        policy=DesktopBridgePolicy(
+            controller=_CONTROLLER,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=allowed_app_ids,
+        ),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now,
+    )
+    try:
+        bridge.grant_local_control(60)
+        target: dict[str, object] = {"app": PRIMARY_SCREEN_APP_ID, "observation": "tree"}
+        read = _command("get_app_state", request_id="portable-read", sequence=1, parameters=target)
+        await _handle(bridge, _event(read))
+        prefix, suffix = "A" * 32, "suffix"
+        target.update(state_id=_response(transport).result["state"]["state_id"], text=prefix + suffix)
+        await _handle(bridge, _event(_command("type_text", request_id="portable-type", sequence=2, parameters=target)))
+
+        response = _response(transport)
+        if lease_expires:
+            assert writes == [prefix]
+            _assert_typing_blocked(response, "Local desktop control lease has expired.", input_posted=True)
+        else:
+            assert writes == [prefix, suffix]
+            assert response.ok
+            assert response.result["action_completed"] is True
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["type_text", "batch"])
+@pytest.mark.parametrize(
+    ("backend", "stop"),
+    [
+        ("ax", "lock"),
+        ("screenshot_only", "lock"),
+        ("ax", "lock_during_focus"),
+        ("ax", "revoke"),
+        ("screenshot_only", "revoke"),
+    ],
+)
+async def test_primary_screen_typing_stops_when_live_policy_changes(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    backend: str,
+    stop: str,
+) -> None:
+    """Stop after the first chunk even if Primary Screen remains saved or the lock arrives during AX focus validation."""
+    transport = _stub_bridge_transport(monkeypatch)
+    allowed_app_ids = frozenset({PRIMARY_SCREEN_APP_ID})
+    bridge, _ = _make_macos_chunked_input_bridge(monkeypatch, allowed_app_ids=allowed_app_ids)
+    assert isinstance(bridge.provider, LocalDesktopProvider)
+    posted: list[dict[str, object]] = []
+    locked = False
+
+    def post(_tap: object, event: dict[str, object]) -> None:
+        nonlocal locked
+        posted.append(event)
+        if len(posted) == 2:
+            if stop == "lock":
+                locked = True
+            elif stop == "revoke":
+                bridge.revoke_local_control()
+
+    if backend == "ax":
+        ax_backend, services, _ = _fake_mac_backend()
+        ax_backend._allowed_app_ids = allowed_app_ids
+        bridge.provider._accessibility = ax_backend
+        if stop == "lock_during_focus":
+
+            def lock_on_focus() -> None:
+                nonlocal locked
+                locked = bool(posted)
+
+            _watch_system_wide_focus(monkeypatch, services, lock_on_focus)
+    else:
+        bridge.provider._accessibility = _ScreenshotOnlyAccessibilityBackend(allowed_app_ids, lambda: (1920, 1080))
+
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
+    monkeypatch.setitem(
+        sys.modules,
+        "Quartz",
+        SimpleNamespace(
+            CGEventCreateKeyboardEvent=lambda _src, _code, down: {"down": down},
+            CGEventSetIntegerValueField=lambda *_args: None,
+            CGEventKeyboardSetUnicodeString=lambda event, _length, text: event.update(text=text),
+            CGEventPost=post,
+            kCGHIDEventTap=0,
+        ),
+    )
+
+    try:
+        target: dict[str, object] = {"app": PRIMARY_SCREEN_APP_ID, "observation": "tree"}
+        await _handle(bridge, _event(_command("get_app_state", request_id="lock-read", sequence=1, parameters=target)))
+        target["state_id"] = _response(transport).result["state"]["state_id"]
+        prefix = "A" * 16
+        text = prefix + "B" * 16
+        if action == "batch":
+            target["steps"] = [{"action": "type_text", "text": text}, {"action": "type_text", "text": "later"}]
+        else:
+            target["text"] = text
+        await _handle(bridge, _event(_command(action, request_id="lock-type", sequence=2, parameters=target)))
+
+        response = _response(transport)
+        assert [(event["down"], event["text"]) for event in posted] == [(True, prefix), (False, prefix)]
+        expected = "this bridge is observe-only" if stop == "revoke" else SCREEN_LOCKED_ERROR
+        _assert_typing_blocked(response, expected, input_posted=True)
+        if action == "batch":
+            assert response.result["completed_steps"] == 0
+            assert response.result["failed_step"] == {"index": 0, "action": "type_text"}
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["lock", "revoke", "narrow_scope", "stop_access"])
+@pytest.mark.parametrize("chunks_before_stop", [0, 1])
+@pytest.mark.parametrize("stop_during_guard", [False, True], ids=["before-guard", "during-guard"])
+async def test_window_typing_stops_at_live_policy_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+    chunks_before_stop: int,
+    stop_during_guard: bool,
+) -> None:
+    """Recheck lock, grant and target scope at delivery even when they change during AX revalidation."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
+    assert isinstance(bridge.provider, LocalDesktopProvider)
+    backend, services, workspace = _fake_mac_backend()
+    bridge.provider._accessibility = backend
+    app_id = APP_ID
+    if stop == "narrow_scope":
+        app_id = workspace.applications[0].bundle_id = "com.example.UnsavedEditor"
+    posted: list[dict[str, object]] = []
+    events_created = 0
+    locked = threading.Event()
+    stopped = False
+
+    end_access = {
+        "lock": locked.set,
+        "revoke": bridge.revoke_local_control,
+        "stop_access": bridge.fence,
+        "narrow_scope": lambda: bridge.grant_local_control(60),
+    }[stop]
+
+    def stop_before_delivery() -> None:
+        nonlocal stopped
+        if stopped or events_created <= 2 * chunks_before_stop:
+            return
+        stopped = True
+        end_access()
+
+    def create_key_event(_source: object, _code: int, down: bool) -> dict[str, object]:
+        nonlocal events_created
+        events_created += 1
+        if not stop_during_guard:
+            stop_before_delivery()
+        return {"down": down}
+
+    if stop_during_guard:
+        services.collection_hook = lambda _count: stop_before_delivery()
+    activate = Mock(return_value=True)
+    monkeypatch.setattr(macos_skylight, "activate_without_raise", activate)
+    if stop == "stop_access" and not stop_during_guard:
+        copy_attribute = services.AXUIElementCopyAttributeValue
+
+        def check_ax_read(reference: object, attribute: str, unused: object) -> tuple[int, object | None]:
+            assert not stopped, "Started a new AX read after Stop Access"
+            return copy_attribute(reference, attribute, unused)
+
+        monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", check_ax_read)
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", locked.is_set)
+    monkeypatch.setitem(
+        sys.modules,
+        "Quartz",
+        SimpleNamespace(
+            CGEventCreateKeyboardEvent=create_key_event,
+            CGEventSetFlags=lambda *_args: None,
+            CGEventSetIntegerValueField=lambda *_args: None,
+            CGEventKeyboardSetUnicodeString=lambda event, _length, text: event.update(text=text),
+            CGEventPostToPid=lambda _pid, event: posted.append(event),
+        ),
+    )
+
+    try:
+        target: dict[str, object] = {"app": app_id, "observation": "tree"}
+        await _handle(bridge, _event(_command("get_app_state", request_id="app-read", sequence=1, parameters=target)))
+        prefix = "A" * 16
+        target.update(state_id=_response(transport).result["state"]["state_id"], text=prefix + "B" * 16)
+        await _handle(bridge, _event(_command("type_text", request_id="app-type", sequence=2, parameters=target)))
+
+        response = _response(transport)
+        expected = {
+            "lock": SCREEN_LOCKED_ERROR,
+            "revoke": "Desktop control is disabled; this bridge is observe-only.",
+            "narrow_scope": "Desktop command must target an application in the local allowlist.",
+            "stop_access": "Desktop access stopped before a new observation could be taken.",
+        }[stop]
+        assert [(event["down"], event["text"]) for event in posted] == [
+            (True, prefix),
+            (False, prefix),
+        ] * chunks_before_stop
+        # The AX guard runs after PID activation, even for the first chunk. Event
+        # construction happens earlier and can still be refused without any effect.
+        assert activate.call_count == int(stop_during_guard or bool(chunks_before_stop))
+        _assert_typing_blocked(response, expected, input_posted=activate.called)
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_window_typing_policy_boundary_survives_monotonic_jump(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stall after the bridge sets its deadline must not make the fake AX observation unstable."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
+    assert isinstance(bridge.provider, LocalDesktopProvider)
+    backend, services, _ = _fake_mac_backend()
+    bridge.provider._accessibility = backend
+
+    # By the first AX walk, the bridge has already computed the read's deadline.
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + (10.0 if services.collection_count else 0.0))
+
+    def revoke_before_chunk(*_args: object, before_chunk: Callable[[], None], **_kwargs: object) -> None:
+        bridge.revoke_local_control()
+        before_chunk()
+        pytest.fail("Typing guard allowed delivery after revocation")
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.type_text_background", revoke_before_chunk)
+    try:
+        target: dict[str, object] = {"app": APP_ID, "observation": "tree"}
+        await _handle(bridge, _event(_command("get_app_state", request_id="stall-read", sequence=1, parameters=target)))
+        read = _response(transport)
+        assert read.ok
+        state = read.result["state"]
+        assert state["stability"] == "stable"
+
+        target.update(state_id=state["state_id"], text="draft")
+        await _handle(bridge, _event(_command("type_text", request_id="stall-type", sequence=2, parameters=target)))
+        _assert_typing_blocked(
+            _response(transport),
+            "Desktop control is disabled; this bridge is observe-only.",
+            input_posted=False,
+        )
+    finally:
+        bridge.close()
+
+
+def _assert_element_typing_scope_refusal(
+    response: DesktopResponse,
+    error: AccessibilityError,
+    *,
+    ending: str,
+    input_posted: bool,
+) -> None:
+    assert type(error) is (AccessibilityActionOutcomeUnknownError if input_posted else AccessibilityError)
+    assert error.refusal is not None
+    if ending == "stop_access":
+        assert error.refusal.reason == "desktop_stopped"
+        expected = "Desktop access stopped before a new observation could be taken."
+    elif ending == "hud_stop":
+        assert error.refusal.reason == "computer_control_ended"
+        expected = "Whole-computer control is no longer active. Ask the user to resume control."
+    else:
+        assert error.refusal.reason == "allowlist"
+        expected = "Desktop command must target an application in the local allowlist."
+    assert "state" not in response.result
+    # A native AX focus change already ran even when the first text chunk was blocked.
+    _assert_typing_blocked(response, expected, input_posted=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["type_text", "batch"])
+@pytest.mark.parametrize("ending", ["hud_stop", "scoped_revoke", "narrow_scope", "stop_access"])
+@pytest.mark.parametrize("chunks_before_revoke", [0, 1])
+async def test_element_typing_preserves_policy_refusal_when_live_grant_ends(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    ending: str,
+    chunks_before_revoke: int,
+) -> None:
+    """Distinguish shutdown, HUD Stop, and narrower scope before and after text delivery."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, _ = _make_macos_chunked_input_bridge(monkeypatch)
+    assert isinstance(bridge.provider, LocalDesktopProvider)
+    backend, services, workspace = _fake_mac_backend()
+    bridge.provider._accessibility = backend
+    app_id = workspace.applications[0].bundle_id = APP_ID if ending == "stop_access" else "com.example.UnsavedEditor"
+    services.attributes["button"].update(role="AXTextField", settable=True)
+    chunks = ["A" * 16, "B" * 16]
+    posted: list[str] = []
+    delivery_errors: list[AccessibilityError] = []
+    end_access = {
+        "stop_access": bridge.fence,
+        "hud_stop": bridge.revoke_local_control,
+        "scoped_revoke": lambda: bridge.revoke_local_control(controller_key=controller_journal_key(_CONTROLLER)),
+        "narrow_scope": lambda: bridge.grant_local_control(60),
+    }[ending]
+
+    def type_chunks(
+        _pid: int,
+        _window_id: int | None,
+        text: str,
+        *,
+        before_chunk: Callable[[], None],
+        before_focus: Callable[[], None],
+        on_focus: Callable[[], None],
+    ) -> None:
+        before_focus()
+        on_focus()
+        assert text == "".join(chunks)
+        for chunk in chunks:
+            if len(posted) == chunks_before_revoke:
+                end_access()
+            try:
+                before_chunk()
+            except AccessibilityError as exc:
+                delivery_errors.append(exc)
+                raise
+            posted.append(chunk)
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.type_text_background", type_chunks)
+    try:
+        target: dict[str, object] = {"app": app_id, "observation": "tree"}
+        await _handle(bridge, _event(_command("get_app_state", request_id="app-read", sequence=1, parameters=target)))
+        state = _response(transport).result["state"]
+        field_ref = next(el["ref"] for el in state["elements"] if el["name"] == "Save")
+        target["state_id"] = state["state_id"]
+        typing = {"element_ref": field_ref, "text": "".join(chunks)}
+        if action == "batch":
+            target["steps"] = [{"action": "type_text", **typing}, {"action": "type_text", "text": "later"}]
+        else:
+            target.update(typing)
+        await _handle(bridge, _event(_command(action, request_id="app-type", sequence=2, parameters=target)))
+
+        assert posted == chunks[:chunks_before_revoke]
+        assert services.focused_element == "button"
+        (error,) = delivery_errors
+        response = _response(transport)
+        _assert_element_typing_scope_refusal(
+            response,
+            error,
+            ending=ending,
+            input_posted=bool(chunks_before_revoke),
+        )
+        if action == "batch" and chunks_before_revoke:
+            assert response.result["completed_steps"] == 0
+            assert response.result["failed_step"] == {"index": 0, "action": "type_text"}
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -1651,6 +2081,8 @@ async def test_bridge_escape_aborts_in_flight_drag_and_releases_mouse_button(
     quartz = SimpleNamespace(
         kCGEventLeftMouseDown=1,
         kCGEventLeftMouseUp=2,
+        kCGEventRightMouseDown=3,
+        kCGEventOtherMouseDown=25,
         kCGEventMouseMoved=5,
         kCGEventLeftMouseDragged=6,
         kCGMouseButtonLeft=0,
@@ -1842,7 +2274,7 @@ async def test_bridge_injects_per_app_hint_once_on_first_get_app_state_per_sessi
     slack_id = "com.tinyspeck.slackmacgap"
     finder_id = "com.apple.finder"
     provider = FakeProvider()
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=provider,
         policy=DesktopBridgePolicy(
@@ -1977,7 +2409,7 @@ def test_bridge_close_releases_safety_guards_and_resets_provider_even_on_errors(
         release_assertion=lambda aid: events.append(f"sleep_release:{aid}"),
     )
     sleep_assertion.acquire()
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=_ClosingProvider(),
         policy=DesktopBridgePolicy(
@@ -2014,7 +2446,7 @@ async def test_bridge_guards_select_text_and_paste_for_screen_lock_sleep_asserti
         release_assertion=lambda aid: assertion_events.append(f"release:{aid}"),
     )
     provider = FakeProvider()
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=provider,
         policy=DesktopBridgePolicy(
@@ -2176,21 +2608,82 @@ class _TestPasteboard:
         return True
 
 
+@pytest.mark.parametrize("block", ["secure-input", "held-shift", "late-shift"])
+def test_primary_paste_preflights_keyboard_safety_without_touching_clipboard(
+    monkeypatch: pytest.MonkeyPatch,
+    block: str,
+) -> None:
+    """An existing conflict leaves private clipboard items untouched; a late conflict still prevents delivery."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    original = {"public.utf8-plain-text": b"original-clipboard"}
+    if block != "late-shift":
+        marker = "ConcealedType" if block == "secure-input" else "TransientType"
+        original[f"org.nspasteboard.{marker}"] = b""
+    item = _TestPasteboardItem(original)
+    pb = _TestPasteboard([item])
+    initial_count = pb.changeCount()
+    clipboard_accessed = False
+
+    def clipboard() -> _TestPasteboard:
+        nonlocal clipboard_accessed
+        clipboard_accessed = True
+        return pb
+
+    monkeypatch.setitem(
+        sys.modules,
+        "AppKit",
+        SimpleNamespace(
+            NSPasteboard=SimpleNamespace(generalPasteboard=clipboard),
+            NSPasteboardItem=_TestPasteboardItem,
+            NSData=SimpleNamespace(dataWithBytes_length_=lambda raw, _n: bytes(raw)),
+        ),
+    )
+    monkeypatch.setattr(
+        macos_secure_input,
+        "secure_input_state",
+        lambda: SecureInputState(enabled=block == "secure-input"),
+    )
+
+    shift_held = block == "held-shift"
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.detect_physical_input_conflict",
+        lambda **_kwargs: PhysicalInputConflict(modifiers=("shift",)) if shift_held else None,
+    )
+
+    def keypress(_keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+        nonlocal shift_held
+        shift_held = block == "late-shift"  # Shift is pressed while Quartz prepares the events.
+        before_deliver()
+        pytest.fail("Unexpected paste keystroke")
+
+    monkeypatch.setattr(macos_input, "keypress", keypress)
+    provider = LocalDesktopProvider(
+        allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
+        accessibility_backend=SimpleNamespace(  # type: ignore[arg-type]
+            prepare_keyboard=lambda _destination: KeyboardTarget(guard=lambda: None),
+        ),
+    )
+    error, reason = (
+        (DesktopGUIError, "Secure Event Input") if block == "secure-input" else (DesktopProviderError, "physical Shift")
+    )
+    with pytest.raises(error, match=reason):
+        provider.paste(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "s1"), text="payload")
+
+    if block == "late-shift":
+        assert clipboard_accessed
+        assert pb.items[0]._data == original
+    else:
+        assert not clipboard_accessed
+        assert pb.changeCount() == initial_count
+        assert pb.items == [item]
+
+
 def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """PyAutoGuiDesktopProvider.paste aborts before Cmd+V when Esc fires and restores NSPasteboard immediately."""
+    """LocalDesktopProvider.paste aborts before Cmd+V when Esc fires and restores NSPasteboard immediately."""
     from mindroom.desktop.os_safety import UserInterruptedError  # noqa: PLC0415
 
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(time, "sleep", lambda _s: None)
-    fake_pyautogui = SimpleNamespace(
-        FAILSAFE=True,
-        PAUSE=0.0,
-        size=lambda: SimpleNamespace(width=1920, height=1080),
-        position=lambda: SimpleNamespace(x=0, y=0),
-        screenshot=lambda: Image.new("RGB", (10, 10)),
-        hotkey=lambda *_a: None,
-    )
-    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
 
     pb = _TestPasteboard([_TestPasteboardItem({"public.utf8-plain-text": b"original-clipboard"})])
     fake_appkit = SimpleNamespace(
@@ -2211,8 +2704,7 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
         return True
 
     fake_ax = SimpleNamespace(
-        all_apps=False,
-        prepare_keyboard=lambda _app, _sid, **_kw: KeyboardTarget(
+        prepare_keyboard=lambda _destination: KeyboardTarget(
             guard=lambda: None,
             process_id=42,
             window_id=7,
@@ -2221,7 +2713,7 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
         perform_menu_shortcut=_fail_if_sent,
         paste_selected_text=lambda *_args, **_kwargs: False,
     )
-    provider = PyAutoGuiDesktopProvider(
+    provider = LocalDesktopProvider(
         allowed_app_ids=frozenset({APP_ID}),
         accessibility_backend=fake_ax,  # type: ignore[arg-type]
     )
@@ -2229,7 +2721,12 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
     # (a) Interrupted before clipboard write: clipboard is never touched.
     initial_count = pb.changeCount()
     with pytest.raises(UserInterruptedError) as pre_exc:
-        provider.paste(app_id=APP_ID, state_id="s1", text="payload", fmt="text", is_interrupted=lambda: True)
+        provider.paste(
+            destination=InputDestination(APP_ID, "s1"),
+            text="payload",
+            fmt="text",
+            is_interrupted=lambda: True,
+        )
     assert pre_exc.value.input_sent is False
     assert pb.changeCount() == initial_count
     assert paste_sent is False
@@ -2244,8 +2741,7 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
 
     with pytest.raises(UserInterruptedError) as mid_exc:
         provider.paste(
-            app_id=APP_ID,
-            state_id="s1",
+            destination=InputDestination(APP_ID, "s1"),
             text="payload",
             fmt="text",
             is_interrupted=_interrupt_after_write,
@@ -2280,7 +2776,7 @@ async def test_bridge_batch_wait_for_aborts_immediately_on_escape_interrupt(
     async def fake_sleep(seconds: float) -> None:
         now[0] += seconds
 
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=provider,
         policy=DesktopBridgePolicy(
@@ -2343,16 +2839,9 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Primary-screen ImageIO fast-path screenshots fail closed if a protected security app is visible before or after."""
-    from mindroom.desktop.provider import _capture_macos_primary_screen  # noqa: PLC0415
-
-    fake_pyautogui = SimpleNamespace(
-        FAILSAFE=True,
-        PAUSE=0.0,
-        size=lambda: SimpleNamespace(width=1440, height=900),
-        position=lambda: SimpleNamespace(x=0, y=0),
-        screenshot=lambda: Image.new("RGB", (10, 10)),
-    )
-    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.macos_input.screen_size", lambda: (1440, 900))
 
     screen_state = AccessibilityState(
         "ps-1",
@@ -2363,14 +2852,12 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
         False,
     )
     fake_ax = SimpleNamespace(
-        all_apps=False,
         prepare_capture=lambda _app, _sid: AccessibilityCapture(screen_state, None),
     )
-    provider = PyAutoGuiDesktopProvider(
+    provider = LocalDesktopProvider(
         allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
         accessibility_backend=fake_ax,  # type: ignore[arg-type]
     )
-    provider._capture_screen = _capture_macos_primary_screen
     provider._display_geometry = lambda: (
         DisplayGeometry(display_id=1, bounds=DesktopRect(0, 0, 1440, 900), pixel_width=2880, pixel_height=1800),
     )
@@ -2557,22 +3044,18 @@ async def test_bridge_stop_keeps_escape_monitor_and_sleep_assertion_armed_until_
         def type_text(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             text: str,
             element_index: int | None = None,
-            allow_window_fallback: bool = False,
             allow_value_change: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             loop.call_soon_threadsafe(worker_entered.set)
             assert worker_release.wait(timeout=5.0)
             super().type_text(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 text=text,
                 element_index=element_index,
-                allow_window_fallback=allow_window_fallback,
                 allow_value_change=allow_value_change,
                 is_interrupted=is_interrupted,
             )
@@ -2581,7 +3064,7 @@ async def test_bridge_stop_keeps_escape_monitor_and_sleep_assertion_armed_until_
         create_assertion=lambda _reason: (assertion_events.append("acquire"), 77)[1],
         release_assertion=lambda aid: assertion_events.append(f"release:{aid}"),
     )
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=_SlowChunkedProvider(),
         policy=DesktopBridgePolicy(
@@ -2643,38 +3126,44 @@ async def test_bridge_stop_keeps_escape_monitor_and_sleep_assertion_armed_until_
 
 
 @pytest.mark.asyncio
-async def test_bridge_batch_screen_lock_skips_follow_up_and_observe_fails_closed(
+@pytest.mark.parametrize("block", ["screen_lock", "password_manager"])
+async def test_bridge_batch_access_refusal_skips_follow_up(
     monkeypatch: pytest.MonkeyPatch,
+    block: str,
 ) -> None:
-    """When step 0 mutates and the screen locks before step 1, ZERO follow-up AX or screenshot calls happen."""
+    """After a policy refusal, preserve the partial receipt without any follow-up AX or screenshot."""
     transport = _stub_bridge_transport(monkeypatch)
     locked = False
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
 
-    class _LockingProvider(FakeProvider):
+    blocked_app = "com.1password.1password"
+    backend = _ScreenshotOnlyAccessibilityBackend(frozenset({blocked_app}), lambda: (800, 600))
+
+    class _BlockingProvider(FakeProvider):
         def click_element(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             click_count: int = 1,
-            modifiers: list[str] | tuple[str, ...] = (),
+            modifiers: Sequence[str] = (),
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             nonlocal locked
+            if block == "password_manager" and self.calls:
+                # Simulate a lower-layer refusal on the second step; the bridge's own target is still allowed.
+                backend.get_app_state(blocked_app)
             super().click_element(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
                 is_interrupted=is_interrupted,
             )
-            locked = True
+            locked = block == "screen_lock"
 
-    provider = _LockingProvider()
-    bridge = DesktopBridge(
+    provider = _BlockingProvider()
+    bridge = SyntheticDesktopBridge(
         client=object(),
         provider=provider,
         policy=DesktopBridgePolicy(
@@ -2719,17 +3208,20 @@ async def test_bridge_batch_screen_lock_skips_follow_up_and_observe_fails_closed
         assert resp.result["completed_steps"] == 1
         assert resp.result["total_steps"] == 2
         assert resp.result["failed_step"]["index"] == 1
-        assert resp.result["failed_step"]["error"] == SCREEN_LOCKED_ERROR
         assert resp.result["follow_up_state"] == "skipped"
+        assert resp.result["failed_step"]["error"] == (
+            SCREEN_LOCKED_ERROR if block == "screen_lock" else protected_security_app_error(blocked_app)
+        )
         assert "state" not in resp.result
         assert resp.screenshot is None
         assert [call[0] for call in provider.calls] == ["click_element"]
 
-        # Direct _observe_follow_up_state also fails closed without touching provider.get_app_state.
-        provider.calls.clear()
-        with pytest.raises(DesktopProviderError, match="Screen is locked"):
-            await bridge._observe_follow_up_state(APP_ID, include_elements=True, pinned_window_id=None)
-        assert provider.calls == []
+        if block == "screen_lock":
+            # A follow-up guard must also fail closed without touching provider.get_app_state.
+            provider.calls.clear()
+            with pytest.raises(DesktopProviderError, match="Screen is locked"):
+                await bridge._observe_follow_up_state(APP_ID, include_elements=True, pinned_window_id=None)
+            assert provider.calls == []
     finally:
         bridge.close()
 
@@ -2765,16 +3257,14 @@ def _make_multi_controller_escape_bridge(
         def click_element(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             click_count: int = 1,
-            modifiers: list[str] | tuple[str, ...] = (),
+            modifiers: Sequence[str] = (),
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             super().click_element(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
@@ -2783,7 +3273,7 @@ def _make_multi_controller_escape_bridge(
             if callable(captured_callback[0]):
                 captured_callback[0]()
 
-    return DesktopBridge(
+    return SyntheticDesktopBridge(
         client=object(),
         provider=_InterruptOnClickProvider(),
         policy=DesktopBridgePolicy(

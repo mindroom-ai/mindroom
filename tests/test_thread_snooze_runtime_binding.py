@@ -7,7 +7,7 @@ import itertools
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -31,14 +31,14 @@ from mindroom.thread_tags import (
 )
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
-    orchestrator_runtime_paths,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -504,6 +504,31 @@ async def test_reads_without_a_joined_bot_find_no_snooze(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_due_snooze_notifies_after_draft_only_reopen(tmp_path: Path) -> None:
+    """A provenance-only removal is not a resolved tag and must not suppress the wake notice."""
+    router = _bot(ROOM)
+    coordinator = _coordinator(_config(tmp_path), {"router": router})
+    coordinator.observe_state_event(ROOM, _snooze_source())
+    runtime = coordinator._runtime
+    runtime._clock = lambda: UNTIL
+
+    removal = {TURN_RESTRICTIONS_KEY: TurnRestrictions(no_tools=True).to_dict()}
+    with (
+        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(side_effect=[_snooze_source()["content"], removal])),
+        patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=_tag_state())),
+        patch(
+            f"{_MODULE}.remove_thread_tag",
+            new=AsyncMock(return_value=ThreadTagsState(room_id=ROOM, thread_root_id=ROOT)),
+        ) as remove,
+    ):
+        await runtime._wake_due()
+
+    remove.assert_awaited_once()
+    router.hook_context.send_message.assert_awaited_once()
+    assert _tracked(coordinator) == {}
+
+
+@pytest.mark.asyncio
 async def test_due_snooze_in_a_room_every_bot_left_is_dropped_after_one_pass(tmp_path: Path) -> None:
     """A due snooze in a room no bot is joined to is dropped at once: no retry, no clear, no message."""
     router = _bot()
@@ -903,7 +928,7 @@ async def test_joining_a_room_restores_its_schedules_and_snoozes() -> None:
 
     await AgentBot._restore_joined_room(bot, ROOM)
 
-    bot.orchestrator.scheduled_tasks.restore_room.assert_awaited_once_with(bot, ROOM)
+    bot.orchestrator.scheduled_tasks.restore_room.assert_awaited_once_with(bot, ROOM, on_full_state=ANY)
     bot.orchestrator.thread_snooze.restore_room.assert_awaited_once_with(bot, ROOM)
 
 

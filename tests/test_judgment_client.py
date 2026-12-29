@@ -6,14 +6,18 @@ import asyncio
 import gzip
 import hashlib
 import json
+import ssl
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
+import certifi
 import httpx
 import pytest
 
 import mindroom.judgment.client as client_module
 import mindroom.judgment.execution as execution_module
+from mindroom.http_pool import runtime_http_pool
 from mindroom.judgment.client import (
     _MAX_RESPONSE_BYTES,
     InvalidJudgmentResponseError,
@@ -39,6 +43,7 @@ from mindroom.participation import PARTICIPATION_QUESTION
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+    from pathlib import Path
 
     from mindroom.judgment.answers import JudgmentResponse
     from mindroom.judgment.client import WireAnswer
@@ -101,6 +106,47 @@ async def test_client_posts_exact_contract_and_retains_probability() -> None:
     assert str(seen[0].url) == _ENDPOINT
     assert seen[0].headers["authorization"] == "Bearer test-secret"
     assert json.loads(seen[0].content)["state"] == json.loads(_request().body or b"")["state"]
+
+
+async def test_default_judgments_share_connections_not_their_deadlines(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fresh evaluators share a pool even with a CA override, but keep separate HTTP timeouts."""
+    monkeypatch.setenv("SSL_CERT_FILE", "/unused-judgment-ca.pem")
+    seen: list[tuple[httpx.AsyncHTTPTransport, float]] = []
+
+    async def respond(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        seen.append((transport, request.extensions["timeout"]["read"]))
+        return httpx.Response(200, content=_response_body())
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    async with runtime_http_pool.connections():
+        for seconds in (1.5, 2.5):
+            client = JudgmentClient(api_key="test", wire=SYSTEM_ONE, timeout_seconds=seconds)
+            assert (await client.judge(_request(), owner="turn", allow_network=True)).failure is None
+        assert seen[0][0] is seen[1][0]
+    assert [timeout for _, timeout in seen] == [1.5, 2.5]
+
+
+async def test_judgments_ignore_the_matrix_ca_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Judgment connections use certifi, not the CA file or proxies configured for other services."""
+    roots = ssl.create_default_context(cafile=certifi.where()).get_ca_certs(binary_form=True)
+    ca_file = tmp_path / "matrix-ca.pem"
+    ca_file.write_text(ssl.DER_cert_to_PEM_cert(roots[0]))
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    create_client = Mock(wraps=httpx.AsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", create_client)
+
+    async def respond(_transport: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=_response_body())
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    async with runtime_http_pool.connections():
+        client = JudgmentClient(api_key="synthetic", wire=SYSTEM_ONE)
+        assert (await client.judge(_request(), owner="turn", allow_network=True)).failure is None
+
+    options = create_client.call_args.kwargs
+    assert options["trust_env"] is False
+    assert set(options["verify"].get_ca_certs(binary_form=True)) == set(roots)
 
 
 @pytest.mark.parametrize("probability", [0.0, 0.8, 1.0, True, -0.1, 1.1, "0.9", None, float("nan"), float("inf")])
@@ -238,14 +284,36 @@ async def test_decode_response_rejects_schema_drift(mutate: Callable[[dict[str, 
         _decode(json.dumps(payload).encode())
 
 
-async def test_http_failures_are_not_retried_or_leaked_to_logs(caplog: pytest.LogCaptureFixture) -> None:
-    """A failed paid call must be one attempt and must not log response bodies or keys."""
+@pytest.mark.parametrize(
+    ("failure_source", "failure", "retryable"),
+    [
+        (401, "http_error", False),
+        (408, "http_error", True),
+        (409, "http_error", True),
+        (429, "rate_limited", True),
+        (503, "http_error", True),
+        (529, "rate_limited", True),
+        (httpx.ReadError, "transport_error", True),
+        (httpx.ReadTimeout, "timeout", True),
+    ],
+)
+async def test_http_failures_report_retryability_without_retrying_or_leaking_secrets(
+    caplog: pytest.LogCaptureFixture,
+    failure_source: int | type[httpx.RequestError],
+    failure: str,
+    *,
+    retryable: bool,
+) -> None:
+    """Expose enough to decide whether to retry, but never client-side retry or leak response bodies or keys."""
     calls = 0
 
-    def respond(_request: httpx.Request) -> httpx.Response:
+    def respond(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(429, text="secret-response-body")
+        if not isinstance(failure_source, int):
+            msg = "secret-response-body"
+            raise failure_source(msg, request=request)
+        return httpx.Response(failure_source, text="secret-response-body")
 
     client = JudgmentClient(
         api_key="secret-api-key",
@@ -254,7 +322,7 @@ async def test_http_failures_are_not_retried_or_leaked_to_logs(caplog: pytest.Lo
     )
     result = await client.judge(_request(), owner="turn-1", allow_network=True)
 
-    assert result.failure == "rate_limited"
+    assert (result.failure, result.retryable) == (failure, retryable)
     assert calls == 1
     assert "secret-api-key" not in caplog.text
     assert "secret-response-body" not in caplog.text
@@ -272,7 +340,7 @@ async def test_model_drift_has_a_distinct_closed_failure() -> None:
 
     result = await client.judge(_request(), owner="turn-1", allow_network=True)
 
-    assert result.failure == "model_drift"
+    assert (result.failure, result.retryable) == ("model_drift", False)
     assert result.decision is None
 
 
@@ -293,7 +361,7 @@ async def test_total_deadline_includes_the_response_wait() -> None:
     async with asyncio.timeout(0.5):
         result = await client.judge(_request(), owner="turn-1", allow_network=True)
 
-    assert result.failure == "timeout"
+    assert (result.failure, result.retryable) == ("timeout", True)
 
 
 class _OneChunkStream(httpx.AsyncByteStream):
@@ -355,8 +423,8 @@ async def test_shared_capacity_rejects_globally_and_per_owner_without_waiting() 
     release.set()
     completed = await asyncio.gather(first, second)
 
-    assert same_owner.failure == "capacity_exhausted"
-    assert rejected_globally.failure == "capacity_exhausted"
+    assert (same_owner.failure, same_owner.retryable) == ("capacity_exhausted", True)
+    assert (rejected_globally.failure, rejected_globally.retryable) == ("capacity_exhausted", True)
     assert all(result.failure is None for result in completed)
 
 
@@ -432,7 +500,7 @@ async def test_synchronous_decode_overrun_cannot_return_success(monkeypatch: pyt
         transport=httpx.MockTransport(lambda _: httpx.Response(200, content=_response_body())),
     )
     result = await client.judge(_request(), owner="test", allow_network=True)
-    assert result.failure == "timeout"
+    assert (result.failure, result.retryable) == ("timeout", True)
     assert result.decision is None
 
 

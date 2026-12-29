@@ -83,7 +83,7 @@ async def test_sdk_generated_functions_run_inline_with_native_schemas(
         [
             calls(
                 tool_call("search_knowledge_base", "knowledge", query="tea"),
-                tool_call("skill", "skill", action="instructions", name="demo"),
+                tool_call("skill", "skill", name="demo"),
             ),
             answer("done"),
         ],

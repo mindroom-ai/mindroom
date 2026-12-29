@@ -1,6 +1,7 @@
 """Matrix OpenID verification and token-binding detection at the configured homeserver."""
 
 import json
+from contextlib import nullcontext
 from typing import Literal
 
 import aiohttp
@@ -19,7 +20,9 @@ __all__ = [
     "MatrixOpenIDToken",
     "homeserver_binds_openid_audience",
     "homeserver_openid_binding",
+    "is_eligible_local_matrix_user",
     "openid_audience",
+    "verify_bound_matrix_openid",
     "verify_matrix_openid",
     "verify_unbound_matrix_openid",
 ]
@@ -84,6 +87,7 @@ async def verify_matrix_openid(
     paths: RuntimePaths,
     *,
     request_origin: str | None = None,
+    client: aiohttp.ClientSession | None = None,
 ) -> str:
     """Verify only at the configured homeserver with no redirects or URL logging.
 
@@ -99,7 +103,36 @@ async def verify_matrix_openid(
         paths,
         audience=openid_audience(paths),
         request_origin=request_origin,
+        client=client,
     )
+
+
+async def verify_bound_matrix_openid(
+    token: MatrixOpenIDToken,
+    paths: RuntimePaths,
+    *,
+    binding_required_detail: str,
+    request_origin: str | None = None,
+) -> str:
+    """Require a token verified for this deployment by a homeserver that enforces audience binding.
+
+    Verify on both sides of the capability check: it only shows binding was on at the time of the probe,
+    so a single switch during verification cannot make both checks accept an unbound token.
+    """
+    # Reuse the transport without carrying response cookies between the checks.
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=10),
+        cookie_jar=aiohttp.DummyCookieJar(),
+    ) as client:
+        user_id = await verify_matrix_openid(token, paths, request_origin=request_origin, client=client)
+        binding = await homeserver_openid_binding(paths, client=client)
+        if binding is None:
+            raise MatrixOpenIDError(503, _BINDING_CHECK_FAILED + ".")
+        if not binding:
+            raise MatrixOpenIDError(403, binding_required_detail)
+        if await verify_matrix_openid(token, paths, request_origin=request_origin, client=client) != user_id:
+            raise MatrixOpenIDError(401, "Matrix OpenID verification failed.")
+    return user_id
 
 
 async def verify_unbound_matrix_openid(access_token: str, paths: RuntimePaths) -> str:
@@ -113,22 +146,25 @@ async def _verify_openid_subject(
     *,
     audience: str | None,
     request_origin: str | None = None,
+    client: aiohttp.ClientSession | None = None,
 ) -> str:
     url = runtime_matrix_homeserver(paths).rstrip("/") + "/_matrix/federation/v1/openid/userinfo"
     params = {"access_token": access_token}
     if audience is not None:
         params[_AUDIENCE_PARAM] = audience
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:  # noqa: SIM117 - own the client until response cleanup completes
-            async with client.get(url, params=params, allow_redirects=False) as response:
-                if response.status >= 500 or response.status == 429:
-                    raise MatrixOpenIDError(503, "Matrix OpenID verifier is unavailable.")
-                if response.status != 200:
-                    hint = _audience_hint(paths, audience, request_origin)
-                    raise MatrixOpenIDError(401, "Matrix OpenID verification failed." + hint)
-                # StreamReader.read(n) may return a partial response; read to EOF with a hard cap.
-                body = await collect_bounded_bytes(response.content.iter_chunked(4096), max_bytes=16384)
-                payload = json.loads(body)
+        session = (
+            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) if client is None else nullcontext(client)
+        )
+        async with session as http, http.get(url, params=params, allow_redirects=False) as response:
+            if response.status >= 500 or response.status == 429:
+                raise MatrixOpenIDError(503, "Matrix OpenID verifier is unavailable.")
+            if response.status != 200:
+                hint = _audience_hint(paths, audience, request_origin)
+                raise MatrixOpenIDError(401, "Matrix OpenID verification failed." + hint)
+            # StreamReader.read(n) may return a partial response; read to EOF with a hard cap.
+            body = await collect_bounded_bytes(response.content.iter_chunked(4096), max_bytes=16384)
+            payload = json.loads(body)
     except ByteLimitExceededError:
         raise MatrixOpenIDError(401, "Invalid Matrix OpenID response.") from None
     except (aiohttp.ClientError, TimeoutError):
@@ -136,17 +172,22 @@ async def _verify_openid_subject(
         raise MatrixOpenIDError(503, "Matrix OpenID verifier is unavailable.") from None
     except (ValueError, UnicodeError):
         raise MatrixOpenIDError(401, "Invalid Matrix OpenID response.") from None
-    subject = storable_matrix_id(payload.get("sub")) if isinstance(payload, dict) else None
-    if (
-        subject is None
-        or not is_concrete_matrix_user_id(subject)
-        or subject.partition(":")[2] != runtime_matrix_domain(paths)
-    ):
+    subject = payload.get("sub") if isinstance(payload, dict) else None
+    if not isinstance(subject, str) or not is_eligible_local_matrix_user(subject, paths):
         raise MatrixOpenIDError(401, "Invalid Matrix OpenID subject.")
     return subject
 
 
-async def homeserver_openid_binding(paths: RuntimePaths) -> bool | None:
+def is_eligible_local_matrix_user(user_id: str, paths: RuntimePaths) -> bool:
+    """Use the same concrete, local-domain Matrix subject policy for OpenID and authenticated Olm."""
+    return (
+        storable_matrix_id(user_id) == user_id
+        and is_concrete_matrix_user_id(user_id)
+        and user_id.partition(":")[2] == runtime_matrix_domain(paths)
+    )
+
+
+async def homeserver_openid_binding(paths: RuntimePaths, *, client: aiohttp.ClientSession | None = None) -> bool | None:
     """Return whether the configured homeserver binds OpenID tokens to the audience they were requested for.
 
     While it does, a token that `verify_matrix_openid` accepts was requested for this deployment's origin. A `/versions`
@@ -160,6 +201,7 @@ async def homeserver_openid_binding(paths: RuntimePaths) -> bool | None:
     features = await homeserver_unstable_features(
         runtime_matrix_homeserver(paths),
         failure_message=_BINDING_CHECK_FAILED,
+        client=client,
     )
     return None if features is None else features.get(_BINDING_FEATURE) is True
 

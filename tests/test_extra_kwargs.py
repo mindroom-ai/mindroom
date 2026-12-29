@@ -15,8 +15,7 @@ from mindroom.config.main import Config, ConfigRuntimeValidationError, iter_conf
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.hooks.enrichment import render_transient_context
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, render_transient_context
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.anthropic.messages import build_provider as build_claude_provider
@@ -994,6 +993,25 @@ def test_a_retired_max_retries_fails_config_load_with_its_reason(tmp_path: Path,
     )
 
 
+@pytest.mark.parametrize("provider", ["codex", "openrouter", "anthropic", "synthetic"])
+@pytest.mark.parametrize("value", [["api"], {"openai": "api"}, None], ids=["list", "legacy-mapping", "null"])
+def test_a_retired_paid_overflow_fails_config_load_with_its_reason(
+    tmp_path: Path,
+    provider: str,
+    value: object,
+) -> None:
+    """Never silently normalize or pass the retired setting through to a provider."""
+    data = {"models": {"default": {"provider": provider, "id": "m", "extra_kwargs": {"paid_overflow": value}}}}
+
+    with pytest.raises(ConfigRuntimeValidationError) as exc_info:
+        validate_config_with_runtime(data, _runtime_paths(tmp_path))
+
+    assert str(exc_info.value) == (
+        f"models.default: Unsupported extra_kwargs for provider '{provider}': paid_overflow was removed; "
+        "remove the setting and configure any intended fallback routes in `models.<name>.fallbacks:`."
+    )
+
+
 @pytest.mark.parametrize("provider", ["openai", "openrouter", "llama_cpp", "groq"])
 def test_a_retired_role_map_fails_config_load_with_its_reason(tmp_path: Path, provider: str) -> None:
     """The role map is gone, so a model that sets it is told how requests name the system prompt and what to do."""
@@ -1011,11 +1029,12 @@ def test_a_retired_role_map_fails_config_load_with_its_reason(tmp_path: Path, pr
     )
 
 
-def test_a_claude_code_model_takes_only_its_cli_path_and_effort(tmp_path: Path) -> None:
-    """The route signs in through Claude Code, so no endpoint, header, or environment setting reaches it."""
+def test_a_claude_code_model_accepts_a_profile_but_not_a_generic_endpoint_or_environment(tmp_path: Path) -> None:
+    """The route accepts a CLI profile, but not a generic endpoint or environment override."""
     runtime_paths = _runtime_paths(tmp_path)
-    model = {"provider": "claude_code", "id": "claude-sonnet-5-5"}
-    accepted = {"models": {"default": {**model, "extra_kwargs": {"cli_path": "/opt/claude", "effort": "high"}}}}
+    model = {"provider": "claude_code", "id": "claude-sonnet-5-6"}
+    profile = {"cli_path": "/opt/claude", "config_dir": str(tmp_path / "profile"), "effort": "high"}
+    accepted = {"models": {"default": {**model, "extra_kwargs": profile}}}
     refused = {"models": {"default": {**model, "extra_kwargs": {"base_url": "https://proxy.example", "env": {}}}}}
 
     validate_config_with_runtime(accepted, runtime_paths)
@@ -1024,7 +1043,7 @@ def test_a_claude_code_model_takes_only_its_cli_path_and_effort(tmp_path: Path) 
 
     assert str(exc_info.value) == (
         "models.default: Unsupported extra_kwargs for provider 'claude_code': base_url, env; remove or correct them. "
-        "Accepted keys: api_key, cli_path, effort"
+        "Accepted keys: api_key, cli_path, config_dir, effort"
     )
 
 

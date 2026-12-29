@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom import constants
+from mindroom import run_metadata_keys
 from mindroom.history.storage import (
     _read_scope_history_event_ids,
     _remove_redacted_event_from_history,
@@ -20,6 +20,7 @@ from mindroom.history.summarizer import summarize_runs
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import RunMetrics
 from mindroom.native_compaction import replay_basis
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames
@@ -28,7 +29,7 @@ from mindroom.session_storage.legacy_scope_metadata import (
     LEGACY_MATRIX_HISTORY_METADATA_KEY,
 )
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import seed_session
+from mindroom.usage.turn import with_prior_usage
 from tests.history_helpers import (
     _summarizer,
     checkpointed_answer,
@@ -38,6 +39,7 @@ from tests.history_helpers import (
     summary_rows_of,
 )
 from tests.session_storage.agno_layout import write_agno_database
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -80,8 +82,8 @@ def _run(run_id: str) -> RunRecord:
         content=f"answer {run_id}",
         messages=[Message(role="user", content=f"question {run_id}")],
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
-            constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}"],
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: f"${run_id}",
+            run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [f"${run_id}"],
         },
     )
 
@@ -136,12 +138,12 @@ def test_a_compacted_run_counts_as_seen_what_it_counted_while_loaded(storage: Co
     """
     run = _run("r1")
     assert run.metadata is not None
-    run.metadata[constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$coalesced"]
+    run.metadata[run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$coalesced"]
     session = seed_session(storage, _agent_session([run, _run("r2")]))
     seen_while_loaded = read_scope_seen_event_ids(storage, _stored(storage))
     compact_runs(storage, session, ["r1"], "summary of r1")
 
-    assert constants.MINDROOM_HISTORY_METADATA_KEY not in (_stored(storage).metadata or {})
+    assert run_metadata_keys.MINDROOM_HISTORY_METADATA_KEY not in (_stored(storage).metadata or {})
     assert read_scope_seen_event_ids(storage, _stored(storage)) == seen_while_loaded == {"$r1", "$r2"}
     assert _redact(storage, _stored(storage), "$coalesced")
     assert _summary(_stored(storage)) is None
@@ -187,11 +189,74 @@ def test_redacting_a_loaded_only_event_keeps_the_summary(storage: ConversationSt
     assert read_scope_seen_event_ids(storage, stored) == {"$r1"}
 
 
+def _seed_continued_reply(storage: ConversationStore, carried: dict[str, Any]) -> ConversationSession:
+    """Seed an earlier turn, a run a model switch ended, and the run that finished its reply, linked to ``$reply``."""
+    final = _run("final")
+    assert final.metadata is not None
+    final.metadata |= {**carried, run_metadata_keys.MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$reply"}
+    return seed_session(storage, _agent_session([_run("before"), _run("spent"), final]))
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_redacting_a_continued_reply_removes_its_earlier_runs(storage: ConversationStore, *, compacted: bool) -> None:
+    """The run that ends a reply names those it continued, so the cut starts at the first one, compacted or not."""
+    # An attempt can leave usage without a stored run.
+    carried = with_prior_usage(None, {"spent": RunMetrics(), "never-stored": RunMetrics()})
+    assert carried is not None
+    session = _seed_continued_reply(storage, carried)
+    if compacted:
+        compact_runs(storage, session, ["before", "spent"], "summary of before and spent")
+    _, basis = storage.read_runs_and_redaction_basis("session", _SCOPE.key)
+
+    # Readers of settled turns leave out what the agent's next reply removes.
+    assert basis.first_removed_seq({"$reply"}) == 2
+    assert _redact(storage, session, "$reply")
+    assert stored_run_ids(storage, "session") == ["before"]
+    assert [run.run_id for run in _stored(storage).runs] == ["before"]
+    assert _summary(_stored(storage)) is None
+
+
+@pytest.mark.parametrize("event_id", ["$before", "$spent", "$final"])
+def test_redacting_a_message_a_continued_reply_did_not_write_cuts_at_the_run_that_holds_it(
+    storage: ConversationStore,
+    event_id: str,
+) -> None:
+    """Only the reply's own message reaches its earlier runs; one a single run read still cuts at that run."""
+    carried = with_prior_usage(None, {"spent": RunMetrics()})
+    assert carried is not None
+    session = _seed_continued_reply(storage, carried)
+    run_ids = ["before", "spent", "final"]
+
+    assert _redact(storage, session, event_id)
+    assert stored_run_ids(storage, "session") == run_ids[: run_ids.index(event_id.removeprefix("$"))]
+
+
+@pytest.mark.parametrize(
+    "carried",
+    [
+        pytest.param({run_metadata_keys.PRIOR_USAGE_RUN_METADATA_KEY: RunMetrics().to_dict()}, id="sum-without-ids"),
+        pytest.param(with_prior_usage(None, {"child": RunMetrics()}), id="run-of-another-session"),
+    ],
+)
+def test_a_reply_that_names_no_earlier_run_of_its_conversation_is_cut_at_its_own_run(
+    storage: ConversationStore,
+    carried: dict[str, Any],
+) -> None:
+    """Usage carried without a run id, or from another session's run, names nothing the cut can start at."""
+    child = replace(_run("child"), session_id="other")
+    seed_session(storage, ConversationSession(session_id="other", kind="agent", owner_id="code", runs=[child]))
+    session = _seed_continued_reply(storage, carried)
+
+    assert _redact(storage, session, "$reply")
+    assert stored_run_ids(storage, "session") == ["before", "spent"]
+    assert storage.get_run("child") is not None
+
+
 def test_compacted_history_that_read_a_redacted_event_is_found_and_removed(storage: ConversationStore) -> None:
     """A message a compacted run read only as context still marks that history, and its removal syncs the session."""
     run = _run("r1")
     assert run.metadata is not None
-    run.metadata[constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$context", "$r1"]
+    run.metadata[run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$context", "$r1"]
     session = seed_session(storage, _agent_session([run, _run("r2")]))
     compact_runs(storage, session, ["r1"], "summary that quotes the context")
     loaded = _stored(storage)
@@ -208,7 +273,7 @@ def test_history_event_ids_include_compacted_sources_and_paused_runs(storage: Co
     """Redaction finds a coalesced source compaction folded and a run paused for approval."""
     coalesced = _run("r1")
     assert coalesced.metadata is not None
-    coalesced.metadata[constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$coalesced"]
+    coalesced.metadata[run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$coalesced"]
     paused = _run("r3")
     paused.status = RunStatus.paused
     session = seed_session(
@@ -311,7 +376,7 @@ def test_retirement_survives_a_later_cut(open_legacy: Callable[[ConversationSess
     cancelled = _run("c1")
     cancelled.status = RunStatus.cancelled
     assert cancelled.metadata is not None
-    cancelled.metadata[constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$c1", "$late-redaction"]
+    cancelled.metadata[run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$c1", "$late-redaction"]
     legacy = _legacy_session(["r1", "r2", "r3"], "legacy summary", ["$legacy"])
     first, *rest = legacy.runs
     legacy.runs = [first, cancelled, *rest]

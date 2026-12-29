@@ -9,6 +9,7 @@ import logging.config
 import logging.handlers
 import os
 import queue
+import re
 import sys
 import traceback
 from datetime import UTC, datetime
@@ -18,7 +19,7 @@ from typing import TYPE_CHECKING, cast
 
 import structlog
 
-from mindroom.redaction import redact_log_event, redact_sensitive_text
+from mindroom.redaction import REDACTED, REPORT_VIEW_LINK_SEGMENT, redact_log_event, redact_sensitive_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -82,6 +83,15 @@ class _NioValidationFilter(logging.Filter):
         return True
 
 
+def _scrub_olm_validation_record(record: logging.LogRecord) -> bool:
+    """Never log NIO's raw JSON or schema errors for decrypted Olm payloads."""
+    message = record.getMessage()
+    if message.startswith(("Error validating decrypted Olm event", "Failed to parse Olm message payload")):
+        record.msg = "Invalid decrypted Olm payload"
+        record.args = ()
+    return True
+
+
 class _Mem0KeywordSearchFilter(logging.Filter):
     """Drop Mem0's advice to leave Chroma, which it logs for every memory MindRoom builds."""
 
@@ -97,12 +107,17 @@ class _Mem0KeywordSearchFilter(logging.Filter):
         )
 
 
-def _scrub_request_record(record: logging.LogRecord) -> bool:
-    """Keep the query, headers, and frame contents of uvicorn's requests out of its records, since they can carry secrets.
+_REPORT_VIEW_LINK_PATH = re.compile(rf"(?P<report>/reports/public/[^/]+/){REPORT_VIEW_LINK_SEGMENT.pattern}(?=/|$)")
+_HTTP_ACCESS_TARGET = re.compile(r' - "[^\s"]+ (?P<target>[^\s"]+)(?= HTTP/)')
 
-    Returns False for each raw WebSocket traffic record, whether or not it carries such data, and True for every other
-    record, its query cut.
-    """
+
+def _scrub_request_target(target: str) -> str:
+    """Keep the path for diagnosis, without the query or signed report viewing capability."""
+    return _REPORT_VIEW_LINK_PATH.sub(rf"\g<report>{REDACTED}", target.partition("?")[0])
+
+
+def _scrub_request_record(record: logging.LogRecord) -> bool:
+    """Drop raw WebSocket traffic and scrub credentials from logged request targets."""
     message = record.msg if isinstance(record.msg, str) else ""
     # The websockets library logs each raw handshake line, header, and frame on uvicorn's error logger at DEBUG.
     if message.startswith(("< ", "> ")):
@@ -117,8 +132,14 @@ def _scrub_request_record(record: logging.LogRecord) -> bool:
         return True
     if isinstance(record.args, tuple) and len(record.args) > target:
         args = list(record.args)
-        args[target] = str(args[target]).partition("?")[0]
+        args[target] = _scrub_request_target(str(args[target]))
         record.args = tuple(args)
+    elif record.name == "uvicorn.access":
+        message = record.getMessage()
+        if request := _HTTP_ACCESS_TARGET.search(message):
+            start, end = request.span("target")
+            record.msg = message[:start] + _scrub_request_target(request["target"]) + message[end:]
+            record.args = ()
     return True
 
 
@@ -621,3 +642,4 @@ if not structlog.is_configured():
 # so every server in a process that imports this module keeps these.
 logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
 logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
+logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)

@@ -26,7 +26,7 @@ struct MindRoomRuntime {
     private static let bundledUVRelativePath = "Contents/Resources/bin/uv"
     // uv also accepts an existing Intel Python on Apple silicon, which cannot install the runtime's wheels.
     private static let runtimePython = "cpython-3.13-macos-aarch64-none"
-    private static let desktopHelperRelativePath =
+    static let desktopHelperRelativePath =
         "Contents/Helpers/MindRoom Desktop Helper.app/Contents/MacOS/MindRoom Desktop Helper"
     let homeURL: URL
     private let bundleURL: URL
@@ -64,10 +64,6 @@ struct MindRoomRuntime {
         bundleURL.appendingPathComponent("Contents/Resources/llama.cpp")
     }
 
-    var desktopHelperURL: URL {
-        bundleURL.appendingPathComponent(Self.desktopHelperRelativePath)
-    }
-
     var configDirectoryURL: URL {
         homeURL.appendingPathComponent(".mindroom", isDirectory: true)
     }
@@ -80,8 +76,7 @@ struct MindRoomRuntime {
         configDirectoryURL.appendingPathComponent(".env")
     }
 
-    // The CLI stores these paths at service installation. Keep local-agent
-    // setup aligned with that service without changing Computer access's home.
+    // The CLI stores these paths at service installation. Use them for local-agent setup and the dashboard.
     private var localAgentServiceEnvironment: [String: String] {
         let plist = homeURL.appendingPathComponent("Library/LaunchAgents/chat.mindroom.local.plist")
         guard let data = try? Data(contentsOf: plist),
@@ -137,13 +132,15 @@ struct MindRoomRuntime {
         }
     }
 
-    func desktopHelperInvocation() -> MindRoomCommandInvocation {
-        MindRoomCommandInvocation(
-            executableURL: desktopHelperURL,
-            arguments: [
-                "--config", configPathURL.path,
-            ],
-            environment: commandEnvironment()
+    func dashboardHelperInvocation() -> MindRoomCommandInvocation {
+        var environment = commandEnvironment()
+        // The helper starts a relay and reads account status before its first request. Use non-directory
+        // paths so this lookup cannot touch MindRoom Chat's relay, browser extension, or account storage.
+        environment["MINDROOM_BROWSER_RELAY_SOCKET"] = "/dev/null/mindroom-dashboard.sock"
+        return MindRoomCommandInvocation(
+            executableURL: bundleURL.appendingPathComponent(Self.desktopHelperRelativePath),
+            arguments: ["--config", localAgentsConfigURL.path, "--storage-path", "/dev/null"],
+            environment: environment
         )
     }
 

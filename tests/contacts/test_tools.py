@@ -33,14 +33,14 @@ from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, UNRESTRICTED, TurnRestrictions
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import (
     make_conversation_reader_mock,
-    make_latest_thread_event_id_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     test_runtime_paths,
 )
-from tests.identity_helpers import persist_entity_accounts
+from tests.support.delivery import make_latest_thread_event_id_mock
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 from tests.turn_model_helpers import turn_model
 

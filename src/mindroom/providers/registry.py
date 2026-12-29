@@ -7,27 +7,37 @@ limit, the media fallback prompt, and the request log, then through its fallback
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
+from enum import Enum
 from functools import cache, partial
-from typing import TYPE_CHECKING, Any, cast, get_args
+from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
 
-from mindroom.ai_policy import check_tags_allowed, current_ai_policy_scope, model_tags, rebind_ai_policy_scope
+from mindroom.ai_policy import (
+    check_tags_allowed,
+    current_ai_policy_scope,
+    model_tags,
+    rebind_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+)
 from mindroom.config.models import (
     fallback_references,
     split_model_reference,
     unsupported_level_message,
 )
-from mindroom.llm.errors import AuthenticationFailed
+from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
+from mindroom.llm.provider import ModelRequest
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
-from mindroom.providers.claude_code.settings import ClaudeCodeSettings
+from mindroom.providers.claude_code.settings import ClaudeCodeSettings, ClaudeCodeTarget, configured_profile
 from mindroom.providers.credentials import (
     api_key_env_reference,
     model_with_dashboard_key,
     resolve_api_key_reference,
 )
-from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_keys
+from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_from_extra_kwargs, settings_keys
 from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.identity import model_identity
@@ -42,35 +52,54 @@ from mindroom.providers.openai.build import (
 )
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
-from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model, user_codex_scope_key
+from mindroom.providers.openai.build import supports_tool_free_requests as openai_supports_tool_free_requests
+from mindroom.providers.openai.codex_auth import (
+    SHARED_CODEX_COOLDOWN_SCOPE,
+    is_user_scoped_codex_model,
+    user_codex_cooldown_scope,
+    user_codex_usage_scope,
+    uses_dashboard_shared_codex,
+)
+from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.request_log import RequestLog
-from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
+from mindroom.tool_system.plugins import model_stage_binding
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
+    from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent, TokenCounter
+    from mindroom.llm.provider import ModelIdentity, ModelProvider, StreamEvent, TokenCounter
+    from mindroom.providers.pipeline.fallback import FallbackEligibility
+    from mindroom.providers.pipeline.wrapped import ModelStage
+    from mindroom.tool_system.plugins import StageBinding
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
+    "abuild_composer_model_provider",
+    "abuild_model_provider",
     "build_model_provider",
+    "build_single_model_provider",
     "check_extra_kwargs",
     "configured_model",
+    "fallback_eligibility",
     "model_token_counter",
+    "supports_tool_free_requests",
 ]
 
 logger = get_logger(__name__)
@@ -110,12 +139,26 @@ def configured_model(config: Config, runtime_paths: RuntimePaths, model_name: st
     return resolve_api_key_reference(apply_reasoning_level(model_config), runtime_paths)
 
 
+def supports_tool_free_requests(model: ModelConfig, paths: RuntimePaths) -> bool:
+    """Check local configuration for routes that cannot honor ``tool_choice="none"``."""
+    route = provider_route(model.provider)
+    if route in OPENAI_FAMILY_PROVIDERS:
+        return openai_supports_tool_free_requests(model, paths)
+    if route == "google":
+        settings = settings_from_extra_kwargs(GeminiSettings, model.extra_kwargs or {}, provider=model.provider)
+        generation = settings.resolved_generation_config()
+        cached = settings.cached_content if settings.cached_content is not None else generation.get("cached_content")
+        return not (cached or generation.get("cachedContent") or settings.effective_http_extra_body())
+    return True
+
+
 def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
     model_config: ModelConfig,
     config: Config,
     runtime_paths: RuntimePaths,
     *,
     execution_identity: ToolExecutionIdentity | None,
+    codex_requester_id: str | None,
 ) -> ModelProvider:
     """Return the bare adapter of the family that serves ``model_config.provider``."""
     provider = provider_route(model_config.provider)
@@ -124,9 +167,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
             codex_default_instructions=config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
-            codex_requester_id=_codex_owner(config, runtime_paths, execution_identity)
-            if is_user_scoped_codex_model(model_config)
-            else None,
+            codex_requester_id=codex_requester_id,
         )
         return build_openai_provider(model_config, runtime)
     if provider in _CLAUDE_PROVIDERS:
@@ -160,7 +201,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
 
         return build_github_copilot_provider(model_config, runtime_paths, execution_identity=execution_identity)
     if provider == "synthetic":
-        return build_synthetic_provider(model_config, runtime_paths)
+        return build_synthetic_provider(model_config)
     msg = f"Unsupported AI provider: {model_config.provider}"
     raise ValueError(msg)
 
@@ -178,15 +219,46 @@ def _model_denial(
     *,
     site: str,
     consequence: str = "refused",
+    live: Config | None = None,
 ) -> AIPolicyError | None:
+    tags = model_tags(config.models, model_name)
+    if live is not None and live is not config:
+        base_name, _ = split_model_reference(model_name)
+        pinned, current = config.models.get(base_name), live.models.get(base_name)
+        # New tags or tags on a replacement route cannot authorize the retained provider.
+        tags = (
+            tuple(tag for tag in tags if tag in current.tags)
+            if pinned is not None
+            and current is not None
+            and pinned.configured_destination() == current.configured_destination()
+            else ()
+        )
     return check_tags_allowed(
-        config.ai_policy,
+        (live or config).ai_policy,
         purpose=purpose,
         destination=f"models.{model_name}",
-        tags=model_tags(config.models, model_name),
+        tags=tags,
         site=site,
         consequence=consequence,
     )
+
+
+def _policy_guard_stage(
+    config: Config,
+    model_name: str,
+    purpose: AIPurpose,
+    bound_scope: AIPolicyScope | None,
+) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
+    """Build a stream stage that refuses a request under the model's live policy and bound scope."""
+
+    def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        live = live_runtime_config() or config
+        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+            if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
+                raise denial
+        return inner.stream(request)
+
+    return stream_in_scope
 
 
 def build_model_provider(
@@ -197,14 +269,130 @@ def build_model_provider(
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
 ) -> ModelProvider:
-    """Return the provider for the model configured as ``model_name``, with the full request pipeline.
+    """Build a configured provider with its full request pipeline and configured fallbacks.
 
-    ``execution_identity`` scopes Codex and Kimi prompt-cache and session keys, and Claude Code and GitHub Copilot
-    processes.
-    Raises ``ValueError`` for an unknown model name, an unsupported provider, or ``extra_kwargs`` its route
-    does not accept. A model with ``fallbacks`` answers through its fallback chain (``_fallback_chain``), whose
-    providers are built on first use.
+    ``execution_identity`` scopes Codex and Kimi sessions and Claude Code and GitHub Copilot processes.
+    Raises ``ValueError`` for an unknown model, unsupported provider, or unsupported provider settings.
     """
+    return _build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+    )
+
+
+def build_single_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str = "default",
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
+) -> ModelProvider:
+    """Build one configured route with its standard pipeline, without attaching model fallbacks."""
+    return _build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+        fallback_models=(),
+    )
+
+
+def _build_composer_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str,
+    *,
+    execution_identity: ToolExecutionIdentity,
+    budget_monitor: BudgetMonitor | None,
+    fallback_models: Sequence[str],
+) -> ModelProvider:
+    """Build a composer provider using its filtered fallback chain and the requester's detached budget monitor."""
+    return _build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose="chat",
+        budget_monitor=budget_monitor,
+        fallback_models=fallback_models,
+    )
+
+
+class _Unset(Enum):
+    VALUE = "unset"
+
+
+_UNSET: Final = _Unset.VALUE
+
+
+class _ModelBuildKwargs(TypedDict, total=False):
+    execution_identity: ToolExecutionIdentity | None
+    purpose: AIPurpose
+
+
+async def abuild_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str | _Unset = _UNSET,
+    *,
+    execution_identity: ToolExecutionIdentity | _Unset | None = _UNSET,
+    purpose: AIPurpose | _Unset = _UNSET,
+) -> ModelProvider:
+    """Build a configured provider with its full request pipeline and configured fallbacks.
+
+    ``execution_identity`` scopes Codex and Kimi sessions and Claude Code and GitHub Copilot processes.
+    Raises ``ValueError`` for an unknown model, unsupported provider, or unsupported provider settings.
+    """
+    # Leave omitted arguments to the sync builder, including replacements of that public seam.
+    kwargs: _ModelBuildKwargs = {}
+    if execution_identity is not _UNSET:
+        kwargs["execution_identity"] = execution_identity
+    if purpose is not _UNSET:
+        kwargs["purpose"] = purpose
+    model_args = () if model_name is _UNSET else (model_name,)
+    return await asyncio.to_thread(build_model_provider, config, runtime_paths, *model_args, **kwargs)
+
+
+async def abuild_composer_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str,
+    *,
+    execution_identity: ToolExecutionIdentity,
+    budget_monitor: BudgetMonitor | None,
+    fallback_models: Sequence[str],
+) -> ModelProvider:
+    """Build a composer provider using its filtered fallback chain and the requester's detached budget monitor."""
+    return await asyncio.to_thread(
+        _build_composer_model_provider,
+        config,
+        runtime_paths,
+        model_name=model_name,
+        execution_identity=execution_identity,
+        budget_monitor=budget_monitor,
+        fallback_models=fallback_models,
+    )
+
+
+def _build_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str = "default",
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
+    budget_monitor: BudgetMonitor | None = None,
+    fallback_models: Sequence[str] | None = None,
+) -> ModelProvider:
+    binding = model_stage_binding(config, runtime_paths)
+    if config.model_stage != (binding[0][2] if binding else None):
+        msg = "The configured model stage does not match the publication"
+        raise ModelStageError(msg)
     bound_scope = current_ai_policy_scope()
     provider = _build_single_provider(
         config,
@@ -213,28 +401,18 @@ def build_model_provider(
         execution_identity=execution_identity,
         purpose=purpose,
         bound_scope=bound_scope,
+        binding=binding,
     )
-    chain = _fallback_chain(config, runtime_paths, model_name, execution_identity=execution_identity, purpose=purpose)
+    chain = _fallback_chain(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+        references=fallback_models,
+        binding=binding,
+    )
     if chain:
-        bound_requester = execution_identity.requester_id if execution_identity is not None else None
-
-        def allow_fallback(candidate_ref: str) -> bool:
-            with rebind_ai_policy_scope(bound_scope):
-                if _model_denial(
-                    config,
-                    candidate_ref,
-                    purpose,
-                    site="model_fallback",
-                    consequence="excluded_fallback",
-                ):
-                    return False
-            return config.budgets is None or _budget_allows_fallback(
-                config,
-                runtime_paths,
-                bound_requester,
-                candidate_ref,
-            )
-
         stage = partial(
             fallback_stream,
             model_name=model_name,
@@ -245,25 +423,59 @@ def build_model_provider(
                 runtime_paths=runtime_paths,
                 execution_identity=execution_identity,
             ),
-            allow_fallback=allow_fallback,
+            connection=config.models[model_name].codex_connection,
+            allow_fallback=fallback_eligibility(
+                config,
+                runtime_paths,
+                execution_identity=execution_identity,
+                purpose=purpose,
+                budget_monitor=budget_monitor,
+            ),
         )
-        provider = WrappedProvider(provider, stage)
+        # Cooldown can put a fallback first; require primary authorization before every chain entry.
+        policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
+        provider = WrappedProvider(WrappedProvider(provider, stage), policy_guard)
     return WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
 
 
-def _budget_allows_fallback(
+def fallback_eligibility(
     config: Config,
     runtime_paths: RuntimePaths,
-    bound_requester: str | None,
-    candidate_ref: str,
-) -> bool:
-    from mindroom.budgets.monitor import budget_model  # noqa: PLC0415
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
+    budget_monitor: BudgetMonitor | None = None,
+) -> FallbackEligibility:
+    """Bind the requester and policy scope, checking current policy and budget spend at each candidate attempt."""
+    bound_scope = current_ai_policy_scope()
+    requester = execution_identity.requester_id if execution_identity is not None else None
 
-    requester_id = bound_requester if bound_requester is not None else current_requester_id()
-    return (
-        budget_model(config, runtime_paths, current_budget_monitor(), requester_id, candidate_ref, log_fallback=False)
-        == candidate_ref
-    )
+    def allowed(candidate: str) -> bool:
+        live = live_runtime_config() or config
+        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+            if _model_denial(
+                config,
+                candidate,
+                purpose,
+                site="model_fallback",
+                consequence="excluded_fallback",
+                live=live,
+            ):
+                return False
+        if live.budgets is None:
+            return True
+        from mindroom.budgets.monitor import budget_allows_model_fallback  # noqa: PLC0415
+
+        return budget_allows_model_fallback(
+            config,
+            live,
+            runtime_paths,
+            budget_monitor or current_budget_monitor(),
+            requester if requester is not None else current_requester_id(),
+            candidate,
+        )
+
+    return allowed
 
 
 def _codex_owner(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity | None) -> str | None:
@@ -277,13 +489,19 @@ def _cooldown_key(
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> str:
-    """Return the route key, partitioned by credential owner for user-scoped Codex models."""
+    """Return the route key, partitioned by subscription target and allowance policy where applicable."""
     base_name = split_model_reference(model_name)[0]
     model = config.models[base_name]
     key = f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
     if is_user_scoped_codex_model(model):
+        if model.requires_included_usage:
+            key += ":included-usage-only"
         owner = _codex_owner(config, runtime_paths, execution_identity)
-        key += f":user:{user_codex_scope_key(owner) if owner is not None else 'anonymous'}"
+        key += user_codex_cooldown_scope(owner, model.codex_connection)
+    elif uses_dashboard_shared_codex(model):
+        key += SHARED_CODEX_COOLDOWN_SCOPE
+    elif provider_route(model.provider) == "claude_code":
+        key += f":{ClaudeCodeTarget.resolve(model.extra_kwargs).scope_key}"
     return key
 
 
@@ -294,6 +512,8 @@ def _fallback_chain(
     *,
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
+    references: Sequence[str] | None = None,
+    binding: StageBinding | None,
 ) -> tuple[ChainModel, ...]:
     """Return the models ``model_name`` falls back to, in configured order, each built only when first tried.
 
@@ -301,7 +521,8 @@ def _fallback_chain(
     """
     bound_scope = current_ai_policy_scope()
     chain: list[ChainModel] = []
-    for reference in fallback_references(config.models, model_name):
+    for reference in fallback_references(config.models, model_name) if references is None else references:
+        candidate = config.models[reference]
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
         build = cache(
             partial(
@@ -313,12 +534,13 @@ def _fallback_chain(
                 fallback=True,
                 purpose=purpose,
                 bound_scope=bound_scope,
+                binding=binding,
             ),
         )
         chain.append(
             ChainModel(
                 reference,
-                config.models[reference].context_window,
+                candidate.context_window,
                 build,
                 cooldown_key=_cooldown_key(
                     config,
@@ -326,9 +548,70 @@ def _fallback_chain(
                     runtime_paths=runtime_paths,
                     execution_identity=execution_identity,
                 ),
+                connection=candidate.codex_connection,
             ),
         )
     return tuple(chain)
+
+
+def _stage(binding: StageBinding, name: str, identity: ModelIdentity) -> ModelStage | None:
+    msg = f"Selected model stage {binding[0][2]} could not bind a stage"
+    try:
+        result = binding[1](split_model_reference(name)[0], identity.provider, identity)
+    except (Exception, SystemExit):
+        raise ModelStageError(msg) from None
+    if result is None:
+        return None
+    if isinstance(result, tuple) and len(result) == 2:
+        stream, projection = result
+        valid = isinstance(projection, RequestProjection) and callable(projection.rewrite)
+        inputs = getattr(projection, "inputs", None)
+        if valid and callable(stream) and (inputs is None or callable(inputs)):
+
+            def project[**P, T](callback: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+                try:
+                    return callback(*args, **kwargs)
+                except (ModelStageError, ProviderError):
+                    raise
+                except Exception as error:
+                    logger.warning("Stage projection failed", stage=binding[0][2], error_type=type(error).__name__)
+                    detail = f"Selected model stage {binding[0][2]} could not project the request"
+                    raise ModelStageError(detail) from None
+
+            def rewrite(inner: ModelProvider, request: ModelRequest) -> ModelRequest:
+                projected = project(projection.rewrite, inner, request)
+                if not isinstance(projected, ModelRequest):
+                    detail = (
+                        f"Selected model stage {binding[0][2]} could not project the request: expected ModelRequest"
+                    )
+                    raise ModelStageError(detail)
+                return projected
+
+            checked_inputs = partial(project, inputs) if inputs is not None else None
+            return stream, RequestProjection(rewrite, checked_inputs)
+    raise ModelStageError(msg)
+
+
+def _guard_stage(
+    config: Config,
+    paths: RuntimePaths,
+    binding: StageBinding | None,
+) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
+    def check() -> None:
+        current = model_stage_binding(config, paths)
+        if (current[0] if current else None) != (binding[0] if binding else None):
+            msg = "The model stage publication changed; rebuild the model provider"
+            raise ModelStageError(msg)
+
+    def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        async def on_send(body: Mapping[str, Any]) -> None:
+            await request.on_send(body)
+            check()
+
+        check()
+        return inner.stream(replace(request, on_send=on_send, check_dispatch=check))
+
+    return guard
 
 
 def _build_single_provider(
@@ -339,14 +622,28 @@ def _build_single_provider(
     execution_identity: ToolExecutionIdentity | None,
     purpose: AIPurpose,
     bound_scope: AIPolicyScope | None,
+    binding: StageBinding | None,
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
-    with rebind_ai_policy_scope(bound_scope):
-        if denial := _model_denial(config, model_name, purpose, site="model_provider"):
+    live = live_runtime_config() or config
+    with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
             raise denial
     model_config = configured_model(config, runtime_paths, model_name)
-    adapter = _build_adapter(model_config, config, runtime_paths, execution_identity=execution_identity)
+    codex_owner = (
+        _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
+    )
+    adapter = _build_adapter(
+        model_config,
+        config,
+        runtime_paths,
+        execution_identity=execution_identity,
+        codex_requester_id=codex_owner,
+    )
+    model_stage = _stage(binding, model_name, adapter.identity) if binding else None
+    if model_stage is not None and isinstance(adapter, ResponsesAdapter) and adapter.wire.store is None:
+        adapter = replace(adapter, wire=replace(adapter.wire, store=False))
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))
@@ -362,21 +659,23 @@ def _build_single_provider(
         configured_provider=model_config.provider,
         debug=config.debug,
         storage_root=runtime_paths.storage_root,
+        codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,
+        claude_explicit_profile=(
+            provider_route(model_config.provider) == "claude_code"
+            and configured_profile(model_config.extra_kwargs) is not None
+        ),
     )
+
+    guard = _guard_stage(config, runtime_paths, binding)
+    policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
     provider = wrap_provider(
-        adapter,
+        WrappedProvider(WrappedProvider(adapter, guard), policy_guard),
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
+        model_stage=model_stage,
     )
-
-    def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        with rebind_ai_policy_scope(bound_scope):
-            if denial := _model_denial(config, model_name, purpose, site="model_provider"):
-                raise denial
-        return inner.stream(request)
-
-    return WrappedProvider(provider, stream_in_scope)
+    return WrappedProvider(provider, policy_guard)
 
 
 def model_token_counter(config: Config, runtime_paths: RuntimePaths, model_name: str) -> TokenCounter:
@@ -432,3 +731,5 @@ def check_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -
     reject_unsupported_extra_kwargs(extra_kwargs, allowed, provider=model_config.provider)
     if provider in OPENAI_FAMILY_PROVIDERS:
         check_extra_kwargs_values(extra_kwargs)
+    elif provider == "claude_code":
+        configured_profile(extra_kwargs)

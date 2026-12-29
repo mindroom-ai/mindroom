@@ -29,6 +29,7 @@ from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.external_triggers.auth import sign_trigger_request
 from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget, external_trigger_replay_store
+from mindroom.reactive_triggers import external_sources
 from mindroom.reactive_triggers.external_sources import (
     ExternalSourceAuthError,
     ExternalSourceBadRequestError,
@@ -43,6 +44,7 @@ from mindroom.reactive_triggers.external_sources import (
     verify_and_normalize_github_webhook,
     verify_and_normalize_hmac_webhook,
 )
+from mindroom.reactive_triggers.matching import matches_external_event
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRCheckpoint,
@@ -1051,7 +1053,12 @@ def test_event_sources_endpoint_github_fan_out_dedupe_and_wake_callback(tmp_path
             # Nudging a webhook-backed github_pr watch wakes the reactive loop without inflating matched_rules.
             _seed_github_pr_watch(store, "mindroom-ai/mindroom")
             ic_body = json.dumps(
-                {"action": "created", "repository": {"full_name": "mindroom-ai/mindroom"}},
+                {
+                    "action": "created",
+                    "repository": {"full_name": "mindroom-ai/mindroom"},
+                    "issue": {"number": 7, "pull_request": {}},
+                    "comment": {"id": 123},
+                },
             ).encode("utf-8")
             ic_resp = client.post(
                 path,
@@ -1606,6 +1613,16 @@ def test_github_event_source_scope_and_ping(
         ("release", {}, "'release' object"),
         ("check_suite", {"check_suite": 123}, "'check_suite' object"),
         ("workflow_run", {"workflow_run": "not-a-dict"}, "'workflow_run' object"),
+        ("issue_comment", {}, "'issue' object"),
+        ("issue_comment", {"comment": {}}, "'issue' object"),
+        ("issue_comment", {"issue": {}}, "'comment' object"),
+        ("issue_comment", {"issue": {}, "comment": []}, "'comment' object"),
+        ("pull_request_review_comment", {}, "'pull_request' object"),
+        ("pull_request_review_comment", {"comment": {}}, "'pull_request' object"),
+        ("pull_request_review_comment", {"pull_request": {}}, "'comment' object"),
+        ("pull_request_review_comment", {"pull_request": False, "comment": {}}, "'pull_request' object"),
+        ("check_run", {}, "'check_run' object"),
+        ("check_run", {"check_run": "not-a-dict"}, "'check_run' object"),
         ("pull_request", {"repository": "not-a-dict"}, "Invalid repository in"),
         ("pull_request", {"repository": {}}, "Missing or invalid repository.full_name"),
         ("pull_request", {"repository": {"full_name": "  "}}, "Missing or invalid repository.full_name"),
@@ -1633,6 +1650,159 @@ def test_github_allowed_events_reject_malformed_payload_fields(
         )
     assert resp.status_code == 400
     assert error in resp.json()["detail"]
+
+
+def test_default_github_events_have_normalizers() -> None:
+    """Only explicitly configured GitHub event types may need the generic fallback."""
+    defaults = GitHubEventSourceConfig(secret_env=_GH_SECRET_ENV, allowed_repos=["owner/repo"])
+    assert set(defaults.allowed_events) <= external_sources._GITHUB_EVENT_NORMALIZERS.keys()
+
+
+def _deliver_to_github_subscription(
+    tmp_path: Path,
+    kind: str,
+    fields: dict[str, object],
+    match: dict[str, str | bool | int],
+) -> TriggerEvent:
+    runtime_paths, _ = _setup_event_source_api(
+        tmp_path,
+        event_sources={"github": _github_source(allowed_repos=["owner/repo"]).model_dump()},
+        env={_GH_SECRET_ENV: _GH_SECRET},
+    )
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(_make_external_rule(trigger_id="matching-rule", kind=kind, match=match))
+    gh_event, _, action = kind.partition(".")
+    payload = json.dumps({"repository": {"full_name": "owner/repo"}, "action": action, **fields}).encode()
+    with TestClient(api_main.app) as client:
+        resp = client.post(
+            "/api/event-sources/github",
+            content=payload,
+            headers=_github_headers(gh_event, payload, "d1"),
+        )
+    assert resp.status_code == 202
+    assert resp.json()["matched_rules"] == 1
+    (firing,) = store.list_due_firings()
+    assert firing.event.kind == kind
+    return firing.event
+
+
+@pytest.mark.parametrize("is_pull_request", [False, True], ids=["issue", "pr"])
+def test_github_issue_comment_matches_on_comment_metadata(tmp_path: Path, *, is_pull_request: bool) -> None:
+    """Issue and PR conversation comments match on their metadata, not their text."""
+    issue_url = "https://github.com/owner/repo/issues/7"
+    comment_url = "https://github.com/owner/repo/pull/7#issuecomment-12"
+    issue: dict[str, object] = {"number": 7, "title": "Issue or PR title", "html_url": issue_url}
+    comment: dict[str, object] = {"id": 12, "body": "x" * 2100, "user": {"login": "octocat"}}
+    if is_pull_request:
+        issue["pull_request"] = {}
+        comment["html_url"] = comment_url
+    match = {
+        "repo": "owner/repo",
+        "number": 7,
+        "is_pull_request": is_pull_request,
+        "author": "octocat",
+        "comment_id": 12,
+    }
+    event = _deliver_to_github_subscription(
+        tmp_path,
+        "issue_comment.created",
+        {"issue": issue, "comment": comment},
+        match,
+    )
+    assert event.data == {**match, "action": "created", "url": comment_url if is_pull_request else issue_url}
+    assert event.title == "Issue or PR title"
+    assert event.summary == "x" * 2000
+
+
+@pytest.mark.parametrize("review_id", [92, None, True], ids=["review-id", "no-review-id", "invalid-review-id"])
+def test_github_pull_request_review_comment_matches_on_diff_metadata(
+    tmp_path: Path,
+    review_id: int | bool | None,
+) -> None:
+    """Inline review comments match on file path and review ID when present."""
+    pr_url = "https://github.com/owner/repo/pull/7"
+    fields = {
+        "pull_request": {"number": 7, "title": "PR title", "html_url": pr_url},
+        "comment": {
+            "id": 13,
+            "pull_request_review_id": review_id,
+            "path": "src/example.py",
+            "body": "Review comment",
+            "diff_hunk": "+untrusted code",
+            "user": {"login": "reviewer"},
+        },
+    }
+    match: dict[str, str | bool | int] = {
+        "repo": "owner/repo",
+        "number": 7,
+        "author": "reviewer",
+        "comment_id": 13,
+        "path": "src/example.py",
+    }
+    if type(review_id) is int:
+        match["review_id"] = review_id
+    event = _deliver_to_github_subscription(tmp_path, "pull_request_review_comment.edited", fields, match)
+    assert event.data == {**match, "action": "edited", "url": pr_url}
+    assert event.title == "PR title"
+    assert event.summary == "Review comment"
+
+
+@pytest.mark.parametrize(
+    ("pull_requests", "number", "check_name", "output", "expected_text"),
+    [
+        (None, None, "Fix PR typo", {"title": "Lint result"}, ("Fix PR typo", "Lint result")),
+        (["not a PR", {"number": True}], None, None, {"title": "Lint result"}, ("Lint result", None)),
+        (
+            ["not a PR", {"number": False}, {"number": 7}, {"number": 8}],
+            7,
+            "Fix PR typo",
+            {"title": "Lint result", "summary": "Lint output", "text": "Full output"},
+            ("Fix PR typo", "Lint output"),
+        ),
+    ],
+    ids=["no-prs", "invalid-prs", "first-valid-pr"],
+)
+def test_github_check_run_matches_on_check_metadata(
+    tmp_path: Path,
+    pull_requests: list[object] | None,
+    number: int | None,
+    check_name: str | None,
+    output: dict[str, str],
+    expected_text: tuple[str, str | None],
+) -> None:
+    """Check runs match on run metadata, never on check names or output text."""
+    api_url = "https://api.github.com/repos/owner/repo/check-runs/15"
+    html_url = "https://github.com/owner/repo/runs/15"
+    check_run: dict[str, object] = {
+        "id": 15,
+        "name": check_name,
+        "output": output,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": "abc123",
+        "check_suite": {"id": 23, "head_branch": "main"},
+        "url": api_url,
+    }
+    if pull_requests is not None:
+        check_run["pull_requests"] = pull_requests
+    match: dict[str, str | bool | int] = {
+        "repo": "owner/repo",
+        "id": 15,
+        "status": "completed",
+        "conclusion": "failure",
+        "sha": "abc123",
+        "check_suite_id": 23,
+        "branch": "main",
+    }
+    if number is not None:
+        check_run["html_url"] = html_url
+        match["number"] = number
+    event = _deliver_to_github_subscription(tmp_path, "check_run.completed", {"check_run": check_run}, match)
+    if check_name is not None:
+        by_name = ExternalEventSourceSpec(source_id="github", kind=event.kind, match={"name": check_name})
+        assert not matches_external_event(by_name, event)
+    assert event.data == {**match, "action": "completed", "url": html_url if number is not None else api_url}
+    assert (event.title, event.summary) == expected_text
 
 
 def test_github_check_suite_preserves_id_and_url_for_subscription_matching(tmp_path: Path) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -26,19 +27,33 @@ from mindroom.hooks.context import service_hook_bindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_AGENT_STARTED
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.http_protocol import now_ms
+from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix_rtc.call_manager import _RoomCall
 from mindroom.plugin_http import ClientUser, RoomMessenger
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, ORDERLY_SHUTDOWN, SYNC_RESTART_SHUTDOWN, ShutdownBudget
+from mindroom.runtime_shutdown import (
+    CONFIG_RELOAD_SHUTDOWN,
+    ENTITY_REMOVED_SHUTDOWN,
+    ORDERLY_SHUTDOWN,
+    SYNC_RESTART_SHUTDOWN,
+    ShutdownBudget,
+)
 from mindroom.turn_record import TurnRecord
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.journal_helpers import admit_dispatch_event
+from tests.matrix.http_receiver_support import EPOCH, make_bot, mxc_request, unexpected_asgi
 from tests.runtime_fakes import ReadyRuntime
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.test_matrix_rtc_audio_process import _until, proxy_bridge
+from tests.test_matrix_rtc_call_manager import FakeBridge, _client, _manager, _plain_session, _room
 from tests.threading_helpers import (
     ThreadingBehaviorTestBase,
     _make_client_mock,
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from unittest.mock import Mock
 
     from mindroom.bot import AgentBot
@@ -182,7 +197,7 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
                 AsyncMock(return_value=SimpleNamespace(client=client, session=session)),
             ),
             patch.object(bot, "refresh_presence", AsyncMock()),
-            pytest.raises(RuntimeError, match="Required startup hook") as error,
+            pytest.raises(RuntimeError, match="Required startup hook room-owner:retain_rooms failed") as error,
         ):
             await bot.start()
 
@@ -199,14 +214,12 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
         """A recovery-only FINAL reuses restored owned state and releases both ownership lanes."""
         bot.client = None
         client = _make_client_mock(user_id=bot.agent_user.user_id)
-        client.device_id = "RECOVERY_DEVICE"
         session = AsyncMock()
         order: list[str] = []
 
         async def recover(_approval_id: str) -> bool:
             assert bot.client is client
             assert bot._ingestion_session is session
-            assert bot._sending_device_id == "RECOVERY_DEVICE"
             order.append("final")
             return True
 
@@ -230,7 +243,6 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
         assert order == ["final", "session", "client"]
         assert bot.client is None
         assert bot._ingestion_session is None
-        assert bot._sending_device_id is None
         client.sync.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -295,6 +307,8 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
 
         with (
             patch.object(bot, "_schedule_delivery_recovery"),
+            # A grant refresh would schedule turn recovery, which runs a retention pass of its own.
+            patch.object(bot.orchestrator.agent_reply_membership_sync, "request_refresh"),
         ):
             await publish_frame()
             assert await bot._turn_store.get_turn_record("$old:localhost") is not None
@@ -529,6 +543,108 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
 class TestBotRunPhase(ThreadingBehaviorTestBase):
     """Which work a bot generation accepts during restart, removal, process shutdown, and ingestion quiesce."""
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("poisoned", [False, True], ids=["restart", "poison"])
+    async def test_poison_fences_active_calls_before_ingestion_cleanup(
+        self,
+        bot: AgentBot,
+        tmp_path: Path,
+        poisoned: bool,
+    ) -> None:
+        """An active call is fenced while the pump is still joining, but survives an ordinary sync failure."""
+        waiting, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        ingestion = create_autospec(DurableSync, instance=True)
+        ingestion.poisoned = False
+        ingestion.next_batch.return_value = None
+
+        async def run_source() -> None:
+            await waiting.wait()
+            ingestion.poisoned = poisoned
+            msg = "sync source failed"
+            raise RuntimeError(msg)
+
+        async def wait_for_work() -> None:
+            waiting.set()
+            try:
+                await release.wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        ingestion.run.side_effect = run_source
+        ingestion.wait_for_work.side_effect = wait_for_work
+        bot._ingestion_session = ingestion
+
+        client, bridge = _client(), FakeBridge()
+        call_manager = _manager(client, bridge, tmp_path)
+        session = _plain_session(client, bridge)
+        fence = MagicMock()
+        session.deps.begin_bridge_close = fence
+        call_manager._rooms[session.room_id] = _RoomCall(_room(room_id=session.room_id), session=session)
+        bot._call_manager = call_manager
+
+        syncing = asyncio.create_task(bot.sync_forever())
+        try:
+            await asyncio.wait_for(cleaning.wait(), 3)
+            assert not syncing.done()
+            assert fence.call_count == int(poisoned)
+        finally:
+            release.set()
+            with pytest.raises(RuntimeError, match="sync source failed"):
+                await asyncio.wait_for(syncing, 3)
+
+    @pytest.mark.asyncio
+    async def test_bot_stop_sends_child_close_before_awaiting_stopped_hook(self, bot: AgentBot, tmp_path: Path) -> None:
+        """The real bot-to-manager-to-IPC path closes media even when the bot's lifecycle hook is blocked."""
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_hook(*_args: object, **_kwargs: object) -> None:
+            entered.set()
+            await release.wait()
+
+        async with proxy_bridge() as (bridge, children, _processes):
+            client = _client()
+            call_manager = _manager(client, FakeBridge(), tmp_path)
+            session = _plain_session(client, FakeBridge())
+            session.deps.bridge = bridge
+            session.deps.begin_bridge_close = bridge.begin_close
+            call_manager._rooms[session.room_id] = _RoomCall(_room(room_id=session.room_id), session=session)
+            bot._call_manager = call_manager
+            with patch.object(bot, "_emit_agent_lifecycle_event", hold_hook):
+                stopping = asyncio.create_task(bot.stop())
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    await _until(lambda: bool(children) and ("fence_shutdown",) in children[0].calls)
+                    assert not stopping.done()
+                    assert bot.call_manager is call_manager
+                finally:
+                    release.set()
+                    await asyncio.wait_for(stopping, 5)
+
+    @pytest.mark.asyncio
+    async def test_process_shutdown_rejects_a_call_manager_built_after_the_boundary(self, bot: AgentBot) -> None:
+        """An optional-dependency wait cannot install fresh MatrixRTC callbacks after process shutdown."""
+        entered, release = asyncio.Event(), asyncio.Event()
+        manager = MagicMock(shutdown=AsyncMock())
+        client = _make_client_mock()
+
+        async def build(**_kwargs: object) -> MagicMock:
+            entered.set()
+            await release.wait()
+            return manager
+
+        with patch("mindroom.bot.maybe_build_call_manager", build):
+            installing = asyncio.create_task(bot._register_call_manager_callbacks(client))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                bot.begin_process_shutdown()
+            finally:
+                release.set()
+                await asyncio.wait_for(installing, 3)
+        assert bot.call_manager is None
+        client.add_to_device_callback.assert_not_called()
+        manager.shutdown.assert_awaited_once()
+
     @staticmethod
     async def _accepts_waiting_responses(bot: AgentBot) -> bool:
         return await asyncio.wait_for(bot._runtime_view.wait_for_admission_or_shutdown(), timeout=1.0)
@@ -565,6 +681,66 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
         assert bot._runtime_view.phase is RunPhase.DRAINING
         bot.mark_sync_loop_started()
         assert await self._accepts_waiting_responses(bot)
+
+    @pytest.mark.asyncio
+    async def test_config_reload_drains_matrix_http_refusals_before_closing_client(self, bot: AgentBot) -> None:
+        """Cancel and join only the retiring bot's blocked refusal send before releasing its client."""
+        target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+        admission = target.request_admission
+        admission.max_in_flight = 1
+        receiver = make_bot(
+            target,
+            bot.runtime_paths,
+            user="@user:localhost",
+            bot_id=bot.matrix_id.full_id,
+            start_task=partial(bot.create_owned_task, name="matrix_http"),
+        )
+        peer = make_bot(target, bot.runtime_paths, user="@other:localhost", bot_id="@mindroom_other:localhost")
+        bot.client = receiver.client
+        loop = asyncio.get_running_loop()
+        blocked, peer_blocked = loop.create_future(), loop.create_future()
+        started, peer_started, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def send(
+            entered: asyncio.Event,
+            pending: asyncio.Future[None],
+            *_args: object,
+            **_kwargs: object,
+        ) -> None:
+            entered.set()
+            try:
+                await pending
+            finally:
+                if pending is blocked:
+                    # Cancelling the send is not enough: close must wait for its cleanup.
+                    await asyncio.sleep(0)
+                    joined.set()
+
+        async def close() -> None:
+            assert joined.is_set(), "receiver's refusal send must finish before its client closes"
+
+        receiver.client.encrypted_to_device.side_effect = partial(send, started, blocked)
+        receiver.client.close.side_effect = close
+        peer.client.encrypted_to_device.side_effect = partial(send, peer_started, peer_blocked)
+        raw = mxc_request(expires_at_ms=now_ms() + 10_000)
+        holder = PinnedMatrixDevice("@holder:localhost", "DEVICE", "DEVICE")
+        held_key = (holder.user_id, holder.device_id, "held")
+        assert admission.reserve(held_key, holder) is None
+        try:
+            async with asyncio.timeout(3):
+                # schedule() returns the receiver's synchronous admission result.
+                assert receiver.schedule(raw) is None
+                assert peer.schedule(raw) is None
+                await started.wait()
+                await peer_started.wait()
+                bot._sync_shutdown_budget = ShutdownBudget.start(0)
+                await bot.stop(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
+            receiver.client.close.assert_awaited_once()
+            assert not peer_blocked.done()
+            assert not target.closing
+        finally:
+            await target.drain(timeout_seconds=0)
+            del admission.active[held_key]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("already_draining", [False, True], ids=["accepting", "draining"])

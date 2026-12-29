@@ -13,7 +13,9 @@ from mindroom.model_defaults import CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
 from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 
 if TYPE_CHECKING:
-    from mindroom.config.models import ModelConfig
+    from collections.abc import Iterator, Mapping
+
+    from mindroom.config.models import ModelConfig, ModelPricing
 
 # The prefixes of model ids as the Kimi Code and Codex CLI configs and LLM plugins write them, which the endpoints
 # do not take, and the Codex aliases of the slugs the Codex endpoint accepts.
@@ -38,4 +40,14 @@ def model_identity(model_config: ModelConfig, *, endpoint: str | None = None) ->
     return ModelIdentity(id=model_id, provider=ROUTE_PROVIDERS[route], endpoint=endpoint)
 
 
-__all__ = ["model_identity"]
+def configured_model_prices(
+    models: Mapping[str, ModelConfig],
+) -> Iterator[tuple[ModelIdentity, str, ModelPricing]]:
+    """Yield configured prices by upstream identity, in stable alias order, without doing billing work."""
+    for alias in sorted(models):
+        model = models[alias]
+        if model.pricing is not None:
+            yield model_identity(model), model.provider, model.pricing
+
+
+__all__ = ["configured_model_prices", "model_identity"]

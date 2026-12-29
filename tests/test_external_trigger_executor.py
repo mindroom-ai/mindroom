@@ -12,15 +12,7 @@ from structlog.testing import capture_logs
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import (
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
-    SOURCE_KIND_KEY,
-    SUPPRESS_PUSH_KEY,
-)
+from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
     is_automation_source_kind,
@@ -30,6 +22,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import MissingManagedEntityAccountError, current_entity_id, entity_identity_registry
 from mindroom.external_triggers.executor import (
+    ExternalTriggerReopenPermissionError,
     _build_external_trigger_text,
     execute_external_trigger,
     post_external_trigger_notice,
@@ -38,11 +31,20 @@ from mindroom.external_triggers.models import ExternalTriggerPayload
 from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliverySnapshot
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.identity import managed_account_key
+from mindroom.matrix.provenance import stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
-from mindroom.thread_tags import ThreadTagsPermissionError
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from mindroom.matrix_content_keys import (
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+)
+from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError, reopen_thread_if_resolved
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, turn_restrictions_from_trusted_content
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.trigger_store_helpers import refuse_resolved_tag_write
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -89,6 +91,7 @@ def _snapshot(
     thread_id: str | None = "$thread-root",
     reopen_on_fire: bool = False,
     silent: bool = False,
+    draft_only: bool = False,
 ) -> TriggerDeliverySnapshot:
     return TriggerDeliverySnapshot(
         trigger_id="campground",
@@ -108,6 +111,7 @@ def _snapshot(
             new_thread=new_thread,
             reopen_on_fire=reopen_on_fire,
             silent=silent,
+            draft_only=draft_only,
         ),
         resolved_room_id=resolved_room_id or room_id,
         auth="ed25519",
@@ -190,9 +194,12 @@ def test_dispatch_source_recognizes_external_trigger_as_automation_and_trusted_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("draft_only", [False, True])
 async def test_execute_external_trigger_sends_to_fixed_thread_target_with_source_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    draft_only: bool,
 ) -> None:
     """Executor uses configured room/thread target and returns the Matrix delivery event ID."""
     config = _config(tmp_path)
@@ -202,9 +209,11 @@ async def test_execute_external_trigger_sends_to_fixed_thread_target_with_source
     )
     monkeypatch.setattr("mindroom.external_triggers.executor.send_matrix_message", send_and_track_message)
 
+    reopen = AsyncMock(return_value=True)
+    monkeypatch.setattr("mindroom.external_triggers.executor.reopen_thread_if_resolved", reopen)
     event_id = await execute_external_trigger(
         client=AsyncMock(),
-        snapshot=_snapshot(),
+        snapshot=_snapshot(draft_only=draft_only, reopen_on_fire=draft_only),
         payload=_payload(),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -223,6 +232,14 @@ async def test_execute_external_trigger_sends_to_fixed_thread_target_with_source
     assert content["m.relates_to"]["m.in_reply_to"]["event_id"] == "$latest"
     assert content[SOURCE_KIND_KEY] == EXTERNAL_TRIGGER_SOURCE_KIND
     assert content[ORIGINAL_SENDER_KEY] == "@owner:localhost"
+    wire = stamped(content, send_and_track_message.await_args.kwargs["provenance"])
+    restrictions = turn_restrictions_from_trusted_content(wire)
+    assert restrictions.denied == {AUTOMATION_WRITE_CAPABILITY}
+    assert restrictions.no_tools is draft_only
+    assert ("Draft-only wake:" in content["body"]) is draft_only
+    assert reopen.await_count == int(draft_only)
+    if draft_only:
+        assert reopen.await_args.kwargs["no_tools"] is True
     assert PER_FIRE_THREAD_ROOT_KEY not in content
     assert content["io.mindroom.external_trigger.id"] == "campground"
     assert content["io.mindroom.external_trigger.kind"] == "campground.availability"
@@ -476,8 +493,10 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
         thread_root_id: str,
         *,
         requester_user_id: str | None = None,
+        no_tools: bool = False,
     ) -> bool:
         assert (reopen_client, room_id, requester_user_id) == (client, "!fixed:localhost", "@owner:localhost")
+        assert not no_tools
         events_order.append(f"reopen:{thread_root_id}")
         return True
 
@@ -522,6 +541,27 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
         assert await run(_snapshot(thread_id="$thread-root", reopen_on_fire=True)) == "$delivered"
     assert events_order == ["send"]
     assert any(entry.get("log_level") == "warning" and entry.get("thread_id") == "$thread-root" for entry in logs)
+
+    monkeypatch.setattr("mindroom.external_triggers.executor.reopen_thread_if_resolved", reopen_thread_if_resolved)
+    client.user_id = "@mindroom_research:localhost"
+    refuse_resolved_tag_write(client, "!fixed:localhost", "$thread-root", requester="@owner:localhost")
+    with pytest.raises(ExternalTriggerReopenPermissionError, match="insufficient permissions") as raised:
+        await run(_snapshot(reopen_on_fire=True, draft_only=True))
+    assert isinstance(raised.value.__cause__, ThreadTagsPermissionError)
+    client.room_put_state.assert_awaited_once()
+    assert events_order == []
+    monkeypatch.setattr(
+        "mindroom.external_triggers.executor.reopen_thread_if_resolved",
+        AsyncMock(side_effect=ThreadTagsError("concurrent tag change")),
+    )
+    assert (
+        await run(
+            _snapshot(new_thread=True, thread_id=None, reopen_on_fire=True, draft_only=True),
+            continue_thread="$first-root",
+        )
+        is None
+    )
+    assert events_order == []
 
     monkeypatch.setattr(
         "mindroom.external_triggers.executor.reopen_thread_if_resolved",

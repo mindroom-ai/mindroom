@@ -55,7 +55,6 @@ _EMPTY_NODE_ATTRS = _ParsedNodeAttrs(
 class DomNodeInfo:
     """Layout, visibility, attribute, and Shadow DOM metadata for one DOMSnapshot node."""
 
-    backend_node_id: int
     tag: str
     input_type: str
     autocomplete: str
@@ -367,7 +366,6 @@ def _index_single_document(
         raw_val = input_val_map.get(idx, attrs.attr_value)
         can_select = selector_table is not None and not in_shadow and is_elem
         frame_nodes[bid] = DomNodeInfo(
-            backend_node_id=bid,
             tag=tag,
             input_type=attrs.input_type,
             autocomplete=attrs.autocomplete,

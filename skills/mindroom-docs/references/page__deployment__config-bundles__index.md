@@ -61,6 +61,7 @@ If the active tree was edited since the installation, rollback also requires `--
 `mindroom run --bootstrap-config-bundle SOURCE --config TARGET/config.yaml` installs the bundle before MindRoom loads its environment.
 The target directory is the selected config file's directory, and the source must contain the same config filename at its root.
 Validation reads the bundle's `.env`, with exported process variables and an explicit `--storage-path` taking precedence, and startup then uses the installed tree.
+If the dashboard needs authentication, set it in the process environment or in the bundle source's `.env`; MindRoom will not generate a dashboard key in the installed tree.
 
 Without a revision, startup installs the bundle only when the target directory is absent and otherwise keeps it unchanged and unvalidated, returning `initialized` with no digest or fingerprint.
 Add `--bootstrap-config-bundle-revision REVISION` (which requires `--bootstrap-config-bundle`) to roll out a new bundle through restarts:
@@ -179,5 +180,5 @@ JSON output shows the expected and observed fingerprints.
 The endpoint reports only the latest reload, with status `pending`, `applied`, `failed`, `restart_required`, or `unavailable` (HTTP 503, until MindRoom is ready).
 
 The runtime reports `applied` once the reload finished, including changes that need no agent restart, but this does not prove that every bot or external service is healthy.
-A change to the [event journal](https://docs.mindroom.chat/deployment/storage/#event-journal) database reports `restart_required`.
+Changes to the [event journal](https://docs.mindroom.chat/deployment/storage/#event-journal) or effective [session or workflow database settings](https://docs.mindroom.chat/deployment/storage/#postgresql-for-sessions-and-workflows) report `restart_required`.
 If the YAML fails to parse, the failure has no fingerprint, so a wait for a specific fingerprint reports pending until it expires.

@@ -9,20 +9,6 @@ from pathlib import Path
 import pytest
 
 from mindroom.config.main import Config
-from mindroom.constants import (
-    COMPACTION_NOTICE_CONTENT_KEY,
-    COMPACTIONS_CONTENT_KEY,
-    SKILL_REVIEW_NOTICE_CONTENT_KEY,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    THREAD_SUMMARY_CONTENT_KEY,
-    UI_ACTION_CONTENT_KEY,
-)
 from mindroom.execution_preparation import (
     _classify_partial_reply,
     _get_unseen_event_ids_for_metadata,
@@ -36,6 +22,21 @@ from mindroom.history.interrupted_replay import (
     _render_interrupted_replay_content,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, _stream_status_from_content
+from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    COMPACTIONS_CONTENT_KEY,
+    SKILL_REVIEW_NOTICE_CONTENT_KEY,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UI_ACTION_CONTENT_KEY,
+)
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_presentation import (
     _CANCELLED_RESPONSE_NOTE,
@@ -45,14 +46,10 @@ from mindroom.reply_presentation import (
 )
 from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTED_RESPONSE_NOTE
 from mindroom.reply_presentation import PROGRESS_PLACEHOLDER as _PROGRESS_PLACEHOLDER
-from tests.conftest import (
-    bind_runtime_paths,
-    build_unseen_context_messages_for_test,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.history_helpers import stored_turn
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_preparation import build_unseen_context_messages_for_test
 
 _VISIBLE_MESSAGE_IDS = count(1)
 
@@ -469,6 +466,44 @@ class TestUnseenMessagesPartialReplies:
         assert [message.event_id for message in sanitized] == ["e3", "e4"]
         assert sanitized[0].sender == "You (reply still streaming)"
         assert sanitized[0].body == "Live answer"
+
+    @pytest.mark.parametrize("edited", [False, True])
+    def test_workflow_cards_are_not_prompt_turns(self, edited: bool) -> None:
+        """Neither a run card nor its latest edit is read or consumed, unlike a reply with the same text."""
+        config = _make_config()
+        agent_id = entity_ids(config, runtime_paths_for(config))["helper"].full_id
+        body = "Workflow completed: Release checklist"
+        notice = {"msgtype": "m.notice"}
+        run_card = {**notice, "body": body, WORKFLOW_RUN_CONTENT_KEY: {"run_id": "wf-1"}}
+        card = _make_visible_message(
+            event_id="$card",
+            sender=agent_id,
+            body=body,
+            content=notice if edited else run_card,
+        )
+        if edited:
+            card.apply_edit(body=body, timestamp=1, latest_event_id="$edit", content=run_card)
+        reply = _make_visible_message(event_id="$reply", sender=agent_id, body=body, content=notice)
+        history = [card, reply]
+
+        turn, consumed = build_unseen_context_messages_for_test(
+            "Continue.",
+            history,
+            seen_event_ids=set(),
+            current_event_id="$prompt",
+            active_event_ids=set(),
+            response_sender_id=agent_id,
+            config=config,
+        )
+
+        assert [msg.content for msg in turn.in_request_order()] == [
+            render_msg_tag(sender=agent_id, body=body, event_id="$reply", sent_by_you=True),
+            "Continue.",
+        ]
+        assert consumed == ["$reply"]
+        assert _sanitize_thread_history_for_replay(history, response_sender_id=agent_id, active_event_ids=()) == (
+            reply,
+        )
 
     def test_interrupted_self_reply_leaves_only_newer_external_messages_in_unseen_prompt(self) -> None:
         """Interrupted self replies should not trigger unseen-context continuation headers anymore."""

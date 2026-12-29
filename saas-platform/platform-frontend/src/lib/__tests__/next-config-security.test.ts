@@ -25,11 +25,13 @@ describe('Next security headers', () => {
     )
   })
 
-  it('lets the browser load the Plausible analytics script and nothing else from that host', async () => {
+  it('limits third-party script and frame sources to the intended hosts', async () => {
     const headerRules = await nextConfig.headers?.()
     const csp = headerRules?.find((rule) => rule.source === '/(.*)')?.headers.find((header) => header.key === 'Content-Security-Policy')?.value ?? ''
     const scriptSrc = csp.split('; ').find((directive) => directive.startsWith('script-src '))
 
-    expect(scriptSrc).toBe("script-src 'self' 'unsafe-inline' https://plausible.nijho.lt")
+    const frameSrc = csp.split('; ').find((directive) => directive.startsWith('frame-src '))
+    expect(scriptSrc).toBe("script-src 'self' 'unsafe-inline' https://plausible.nijho.lt https://challenges.cloudflare.com")
+    expect(frameSrc).toBe("frame-src 'self' https://js.stripe.com https://hooks.stripe.com https://challenges.cloudflare.com")
   })
 })

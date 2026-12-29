@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.util
 import json
 import os
+import sys
 import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
@@ -33,6 +35,7 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from importlib.machinery import ModuleSpec
     from types import ModuleType
 
     from agentql._core._syntax.node import ContainerNode
@@ -48,15 +51,57 @@ __all__ = ["agentql_tools"]
 logger = get_logger(__name__)
 
 _credentialed_page_cls: type[Any] | None = None
+_PLAYWRIGHT_STEALTH_LOCK = threading.Lock()
+_PLAYWRIGHT_STEALTH_REEXPORTS = (
+    "Stealth",
+    "ALL_EVASIONS_DISABLED_KWARGS",
+    "StealthConfig",
+    "stealth_async",
+    "stealth_sync",
+)
 
 
 def _ensure_agentql_playwright_stealth_compat() -> None:
     """Expose the legacy stealth helpers AgentQL imports when crawl4ai installs playwright-stealth 2.x."""
-    playwright_stealth = importlib.import_module("playwright_stealth")
-    if {"StealthConfig", "stealth_async", "stealth_sync"} <= vars(playwright_stealth).keys():
-        return
+    with _PLAYWRIGHT_STEALTH_LOCK:
+        try:
+            playwright_stealth = importlib.import_module("playwright_stealth")
+        except ImportError as exc:
+            if (
+                isinstance(exc, ModuleNotFoundError)
+                or exc.name != "playwright_stealth.stealth"
+                or exc.name_from not in _PLAYWRIGHT_STEALTH_REEXPORTS
+            ):
+                raise
+            spec = importlib.util.find_spec("playwright_stealth")
+            if spec is None or not spec.submodule_search_locations:
+                raise
+            _recover_playwright_stealth_package(spec)
+        else:
+            _ensure_legacy_stealth_exports(playwright_stealth)
 
-    _install_agentql_playwright_stealth_compat(playwright_stealth)
+
+def _recover_playwright_stealth_package(spec: ModuleSpec) -> None:
+    """Skip an __init__.py that came from a different wheel than stealth.py."""
+    playwright_stealth = importlib.util.module_from_spec(spec)
+    try:
+        sys.modules["playwright_stealth"] = playwright_stealth
+        stealth_module = importlib.import_module("playwright_stealth.stealth")
+        namespace = vars(playwright_stealth)
+        # The failed __init__ may have left stealth.py cached under the old package.
+        namespace["stealth"] = stealth_module
+        exports = vars(stealth_module)
+        namespace.update((name, exports[name]) for name in _PLAYWRIGHT_STEALTH_REEXPORTS if name in exports)
+        _ensure_legacy_stealth_exports(playwright_stealth)
+    except BaseException:
+        sys.modules.pop("playwright_stealth", None)
+        raise
+
+
+def _ensure_legacy_stealth_exports(playwright_stealth: ModuleType) -> None:
+    """Supply AgentQL's API if the installed stealth implementation doesn't expose it."""
+    if not {"StealthConfig", "stealth_async", "stealth_sync"} <= vars(playwright_stealth).keys():
+        _install_agentql_playwright_stealth_compat(playwright_stealth)
 
 
 def _install_agentql_playwright_stealth_compat(playwright_stealth: ModuleType) -> None:

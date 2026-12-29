@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -18,18 +19,12 @@ import mindroom.tool_system.events as events_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig, StreamingConfig
-from mindroom.constants import (
-    COMPACTIONS_CONTENT_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-)
 from mindroom.final_delivery import Cancelled
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
-from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools, live_frame
 from mindroom.live_frames.publisher import LivePublisher
-from mindroom.live_frames.transport import LiveSendOutcome, frame_fits
+from mindroom.live_frames.transport import LiveSendOutcome, frame_fits, frame_plaintext_size
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.provider import TextDelta as ProviderTextDelta
@@ -37,27 +32,47 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Presentation, Segment, after_restart, render_body
 from mindroom.reply_scope import current_span
+from mindroom.response_sources import Owned
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.streaming import (
     StreamCompletion,
-    StreamingLifecycleSuspensionError,
     _StreamingResponse,
     send_streaming_response,
     stream_progress_edits,
 )
-from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry, serialize_tool_trace_entry
+from mindroom.tool_system.events import (
+    StreamingLifecycleSuspensionError,
+    StructuredStreamChunk,
+    ToolTraceEntry,
+    serialize_tool_trace_entry,
+)
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
-from tests.conftest import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for, test_runtime_paths
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.response_runner_helpers import _plain_request, _target
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.streaming_helpers import FakeReplyRecords
 from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_tool is a pytest fixture
     _ECHO_TOOL,
+    _auditable_schedule,
+    _explode,
     _respond_auto_approved,
+    _trace_events,
     _turn,
     echo_tool,
 )
@@ -176,6 +191,7 @@ async def _run(
     compactions: ReplyCompactions | None = None,
     base_presentation: Presentation | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
+    hold_no_reply: bool = False,
     client: nio.AsyncClient | None = None,
 ) -> StreamCompletion:
     with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=edits.edit)):
@@ -192,6 +208,7 @@ async def _run(
             compactions=compactions,
             base_presentation=base_presentation,
             placeholder_ready=placeholder_ready,
+            hold_no_reply=hold_no_reply,
             **records.hooks(),
         )
 
@@ -890,6 +907,83 @@ async def test_tool_calls_ride_in_frames_until_the_checkpoint(tmp_path: Path, fr
 
 
 @pytest.mark.asyncio
+async def test_no_reply_prefix_stays_out_of_frames_and_checkpoints(tmp_path: Path, frames: _Frames) -> None:
+    """Live and durable progress keep tool events but not the split no-report token."""
+    records, edits = _records(), _Edits()
+    call = ReportedCall(tool_call_id="call-1", tool_name="calculator", tool_args={})
+    completion = await _run(
+        _config(tmp_path, update_interval=0.05),
+        _stream(ToolStarted(call), "no_", 0.10, "REpLy", 0.10, ToolCompleted(call), 0.10),
+        records,
+        edits,
+        placeholder_event_id="$answer",
+        hold_no_reply=True,
+    )
+    assert "no_reply" in completion.span.text.casefold()
+    assert any("tools" in frame.get("delta", {}) for frame in frames.sent)
+    assert all("no_" not in str(frame).casefold() for frame in frames.sent)
+    assert edits.contents
+    assert all("no_" not in content["body"].casefold() for content in edits.contents)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("automation", "partial", "held"),
+    [
+        pytest.param(True, "no_", True, id="prefix"),
+        pytest.param(True, "NO_REPLY", True, id="marker"),
+        pytest.param(True, "Partial finding.", False, id="finding"),
+        pytest.param(False, "NO_REPLY", False, id="ordinary-reply"),
+    ],
+)
+async def test_provider_failure_keeps_the_diagnostic_but_not_held_automation_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frames: _Frames,
+    automation: bool,
+    partial: str,
+    held: bool,
+) -> None:
+    """Composing a diagnostic must not expose the token that progress was holding."""
+
+    async def fail_after_progress() -> None:
+        await asyncio.wait_for(_until(_shown_by(frames, "inspect" if held else partial)), timeout=5)
+        await _explode()
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=["calculator"],
+        scripts={
+            "default": [
+                calls(tool_call("calculate", "inspect", action="multiply", a=6, b=7)),
+                [ProviderTextDelta(partial), Await(fail_after_progress)],
+            ],
+        },
+    )
+    request = _plain_request(_target())
+    if automation:
+        request = _auditable_schedule(request, visible=True)
+    assert await turn.runner.generate_response(request) == Owned()
+
+    wire = visible_content_from_content(turn.homeserver.writes[-1])
+    assert turn.homeserver.statuses[-1] == STREAM_STATUS_COMPLETED
+    assert wire[AI_RUN_METADATA_KEY]["status"] == "error"
+    assert wire[LIVE_CHECKPOINT_KEY] == {"sid": frames.sent[-1]["sid"], "seq": frames.sent[-1]["seq"]}
+    assert "model exploded" in wire["body"]
+    [entry] = _trace_events(wire)
+    assert "42" in entry["result_preview"]
+    assert not turn.homeserver.audits
+    assert not await turn.pending()
+    if held:
+        assert all(partial.casefold() not in body.casefold() for body in turn.homeserver.bodies)
+        assert not _shown_by(frames, partial)()
+    else:
+        assert partial in wire["body"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("result_kind", ["ordinary", "clipped_job", "saved_job", "untrusted_job"])
 async def test_live_frames_use_saved_previews_and_keep_job_handles(
     tmp_path: Path,
@@ -1199,7 +1293,8 @@ async def test_a_delta_too_big_for_the_estimate_becomes_a_fitted_snapshot_or_goe
 ) -> None:
     """An oversized delta is replaced by a snapshot that fits; when none fits, the delta goes out and the fit stays."""
     monkeypatch.setattr(publisher_module, "_SNAPSHOT_INTERVAL_SECONDS", float("inf"))
-    publisher = LivePublisher(client=_encrypted_client(), room_id=_ROOM_ID)
+    client = _encrypted_client()
+    publisher = LivePublisher(client=client, room_id=_ROOM_ID)
 
     def docs(count: int) -> LiveDocs:
         return LiveDocs(
@@ -1212,24 +1307,29 @@ async def test_a_delta_too_big_for_the_estimate_becomes_a_fitted_snapshot_or_goe
 
     await publisher._send_next("$reply", docs(10))
     # Deltas look too big; snapshots fit once the oldest five lost their previews.
-    monkeypatch.setattr(
-        publisher,
-        "_fits",
-        lambda frame: "snapshot" in frame and "args_preview" not in frame["snapshot"]["tools"][4],
+    five_bare = live_frame(
+        reply_event_id="$reply",
+        publisher_id=publisher.publisher_id,
+        seq=1,
+        snapshot=replace(docs(11), tools=fitted_tools(docs(11).tools, bare=5)),
     )
+    limit, _ = frame_plaintext_size(client, _ROOM_ID, five_bare, event_type=LIVE_EVENT_TYPE)
+    monkeypatch.setattr(publisher_module, "frame_fits", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(publisher_module, "plaintext_size_fits", lambda size, *, encrypted: size <= limit)  # noqa: ARG005
     await publisher._send_next("$reply", docs(11))
     assert "snapshot" in frames.sent[-1]
     assert frames.sent[-1]["seq"] == 1
     assert publisher.bare == 5
 
     # Nothing fits: the delta goes out as it is, and the fit is not widened by the failed search.
-    monkeypatch.setattr(publisher, "_fits", lambda _frame: False)
+    monkeypatch.setattr(publisher_module, "plaintext_size_fits", lambda *_args, **_kwargs: False)
     await publisher._send_next("$reply", docs(12))
     assert [index for index, _ in frames.sent[-1]["delta"]["tools"]["set"]] == [11]
     assert publisher.bare == 5
 
     # A failed send makes the next frame a snapshot.
-    monkeypatch.setattr(publisher, "_fits", lambda _frame: True)
+    monkeypatch.setattr(publisher_module, "frame_fits", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(publisher_module, "plaintext_size_fits", lambda *_args, **_kwargs: True)
     frames.outcomes = [LiveSendOutcome.RETRY]
     await publisher._send_next("$reply", docs(13))
     await publisher._send_next("$reply", docs(13))
@@ -1797,6 +1897,33 @@ def test_sync_live_tools_cache_key_tracks_started_at(tmp_path: Path) -> None:
     entry.type = "tool_call_completed"
     streaming._presentation.tool_trace_version += 1
     assert "started_at" not in streaming._sync_live_tools(tuple(streaming.tool_trace))[0]
+
+
+def test_live_tools_do_not_recover_a_suppressed_result_preview(tmp_path: Path) -> None:
+    """Job handle recovery must not disclose a full result that the public trace suppresses."""
+    config = _config(tmp_path)
+    streaming = _StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
+        target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        show_tool_calls=True,
+        **_records().hooks(),
+    )
+    entry = ToolTraceEntry(
+        type="tool_call_completed",
+        tool_name="call_tool",
+        args_preview="name=sha…",
+        result_preview="{…",
+        truncated=True,
+        call=ReportedCall(
+            tool_call_id="c1",
+            tool_name="call_tool",
+            tool_args={"name": "sharing_read"},
+            result='{"job_id":"fixture-id","tool":"example","status":"running"}',
+        ),
+    )
+    assert "result_preview" not in streaming._sync_live_tools((entry,))[0]
 
 
 def test_sync_live_tools_guards_reused_call_id_progress_to_running_entry(tmp_path: Path) -> None:

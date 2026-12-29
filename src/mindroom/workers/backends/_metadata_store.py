@@ -1,4 +1,4 @@
-"""Shared JSON metadata helpers for local worker backends.
+"""JSON metadata helpers for the Docker backend's worker records.
 
 A record's lifecycle is one :class:`WorkerLifecycleState` field in memory and flat keys beside its other fields on disk.
 """
@@ -10,8 +10,11 @@ from contextlib import nullcontext
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Protocol
 
+from mindroom.atomic_file import atomic_write_file_at
 from mindroom.durable_write import write_json_file_durable
+from mindroom.path_confinement import open_directory_within_root
 from mindroom.workers.backends._lifecycle import WorkerLifecycleState
+from mindroom.workers.backends.legacy_docker_worker_metadata import discard_retired_control_record_keys
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -23,9 +26,6 @@ __all__ = ["list_worker_state_paths", "load_worker_metadata", "save_worker_metad
 
 class _WorkerStatePathsLike(Protocol):
     """Filesystem paths required for worker metadata persistence."""
-
-    @property
-    def root(self) -> Path: ...
 
     @property
     def metadata_dir(self) -> Path: ...
@@ -75,6 +75,7 @@ def load_worker_metadata[MetadataT](
     if not isinstance(data, dict):
         return None
 
+    discard_retired_control_record_keys(data)
     lifecycle_data = {name: data.pop(name) for name in _LIFECYCLE_FIELD_NAMES if name in data}
     try:
         return metadata_type(**data, lifecycle=WorkerLifecycleState(**lifecycle_data))
@@ -86,21 +87,22 @@ def save_worker_metadata(
     paths: _WorkerStatePathsLike,
     metadata: _WorkerRecord,
     *,
-    ensure_root: bool = False,
+    create_only: bool = False,
     lock: Lock | None = None,
 ) -> None:
     """Persist one worker metadata dataclass to JSON as one flat object."""
-    if ensure_root:
-        paths.root.mkdir(parents=True, exist_ok=True)
     paths.metadata_dir.mkdir(parents=True, exist_ok=True)
 
     document = vars(metadata) | asdict(metadata.lifecycle)
     del document["lifecycle"]
     lock_context = nullcontext() if lock is None else lock
     with lock_context:
-        write_json_file_durable(
-            paths.metadata_file,
-            document,
-            strict_atomic_replace=True,
-            sort_keys=True,
-        )
+        # LEGACY_COMPAT: Startup adoption must never replace an existing Docker control record.
+        if create_only:
+            with (
+                open_directory_within_root(paths.metadata_dir) as directory_fd,
+                atomic_write_file_at(directory_fd, paths.metadata_file.name, replace=False) as output,
+            ):
+                output.write(json.dumps(document, sort_keys=True).encode("utf-8"))
+        else:
+            write_json_file_durable(paths.metadata_file, document, strict_atomic_replace=True, sort_keys=True)

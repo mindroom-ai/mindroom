@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import os
+import ssl
 import subprocess
 import sys
 import textwrap
@@ -18,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, Never
 
+import certifi
 import httpx
 import pytest
 import yaml
@@ -31,6 +33,7 @@ from mindroom.config.models import DefaultsConfig
 from mindroom.config.personal_agents import CreatedAgentEntry, GeneratedAgentEdits, PersonalAgentRoster
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import load_config
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.constants import (
     RuntimePaths,
@@ -42,6 +45,7 @@ from mindroom.constants import (
 )
 from mindroom.credentials.manager import CredentialsManager, sync_shared_credentials_to_worker
 from mindroom.orchestration.script_checks import script_check_launch_timeout_seconds
+from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.personal_agents import _append_personal_agent_roster_entry, _write_personal_agent_roster
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.runtime_env_policy import (
@@ -51,20 +55,22 @@ from mindroom.runtime_env_policy import (
 )
 from mindroom.script_runs.models import script_worker_key_for_run
 from mindroom.shared_directories.store import add_shared_directory_member, create_shared_directory
+from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
-    agent_state_root_path,
+    agent_scope_root_path,
     private_instance_scope_root_path,
     resolve_unscoped_worker_key,
     resolve_worker_key,
     subagent_worker_key,
+    thread_worker_key,
     worker_dir_name,
     worker_log_id,
     worker_root_path,
 )
 from mindroom.workers import progress as progress_module
-from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers import runtime as workers_runtime_module
+from mindroom.workers.backend import WorkerBackendShuttingDownError, WorkerStartTimeoutError
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.backends import docker_projection as docker_projection_module
 from mindroom.workers.backends.docker import (
@@ -88,11 +94,18 @@ from mindroom.workers.backends.docker_projection import (
 from mindroom.workers.backends.legacy_state_root_mounts import _remove_docker_workers_mounting_state_roots
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.compatibility import WorkerProtocolMismatch
-from mindroom.workers.models import WorkerLaunchConfig, WorkerReadyProgress, WorkerSpec, WorkerSshEndpoint
+from mindroom.workers.in_use import maintain_leased_workers, worker_call_in_flight
+from mindroom.workers.models import (
+    ConfiguredWorkerBackend,
+    WorkerLaunchConfig,
+    WorkerReadyProgress,
+    WorkerSpec,
+    WorkerSshEndpoint,
+)
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from mindroom.workers.runtime import _build_worker_launch_config, configured_primary_worker_manager_identity
-from mindroom.workspaces import resolve_agent_workspace_from_state_path, validate_local_copy_source_dir
-from tests.conftest import test_runtime_paths
+from mindroom.workspaces import resolve_agent_workspace_from_scope, validate_local_copy_source_dir
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 
@@ -100,6 +113,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from pydantic import BaseModel
+
+    from mindroom.workers.backend import WorkerBackend
+    from mindroom.workers.models import WorkerHandle
 
 _TEST_AUTH_TOKEN = "test-token"  # noqa: S105
 _ROTATED_AUTH_TOKEN = "rotated-token"  # noqa: S105
@@ -177,7 +193,7 @@ class _FakeContainer:
         self.reload()
 
     def remove(self, force: bool = True) -> None:
-        del force
+        assert force or self.status != "running"
         self.removed += 1
         self.status = "removed"
 
@@ -3255,7 +3271,7 @@ def test_worker_projection_allowlists_reference_live_fields(model: type[BaseMode
 def test_worker_config_data_error_for_a_malformed_tool_entry_omits_its_values() -> None:
     """A tool entry the worker projection cannot read fails without repeating the credential written into it."""
     with pytest.raises(ValueError, match="Tool entries must be") as exc_info:
-        worker_config_data({"agents": {"code": {"tools": [{"openbb": {}, "extra": "inline-secret-value"}]}}})
+        worker_config_data({"agents": {"code": {"tools": [{"yfinance": {}, "extra": "inline-secret-value"}]}}})
 
     assert "inline-secret-value" not in str(exc_info.value)
 
@@ -3418,31 +3434,149 @@ def _expire_docker_worker(tmp_path: Path, worker_key: str) -> None:
     metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
 
 
-def test_docker_cleanup_removes_an_expired_subagent_worker(
+def test_docker_cleanup_caps_only_subagent_worker_idle_timeout(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A subagent's own worker idle past the timeout is removed with its state, while its normal worker is stopped."""
-    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
+    """With a 24-hour general timeout, only the subagent worker expires after 30 minutes."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=24 * 60 * 60)
     base_key = "v1:t:user_agent:alice:watcher"
     subagent_key = subagent_worker_key(base_key, "d" * 32)
-    ordinary = backend.ensure_worker(_spec(backend, base_key, private_agent_names=frozenset()), now=0.0)
-    subagent = backend.ensure_worker(
-        _spec(backend, subagent_key, private_agent_names=frozenset(), state_scope_worker_key=base_key),
+    thread_key = thread_worker_key(base_key, "!room:example.test", "$thread")
+    handles = {
+        key: backend.ensure_worker(
+            _spec(
+                backend,
+                key,
+                private_agent_names=frozenset(),
+                state_scope_worker_key=None if key == base_key else base_key,
+            ),
+            now=0.0,
+        )
+        for key in (base_key, subagent_key, thread_key)
+    }
+
+    assert backend.cleanup_idle_workers(now=29 * 60) == []
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60)] == [subagent_key]
+    subagent = fake_client.containers.by_name[handles[subagent_key].worker_id]
+    assert (subagent.stopped, subagent.removed) == (1, 0)
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60 + 1)] == [subagent_key]
+    assert subagent.removed == 1
+    assert worker_root_path(tmp_path, subagent_key).exists() is False
+    assert all(fake_client.containers.by_name[handles[key].worker_id].stopped == 0 for key in (base_key, thread_key))
+
+
+@pytest.mark.parametrize("holder", ["call", "script", "connection"])
+def test_docker_maintenance_keeps_subagent_worker_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    holder: str,
+) -> None:
+    """The idle timeout starts again after the last refresh for each holder."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=24 * 60 * 60)
+    base_key = "v1:t:user_agent:alice:watcher"
+    worker_key = subagent_worker_key(base_key, "d" * 32)
+    handle = backend.ensure_worker(
+        _spec(backend, worker_key, private_agent_names=frozenset(), state_scope_worker_key=base_key),
         now=0.0,
     )
-    for key in (base_key, subagent_key):
+    container = fake_client.containers.by_name[handle.worker_id]
+
+    now = 31 * 60
+    monkeypatch.setattr(docker_backend_module, "time", SimpleNamespace(time=lambda: now))
+    script_running = holder == "script"
+
+    def touch_live_workers(manager: WorkerBackend) -> None:
+        if script_running:
+            manager.touch_worker(worker_key)
+
+    call = worker_call_in_flight(backend, worker_key) if holder == "call" else contextlib.nullcontext()
+    with call:
+        maintenance = maintain_leased_workers(
+            backend,
+            touch_live_workers=touch_live_workers,
+            held_worker_keys=frozenset({worker_key}) if holder == "connection" else frozenset(),
+        )
+        assert maintenance.cleaned == ()
+        assert container.status == "running"
+    script_running = False
+
+    now += 29 * 60
+    maintenance = maintain_leased_workers(backend, touch_live_workers=touch_live_workers, held_worker_keys=frozenset())
+    assert maintenance.cleaned == ()
+    assert container.status == "running"
+
+    now += 60
+    maintenance = maintain_leased_workers(backend, touch_live_workers=touch_live_workers, held_worker_keys=frozenset())
+    assert [worker.worker_key for worker in maintenance.cleaned] == [worker_key]
+    assert container.stopped == 1
+
+
+def test_docker_maintenance_aborts_if_refresh_of_in_flight_call_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Do not stop a worker with a stale idle timestamp after a failed refresh."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
+    worker_key = _TEST_UNSCOPED_WORKER_KEY
+    handle = backend.ensure_worker(_spec(backend, worker_key), now=0.0)
+    container = fake_client.containers.by_name[handle.worker_id]
+    monkeypatch.setattr(docker_backend_module, "time", SimpleNamespace(time=lambda: 61.0))
+
+    get_container = fake_client.containers.get
+    fail_next_inspect = True
+
+    def inspect(name: str) -> _FakeContainer:
+        nonlocal fail_next_inspect
+        if fail_next_inspect:
+            fail_next_inspect = False
+            msg = "temporary Docker API failure"
+            raise _FakeDockerError(msg)
+        return get_container(name)
+
+    monkeypatch.setattr(fake_client.containers, "get", inspect)
+
+    with (
+        worker_call_in_flight(backend, worker_key),
+        pytest.raises(WorkerBackendError, match="temporary Docker API failure"),
+    ):
+        maintain_leased_workers(backend, touch_live_workers=lambda _: None, held_worker_keys=frozenset())
+
+    assert container.stopped == 0
+    assert container.status == "running"
+
+
+@pytest.mark.parametrize("thread", [False, True], ids=["subagent", "thread"])
+def test_docker_cleanup_removes_an_expired_pinned_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    thread: bool,
+) -> None:
+    """A pinned worker idle past the timeout is removed with its state, while its normal worker is stopped."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
+    base_key = "v1:t:user_agent:alice:watcher"
+    pinned_key = (
+        thread_worker_key(base_key, "!room:example.test", "$thread")
+        if thread
+        else subagent_worker_key(base_key, "d" * 32)
+    )
+    ordinary = backend.ensure_worker(_spec(backend, base_key, private_agent_names=frozenset()), now=0.0)
+    pinned = backend.ensure_worker(
+        _spec(backend, pinned_key, private_agent_names=frozenset(), state_scope_worker_key=base_key),
+        now=0.0,
+    )
+    for key in (base_key, pinned_key):
         _expire_docker_worker(tmp_path, key)
 
     cleaned = backend.cleanup_idle_workers(now=100.0)
 
     # A running one is stopped like any idle worker first, and removed on the next pass.
-    assert {worker.worker_key for worker in cleaned} == {base_key, subagent_key}
-    assert fake_client.containers.by_name[subagent.worker_id].stopped == 1
-    assert fake_client.containers.by_name[subagent.worker_id].removed == 0
-    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=101.0)] == [subagent_key]
-    assert fake_client.containers.by_name[subagent.worker_id].removed == 1
-    assert worker_root_path(tmp_path, subagent_key).exists() is False
+    assert {worker.worker_key for worker in cleaned} == {base_key, pinned_key}
+    assert fake_client.containers.by_name[pinned.worker_id].stopped == 1
+    assert fake_client.containers.by_name[pinned.worker_id].removed == 0
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=101.0)] == [pinned_key]
+    assert fake_client.containers.by_name[pinned.worker_id].removed == 1
+    assert worker_root_path(tmp_path, pinned_key).exists() is False
     assert fake_client.containers.by_name[ordinary.worker_id].removed == 0
     assert fake_client.containers.by_name[ordinary.worker_id].stopped == 1
     assert [handle.worker_key for handle in backend.list_workers()] == [base_key]
@@ -3722,9 +3856,125 @@ def _move_control_record_into_mounted_root(storage_root: Path, worker_key: str, 
     control_metadata_path.parent.parent.rmdir()
 
 
+@pytest.mark.asyncio
+async def test_startup_adopts_docker_records_but_not_local_worker_records(tmp_path: Path) -> None:
+    """Sharing a workers directory does not make local worker metadata a retired Docker record."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    docker_key = "v1:default:unscoped:agent_a"
+    local_key = "v1:default:unscoped:agent_b"
+    explicit_non_docker_key = "v1:default:unscoped:agent_c"
+    for key, fields in (
+        (docker_key, {"backend_name": "docker", "container_name": "untrusted"}),
+        (local_key, {"backend_name": "local_sandbox_runner", "endpoint": "https://example.org"}),
+        (explicit_non_docker_key, {"backend_name": "local", "container_name": "untrusted"}),
+    ):
+        mounted = worker_root_path(root, key) / "metadata" / "worker.json"
+        mounted.parent.mkdir(parents=True)
+        mounted.write_text(json.dumps({"worker_key": key, **fields}), encoding="utf-8")
+
+    await prepare_runtime_storage(paths)
+
+    adopted = json.loads(_control_metadata_path(root, docker_key).read_bytes())
+    assert adopted["worker_key"] == docker_key
+    assert adopted["container_name"] != "untrusted"
+    assert not _control_metadata_path(root, local_key).parents[1].exists()
+    assert not _control_metadata_path(root, explicit_non_docker_key).parents[1].exists()
+
+
+@pytest.mark.asyncio
+async def test_startup_skips_corrupt_docker_records_and_adopts_healthy_peers(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Review the whole tree at startup even when mounted or control records cannot be decoded."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    healthy_key = "v1:default:unscoped:agent_a"
+    healthy = worker_root_path(root, healthy_key) / "metadata" / "worker.json"
+    healthy.parent.mkdir(parents=True)
+    healthy.write_text(json.dumps({"worker_key": healthy_key, "container_name": "untrusted"}), encoding="utf-8")
+    nested = b'{"worker_key":' + b"[" * 65536 + b"0" + b"]" * 65536 + b"}"
+    bad_records = {
+        worker_root_path(root, "v1:default:unscoped:agent_b") / "metadata" / "worker.json": nested,
+        worker_root_path(root, "v1:default:unscoped:agent_c") / "metadata" / "worker.json": (
+            b'{"worker_key":"\\ud800","container_name":"untrusted"}'
+        ),
+        worker_root_path(root, "v1:default:unscoped:agent_d") / "metadata" / "worker.json": b'{"worker_key":"\xff"}',
+        _control_metadata_path(root, "v1:default:unscoped:agent_e"): nested,
+    }
+    for path, record in bad_records.items():
+        path.parent.mkdir(parents=True)
+        path.write_bytes(record)
+
+    await prepare_runtime_storage(paths)
+
+    assert {path: path.read_bytes() for path in bad_records} == bad_records
+    adopted = json.loads(_control_metadata_path(root, healthy_key).read_bytes())
+    assert adopted["worker_key"] == healthy_key
+    assert adopted["container_name"] != "untrusted"
+    assert adopted["status"] == "idle"
+    assert sum("Skipping unreadable legacy Docker worker record" in msg for msg in caplog.messages) == 3
+    assert sum("Skipping unreadable Docker control record" in msg for msg in caplog.messages) == 1
+
+
+def test_docker_backend_checks_the_stamp_of_its_rebased_storage_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A standalone backend only rewrites existing control records at construction on an unstamped root."""
+    paths = test_runtime_paths(tmp_path)
+    finalize_storage_format(paths)
+    other_root = tmp_path / "rebased"
+    for root in (paths.storage_root, other_root):
+        control = _control_metadata_path(root, _TEST_UNSCOPED_WORKER_KEY)
+        control.parent.mkdir(parents=True)
+        control.write_text(json.dumps({"worker_key": _TEST_UNSCOPED_WORKER_KEY, "endpoint": "retired"}))
+        _backend(monkeypatch, tmp_path, runtime_paths=paths, storage_root=root)
+        assert ("endpoint" in json.loads(control.read_bytes())) == (root == paths.storage_root)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("mounted", [False, True], ids=["control", "mounted"])
+async def test_startup_withholds_stamp_for_inaccessible_docker_records(tmp_path: Path, *, mounted: bool) -> None:
+    """A record hidden by permissions must be retried before certifying an older volume."""
+    paths = test_runtime_paths(tmp_path)
+    root = paths.storage_root
+    key = _TEST_UNSCOPED_WORKER_KEY
+    control_record = _control_metadata_path(root, key)
+    record = worker_root_path(root, key) / "metadata" / "worker.json" if mounted else control_record
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"worker_key": key, "container_name": "legacy", "endpoint": "retired"}))
+    record.parent.chmod(0)
+    try:
+        blockers = await prepare_runtime_storage(paths)
+        assert any(blocker.startswith("docker_worker_metadata:") for blocker in blockers)
+        assert not finalize_storage_format(paths, blockers=blockers)[0].v2_converged
+    finally:
+        record.parent.chmod(0o700)
+
+    assert not await prepare_runtime_storage(paths)
+    assert "endpoint" not in json.loads(control_record.read_bytes())
+    assert finalize_storage_format(paths)[0].v2_converged
+
+
+@pytest.mark.parametrize(
+    "previously_stamped",
+    [
+        pytest.param(False, id="upgrade"),
+        pytest.param(
+            True,
+            id="previously-stamped",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions"),
+        ),
+    ],
+)
 def test_docker_backend_adopts_legacy_mounted_worker_records(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    previously_stamped: bool,
 ) -> None:
     """Workers recorded inside their mount before the upgrade stay managed, trusting only their digest-bound key."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
@@ -3737,6 +3987,16 @@ def test_docker_backend_adopts_legacy_mounted_worker_records(
         {"container_name": "synapse", "worker_id": "synapse", "status": "failed", "last_used_at": 1e12},
     )
     assert backend.list_workers() == []
+    if previously_stamped:
+        paths = runtime_paths_with_storage_root(test_runtime_paths(tmp_path), tmp_path)
+        mounted_record = worker_root_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY) / "metadata" / "worker.json"
+        mounted_record.parent.chmod(0)
+        try:
+            # The old adoption scan used lexists(), so it saw no record and let startup stamp the volume.
+            assert not os.path.lexists(mounted_record)
+            assert finalize_storage_format(paths)[0].v2_converged
+        finally:
+            mounted_record.parent.chmod(0o700)
 
     upgraded = _restart_backend(backend, tmp_path)
 
@@ -3761,12 +4021,16 @@ def test_docker_backend_adopts_legacy_mounted_worker_records(
     assert _control_metadata_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY).exists() is False
 
 
+@pytest.mark.parametrize("already_stamped", [False, True], ids=["upgrade", "previously-stamped"])
 def test_docker_backend_drops_retired_keys_from_old_control_records(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    already_stamped: bool,
 ) -> None:
     """A control record from the last release keeps its worker and history, and its old container is replaced once."""
-    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
+    paths = runtime_paths_with_storage_root(test_runtime_paths(tmp_path), tmp_path)
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, runtime_paths=paths)
     handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
     container = fake_client.containers.by_name[handle.worker_id]
     record_path = _control_metadata_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY)
@@ -3789,16 +4053,20 @@ def test_docker_backend_drops_retired_keys_from_old_control_records(
     unreadable_path = _control_metadata_path(tmp_path, "v1:default:unscoped:broken")
     unreadable_path.parent.mkdir(parents=True)
     unreadable_path.write_text("{malformed", encoding="utf-8")
+    if already_stamped:
+        # An older startup could overlook this record while its directory was inaccessible.
+        finalize_storage_format(paths)
 
     upgraded = _restart_backend(backend, tmp_path)
 
-    assert json.loads(record_path.read_text(encoding="utf-8")) == current_record
+    assert json.loads(record_path.read_text(encoding="utf-8")) == (old_record if already_stamped else current_record)
     assert unreadable_path.read_text(encoding="utf-8") == "{malformed"
     [listed] = upgraded.list_workers(now=20.0)
     assert (listed.worker_key, listed.created_at, listed.startup_count) == (_TEST_UNSCOPED_WORKER_KEY, 10.0, 3)
     monkeypatch.setattr(upgraded, "_wait_for_ready", lambda _container, **_kwargs: None)
     upgraded.ensure_worker(_spec(upgraded, _TEST_UNSCOPED_WORKER_KEY), now=30.0)
     upgraded.ensure_worker(_spec(upgraded, _TEST_UNSCOPED_WORKER_KEY), now=40.0)
+    assert "endpoint" not in json.loads(record_path.read_bytes())
     assert container.removed == 1
     assert len(fake_client.containers.run_calls) == 2
 
@@ -3818,11 +4086,12 @@ def test_docker_backend_skips_unverifiable_legacy_worker_records(
     _move_control_record_into_mounted_root(tmp_path, _TEST_UNSCOPED_WORKER_KEY, {})
     victim_record = worker_root_path(tmp_path, victim_key) / "metadata" / "worker.json"
     attacker_record = worker_root_path(tmp_path, _TEST_UNSCOPED_WORKER_KEY) / "metadata" / "worker.json"
+    released = victim_record.read_bytes()
     victim_record.unlink()
     if tampering == "foreign_key":
-        attacker_record.write_text(json.dumps({"worker_key": victim_key}), encoding="utf-8")
+        attacker_record.write_bytes(released)
     elif tampering == "symlinked_record":
-        victim_record.write_text(json.dumps({"worker_key": victim_key}), encoding="utf-8")
+        victim_record.write_bytes(released)
         attacker_record.unlink()
         attacker_record.symlink_to(victim_record)
     else:
@@ -4180,6 +4449,32 @@ def test_docker_worker_stale_image_failed_pull_keeps_compatibility_error(
     assert fake_client.images.pulls == [backend.config.image]
 
 
+@pytest.mark.parametrize("image_id", ["sha256:image-v2", None], ids=["pull-succeeds", "pull-fails"])
+def test_shutdown_during_stale_image_pull_leaves_the_container_for_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    image_id: str | None,
+) -> None:
+    """A pull finishing during shutdown must not stop or replace the stale container."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    _use_real_wait_for_ready(monkeypatch, backend)
+    _install_stale_health(monkeypatch)
+    fake_client.images.pull_image_id = image_id
+    pull = fake_client.images.pull
+
+    def pull_during_shutdown(name: str) -> _FakeImage:
+        backend.begin_shutdown()
+        return pull(name)
+
+    monkeypatch.setattr(fake_client.images, "pull", pull_during_shutdown)
+    with pytest.raises(WorkerBackendShuttingDownError, match="shutting down"):
+        backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=0.0)
+
+    assert fake_client.images.pulls == [backend.config.image]
+    [original] = fake_client.containers.created_containers
+    assert (original.stopped, original.removed) == (0, 0)
+
+
 def test_docker_worker_stale_replacement_is_not_retried(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4283,6 +4578,35 @@ def test_docker_worker_concurrent_tag_update_converges_each_ensure_on_the_pulled
     backend.ensure_worker(_spec(backend, recovering_key), now=1.0)
     backend.ensure_worker(_spec(backend, stale_reader_key), now=1.0)
     assert len(fake_client.containers.created_containers) == created_count
+
+
+def test_docker_worker_lookup_does_not_wait_for_another_cold_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A lookup of a ready worker must not inspect a worker still waiting for readiness."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
+    running = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=0.0)
+    starting_spec = _spec(backend, "v1:default:unscoped:research")
+    waiting_for_ready = threading.Event()
+    release_start = threading.Event()
+
+    def wait_for_ready(_container: _FakeContainer, **_kwargs: object) -> None:
+        waiting_for_ready.set()
+        assert release_start.wait(timeout=5.0)
+
+    monkeypatch.setattr(backend, "_wait_for_ready", wait_for_ready)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        start = executor.submit(backend.ensure_worker, starting_spec, now=1.0)
+        try:
+            assert waiting_for_ready.wait(timeout=5.0)
+            fake_client.containers.get_calls.clear()
+            query = executor.submit(backend.get_worker, running.worker_key, now=1.0)
+            assert query.result(timeout=1.0) == running
+            assert fake_client.containers.get_calls == [backend._container_name_for_worker(running.worker_key)]
+        finally:
+            release_start.set()
+        assert start.result(timeout=5.0).status == "ready"
 
 
 def test_docker_backend_cleanup_reaps_abandoned_failed_container(
@@ -4742,25 +5066,119 @@ def test_docker_backend_uses_distinct_container_names_for_different_storage_root
     assert first_client.containers.run_calls[0]["network"] != second_client.containers.run_calls[0]["network"]
 
 
+@pytest.mark.parametrize(
+    ("shutdown_path", "health_status"),
+    [
+        pytest.param("backend", 503, id="backend"),
+        pytest.param("primary-manager", 503, id="primary-manager"),
+        pytest.param("early-signal", 503, id="probe-503"),
+        pytest.param("early-signal", 200, id="probe-stale-200"),
+    ],
+)
+def test_shutdown_interrupts_docker_worker_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    shutdown_path: str,
+    health_status: int,
+) -> None:
+    """Wake a cold worker's readiness wait, release its real lease, and remove its container exactly once."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, ready_timeout_seconds=60.0)
+    _use_real_wait_for_ready(monkeypatch, backend)
+    waiting, release_probe, allow_ready = threading.Event(), threading.Event(), threading.Event()
+    fake_client.images.pull_image_id = "sha256:image-v2"
+    ready = httpx.Response(200, json={"status": "ok", "worker_protocol": WORKER_PROTOCOL_VERSION})
+    unready = httpx.Response(health_status, json={"status": "ok", "worker_protocol": WORKER_PROTOCOL_VERSION - 1})
+
+    def health(_url: str) -> httpx.Response:
+        if shutdown_path == "early-signal":
+            waiting.set()
+            assert release_probe.wait(timeout=5.0)
+        return ready if allow_ready.is_set() else unready
+
+    _install_health(monkeypatch, health)
+    monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 4.0)
+    monkeypatch.setattr(
+        backend._progress,
+        "start_reporter",
+        lambda _spec: SimpleNamespace(on_poll_tick=waiting.set, finish=lambda _error: None),
+    )
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    configured = ConfiguredWorkerBackend(signature=("docker",), cleanup_signature=("docker",), build=lambda _: backend)
+
+    def start_with_lease() -> WorkerHandle:
+        with workers_runtime_module._lease_primary_worker_manager(backend._runtime_paths, configured) as manager:
+            return manager.ensure_worker(spec)
+
+    workers_runtime_module.reset_primary_worker_manager()
+    try:
+        shutdown = (
+            backend.shutdown if shutdown_path == "backend" else workers_runtime_module.shutdown_primary_worker_manager
+        )
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            startup = executor.submit(start_with_lease)
+            try:
+                assert waiting.wait(timeout=5.0)
+                if shutdown_path == "early-signal":
+                    # Signal while healthz is in flight; shutdown must take precedence over its response.
+                    workers_runtime_module.begin_primary_worker_manager_shutdown()
+                    release_probe.set()
+                else:
+                    stopping = executor.submit(shutdown)
+                with pytest.raises(WorkerBackendError, match=r"^Docker worker backend is shutting down\.$"):
+                    startup.result(timeout=2.0)
+                if shutdown_path == "early-signal":
+                    stopping = executor.submit(shutdown)
+                stopping.result(timeout=2.0)
+            finally:
+                # Even a broken implementation must let the executor join instead of waiting the full ready timeout.
+                allow_ready.set()
+                release_probe.set()
+        assert fake_client.images.pulls == []
+        [container] = fake_client.containers.created_containers
+        assert (container.stopped, container.removed) == (0, 1)
+        [handle] = backend.list_workers()
+        assert handle.status == "idle"
+        with pytest.raises(WorkerBackendError, match="Docker worker backend is shutting down"):
+            backend.ensure_worker(spec)
+    finally:
+        workers_runtime_module.reset_primary_worker_manager()
+
+
 def test_docker_backend_shutdown_removes_running_containers_and_keeps_idle_metadata(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Backend shutdown should remove managed containers before the manager is discarded."""
+    """Shutdown joins concurrent container removals before removing the network, retaining idle metadata."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
-
-    handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
-    container = fake_client.containers.by_name[handle.worker_id]
+    keys = (_TEST_UNSCOPED_WORKER_KEY, "v1:default:unscoped:other")
+    handles = [backend.ensure_worker(_spec(backend, key), now=10.0) for key in keys]
+    containers = [fake_client.containers.by_name[handle.worker_id] for handle in handles]
     network = fake_client.networks.get(backend._worker_network_name())
+    removing = threading.Barrier(len(containers))
 
+    def coordinate(container: _FakeContainer) -> None:
+        remove = container.remove
+
+        def remove_together(*, force: bool) -> None:
+            removing.wait(timeout=3)
+            assert not network.removed
+            remove(force=force)
+
+        monkeypatch.setattr(container, "remove", remove_together)
+
+    for container in containers:
+        coordinate(container)
     backend.shutdown()
     backend.shutdown()  # Missing containers and networks are harmless.
 
-    assert container.removed == 1
+    assert [container.removed for container in containers] == [1, 1]
     assert network.removed
-    idle_handle = backend.list_workers(now=20.0)[0]
-    assert idle_handle.status == "idle"
-    assert idle_handle.failure_reason is None
+    assert {
+        handle.worker_key: (handle.status, handle.failure_reason) for handle in backend.list_workers(now=20.0)
+    } == dict.fromkeys(
+        keys,
+        ("idle", None),
+    )
 
 
 def test_docker_backend_shutdown_keeps_network_when_container_removal_fails(
@@ -4948,6 +5366,39 @@ def test_docker_worker_restarts_when_its_agent_knowledge_changes(
     projection_root = _projection_root(_volumes_by_source(fake_client.containers.run_calls[-1]["volumes"]))
     projected = yaml.safe_load((projection_root / "config.yaml").read_text(encoding="utf-8"))
     assert set(projected["knowledge_bases"]) == {"a", "b"}
+
+
+def test_docker_projection_rechecks_nested_assets_without_repeated_classification(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A ready check needs at most a walk and a fingerprint stat per leaf, even for a deep source."""
+    config_text, sources = _projected_config_fixture(tmp_path)
+    guide = sources["knowledge_root"] / "guide" / "nested" / "intro.md"
+    guide.parent.mkdir(parents=True)
+    guide.write_bytes(b"intro")
+    backend, _, _ = _backend(monkeypatch, tmp_path, config_text=config_text)
+    manager = backend._projection_manager
+    launch = _launch(backend._runtime_paths)
+    paths = local_worker_state_paths_for_root(tmp_path / "workers" / "worker")
+
+    initial = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
+    original_stat = Path.stat
+    checks = 0
+
+    def count_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        nonlocal checks
+        if path == guide:
+            checks += 1
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", count_stat)
+    reused = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY, materialize=False)
+    assert reused == initial
+    assert 1 <= checks <= 2
+    guide.write_bytes(b"second version")
+    rotated = manager._projected_config(paths, launch=launch, worker_key=_TEST_UNSCOPED_WORKER_KEY)
+    assert rotated.root != initial.root
 
 
 def test_docker_projection_leaves_the_shared_launch_config_data_unchanged(
@@ -5252,12 +5703,12 @@ models:
         process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
     )
     projected_runtime_config = load_config(projected_runtime_paths)
-    workspace = resolve_agent_workspace_from_state_path(
+    workspace = resolve_agent_workspace_from_scope(
         "alpha",
         projected_runtime_config,
         runtime_paths=projected_runtime_paths,
-        state_storage_path=tmp_path / "private-root",
-        use_state_storage_path=True,
+        scope_root=projected_runtime_paths.storage_root / "private-root",
+        use_private_scope=True,
         create=True,
     )
 
@@ -5456,8 +5907,8 @@ def test_docker_backend_projects_shared_agent_for_narrower_user_agent_worker(
     volumes = _volumes_by_source(fake_client.containers.run_calls[0]["volumes"])
     projected_config = yaml.safe_load((_projection_root(volumes) / "config.yaml").read_text(encoding="utf-8"))
     assert list(projected_config["agents"]) == ["alpha"]
-    assert str(agent_state_root_path(tmp_path, "alpha") / "workspace") in volumes
-    assert str(agent_state_root_path(tmp_path, "alpha")) not in volumes
+    assert str(agent_scope_root_path(tmp_path, "alpha") / "workspace") in volumes
+    assert str(agent_scope_root_path(tmp_path, "alpha")) not in volumes
 
 
 def test_docker_backend_precreates_nested_storage_mount_targets(
@@ -5558,7 +6009,9 @@ def test_docker_backend_never_mounts_a_missing_or_linked_private_workspace(
         "@alice:localhost",
     )
     ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id="@mallory:localhost")
-    (private_instance_scope_root_path(tmp_path, worker_key) / "alpha").symlink_to(
+    scope = private_instance_scope_root_path(tmp_path, worker_key)
+    scope.mkdir(parents=True, exist_ok=True)
+    (scope / "alpha").symlink_to(
         victim_workspace.parent,
         target_is_directory=True,
     )
@@ -6265,6 +6718,56 @@ def test_docker_backend_disambiguates_colliding_projected_knowledge_base_ids(
     assert (projected_knowledge_root / "docs-a" / "a.txt").read_text(encoding="utf-8") == "first\n"
     colliding_dir = next(path_name for path_name in projected_dirs if path_name != "docs-a")
     assert (projected_knowledge_root / colliding_dir / "b.txt").read_text(encoding="utf-8") == "second\n"
+
+
+def test_shutdown_during_cold_image_pull_starts_no_container(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A missing image pulled during shutdown must not start a new worker."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    _use_real_wait_for_ready(monkeypatch, backend)
+    del fake_client.images.by_name[backend.config.image]
+    fake_client.images.pull_image_id = "sha256:pulled-image"
+    pull = fake_client.images.pull
+
+    def pull_during_shutdown(name: str) -> _FakeImage:
+        backend.begin_shutdown()
+        return pull(name)
+
+    monkeypatch.setattr(fake_client.images, "pull", pull_during_shutdown)
+    with pytest.raises(WorkerBackendShuttingDownError, match="shutting down"):
+        backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=0.0)
+
+    assert fake_client.images.pulls == [backend.config.image]
+    assert fake_client.containers.created_containers == []
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["create", "restart"])
+def test_shutdown_during_mount_prep_starts_no_container(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    restart: bool,
+) -> None:
+    """Check for shutdown again after preparing binds for a new or stopped worker."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    container = None
+    if restart:
+        handle = backend.ensure_worker(spec, now=10.0)
+        container = fake_client.containers.by_name[handle.worker_id]
+        container.stop()
+
+    _use_real_wait_for_ready(monkeypatch, backend)
+    monkeypatch.setattr(
+        backend,
+        "_prepare_nested_storage_mount_targets",
+        lambda _paths, _mounts: backend.begin_shutdown(),
+    )
+    with pytest.raises(WorkerBackendShuttingDownError, match="shutting down"):
+        backend.ensure_worker(spec, now=20.0)
+
+    assert len(fake_client.containers.run_calls) == int(restart)
+    if container is not None:
+        assert container.started == 0
 
 
 def test_docker_backend_reuses_container_after_first_run_pulls_missing_image(
@@ -6975,6 +7478,23 @@ def test_docker_backend_reuses_cached_ready_worker_without_daemon_or_projection_
     )
 
 
+def test_shutdown_allows_cached_docker_workers_but_refuses_cold_starts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """In-flight work can still borrow its ready worker once the shutdown drain starts."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    ready = backend.ensure_worker(spec, now=10.0)
+
+    backend.begin_shutdown()
+
+    assert backend.ensure_worker(spec, now=11.0) == replace(ready, last_used_at=11.0)
+    with pytest.raises(WorkerBackendShuttingDownError, match="shutting down"):
+        backend.ensure_worker(replace(spec, worker_key="v1:default:unscoped:other"), now=11.0)
+    assert len(fake_client.containers.created_containers) == 1
+
+
 def test_docker_backend_ready_cache_respects_ttl_and_idle_timeout(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -7085,11 +7605,53 @@ def test_docker_backend_ready_cache_invalidates_on_launch_spec_mounts_and_ssh_ch
     assert len(user_client.containers.run_calls) == 2
 
 
+@pytest.mark.parametrize("container_status", ["running", "exited"])
+def test_docker_broken_answer_rechecks_worker_without_stopping_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    container_status: str,
+) -> None:
+    """Recheck health after a lost response, starting the container only if it exited."""
+    backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path)
+    _use_real_wait_for_ready(monkeypatch, backend)
+    health_reads: list[str] = []
+
+    def answer(url: str) -> httpx.Response:
+        health_reads.append(url)
+        return httpx.Response(200, json={"status": "ok", "worker_protocol": WORKER_PROTOCOL_VERSION})
+
+    _install_health(monkeypatch, answer)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    first = backend.ensure_worker(spec, now=10.0)
+    container = fake_client.containers.by_name[first.worker_id]
+    container.status = container_status
+    container.reload()
+    result = backend.record_failure(
+        spec.worker_key,
+        "answer broke off",
+        now=11.0,
+        startup_count=first.startup_count,
+        stop=False,
+    )
+
+    assert result.status == ("idle" if container_status == "exited" else "ready")
+    assert container.stopped == 0
+    assert len(health_reads) == 1
+
+    verified = backend.ensure_worker(spec, now=12.0)
+
+    restarts = int(container_status == "exited")
+    assert container.started == restarts
+    assert verified.startup_count == first.startup_count + restarts
+    assert health_reads == [health_reads[0]] * 2
+    assert container.stopped == 0
+
+
 def test_docker_backend_ready_cache_invalidates_on_lifecycle_transitions_and_credential_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Failure, idle cleanup, retirement, shutdown, and warm credential errors invalidate the cache; stale failures do not."""
+    """Failure, idle cleanup, retirement, and warm credential errors invalidate the cache; stale failures do not."""
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, idle_timeout_seconds=60.0)
     spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
     first = backend.ensure_worker(spec, now=10.0)
@@ -7123,13 +7685,6 @@ def test_docker_backend_ready_cache_invalidates_on_lifecycle_transitions_and_cre
     assert after_retire.startup_count == 1
     assert len(fake_client.containers.get_calls) >= 1
 
-    # shutdown invalidates cache.
-    backend.shutdown()
-    fake_client.containers.get_calls.clear()
-    after_shutdown = backend.ensure_worker(spec, now=93.0)
-    assert after_shutdown.startup_count == 2
-    assert len(fake_client.containers.get_calls) >= 1
-
     # Credential mirroring failure on cache hit invalidates cache, records failure, and forces restart next ensure.
     original_sync = sync_shared_credentials_to_worker
     failing = True
@@ -7151,7 +7706,7 @@ def test_docker_backend_ready_cache_invalidates_on_lifecycle_transitions_and_cre
     fake_client.containers.get_calls.clear()
     recovered = backend.ensure_worker(spec, now=95.0)
     assert recovered.status == "ready"
-    assert recovered.startup_count == 3
+    assert recovered.startup_count == after_retire.startup_count + 1
     assert len(fake_client.containers.get_calls) >= 1
 
 
@@ -7329,68 +7884,38 @@ def test_docker_backend_ready_cache_ttl_tradeoff_for_external_projected_asset_ed
     assert second_container.removed == 1
 
 
-def test_open_health_http_client_reuses_default_ssl_context_and_respects_monkeypatch(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Health checks cache default and stat-keyed SSL_CERT_FILE contexts, bypass SSL_CERT_DIR, and respect patches."""
-    import certifi  # noqa: PLC0415
-
-    docker_backend_module._cached_default_ssl_context.cache_clear()
-    created_contexts: list[object] = []
-    real_create_ssl_context = httpx.create_ssl_context
-
-    def _tracking_create_ssl_context(*, verify: bool = True) -> object:
-        assert verify is True
-        ctx = real_create_ssl_context(verify=True)
-        created_contexts.append(ctx)
-        return ctx
-
-    monkeypatch.setattr(httpx, "create_ssl_context", _tracking_create_ssl_context)
+def test_health_client_follows_the_current_ca_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Health checks share an unchanged CA bundle, load a replaced one, and honor SSL_CERT_FILE."""
+    old_root, new_root, operator_root = ssl.create_default_context(cafile=certifi.where()).get_ca_certs(
+        binary_form=True,
+    )[:3]
+    bundle = tmp_path / "default.pem"
+    bundle.write_text(ssl.DER_cert_to_PEM_cert(old_root))
+    monkeypatch.setattr(certifi, "where", lambda: str(bundle))
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
-    with (
-        docker_backend_module._open_health_http_client(timeout=5.0) as first,
-        docker_backend_module._open_health_http_client(timeout=5.0) as second,
-    ):
-        assert first._transport._pool._ssl_context is second._transport._pool._ssl_context
-    assert len(created_contexts) == 1
+    def client_context() -> ssl.SSLContext:
+        with docker_backend_module._open_health_http_client(timeout=5.0) as client:
+            return client._transport._pool._ssl_context
 
-    # Unchanged SSL_CERT_FILE reuses the cached SSLContext; replacing the file at the same path reloads it.
-    ca_bytes = Path(certifi.where()).read_bytes()
-    ca_file = tmp_path / "ca.pem"
-    ca_file.write_bytes(ca_bytes)
-    monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
-    with (
-        docker_backend_module._open_health_http_client(timeout=5.0) as file_first,
-        docker_backend_module._open_health_http_client(timeout=5.0) as file_second,
-    ):
-        assert file_first._transport._pool._ssl_context is file_second._transport._pool._ssl_context
-        assert file_first._transport._pool._ssl_context is not created_contexts[0]
-    assert len(created_contexts) == 2
+    original = client_context()
+    assert original.get_ca_certs(binary_form=True) == [old_root]
+    assert client_context() is original
 
-    rotated_ca = tmp_path / "ca-rotated.pem"
-    rotated_ca.write_bytes(ca_bytes + b"\n")
-    rotated_ca.replace(ca_file)
-    with (
-        docker_backend_module._open_health_http_client(timeout=5.0) as rotated_first,
-        docker_backend_module._open_health_http_client(timeout=5.0) as rotated_second,
-    ):
-        assert rotated_first._transport._pool._ssl_context is rotated_second._transport._pool._ssl_context
-        assert rotated_first._transport._pool._ssl_context is not created_contexts[1]
-    assert len(created_contexts) == 3
+    replacement = tmp_path / "replacement.pem"
+    replacement.write_text(ssl.DER_cert_to_PEM_cert(new_root))
+    replacement.replace(bundle)
+    assert client_context().get_ca_certs(binary_form=True) == [new_root]
 
-    # Setting SSL_CERT_DIR bypasses caching on every call.
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
-    with (
-        docker_backend_module._open_health_http_client(timeout=5.0) as dir_first,
-        docker_backend_module._open_health_http_client(timeout=5.0) as dir_second,
-    ):
-        assert dir_first._transport._pool._ssl_context is not dir_second._transport._pool._ssl_context
-    assert len(created_contexts) == 5
+    operator_bundle = tmp_path / "operator.pem"
+    operator_bundle.write_text(ssl.DER_cert_to_PEM_cert(operator_root))
+    monkeypatch.setenv("SSL_CERT_FILE", str(operator_bundle))
+    assert client_context().get_ca_certs(binary_form=True) == [operator_root]
 
+
+def test_health_client_passes_only_the_timeout_to_a_patched_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A replaced httpx.Client keeps its own TLS settings."""
     seen_kwargs: list[dict[str, object]] = []
 
     def _patched_client(**kwargs: object) -> contextlib.nullcontext[None]:
@@ -7401,4 +7926,3 @@ def test_open_health_http_client_reuses_default_ssl_context_and_respects_monkeyp
     with docker_backend_module._open_health_http_client(timeout=3.0):
         pass
     assert seen_kwargs == [{"timeout": 3.0}]
-    docker_backend_module._cached_default_ssl_context.cache_clear()

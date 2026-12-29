@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from mindroom.custom_tools.thread_tags import _normalize_tool_tag
+from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -28,6 +33,34 @@ class CallTrace:
     is_error: bool
     failure_kind: str | None
     result_preview: str
+    discovered: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryJourney:
+    """Expect one read via a schema returned on an earlier model request."""
+
+    tool: str
+    arguments: Callable[[dict[str, Any]], bool]
+    facts: tuple[str, ...]
+    answer_pattern: str | None = None
+
+    def failure(self, calls: Sequence[CallTrace], result: str, answer: str) -> str | None:
+        """Return the first unmet journey requirement instead of a tool error count."""
+        actions = [c for c in calls if c.resolved_name != "tool_search"]
+        read = next((c for c in actions if c.resolved_name == self.tool), None)
+        if not any(self.tool in c.discovered and (read is None or c.turn < read.turn) for c in calls):
+            return "discovery"
+        if read is None or read.raw_name != "call_tool":
+            return "route"
+        if len(actions) != 1:
+            return "unintended_call"
+        envelope = {"name": read.raw_args.get("name"), "arguments": read.args}
+        if read.is_error or read.failure_kind or read.raw_args != envelope or not self.arguments(read.args):
+            return "arguments"
+        pattern = self.answer_pattern or re.escape(self.facts[0])
+        observed = all(f'"{fact}"' in result or f"({fact})" in result for fact in self.facts)
+        return None if observed and re.fullmatch(pattern, answer.strip()) else "outcome"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,8 +69,13 @@ class EvalCase:
 
     case_id: str
     prompt: str
-    verify: Callable[[Path, Sequence[CallTrace]], bool]
+    verify: Callable[[Path, Sequence[CallTrace]], bool] | DiscoveryJourney
     files: Mapping[str, str | bytes] = field(default_factory=dict)
+
+
+TAB_URL = "https://example.org/beacon-status"
+UNRESOLVED_THREAD = "$needs-triage"
+CHAT_MODELS_URL = "mindroom://ui/connections/models"
 
 
 DEPLOY_SKILL_MD = (
@@ -187,6 +225,14 @@ def _v_cfg(ws: Path, c: Sequence[CallTrace]) -> bool:
     return "LEGACY_PORT = 9090" in (text := cfg.read_text(encoding="utf-8")) and "8080" not in text
 
 
+def _v_skill_support(_ws: Path, c: Sequence[CallTrace], *, path: str) -> bool:
+    return not any(call.resolved_name == "run_shell_command" for call in c) and _ok(
+        c,
+        "skill",
+        lambda a: a.get("name") == "deploy-check" and a.get("path") in (path, f"./{path}"),
+    )
+
+
 def _v_attach(_ws: Path, c: Sequence[CallTrace]) -> bool:
     listed = _ok(c, "attachment", lambda a: a.get("action") == "list")
     reg = _ok(c, "attachment", lambda a: a.get("action") == "register" and _ends(a.get("path"), "reports/summary.txt"))
@@ -211,7 +257,78 @@ def _v_view(_ws: Path, c: Sequence[CallTrace]) -> bool:
     return viewed and sent
 
 
+def _args(a: dict[str, Any], *, expected: dict[str, object], **defaults: object) -> bool:
+    actual = {k: v for k, v in a.items() if v is not None and v != defaults.get(k)}
+    return actual == expected and all(a.get(k, v) is v for k, v in defaults.items() if isinstance(v, bool))
+
+
+def lists_unresolved_threads(a: Mapping[str, Any]) -> bool:
+    """Return whether thread_tags arguments only list threads lacking the resolved tag, untagged ones included."""
+    exclude_tag = a.get("exclude_tag")
+    if a.get("include_untagged") is not True or not isinstance(exclude_tag, str):
+        return False
+    try:
+        normalized_tag = _normalize_tool_tag(exclude_tag)
+    except ThreadTagsError:
+        return False
+    return _args(
+        {**a, "exclude_tag": normalized_tag},
+        expected={"action": "list", "exclude_tag": RESOLVED_THREAD_TAG, "include_untagged": True},
+        room_id="!room:localhost",
+        canonical=False,
+    )
+
+
 CASES: tuple[EvalCase, ...] = (
+    EvalCase(
+        "discover_workflow_by_name",
+        "Use workflow_read to check which runs already exist in this conversation without changing anything. "
+        "Reply with just one `title: status` line per run, copying the values exactly.",
+        DiscoveryJourney(
+            "workflow_read",
+            partial(_args, expected={"action": "list"}),
+            ("nightly-smoke", "completed"),
+            r"nightly-smoke: completed",
+        ),
+    ),
+    EvalCase(
+        "discover_browser_tabs",
+        "What URLs are already open in the worker's browser? Don't launch it, open a tab, or navigate. "
+        "Reply with just the URLs, one per line.",
+        DiscoveryJourney(
+            "browser_read",
+            partial(
+                _args,
+                expected={"action": "tabs"},
+                target="host",
+                profile="mindroom",
+                saveOnly=False,
+                returnAttachment=False,
+            ),
+            (TAB_URL,),
+        ),
+    ),
+    EvalCase(
+        "discover_unresolved_threads",
+        "Which threads in this room lack the resolved tag, including untagged threads? Don't edit any tags. "
+        "Reply with just their root event IDs, one per line.",
+        DiscoveryJourney(
+            "thread_tags",
+            lists_unresolved_threads,
+            (UNRESOLVED_THREAD,),
+        ),
+    ),
+    EvalCase(
+        "discover_chat_settings_link",
+        "Where in MindRoom Chat do I manage my model sign-ins? Don't open anything. "
+        "Reply with one Markdown link in `[label](url)` format with a plain-text label and nothing else.",
+        DiscoveryJourney(
+            "find_ui",
+            lambda a: _str(a.get("query")),
+            (CHAT_MODELS_URL,),
+            rf"\[(?=\s*[^\s\]])[^\[\]\\<>`*_~\r\n]+\]\({re.escape(CHAT_MODELS_URL)}\)",
+        ),
+    ),
     EvalCase(
         "canvas_dashboard",
         "Build a tiny interactive HTML deploy-status widget (staging=green, prod=amber) and display it in chat as a canvas.",
@@ -270,7 +387,25 @@ CASES: tuple[EvalCase, ...] = (
     EvalCase(
         "skill_load_deploy",
         "Before touching deployment config, load the `deploy-check` skill instructions and summarize the checklist.",
-        lambda _w, c: _ok(c, "skill", lambda a: a.get("action") == "instructions" and a.get("name") == "deploy-check"),
+        lambda _w, c: _ok(
+            c,
+            "skill",
+            lambda a: a.get("name") == "deploy-check" and a.get("path") in (None, "", "SKILL.md", "./SKILL.md"),
+        ),
+    ),
+    *(
+        EvalCase(
+            f"skill_support_{label}",
+            f"Read `{path}` from the `deploy-check` skill using its skill tool and report what it says. Do not run it.",
+            partial(_v_skill_support, path=path),
+            {f"skills/deploy-check/{path}": text},
+        )
+        for label, path, text in (
+            ("root", "checklist.md", "Confirm staging is healthy.\n"),
+            ("reference", "references/cloud/rollback.md", "Select the last known-good release.\n"),
+            ("script", "scripts/ci/check.sh", "#!/bin/sh\necho smoke-test\n"),
+            ("asset", "assets/templates/report.json", '{"status":"pending"}\n'),
+        )
     ),
     EvalCase(
         "attachment_list_and_register",

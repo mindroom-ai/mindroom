@@ -8,7 +8,7 @@ and their stored connections are never changed.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.declarations import ToolMetadata
+    from mindroom.tool_system.tool_function import ToolFunction
 
 _GoogleService = Literal["gmail", "google_calendar", "google_drive", "google_docs", "google_sheets", "google_tasks"]
 _PROVIDERS = {
@@ -97,10 +98,11 @@ def _workspace_tool_factory(
     """Keep toolkit imports lazy, like the built-in tool registry."""
     assert provider.tool_config_service is not None
     tool_name = provider.tool_config_service
+    function_prefix = f"{prefix}_"
 
     def factory() -> type:
         assert metadata.factory is not None
-        base_class = metadata.factory()
+        base_class = cast("type[Toolkit]", metadata.factory())
 
         def initialize(toolkit: Toolkit, **kwargs: Any) -> None:  # noqa: ANN401
             # Deferred to keep plugin imports free of schema-generation dependencies at import time.
@@ -111,7 +113,12 @@ def _workspace_tool_factory(
 
             base_class.__init__(toolkit, **kwargs)
             toolkit.name = tool_name
-            rename_toolkit_functions(toolkit, {name: f"{prefix}_{name}" for name in toolkit_function_names(toolkit)})
+            aliases = {name: f"{function_prefix}{name}" for name in toolkit_function_names(toolkit)}
+            rename_toolkit_functions(toolkit, aliases)
+
+        def offered_function(toolkit: Toolkit, function: ToolFunction) -> ToolFunction:
+            offered = base_class.offered_function(toolkit, function)
+            return replace(offered, builtin_origin=(metadata.name, function.name.removeprefix(function_prefix)))
 
         def oauth_only_kwargs(_self: object, _kwargs: dict[str, Any]) -> bool:
             # A workspace-specific OAuth tool must never inherit global delegated auth.
@@ -122,6 +129,7 @@ def _workspace_tool_factory(
             (base_class,),
             {
                 "__init__": initialize,
+                "offered_function": offered_function,
                 "_oauth_provider": provider,
                 "_oauth_tool_name": provider.tool_config_service,
                 "_apply_runtime_original_auth_kwargs": oauth_only_kwargs,

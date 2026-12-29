@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
+
+from mindroom.postgres_utils import default_keepalive_kwargs
 
 from .offloading import ThreadOffload, settled
 from .schema import POSTGRES_DIALECT, SchemaDialect, render
@@ -40,16 +42,6 @@ _HOLD_SERVER_KEEPALIVES: tuple[LiteralString, ...] = (
     "SET tcp_keepalives_interval = 10",
     "SET tcp_keepalives_count = 3",
 )
-# Every connection's client side. A connection cut off without a reset fails
-# within a minute instead of blocking until TCP gives up, and the keepalive
-# traffic keeps a middlebox from expiring an idle connection.
-_CLIENT_KEEPALIVES: dict[str, Any] = {
-    "keepalives": 1,
-    "keepalives_idle": 30,
-    "keepalives_interval": 10,
-    "keepalives_count": 3,
-    "tcp_user_timeout": 60_000,
-}
 
 
 def _statement(sql: str) -> LiteralString:
@@ -83,6 +75,12 @@ class _PostgresTransaction:
         """Run one query and return every row."""
         self.cursor.execute(_statement(sql), tuple(params))
         return tuple(self.cursor.fetchall())
+
+    def fetchset(self, sql: str, params: Sequence[Any] = ()) -> frozenset[tuple[Any, ...]]:
+        """Use the same transaction with a tuple cursor for the duration of this query."""
+        with self.cursor.connection.cursor(row_factory=tuple_row) as cursor:
+            cursor.execute(_statement(sql), tuple(params))
+            return frozenset(cursor)
 
     def signal(self, value: object) -> None:
         """Record what this operation's commit tells in-process listeners."""
@@ -120,7 +118,6 @@ class PostgresBackend:
     # repr reaches logs and tracebacks without anyone choosing to print it.
     database_url: str = field(repr=False)
     _writer: psycopg.Connection[tuple[Any, ...]] = field(init=False, repr=False)
-    _recovery_reader: psycopg.Connection[tuple[Any, ...]] = field(init=False, repr=False)
     _writes: WriteQueue = field(init=False, repr=False)
     _readers: asyncio.Queue[psycopg.Connection[tuple[Any, ...]]] | None = field(default=None, init=False, repr=False)
     _pool: list[psycopg.Connection[tuple[Any, ...]]] = field(default_factory=list, init=False, repr=False)
@@ -129,13 +126,6 @@ class PostgresBackend:
     # the server releases the lock when the session ends.
     _hold: psycopg.Connection[tuple[Any, ...]] | None = field(default=None, init=False, repr=False)
     _offload: ThreadOffload = field(default_factory=ThreadOffload, init=False, repr=False)
-    _recovery_offload: ThreadOffload = field(
-        default_factory=lambda: ThreadOffload.serial(
-            thread_name_prefix="mindroom-event-journal-recovery",
-        ),
-        init=False,
-        repr=False,
-    )
 
     @classmethod
     def open(cls, database_url: str, *, publish: PublishSignals) -> PostgresBackend:
@@ -151,8 +141,7 @@ class PostgresBackend:
         except BaseException:
             backend._writer.close()
             raise
-        backend._pool = [backend._connect() for _ in range(_POOL_SIZE)]
-        backend._recovery_reader = backend._connect()
+        backend._pool = [backend._connect(read_only=True) for _ in range(_POOL_SIZE)]
         backend._writes = WriteQueue(
             apply=backend._apply_write,
             offload=backend._offload,
@@ -169,11 +158,16 @@ class PostgresBackend:
                 self._readers.put_nowait(connection)
         return self._readers
 
-    def _connect(self) -> psycopg.Connection[tuple[Any, ...]]:
+    def _connect(self, *, read_only: bool = False) -> psycopg.Connection[tuple[Any, ...]]:
         # The row factory is chosen per cursor rather than per connection: it
         # is the only place both psycopg and the type checker agree on the
         # resulting row type.
-        return psycopg.connect(self.database_url, autocommit=False, **_CLIENT_KEEPALIVES)
+        connection = psycopg.connect(self.database_url, autocommit=False, **default_keepalive_kwargs(self.database_url))
+        if read_only:
+            # Put both modes in every BEGIN, independent of the server or role defaults.
+            connection.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            connection.read_only = True
+        return connection
 
     def _create_schema(self) -> None:
         with self._writer.cursor(row_factory=dict_row) as cursor:
@@ -192,7 +186,9 @@ class PostgresBackend:
         return await self._writes.write(operation)
 
     def _apply_write(self, operations: list[Operation[Any]]) -> list[WriteOutcome]:
-        """Commit queued writes in one transaction, each in a savepoint so one that fails rolls back alone."""
+        """Commit queued writes together, using savepoints only when failures must be isolated."""
+        if len(operations) == 1:
+            return [self._apply_single(operations[0])]
         try:
             with self._writer.cursor(row_factory=dict_row) as cursor:
                 outcomes = [self._apply_one(cursor, operation) for operation in operations]
@@ -202,11 +198,36 @@ class PostgresBackend:
         self._writer.commit()
         return outcomes
 
+    def _apply_single(self, operation: Operation[Any]) -> WriteOutcome:
+        try:
+            with self._writer.cursor(row_factory=dict_row) as cursor:
+                transaction = _PostgresTransaction(cursor)
+                result = operation(transaction)
+        except Exception as error:
+            if self._writer.broken:
+                raise
+            self._writer.rollback()
+            return WriteOutcome(error=error)
+        except BaseException:
+            self._writer.rollback()
+            raise
+        # A callback can swallow a SQL error; COMMIT would silently roll back its writes.
+        if self._writer.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
+            self._writer.rollback()
+            return WriteOutcome(
+                error=psycopg.errors.InFailedSqlTransaction(
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                ),
+            )
+        self._writer.commit()
+        return WriteOutcome(result=result, signals=tuple(transaction.signals))
+
     def _apply_one(self, cursor: psycopg.Cursor[dict[str, Any]], operation: Operation[Any]) -> WriteOutcome:
         cursor.execute("SAVEPOINT journal_write")
         transaction = _PostgresTransaction(cursor)
         try:
             result = operation(transaction)
+            cursor.execute("RELEASE SAVEPOINT journal_write")
         except Exception as error:
             if self._writer.broken:
                 # The error took the connection, and the batch with it.
@@ -214,7 +235,6 @@ class PostgresBackend:
             cursor.execute("ROLLBACK TO SAVEPOINT journal_write")
             cursor.execute("RELEASE SAVEPOINT journal_write")
             return WriteOutcome(error=error)
-        cursor.execute("RELEASE SAVEPOINT journal_write")
         return WriteOutcome(result=result, signals=tuple(transaction.signals))
 
     async def read[T](self, operation: Operation[T]) -> T:
@@ -240,25 +260,14 @@ class PostgresBackend:
         finally:
             self._readers_queue().put_nowait(connection)
 
-    async def recovery_read[T](self, operation: Operation[T]) -> T:
-        """Run a committed-state handoff proof on its reserved reader."""
-        if self._writes.closed:
-            raise RuntimeError(CLOSED_MESSAGE)
-
-        def apply() -> T:
-            return self._apply_read(self._recovery_reader, operation)
-
-        return await self._recovery_offload.run(apply)
-
     @staticmethod
     def _apply_read[T](
         connection: psycopg.Connection[tuple[Any, ...]],
         operation: Operation[T],
     ) -> T:
-        """Run one read so all its statements see the snapshot its first one took, as READ COMMITTED does not."""
+        """Run one read in the connection's REPEATABLE READ, READ ONLY transaction."""
         try:
             with connection.cursor(row_factory=dict_row) as cursor:
-                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 return operation(_PostgresTransaction(cursor))
         finally:
             connection.rollback()
@@ -294,7 +303,7 @@ class PostgresBackend:
         key = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big", signed=True)
 
         def take() -> psycopg.Connection[tuple[Any, ...]] | None:
-            session = psycopg.connect(self.database_url, autocommit=True, **_CLIENT_KEEPALIVES)
+            session = psycopg.connect(self.database_url, autocommit=True, **default_keepalive_kwargs(self.database_url))
             try:
                 for statement in _HOLD_SERVER_KEEPALIVES:
                     session.execute(statement)
@@ -319,9 +328,7 @@ class PostgresBackend:
         readers could, but a lost connection is rare enough that the one restart path serves both.
         """
         session = self._hold
-        if session is None or any(
-            connection.broken for connection in (self._writer, self._recovery_reader, *self._pool)
-        ):
+        if session is None or any(connection.broken for connection in (self._writer, *self._pool)):
             return False
 
         def probe() -> bool:
@@ -337,17 +344,12 @@ class PostgresBackend:
         """Finish the teardown every close waiter shares; the hold goes last, once nothing can write."""
         await self._writes.stop()
         try:
-            await asyncio.gather(
-                self._offload.drain(),
-                self._recovery_offload.drain(),
-            )
+            await self._offload.drain()
             for connection in (self._writer, *self._pool):
                 await self._offload.run(connection.close)
-            await self._recovery_offload.run(self._recovery_reader.close)
             self._pool.clear()
         finally:
             self._offload.shutdown()
-            self._recovery_offload.shutdown()
             hold, self._hold = self._hold, None
             if hold is not None:
                 await asyncio.to_thread(hold.close)

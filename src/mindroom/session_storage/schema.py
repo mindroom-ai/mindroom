@@ -36,11 +36,11 @@ SESSION_COLUMNS = tuple(_SESSION_COLUMN_TYPES)
 _SESSION_COLUMN_SQL = ", ".join(f"{column} {column_type}" for column, column_type in _SESSION_COLUMN_TYPES.items())
 # The layout version ``<sessions>_log_meta`` records: 2 for storage v2, 3 once an agent's session rows name that agent
 # (``legacy_agent_session_owners``), 4 once the meta row names the database's owner and each session row holds its
-# state in a column of its own (``legacy_session_columns``), 5 once every delegation child its runs' metadata holds has
-# the current shape (``delegation.legacy_snapshots``), 6 once the paused runs earlier releases stored are rewritten
-# (``legacy_paused_runs``), 7 once each session row holds its owner's history state in one metadata value
-# (``legacy_scope_metadata``) and the usage ledger holds the usage each session's stored totals counted beyond it
-# (``legacy_usage_totals``), and 8 once each paused call is stored once, as its tool row (``legacy_run_requirements``).
+# state in a column of its own (``legacy_session_columns``), 5 for a rewrite of run metadata nothing reads any more, 6
+# once the paused runs earlier releases stored are rewritten (``legacy_paused_runs``), 7 once each session row holds its
+# owner's history state in one metadata value (``legacy_scope_metadata``) and the usage ledger holds the usage each
+# session's stored totals counted beyond it (``legacy_usage_totals``), and 8 once each paused call is stored once, as
+# its tool row (``legacy_run_requirements``).
 LOG_VERSION = 8
 # The first version whose meta row names the database's owner.
 OWNER_VERSION = 4
@@ -159,6 +159,7 @@ def _log_schema_sql(names: TableNames) -> tuple[str, ...]:
         "ord INTEGER NOT NULL, folded_by INTEGER, data TEXT NOT NULL, PRIMARY KEY (run_id, message_id))",
         # Serves reading a run's messages in order without a sort, which spills a large run to a temp file.
         index_sql(names.log_messages, "run_id", "ord"),
+        folded_messages_index_sql(names),
         # Rows of their own, so a save that adds a tool call writes that call alone rather than the run's whole list.
         f"CREATE TABLE IF NOT EXISTS {quote_identifier(names.log_tools)} ("
         f"run_id TEXT NOT NULL REFERENCES {runs}(run_id) ON DELETE CASCADE, ord INTEGER NOT NULL, "
@@ -215,8 +216,14 @@ def layout_version(connection: sqlite3.Connection, names: TableNames) -> int | N
 
 def meta_version(connection: sqlite3.Connection, names: TableNames) -> int:
     """Return the layout version the meta row of a database in the current layout records."""
-    (version,) = connection.execute(f"SELECT version FROM {quote_identifier(names.log_meta)} WHERE id = 1").fetchone()  # noqa: S608
-    return version
+    row = connection.execute(f"SELECT version FROM {quote_identifier(names.log_meta)} WHERE id = 1").fetchone()  # noqa: S608
+    if row is None:
+        msg = f"Conversation database meta row missing in {names.log_meta}"
+        raise ValueError(msg)
+    if not isinstance(row[0], int):
+        msg = f"Invalid conversation database version in {names.log_meta}"
+        raise ValueError(msg)  # noqa: TRY004 - malformed persisted data, not an argument type error
+    return row[0]
 
 
 def table_names(connection: sqlite3.Connection) -> set[str]:
@@ -251,6 +258,11 @@ def index_sql(table: str, *columns: str) -> str:
     return f"CREATE INDEX IF NOT EXISTS {name} ON {quote_identifier(table)} ({', '.join(columns)})"
 
 
+def folded_messages_index_sql(names: TableNames) -> str:
+    """Cover the checkpoint's folded-ID lookup without visiting a run's unfolded message rows."""
+    return index_sql(names.log_messages, "run_id", "message_id") + " WHERE folded_by IS NOT NULL"
+
+
 __all__ = [
     "LEDGER_TOTALS_VERSION",
     "LOG_VERSION",
@@ -260,6 +272,7 @@ __all__ = [
     "SESSION_COLUMNS",
     "TableNames",
     "create_log_schema",
+    "folded_messages_index_sql",
     "index_name",
     "index_sql",
     "is_current_layout",

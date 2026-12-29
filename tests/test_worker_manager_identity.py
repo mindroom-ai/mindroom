@@ -11,18 +11,18 @@ import pytest
 
 import mindroom.workers.runtime as workers_runtime_module
 from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerLaunchConfig, WorkerSpec
 from mindroom.workers.runtime import bind_worker_launch_config_source
 from tests.agent_tool_helpers import blocking_entrypoint
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

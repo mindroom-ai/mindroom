@@ -7,6 +7,7 @@ import html
 import json
 import shutil
 import sqlite3
+import threading
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -15,23 +16,30 @@ import pytest
 
 from mindroom import loop_hooks
 from mindroom import reply_lifecycle as rl
-from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, SendRequest, StopText
-from mindroom.ai import ai_response
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, ContinueText, LoopHooks, SendRequest, StopText
+from mindroom.agent_loop.output_limit import _EMPTY_OUTPUT_LIMIT_NOTICE
+from mindroom.agent_loop.run import resume_agent, run_agent
+from mindroom.ai import TurnResult, ai_response
+from mindroom.ai_policy import AIPolicyError
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
+from mindroom.history.request_messages import build_resume_request, scope_history_messages
 from mindroom.history.run_checkpoint import (
+    FAILED_TURN_NOTE,
     INTERRUPTED_CALL_RESULT,
     STOPPED_BY_USER_NOTE,
     checkpoint_hooks,
     is_recovered_run,
     link_response_event,
+    recover_failed_run,
     recover_interrupted_run,
     recover_interrupted_turn,
     save_run_checkpoint,
@@ -39,39 +47,64 @@ from mindroom.history.run_checkpoint import (
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
+from mindroom.llm.errors import (
+    QUOTA_EXHAUSTED,
+    STREAM_STALLED,
+    TRANSPORT_TIMEOUT,
+    AuthenticationFailed,
+    ContextWindowExceeded,
+    ModelOutputLimitError,
+    ModelSafeguardRefusal,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+)
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, is_continuation_notice
+from mindroom.llm.messages import (
+    CONTEXT_GAUGE_KEY,
+    MEDIA_FOLLOW_UP_TEXT,
+    Message,
+    is_continuation_notice,
+    is_media_follow_up,
+)
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.llm.usage import RunMetrics
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
+from mindroom.providers.gemini.wire import MediaRoute, format_contents
+from mindroom.providers.openai.responses_wire import ResponsesWire, responses_request_kwargs
+from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+)
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
+from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
-from tests.agent_loop.helpers import run_loop, spec
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_turn_context,
-    publish_hook_plugin,
-    runtime_paths_for,
-)
-from tests.delegation_helpers import ScriptedAgents, _runtime_paths, native_delegation_config, respond
+from tests.agent_loop.helpers import add, collect, context, gated, run_loop, spec, toolkit
+from tests.delegation_helpers import ScriptedAgents, _runtime_paths, inline_delegation_config, respond
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import compact_runs
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 from tests.scripted_agent_helpers import PROBE_TOOL, ProbeTools, registered_probe_tools, stored_runs
+from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
@@ -81,7 +114,8 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.store import SaveOutcome
+    from mindroom.session_storage.types import ConversationSession
 
 _SCOPE = HistoryScope(kind="agent", scope_id="general")
 _SESSION = "session-1"
@@ -115,7 +149,8 @@ async def _respond(
     scheduled_history_budget: ScheduledHistoryBudget | None = None,
     sinks: TurnSinks | None = None,
     owner_run: OwnerRun | None = None,
-) -> None:
+    recovered_model_calls: int = 0,
+) -> TurnResult:
     ctx = replace(
         make_turn_context(
             "general",
@@ -126,8 +161,9 @@ async def _respond(
         prompt=prompt,
         model_prompt=model_prompt,
         owner_run=owner_run,
+        recovered_model_calls=recovered_model_calls,
     )
-    await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
+    return await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
 
 
 def _thinking_call(call: dict[str, Any], *, signature: str) -> list[Any]:
@@ -206,6 +242,261 @@ def _wire(request: ModelRequest) -> list[str]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "native"),
+    [
+        (ProviderUnavailable("Gateway failure", provider="Synthetic", status_code=500), True),
+        (ProviderUnavailable("Stream stalled", provider="Synthetic", code=STREAM_STALLED), True),
+        (ProviderUnavailable("Transport timed out", provider="Synthetic", code=TRANSPORT_TIMEOUT), True),
+        (RateLimited("Slow down", provider="Synthetic"), True),
+        (TimeoutError("Timed out"), True),
+        (ModelOutputLimitError("Output limit reached"), True),
+        (ProviderUnavailable("Out of credit", provider="Synthetic", code=QUOTA_EXHAUSTED), False),
+        (ContextWindowExceeded("Too many tokens", provider="Synthetic"), False),
+        (AuthenticationFailed("Invalid credentials", provider="Synthetic"), False),
+        (ModelSafeguardRefusal(provider="Synthetic", usage=MessageMetrics()), False),
+        (AIPolicyError("chat", "Synthetic", (), frozenset(), None), False),
+        (ProviderError("Bad request", provider="Synthetic", status_code=400), False),
+        (RuntimeError("Internal error"), False),
+    ],
+    ids=lambda value: type(value).__name__ if isinstance(value, Exception) else None,
+)
+async def test_only_safe_failures_replay_native_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    *,
+    native: bool,
+) -> None:
+    """The reply still fails; safe failures preserve its signed wire prefix and bill each request once."""
+
+    async def fail() -> None:
+        raise error
+
+    config = _config(tmp_path)
+    model = ScriptedModel(
+        [
+            _thinking_call(tool_call("read_file", "read", path="a"), signature="test-signature"),
+            [TextDelta("Partial answer."), UsageReported(usage(11, 2)), Await(fail)],
+            answer("Follow-up."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    result = await _respond(config, sinks=TurnSinks(response_event_id=lambda: "$error-reply"))
+
+    assert result.stop_reason == "error"
+    assert result.failed is not None
+    assert result.failed.reply.error is error
+    metadata = result.run_metadata[AI_RUN_METADATA_KEY]
+    assert metadata["status"] == "error"
+    assert metadata["error"].get("kind")
+    run = _only_run(config)
+    assert (run.metadata or {})[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == "$error-reply"
+    assert is_recovered_run(run) is native
+    assert is_interrupted_replay_run(run) is not native
+    if not native:
+        return
+
+    assert (run.status, run.error, run.messages[-1].content) == (
+        RunStatus.completed,
+        None,
+        f"Partial answer.\n\n{FAILED_TURN_NOTE}",
+    )
+    assert [line.unredacted for line in utterances(run)] == ["Do the work", "Partial answer."]
+    assert utterances(run, agent_work=True)[-1].unredacted.endswith(FAILED_TURN_NOTE)
+    [ledger] = _usage_rows(tmp_path)
+    assert ledger["metrics"]["total_tokens"] == 28
+    assert [entry["metrics"]["total_tokens"] for entry in ledger["requests"]] == [13, 15]
+
+    await _respond(config, prompt="Continue", event_id="$next")
+    sent, replayed = _wire(model.requests[1]), _wire(model.requests[2])
+    assert "test-signature" in sent[1]
+    assert replayed[: len(sent)] == sent
+    assert [json.loads(turn)["role"] for turn in replayed] == ["user", "assistant", "user", "assistant", "user"]
+    assert FAILED_TURN_NOTE in replayed[-2]
+    gemini = MediaRoute(provider="gemini", upload=None)
+    sent_parts = await format_contents(model.requests[1].messages, gemini, server_tool_parts=False)
+    replayed_parts = await format_contents(model.requests[2].messages, gemini, server_tool_parts=False)
+    assert replayed_parts[: len(sent_parts)] == sent_parts
+    assert [turn["role"] for turn in replayed_parts] == ["user", "model", "user", "model", "user"]
+
+    async def redacted(event_ids: Collection[str]) -> dict[str, None]:
+        return {"$error-reply": None} if "$error-reply" in event_ids else {}
+
+    store = _store(config)
+    session = store.load_session(_SESSION)
+    assert session is not None
+    assert await remove_history_of_redacted_events(store, session, redacted) == ["$error-reply"]
+    assert store.get_run(run.run_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_limit", [6, 3], ids=["intact-window", "cut-at-media"])
+async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_media(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message_limit: int,
+) -> None:
+    """The next turn replays the mixed batch in order, or omits it if its calls are outside the window."""
+
+    def picture() -> ToolValue:
+        """Return an image with the tool result."""
+        image = Image(id=f"{VIEWED_IMAGE_ID_PREFIX}test", content=b"test image", format="png")
+        return ToolValue(content="Found it.", images=(image,))
+
+    async def fail() -> None:
+        msg = "Gateway failure"
+        raise ProviderUnavailable(msg, provider="Synthetic", status_code=500)
+
+    args = {"a": 2, "b": 3}
+    model = ScriptedModel(
+        [calls(tool_call("picture", "image"), tool_call("add", "approved", **args)), [Await(fail)], answer("OK.")],
+    )
+    config = _config(tmp_path)
+    config.agents["general"].num_history_messages = message_limit
+    install_model_providers(monkeypatch, {"default": model})
+    store = _store(config)
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    persist = persist_to(store, session)
+    agent = replace(spec(model, toolkit(picture), gated(add)), id="general")
+    _, paused = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="Find a picture and add two numbers.")],
+            ctx=context("mixed-batch"),
+            persist=persist,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert paused.status is RunStatus.paused
+    assert is_media_follow_up(paused.messages[-1])
+    approved = ApprovalCall(
+        "approved",
+        "add",
+        "general",
+        2**62,
+        decision=ApprovalDecision.APPROVED,
+        arguments_digest=approval_arguments_digest(args),
+    )
+
+    with pytest.raises(ProviderUnavailable, match="Gateway failure"):
+        await collect(
+            resume_agent(
+                agent,
+                paused,
+                build_resume_request(paused=paused.messages, summary=None, history=[]),
+                approved=(approved,),
+                denied={},
+                context=context,
+                hooks=NO_HOOKS,
+                persist=persist,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    resumed = model.requests[1].messages
+    assert resumed[-3].tool_call_id == "image"
+    assert is_media_follow_up(resumed[-2])
+    assert resumed[-1].tool_call_id == "approved"
+    assert recover_failed_run(store, session, paused.run_id, "$error-reply")
+    assert [message.role for message in _only_run(config).messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "user",
+        "tool",
+        "assistant",
+    ]
+
+    await _respond(config, prompt="Continue", event_id="$next")
+
+    request = model.requests[2]
+    items = responses_request_kwargs(
+        model_id="test-model",
+        request=request,
+        settings=ResponsesSettings(),
+        wire=ResponsesWire(route="openai", store=False, explicit_breakpoint=False, default_instructions=""),
+        provider="openai",
+    )["input"]
+    exchanges = [
+        (item["type"], item["call_id"])
+        for item in items
+        if item.get("type") in {"function_call", "function_call_output"}
+    ]
+    if message_limit == 3:
+        assert exchanges == []
+        assert [message.content for message in request.messages if message.from_history] == [FAILED_TURN_NOTE]
+    else:
+        assert [kind for kind, _ in exchanges] == [
+            "function_call",
+            "function_call",
+            "function_call_output",
+            "function_call_output",
+        ]
+        assert [call_id for _, call_id in exchanges[:2]] == [call_id for _, call_id in exchanges[2:]]
+        assert any(is_media_follow_up(message) for message in request.messages)
+        sent, replayed = _wire(model.requests[1]), _wire(request)
+        assert replayed[: len(sent)] == sent
+
+
+@pytest.mark.asyncio
+async def test_message_window_keeps_user_text_that_quotes_the_tool_media_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching the notice's text does not make a user prompt part of a tool batch."""
+    prompt = f"{MEDIA_FOLLOW_UP_TEXT}\n\nThis notice appeared on an unrelated image."
+    config = _config(tmp_path)
+    config.agents["general"].num_history_messages = 2
+    model = ScriptedModel([answer("Noted."), answer("OK.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    await _respond(config, prompt=prompt)
+    await _respond(config, prompt="Continue", event_id="$next")
+
+    assert [message.content for message in model.requests[1].messages if message.from_history] == [prompt, "Noted."]
+
+
+@pytest.mark.asyncio
+async def test_a_first_request_failure_without_accepted_work_still_uses_the_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial streamed text is not accepted work; the first request alone has no native prefix to keep."""
+
+    async def fail() -> None:
+        msg = "Gateway failure"
+        raise ProviderUnavailable(msg, provider="Synthetic", status_code=500)
+
+    config = _config(tmp_path)
+    model = ScriptedModel([[TextDelta("Partial answer."), UsageReported(usage(11, 2)), Await(fail)]])
+    install_model_providers(monkeypatch, {"default": model})
+    await _respond(config)
+
+    run = _only_run(config)
+    assert is_interrupted_replay_run(run)
+    assert not is_recovered_run(run)
+    assert run.content == f"Partial answer.\n\n{FAILED_TURN_NOTE}"
+
+
+def test_a_failed_team_run_is_never_recovered(tmp_path: Path) -> None:
+    """The team replay snapshot, not its leader's wire messages, owns its visible answer."""
+    config = _config(tmp_path)
+    store = _store(config)
+    session = new_scope_session(session_id=_SESSION, scope=HistoryScope(kind="team", scope_id="general"))
+    run = TeamRunRecord(
+        run_id="team-error",
+        team_id="general",
+        session_id=_SESSION,
+        status=RunStatus.error,
+        content="Work",
+    )
+    assert store.save_run(session, run, record_usage=False) == "written"
+    assert not recover_failed_run(store, session, run.run_id, "$error-reply")
+    assert store.get_run(run.run_id).status is RunStatus.error
+
+
+@pytest.mark.asyncio
 async def test_a_killed_turn_recovers_its_finished_calls_and_answers_the_one_in_flight(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -235,6 +526,125 @@ async def test_a_killed_turn_recovers_its_finished_calls_and_answers_the_one_in_
     # A second recovery finds nothing to do, and the turn stays in history.
     assert _recover(crashed) == [checkpoint.run_id]
     assert _only_run(crashed).messages == run.messages
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery keeps the finished call and sends its image after the batch's results."""
+
+    async def read_file(_self: ProbeTools, path: str) -> ToolValue:
+        """Read a picture."""
+        return ToolValue(content=f"contents of {path}", images=(Image(content=b"picture", mime_type="image/png"),))
+
+    monkeypatch.setattr(ProbeTools, "read_file", read_file)
+    config = _config(tmp_path)
+    model = ScriptedModel(
+        [calls(tool_call("read_file", "read", path="a"), tool_call("save_file", "save", file_name="b"))],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    turn = asyncio.create_task(_respond(config))
+    try:
+        store = _store(config)
+        async with asyncio.timeout(10):
+            await ProbeTools.running.wait()
+            while not (session := store.load_session(_SESSION)) or session.runs[0].messages[-1].role != "tool":  # noqa: ASYNC110 - the database commit is the signal
+                await asyncio.sleep(0.01)
+        assert not turn.done()
+        [checkpoint] = session.runs
+        assert checkpoint.status is RunStatus.cancelled
+        assert recover_interrupted_run(store, session, checkpoint)
+        messages = _only_run(config).messages
+        assert [(msg.tool_call_id, msg.content) for msg in messages if msg.role == "tool"] == [
+            ("read", "contents of a"),
+            ("save", INTERRUPTED_CALL_RESULT),
+        ]
+        assert checkpoint.messages[-1].images
+        assert not any(message.images for message in messages if message.role == "tool")
+        assert is_media_follow_up(messages[-1])
+        wire = format_claude_messages(
+            messages,
+            provider="anthropic",
+            append_trailing_user_message=False,
+            earlier_thinking=True,
+        )
+        assert any(block["type"] == "image" for block in wire.messages[-1]["content"])
+    finally:
+        turn.cancel()
+        with suppress(asyncio.CancelledError):
+            await turn
+
+
+@pytest.mark.asyncio
+async def test_parallel_results_keep_separate_checkpoints_during_a_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first write cannot see a sibling result that arrives after its snapshot."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE))
+    assert checkpoint is not None
+    loop = asyncio.get_running_loop()
+    writing, both_saved = asyncio.Event(), asyncio.Event()
+    second_finished = threading.Event()
+    results: list[list[str | None]] = []
+    media: list[Image] = []
+
+    async def read(name: str) -> str | ToolValue:
+        """Return the name when this call is ready."""
+        if name == "second":
+            await writing.wait()
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: second_finished.set())
+        if name == "last":
+            await both_saved.wait()
+        if name == "first":
+            return ToolValue(content=name, images=(Image(content=b"picture", mime_type="image/png"),))
+        return name
+
+    save_run = ConversationStore.save_run
+
+    def hold_write(
+        opened: ConversationStore,
+        session: ConversationSession,
+        run: AnyRunRecord,
+        *,
+        record_usage: bool,
+        state: dict[str, Any] | None = None,
+    ) -> SaveOutcome:
+        if len(results) == 1:
+            loop.call_soon_threadsafe(writing.set)
+            assert second_finished.wait(10)
+        outcome = save_run(opened, session, run, record_usage=record_usage, state=state)
+        stored = opened.get_run(run.run_id)
+        assert stored is not None
+        assert stored.tools is not None
+        results.append([execution.result for execution in stored.tools])
+        if len(results) == 2:
+            media.extend(image for message in stored.messages for image in message.images or ())
+        if len(results) == 3:
+            loop.call_soon_threadsafe(both_saved.set)
+        return outcome
+
+    monkeypatch.setattr(ConversationStore, "save_run", hold_write)
+    model = ScriptedModel(
+        [calls(*(tool_call("read", name, name=name) for name in ("first", "second", "last"))), answer("Done")],
+    )
+    async with asyncio.timeout(15):
+        await run_loop(
+            spec(model, toolkit(read)),
+            [Message(role="user", content="Start")],
+            hooks=LoopHooks(
+                before_dispatch=checkpoint.before_dispatch,
+                after_partial_dispatch=checkpoint.after_partial_dispatch,
+            ),
+        )
+    assert results == [[None, None, None], ["first", None, None], ["first", "second", None]]
+    assert [image.content for image in media] == [b"picture"]
 
 
 @pytest.mark.asyncio
@@ -296,7 +706,7 @@ async def test_a_replay_s_prompt_lists_the_recovered_calls_the_agent_s_history_l
     account = interrupted_attempt_model_prompt(
         "Do the work",
         span_kind=rl.SpanKind.REPLAY,
-        stopped_work=None,
+        stopped_work=(),
         recorded=(
             ToolTraceEntry(type="tool_call_completed", tool_name="read_file", result_preview="contents of a"),
             ToolTraceEntry(type="tool_call_started", tool_name="run_shell_command", args_preview="cmd=sleep 60"),
@@ -312,7 +722,8 @@ async def test_a_replay_s_prompt_lists_the_recovered_calls_the_agent_s_history_l
     prompt = html.unescape(str(request.messages[-1].content))
     assert 'The `read_file` tool finished with output preview "contents of a".' in prompt
     assert 'The `run_shell_command` tool was still running with input preview "cmd=sleep 60"' in prompt
-    assert "their effects stand: do not call a finished tool with side effects again" in prompt
+    assert "finished tool calls that succeeded stand: do not call a finished tool with side effects again" in prompt
+    assert "do not report it as succeeded unless verified" in prompt
 
 
 @pytest.mark.asyncio
@@ -439,7 +850,7 @@ async def test_a_run_that_continued_after_a_subagent_answered_keeps_checkpointin
     """Without tool jobs a parent pauses for its subagent and continues as a resumed leg, which checkpoints too."""
     paths = _runtime_paths(tmp_path)
     config = with_responder_access(
-        native_delegation_config(
+        inline_delegation_config(
             {
                 "leader": AgentConfig(display_name="Leader", delegate_to=["child"], tools=[PROBE_TOOL]),
                 "child": AgentConfig(display_name="Child"),
@@ -527,18 +938,113 @@ async def test_a_recovered_run_counts_the_usage_its_checkpoints_left_out(
 ) -> None:
     """A checkpoint records no usage; recovering the run records what its finished requests used, once."""
     await _crash_mid_call(tmp_path, monkeypatch, _crashing_turns())
-    crashed = _config(tmp_path / "crashed")
+    storage = tmp_path / "crashed"
+    crashed = _config(storage)
 
-    def recorded() -> list[int]:
-        with sqlite3.connect(tmp_path / "crashed/agents/general/sessions/general.db") as connection:
-            rows = connection.execute("SELECT usage_data FROM general_sessions_usage").fetchall()
-        return [json.loads(row[0])["metrics"]["total_tokens"] for row in rows]
+    assert _recorded_usage(storage) == []
+    assert _recover(crashed)
+    assert _recorded_usage(storage) == [30]
+    assert _recover(crashed)
+    assert _recorded_usage(storage) == [30]
 
-    assert recorded() == []
-    assert _recover(crashed)
-    assert recorded() == [30]
-    assert _recover(crashed)
-    assert recorded() == [30]
+
+@pytest.mark.asyncio
+async def test_empty_cutoff_checkpoints_spend_before_the_corrective_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hard stop during correction preserves the settled request's usage and budget, but no native history."""
+    reached = asyncio.Event()
+
+    async def wait_for_restart() -> None:
+        reached.set()
+        await asyncio.Event().wait()
+
+    metrics = usage(7, 11)
+    corrective = await _crash_mid_call(
+        tmp_path,
+        monkeypatch,
+        [
+            [TurnCompleted(message=Message(role="assistant", metrics=metrics), stop_reason="output_limit")],
+            [Await(wait_for_restart)],
+        ],
+        reached=reached,
+    )
+    assert corrective.messages[-1].content == _EMPTY_OUTPUT_LIMIT_NOTICE
+    storage = tmp_path / "crashed"
+    config = _config(storage)
+    store = _store(config)
+    [logged] = store.logged_runs(_SESSION)
+    checkpoint = logged.run
+    assert checkpoint.status is RunStatus.cancelled
+    assert [(message.role, message.content) for message in checkpoint.messages] == [("user", "Do the work")]
+    assert _usage_rows(storage) == []
+
+    recovered = recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=True)
+    assert recovered.attempts == [checkpoint.run_id]
+    assert recovered.model_calls == 1
+    assert recovered.usage[checkpoint.run_id].tokens.total_tokens == 18
+    assert _recorded_usage(storage) == [18]
+    assert _recover(config) == [checkpoint.run_id]
+    [ledger] = _usage_rows(storage)
+    assert [request["metrics"]["total_tokens"] for request in ledger["requests"]] == [18]
+    [after] = store.logged_runs(_SESSION)
+    assert after.seq == logged.seq
+    assert after.run.status is RunStatus.cancelled
+    assert not is_recovered_run(after.run)
+
+    config.agents["general"].max_model_calls_per_turn = 2
+    model = ScriptedModel([calls(tool_call("read_file", "read", path="a")), answer("Should not run")])
+    install_model_providers(monkeypatch, {"default": model})
+    resumed = await _respond(config, recovered_model_calls=recovered.model_calls)
+
+    assert (resumed.model_calls, resumed.stop_reason) == (2, "max_model_calls")
+    [request] = model.requests
+    assert [message.content for message in request.messages if message.role != "system"] == ["Do the work"]
+
+
+@pytest.mark.asyncio
+async def test_empty_checkpoint_recovery_keeps_provider_calls_without_reported_tokens(tmp_path: Path) -> None:
+    """An empty cutoff spends a provider call even when it produces no usage report or replayable work."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    call = ProviderCall(
+        provider_attempt_id="attempt-1",
+        provider="openai",
+        started_at=1,
+        duration_ms=25,
+        outcome="completed",
+        tokens=None,
+        cost_unknown=True,
+    )
+    checkpoint = RunRecord(
+        run_id="cutoff",
+        agent_id="general",
+        session_id=_SESSION,
+        metadata=build_matrix_run_metadata(_EVENT, []),
+        messages=[Message(role="user", content="Do the work")],
+        model_calls=1,
+        metrics=RunMetrics(),
+        provider_calls=[call],
+    )
+    await save_run_checkpoint(store, session, checkpoint)
+    assert _usage_rows(tmp_path) == []
+
+    for _ in range(2):
+        recovered = recover_interrupted_turn(store, _SESSION, _SCOPE, {_EVENT}, natively=True)
+        assert (recovered.attempts, recovered.model_calls) == ([checkpoint.run_id], 1)
+        assert store.run_provider_calls(_SESSION, recovered.attempts, include_members=False).value == (call,)
+        [ledger] = _usage_rows(tmp_path)
+        assert (ledger["metrics"], ledger["requests"]) == ({}, [])
+        [stored] = store.list_runs(_SESSION)
+        assert stored.status is RunStatus.cancelled
+        assert not scope_history_messages(
+            [stored],
+            scope=_SCOPE,
+            num_history_runs=None,
+            num_history_messages=None,
+            max_tool_calls_from_history=None,
+        )
 
 
 def _stored_attempt(run_id: str, status: RunStatus, continued: Sequence[str] = ()) -> RunRecord:
@@ -726,6 +1232,39 @@ def test_a_recovered_run_keeps_the_usage_of_a_cut_off_response(tmp_path: Path) -
     assert sum(request["metrics"]["total_tokens"] for request in requests) == 30
 
 
+@pytest.mark.parametrize("extra_context", [False, True], ids=["trailing-meter", "followed-by-context"])
+def test_recovered_run_keeps_its_trailing_meter_in_a_message_window(tmp_path: Path, *, extra_context: bool) -> None:
+    """Replay a dispatched meter after recovery, but not ordinary trailing turn context."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    run = _stored_attempt("cancelled", RunStatus.cancelled)
+    meter = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text="[meter] ctx ~1k/2k 50% | step 2", event="notice")
+    run.messages.append(meter)
+    expected_ids = [message.id for message in run.messages]
+    if extra_context:
+        run.messages.append(runtime_enrichment_message(key="memory", text="Transient detail.", event="notice"))
+    store.save_run(session, run, record_usage=True)
+
+    checkpoint = store.get_run(run.run_id)
+    assert checkpoint is not None
+    assert recover_interrupted_run(store, session, checkpoint)
+    recovered = store.get_run(run.run_id)
+    assert recovered is not None
+    assert is_recovered_run(recovered)
+    assert [message.id for message in recovered.messages] == [message.id for message in run.messages]
+
+    history = scope_history_messages(
+        [recovered],
+        scope=_SCOPE,
+        num_history_runs=None,
+        num_history_messages=50,
+        max_tool_calls_from_history=None,
+    )
+    assert [message.id for message in history] == expected_ids
+    assert history[-2].role == "tool"
+    assert history[-1].from_history
+
+
 def _hanging(reached: asyncio.Event) -> Await:
     """Return a scripted step at which a response sets ``reached`` and then keeps streaming nothing."""
 
@@ -793,11 +1332,16 @@ async def test_a_kill_during_a_goal_s_second_request_recovers_accepted_prose_and
     assert _recorded_usage(tmp_path / "crashed") == [15]
 
 
-def _recorded_usage(storage: Path) -> list[int]:
-    """Return the total tokens of each run the usage ledger of the agent stored under ``storage`` holds."""
-    with sqlite3.connect(storage / "agents/general/sessions/general.db") as connection:
+def _usage_rows(storage: Path) -> list[dict[str, Any]]:
+    """Return the usage ledger rows of the agent stored under ``storage``."""
+    with sqlite3.connect(storage / "agent_state/agents/general/sessions/general.db") as connection:
         rows = connection.execute("SELECT usage_data FROM general_sessions_usage").fetchall()
-    return [json.loads(row[0])["metrics"]["total_tokens"] for row in rows]
+    return [json.loads(data) for (data,) in rows]
+
+
+def _recorded_usage(storage: Path) -> list[int]:
+    """Return the total tokens of each run in the usage ledger."""
+    return [row["metrics"]["total_tokens"] for row in _usage_rows(storage)]
 
 
 @pytest.mark.asyncio

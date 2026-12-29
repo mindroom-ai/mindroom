@@ -32,11 +32,12 @@ from mindroom.usage.storage import (
     USAGE_KINDS,
     IndependentUsageKind,
     _message_request_snapshot,
-    request_usage,
     run_usage_snapshot,
 )
-from tests.conftest import delete_runs, persist_entity_accounts, persist_runs, seed_session_row, test_runtime_paths
 from tests.history_helpers import compact_runs
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import delete_runs, persist_runs, seed_session_row
 
 if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
@@ -339,7 +340,7 @@ def test_an_assistant_message_from_history_is_no_request_of_the_run() -> None:
         from_history=True,
     )
 
-    assert (request_usage(replayed), _message_request_snapshot(replayed)) == (None, None)
+    assert _message_request_snapshot(replayed) is None
 
 
 @pytest.mark.parametrize(
@@ -426,7 +427,7 @@ def test_legacy_dynamic_workflow_usage_row_is_preserved(tmp_path: Path) -> None:
         },
     )
     persist_entity_accounts(config, paths)
-    storage = create_agent_state_storage("planner", paths.storage_root / "agents" / "planner")
+    storage = create_agent_state_storage("planner", paths.storage_root / "agent_state" / "agents" / "planner")
     live_run = RunRecord(
         run_id="live-run-1",
         agent_id="planner",

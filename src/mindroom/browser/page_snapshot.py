@@ -129,6 +129,11 @@ class BrowserTabState:
         """Initialize the tab's lazy warm CDP session holder."""
         self.cdp_session = WarmCDPSession(self.page)
 
+    def mark_snapshot_truncated(self, revision: int) -> None:
+        """Disable diffing from a clipped or undelivered revision without discarding refs."""
+        if (baseline := self.snapshot_baseline) is not None and baseline.revision == revision:
+            self.snapshot_baseline = replace(baseline, truncated=True)
+
 
 def cached_tab_title(tab: BrowserTabState) -> str:
     """Return the last cached snapshot title for ``tab`` without touching the renderer."""
@@ -571,7 +576,7 @@ async def _capture_page_elements(
     depth: int,
     interactive_only: bool,
     selector: str | None,
-) -> tuple[str, str, tuple[SnapshotElement, ...], dict[str, weakref.ref[Frame]], str | None] | None:
+) -> tuple[str, str, tuple[SnapshotElement, ...], dict[str, weakref.ref[Frame]], str | None, bool] | None:
     try:
         cdp_snap = await capture_cdp_ax_snapshot(
             tab.page,
@@ -584,7 +589,7 @@ async def _capture_page_elements(
         if tab.active_dialog is not None:
             return None
         if not isinstance(cdp_snap, str):
-            return cdp_snap.url, cdp_snap.title, cdp_snap.elements, cdp_snap.frame_refs, None
+            return cdp_snap.url, cdp_snap.title, cdp_snap.elements, cdp_snap.frame_refs, None, cdp_snap.iframes_missing
         url, title, raw_elements = await _capture_dom_fallback(
             tab,
             limit=limit,
@@ -596,7 +601,7 @@ async def _capture_page_elements(
         if tab.active_dialog is not None:
             return None
         raise
-    return None if tab.active_dialog is not None else (url, title, raw_elements, {}, cdp_snap)
+    return None if tab.active_dialog is not None else (url, title, raw_elements, {}, cdp_snap, False)
 
 
 def _capture_active_dialog_snapshot(
@@ -660,8 +665,8 @@ async def capture_snapshot(
     )
     dialog_meta: dict[str, str] | None = None
     fallback_reason: str | None = None
+    iframes_missing = False
     is_diff = False
-    diff_baseline: SnapshotBaseline | None = None
     if (active := tab.active_dialog) is not None or captured is None:
         assert active is not None
         url, title, elements, snapshot_text, revision, dialog_meta = _capture_active_dialog_snapshot(
@@ -670,7 +675,7 @@ async def capture_snapshot(
             compact=bool(compact),
         )
     else:
-        url, title, raw_elements, frame_refs, fallback_reason = captured
+        url, title, raw_elements, frame_refs, fallback_reason, iframes_missing = captured
         diff_result = compute_snapshot_diff(
             tab.snapshot_baseline,
             url=url,
@@ -684,7 +689,7 @@ async def capture_snapshot(
             depth=resolved_depth,
             diff_enabled=diff,
         )
-        tab.snapshot_baseline = diff_baseline = diff_result.baseline
+        tab.snapshot_baseline = diff_result.baseline
         tab.refs = {el.ref: el.selector for el in diff_result.elements if el.selector is not None}
         tab.ref_targets = {
             el.ref: ResolvedRef.from_element(el, oopif_frame=frame_refs.get(el.frame_id or ""))
@@ -721,14 +726,16 @@ async def capture_snapshot(
         if fallback_reason != "size limit":
             warning += " A re-read may return the full tree."
         payload["warning"] = warning
+    elif iframes_missing:
+        payload["warning"] = "Some iframes could not be read and may be missing. A re-read may return them."
     if fmt == "aria":
         return {**payload, "elements": [el.to_aria_dict() for el in elements]}
     resolved_max_chars = _resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
     if resolved_max_chars is not None and len(snapshot_text) > resolved_max_chars:
         suffix = "\n…" if resolved_max_chars >= 2 else "…"
         snapshot_text = snapshot_text[: resolved_max_chars - len(suffix)].rstrip() + suffix
-        if diff_baseline is not None:
-            tab.snapshot_baseline = replace(diff_baseline, truncated=True)
+        if dialog_meta is None:
+            tab.mark_snapshot_truncated(revision)
     return {**payload, "snapshot": snapshot_text}
 
 

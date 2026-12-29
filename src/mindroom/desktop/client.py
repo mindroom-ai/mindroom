@@ -7,16 +7,20 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 from nio import AuthenticatedToDeviceEvent
 
 from mindroom.desktop.browser_contract import PARALLEL_EXPLICIT_TARGETS, parallel_browser_target
 from mindroom.desktop.protocol import (
+    DESKTOP_APP_ACTIONS,
     DESKTOP_BROWSER_ACTIONS,
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_CONTROL_ACTIONS,
+    DESKTOP_FILE_ACTIONS,
     DESKTOP_RESPONSE_EVENT_TYPE,
     DesktopCommand,
     DesktopProtocolError,
@@ -32,6 +36,11 @@ if TYPE_CHECKING:
     import nio
 
 
+# One sticky latch per logical MatrixRTC call, inherited even by queued and nested tool tasks. The
+# caller may stop sharing, but a delegation must never regain the unrestricted Olm route.
+screen_call: ContextVar[asyncio.Event | None] = ContextVar("screen_call", default=None)
+
+
 class DesktopRequestError(RuntimeError):
     """One remote desktop request failed before producing a valid result."""
 
@@ -43,19 +52,10 @@ class DesktopRequestError(RuntimeError):
 
 _HANDLE_ACTIONS = frozenset({"check_shell", "kill_shell"})
 _SHELL_CONCURRENT_ACTIONS = frozenset({"status", "request_status", "check_shell", "kill_shell"})
-_READ_ONLY_ACTIONS = frozenset(
-    {
-        "status",
-        "request_status",
-        "list_apps",
-        "get_app_state",
-        "wait_for",
-        "screenshot",
-        "browser_observe",
-        "list_folders",
-        "list_directory",
-        "read_file",
-    },
+_READ_ONLY_ACTIONS = (
+    frozenset({"status", "request_status", "list_apps"})
+    | ((DESKTOP_APP_ACTIONS | DESKTOP_BROWSER_ACTIONS) - DESKTOP_CONTROL_ACTIONS)
+    | DESKTOP_FILE_ACTIONS
 )
 
 
@@ -325,6 +325,10 @@ class DesktopResponseRouter:
         timeout_seconds: float,
     ) -> DesktopResponse:
         """Send one command and wait for its exact pinned response."""
+        fence = screen_call.get()
+        if fence and fence.is_set():
+            msg = "Ordinary desktop requests are disabled in a screen-sharing call. No command sent."
+            raise DesktopRequestError(msg)
         try:
             command = DesktopCommand.from_content(command.to_content())
         except DesktopProtocolError as exc:
@@ -357,17 +361,11 @@ class DesktopResponseRouter:
             try:
                 async with asyncio.timeout(timeout_seconds):
                     async with send_lock:
-                        client = self._client_ref()
-                        if client is None:
-                            msg = "Desktop Matrix client closed before the request could be sent."
-                            raise DesktopRequestError(msg)
-                        await send_encrypted_to_device(
-                            client,
-                            target,
-                            event_type=DESKTOP_COMMAND_EVENT_TYPE,
-                            content=command.to_content(),
-                        )
+                        await self._send_command(target, command, fence)
                     response = await future
+                    if fence and fence.is_set():
+                        msg = "Screen sharing started before the desktop reply. Check the computer; do not retry."
+                        raise DesktopRequestError(msg, request_id=command.request_id)
                     self._learn_capabilities(target, command, response)
                     return response
             except TimeoutError as exc:
@@ -376,13 +374,34 @@ class DesktopResponseRouter:
             except OlmToDeviceError as exc:
                 msg = (
                     f"Desktop delivery failed: {exc}. The action outcome is unknown; do not repeat automatically. "
-                    f"Query request_status with request_id={command.request_id!r}."
+                    "Follow the recovery instructions for the selected computer."
                 )
                 raise DesktopRequestError(msg, request_id=command.request_id) from exc
         finally:
             self._pending.pop(command.request_id, None)
             if not any(entry.target == target for entry in self._pending.values()):
                 self._send_locks.pop(target, None)
+
+    async def _send_command(
+        self,
+        target: PinnedMatrixDevice,
+        command: DesktopCommand,
+        fence: asyncio.Event | None,
+    ) -> None:
+        client = self._client_ref()
+        if client is None:
+            msg = "Desktop Matrix client closed before the request could be sent."
+            raise DesktopRequestError(msg)
+        # Also guard a call that started sharing during lock contention or an Olm retry.
+        send = send_encrypted_to_device
+        if fence:
+            send = partial(send, authorize=lambda: not fence.is_set())
+        await send(
+            client,
+            target,
+            event_type=DESKTOP_COMMAND_EVENT_TYPE,
+            content=command.to_content(),
+        )
 
     def on_to_device_event(self, event: nio.ToDeviceEvent) -> None:
         """Resolve a waiter only for a valid response from its exact pinned device."""
@@ -409,7 +428,6 @@ def _timeout_message(command: DesktopCommand, *, timeout_seconds: float) -> str:
     message = (
         f"Desktop device did not answer within {timeout_seconds:g} seconds. "
         "Ensure the local `mindroom desktop run` process is running; do not guess another command name or flags."
-        f" Query request_status with request_id={command.request_id!r} to recover the recorded outcome."
     )
     if command.action == "run_shell":
         return (
@@ -419,21 +437,13 @@ def _timeout_message(command: DesktopCommand, *, timeout_seconds: float) -> str:
     if command.action == "check_shell":
         return (
             f"{message} A finished handle's output is handed over only once, so do not call check_shell again "
-            "for this handle; call it again only if request_status reports not_found."
+            "for this handle unless its recorded outcome shows it was not found."
         )
     if command.action == "kill_shell":
-        return f"{message} The kill outcome is unknown; query request_status before deciding the next step."
+        return f"{message} The kill outcome is unknown."
     if command.action not in DESKTOP_CONTROL_ACTIONS:
         return message
-    recovery_action = (
-        "browser_read(action='tabs' or 'snapshot', target='desktop')"
-        if command.action in DESKTOP_BROWSER_ACTIONS
-        else "get_app_state"
-    )
-    return (
-        f"{message} The action outcome is unknown and it may have completed; do not repeat it automatically. "
-        f"Request {recovery_action} before deciding the next step."
-    )
+    return f"{message} The action outcome is unknown and it may have completed; do not repeat it automatically."
 
 
 _ROUTERS: weakref.WeakKeyDictionary[nio.AsyncClient, DesktopResponseRouter] = weakref.WeakKeyDictionary()
@@ -455,4 +465,5 @@ __all__ = [
     "DesktopResponseRouter",
     "DeviceCapabilities",
     "desktop_response_router",
+    "screen_call",
 ]

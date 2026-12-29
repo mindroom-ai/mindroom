@@ -19,16 +19,12 @@ from mindroom.message_target import MessageTarget
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
-from tests.conftest import (
-    bind_runtime_paths,
-    install_send_response_mock,
-    orchestrator_runtime_paths,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-)
 from tests.identity_helpers import entity_ids
 from tests.reply_span_helpers import reply_span
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.config_reload import orchestrator_runtime_paths
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_send_response_mock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

@@ -11,13 +11,15 @@
 
 Open source under Apache 2.0 · Any model, local or cloud · Self-host the whole stack
 
-[Website](https://mindroom.chat) · [Docs](https://docs.mindroom.chat) · [Showcase](https://docs.mindroom.chat/showcase/) · [MindRoom Chat](https://chat.mindroom.chat) · [Hosted](https://mindroom.chat/#hosted) · [Quick start](#quick-start)
+[Website](https://mindroom.chat) · [Docs](https://docs.mindroom.chat) · [Showcase](https://docs.mindroom.chat/showcase/) · [MindRoom Chat](https://chat.mindroom.chat) · [Quick start](#quick-start)
 
 [![PyPI](https://img.shields.io/pypi/v/mindroom)](https://pypi.org/project/mindroom/)
 [![Tests](https://img.shields.io/github/actions/workflow/status/mindroom-ai/mindroom/pytest.yml?label=tests)](https://github.com/mindroom-ai/mindroom/actions/workflows/pytest.yml)
 [![Docs](https://img.shields.io/badge/docs-mindroom.chat-blue)](https://docs.mindroom.chat)
 [![License](https://img.shields.io/github/license/mindroom-ai/mindroom)](https://github.com/mindroom-ai/mindroom/blob/main/LICENSE)
 [![Downloads](https://img.shields.io/pypi/dm/mindroom)](https://pypi.org/project/mindroom/)
+
+Supported by&ensp;<a href="https://allpurpose.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://allpurpose.com/brand/wordmark-light.svg" /><img src="https://allpurpose.com/brand/wordmark-primary-green-xtrabold.svg" alt="All Purpose" width="144" align="top" /></picture></a>
 
 </div>
 
@@ -45,8 +47,7 @@ brew install --cask mindroom-ai/tap/mindroom
 A native app that runs your agents on your Mac in the background, with one-click local models.
 Needs an Apple silicon Mac with macOS 14 or later.
 
-Chat with your agents on the [web](https://chat.mindroom.chat), on the [Mac](https://docs.mindroom.chat/installation/macos-app/), on [iPhone and iPad](https://apps.apple.com/us/app/mindroom-ai/id6760272172), and on Android (in beta).
-Rather not run it yourself? [Try hosted MindRoom](https://mindroom.chat/#hosted).
+Chat with your agents on the [web](https://chat.mindroom.chat), on the [Mac](https://docs.mindroom.chat/installation/macos-app/), on [iPhone and iPad](https://apps.apple.com/us/app/mindroom-ai/id6760272172), and on [Android](https://play.google.com/store/apps/details?id=com.mindroom_ai.app).
 See [Quick start](#quick-start) for every way to run it.
 
 ## See it in action
@@ -152,7 +153,7 @@ One-tap approval for the actions you choose, sandboxed code execution (on by def
 <td valign="top">
 
 **💬 [A chat app built for agents](https://docs.mindroom.chat/#a-chat-app-built-for-agents)**<br />
-MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android (in beta), so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.
+MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android, so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.
 
 </td>
 <td valign="top">
@@ -208,6 +209,7 @@ Bridges bring the same agents to Slack, Telegram, WhatsApp, and Discord, and an 
 **Run it anywhere**
 
 - **Works with other apps** — bridges bring the same agents to Slack, Telegram, WhatsApp, Discord, and email, an [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) serves them to LibreChat, Open WebUI, and other clients, and an [MCP gateway](https://docs.mindroom.chat/deployment/mcp-gateway/) shares their tools with Claude Code and Codex ([Bridges](https://docs.mindroom.chat/deployment/bridges/)).
+- **Headless Python** — run MindRoom agents and teams directly from Python without Matrix ([Headless Runs](https://docs.mindroom.chat/headless/)).
 - **Native macOS app** — runs your agents on your Mac in the background, with a menu bar companion and one-click local model setup ([macOS App](https://docs.mindroom.chat/installation/macos-app/)).
 - **Web dashboard** — create and configure agents, teams, models, tools, credentials, and knowledge bases by clicking instead of editing YAML; chat stays in your Matrix client.
 - **Plugins & hooks** — drop-in [plugins](https://docs.mindroom.chat/plugins/) add custom tools, skills, and OAuth providers, and a typed [event-hook system](https://docs.mindroom.chat/hooks/) (per-hook timeouts, fault isolation) lets them observe and transform messages; reload plugins at runtime with `/reload-plugins`.
@@ -382,9 +384,9 @@ Every command also works with `!` instead of `/` (`!help`), including in clients
 <!-- CODE:START -->
 <!-- import sys -->
 <!-- sys.path.insert(0, 'src') -->
-<!-- from mindroom.commands.parsing import _get_command_entries -->
-<!-- for entry in _get_command_entries(format_code=True): -->
-<!--     print(entry) -->
+<!-- from mindroom.commands.parsing import builtin_command_specs, format_command_entry -->
+<!-- for spec in builtin_command_specs(): -->
+<!--     print(format_command_entry(spec.syntax, spec.description, bullet="-")) -->
 <!-- CODE:END -->
 <!-- OUTPUT:START -->
 <!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
@@ -397,7 +399,7 @@ Every command also works with `!` instead of `/` (`!help`), including in clients
 - `/answer [id] <answer>` - Answer a question a workflow run asked you
 - `/workflows` - List this conversation's workflow runs and saved workflows
 - `/config <operation>` - Manage configuration
-- `/desktop [setup|status|confirm|rotate|disconnect]` - Manage your Desktop target
+- `/desktop [setup|status|list|confirm|rotate|rename|disconnect]` - Add computers with `setup`; `list` shows `pair:<ref>` selectors for `--computer <selector>` on `rotate`, `rename`, and `disconnect`
 - `/mode <agent> minimal|standard|show|reset` - Switch one agent between standard tools and a Bash-only interface
 - `/compact [agent_or_team]` - Compact context now, after any in-progress reply in this conversation
 - `/model [name|name@level|list|reset]` - Show or switch the model used in the current thread
@@ -408,6 +410,8 @@ Every command also works with `!` instead of `/` (`!help`), including in clients
 - `/encrypt [confirm]` - Enable end-to-end encryption for this room (irreversible, room admin only)
 - `/e2ee` - Show encryption diagnostics for this room
 - `/hi` - Show welcome message
+- `/now [<status> [45m|2h|1d]|clear]` - Tell your agents what you are up to for a while
+- `/goal <task>` - Start a persistent goal, or use /goal to inspect it
 
 <!-- OUTPUT:END -->
 
@@ -433,7 +437,7 @@ agents:
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
 
 knowledge_bases:
   engineering_docs:

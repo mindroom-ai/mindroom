@@ -67,6 +67,7 @@ class PromptSpec:
     instructions: tuple[str, ...]
     markdown: bool = False
     markdown_format: str = MARKDOWN_OUTPUT_FORMAT
+    meter_instructions: str | None = None
     tool_instructions: tuple[str, ...] = ()
     skills_block: str | None = None
     knowledge_block: str | None = None
@@ -106,6 +107,7 @@ def render_system_messages(spec: PromptSpec) -> tuple[Message, ...]:
             f"<your_role>\n{spec.role.strip()}\n</your_role>" if spec.role and spec.role.strip() else None,
             spec.markdown_format if spec.markdown else None,
             _render_instructions(spec.instructions) if spec.instructions else None,
+            spec.meter_instructions,
             *spec.tool_instructions,
             spec.skills_block,
             spec.knowledge_block,

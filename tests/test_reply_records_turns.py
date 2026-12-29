@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, BinaryIO
@@ -21,16 +22,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import (
-    COMPACTIONS_CONTENT_KEY,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
-    SKIP_MENTIONS_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.constants import SKIP_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
@@ -50,8 +42,18 @@ from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_frozen_outcome
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.mid_turn import MidTurnGate
 from mindroom.participation import ParticipationDecision
 from mindroom.reactive_triggers.matching import observed_room_message_denials
@@ -78,16 +80,15 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from mindroom.turn_store import SourcePreparation
 from tests.agent_tool_helpers import tool_policy
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    make_ingress_facts,
-    message_origin,
-    patch_response_runner_module,
-    unwrap_extracted_collaborator,
-)
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.journal_membership_helpers import admit_room_membership
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing, _plain_request, _target, streamed_answer
+from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts, message_origin
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -121,10 +122,11 @@ async def _streaming_bot(tmp_path: Path) -> AgentBot:
     assert await bot._reply_runtime.store.is_pending("$event")
     unique_room_send_responses(bot.client)
     streaming = bot.config.defaults.streaming
-    # Send every progress edit, so the write-ahead path runs on each chunk.
-    streaming.update_interval = 0.001
-    streaming.min_update_interval = 0.001
-    streaming.max_idle = 0.001
+    # Send a progress edit for every chunk: the throttle has no idle timer, so with any positive interval a chunk
+    # yielded just after an edit can wait for a later chunk that a stalled stream never sends.
+    streaming.update_interval = 0.0
+    streaming.min_update_interval = 0.0
+    streaming.max_idle = 0.0
     return bot
 
 
@@ -299,33 +301,6 @@ async def test_the_replys_settlement_alone_records_its_turn_answered(tmp_path: P
     assert record.completed
     assert record.response_event_id is None
     assert await bot._turn_store.is_handled(_target().room_id, "$event")
-
-
-async def test_an_answered_turn_is_ready_for_shutdown_from_its_reply_alone(tmp_path: Path) -> None:
-    """A turn whose reply finished and delivered every row is ready, with no ledger copy of its answer."""
-    bot = await _streaming_bot(tmp_path)
-    await _pending_turn(bot)
-    await _answer(bot, _plain_request(_target()), AsyncMock(return_value="A complete answer."))
-
-    record = await bot._turn_store.get_turn_record("$event")
-    assert record is not None
-    assert record.response_event_id is None
-    assert await bot._turn_store.response_recovery_ready(record)
-
-
-async def test_a_turn_whose_reply_still_owes_a_row_is_ready_for_shutdown(tmp_path: Path) -> None:
-    """Recovery sends the row a finished reply still owes, so its turn does not need this process."""
-    bot = await _streaming_bot(tmp_path)
-    await _pending_turn(bot)
-    flaky = _FlakyHomeserver(failures=1_000)
-    with patch("mindroom.delivery_gateway.send_frozen_outcome", new=flaky.send):
-        await _answer(bot, _plain_request(_target()), AsyncMock(return_value="A complete answer."))
-
-    reply = await _reply(bot)
-    assert await bot._reply_runtime.store.replies.has_unresolved_rows(reply.reply_id)
-    record = await bot._turn_store.get_turn_record("$event")
-    assert record is not None
-    assert await bot._turn_store.response_recovery_ready(record)
 
 
 async def test_stop_during_the_stream_cancels_the_reply_with_its_note(tmp_path: Path) -> None:
@@ -547,6 +522,7 @@ async def test_a_progress_edit_written_ahead_after_a_stop_commits_is_never_sent(
         yield "never"
 
     with (
+        patch.object(streaming_module, "time", wraps=time) as clock,
         patch.object(ReplyStore, "write_ahead", new=held_write_ahead),
         patch.object(reply_scope.ReplyRuntime, "write_ahead", new=recorded_permit),
         patch_response_runner_module(
@@ -555,6 +531,8 @@ async def test_a_progress_edit_written_ahead_after_a_stop_commits_is_never_sent(
             typing_indicator=_noop_typing,
         ),
     ):
+        # Exercise consecutive chunks at zero elapsed wall time without freezing asyncio.
+        clock.time.return_value = 1000.0
         response = asyncio.create_task(runner.generate_response(_plain_request(_target())))
         await asyncio.wait_for(hold.holding.wait(), timeout=5)
         reply = await _reply(bot)
@@ -1704,7 +1682,7 @@ async def test_a_suppressed_reply_settles_its_sources_through_its_records_alone(
 
 
 async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: Path) -> None:
-    """A silent schedule shows nothing until a before-response hook fails; then its failure is sent once."""
+    """A before-response hook keeps the silent draft private and its failure edits the pending parent."""
     bot = await _streaming_bot(tmp_path)
     hooks = unwrap_extracted_collaborator(bot._delivery_gateway).deps.response_hooks
     request = _plain_request(_target())
@@ -1722,16 +1700,24 @@ async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: 
         ),
     )
 
-    with patch.object(hooks, "apply_before_response", new=AsyncMock(side_effect=RuntimeError("hook down"))):
+    with patch.object(hooks, "apply_before_response", side_effect=RuntimeError("hook down")) as broken:
         await _answer(bot, silent, AsyncMock(return_value="Hidden."))
 
     reply = await _reply(bot)
     assert reply.state is rl.ReplyState.FAILED
     assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.FAILED]
-    assert _sent_bodies(bot) == ["Response failed. Please retry."]
-    [sent] = bot.client.room_send.await_args_list
-    assert sent.kwargs["message_type"] == "m.room.message"
-    assert sent.kwargs["content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
+    broken.assert_awaited_once()
+    pending, error = [
+        sent.kwargs["content"]
+        for sent in bot.client.room_send.await_args_list
+        if sent.kwargs["message_type"] == "m.room.message"
+    ]
+    assert pending["body"] == "Thinking..."
+    assert pending[STREAM_STATUS_KEY] == STREAM_STATUS_PENDING
+    assert error["m.new_content"]["body"] == "Response failed. Please retry."
+    assert error["m.new_content"][STREAM_STATUS_KEY] == STREAM_STATUS_ERROR
+    assert error["m.relates_to"] == {"rel_type": "m.replace", "event_id": reply.event_id}
+    assert error["m.new_content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
     assert not await bot._reply_runtime.store.is_pending("$event")
 
 
@@ -2115,12 +2101,14 @@ async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tm
         sender = entity_ids(restarted.config, restarted.runtime_paths)["general"].full_id
         assert sender == restarted.client.user_id
         # The actual matcher watch_room calls for include_bots=True, on the latest visible replacement.
-        assert observed_room_message_denials(
+        observed = observed_room_message_denials(
             sender,
             replacement,
             config=restarted.config,
             runtime_paths=restarted.runtime_paths,
-        ) == (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
+        )
+        assert observed.denied == frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY})
+        assert not observed.no_tools
         assert [call.args[1] for call in restarted.client.room_redact.await_args_list] == [left.stop_button_event_id]
         assert not await restarted._reply_runtime.store.is_pending("$event")
     finally:
@@ -2300,9 +2288,9 @@ async def _stopped_in_a_tool(bot: AgentBot, *, runs: bool = True) -> asyncio.Tas
     return response
 
 
-def _last_trace_types(bot: AgentBot) -> list[str]:
+def _last_trace_events(bot: AgentBot) -> list[dict[str, object]]:
     content = bot.client.room_send.await_args_list[-1].kwargs["content"]
-    return [event["type"] for event in content.get("m.new_content", content)["io.mindroom.tool_trace"]["events"]]
+    return content.get("m.new_content", content)[TOOL_TRACE_CONTENT_KEY]["events"]
 
 
 @pytest.mark.parametrize("runs", [True, False])
@@ -2336,10 +2324,17 @@ async def test_a_replay_no_longer_shows_the_call_its_stopped_attempt_left_runnin
         account = prompt.split('<item key="interrupted_attempt" cache_policy="volatile">\n', 1)[1]
         assert ("The `counter` tool was still running" in account) is runs
         assert "The `counter` tool finished" not in account
+        assert "their effects stand" not in account
+        assert ("do not report it as succeeded unless verified" in account) is runs
         assert _sent_bodies(restarted)[-1] == (
             f"🔧 `counter` [1]\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
         )
-        assert _last_trace_types(restarted) == ["tool_call_completed"]
+        [event] = _last_trace_events(restarted)
+        assert event["type"] == "tool_call_completed"
+        assert event["is_error"] is True
+        assert event["result_preview"] == "Interrupted before returning a result; outcome unknown."
+        recorded = await restarted._reply_runtime.reply_tool_calls((await _reply(restarted)).reply_id)
+        assert [entry.type for entry in recorded] == (["tool_call_started"] if runs else [])
     finally:
         response.cancel()
         with suppress(asyncio.CancelledError):
@@ -2358,7 +2353,111 @@ async def test_a_stop_during_a_tool_call_no_longer_shows_it_as_running(tmp_path:
     await asyncio.wait_for(response, timeout=5)
 
     assert _sent_bodies(bot)[-1] == "🔧 `counter` [1]\n\n**[Response cancelled by user]**"
-    assert _last_trace_types(bot) == ["tool_call_completed"]
+    [event] = _last_trace_events(bot)
+    assert event["type"] == "tool_call_completed"
+    assert event["is_error"] is True
+
+
+async def test_a_provider_tool_call_keeps_its_id_in_the_reply_cards_and_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real start and completion events carry the same provider ID as the span's durable tool call."""
+    call_id = "provider-save-id"
+    model = ScriptedModel([calls(tool_call("save_file", call_id, file_name="report.txt")), answer("Saved.")])
+    install_model_providers(monkeypatch, {"default": model})
+    finish = asyncio.Event()
+
+    with (
+        registered_probe_tools() as probe,
+        patch_response_runner_module(should_use_streaming=AsyncMock(return_value=True), typing_indicator=_noop_typing),
+    ):
+
+        async def finish_tool() -> str:
+            probe.running.set()
+            await finish.wait()
+            return "Saved the report."
+
+        monkeypatch.setattr(probe, "_keep_running", staticmethod(finish_tool))
+        bot = await _streaming_bot(tmp_path)
+        bot.config.agents["general"].tools = [PROBE_TOOL]
+        bot.config.background_tool_jobs.enabled = False
+        runner = unwrap_extracted_collaborator(bot._response_runner)
+        response = asyncio.create_task(runner.generate_response(_plain_request(_target())))
+        try:
+            await asyncio.wait_for(probe.running.wait(), timeout=5)
+            await asyncio.wait_for(_wait_until_sent(bot, "🔧 `save_file` [1] ⏳"), timeout=5)
+            reply = await _reply(bot)
+            _, (pending,) = render_body(decode_presentation(reply.possibly_shown or reply.presentation))
+            (started,) = await bot._reply_runtime.reply_tool_calls(reply.reply_id)
+            assert pending.type == started.type == "tool_call_started"
+            assert pending.tool_call_id == started.tool_call_id == call_id
+
+            finish.set()
+            assert await asyncio.wait_for(response, timeout=5) == Owned()
+            [card] = _last_trace_events(bot)
+            (completed,) = await bot._reply_runtime.reply_tool_calls(reply.reply_id)
+            assert card["type"] == completed.type == "tool_call_completed"
+            assert card["tool_call_id"] == completed.tool_call_id == pending.tool_call_id
+        finally:
+            response.cancel()
+            with suppress(asyncio.CancelledError):
+                await response
+
+
+@pytest.mark.parametrize("ending", ["replay", "stop", "owed_stop"])
+@pytest.mark.parametrize("completed", [True, False], ids=["completed-with-no-output", "unconfirmed"])
+async def test_stale_pending_card_resolves_to_its_durable_tool_outcome(
+    tmp_path: Path,
+    ending: str,
+    completed: bool,
+) -> None:
+    """A tool can complete durably before its completion edit ever reaches Matrix."""
+    old = await _streaming_bot(tmp_path)
+    response = await _stopped_in_a_tool(old, runs=False)
+    try:
+        reply = await _reply(old)
+        assert reply.event_id is not None
+        assert _last_trace_events(old)[0]["type"] == "tool_call_started"
+        await old._reply_runtime.store.replies.record_tool_call(
+            span_id=reply.last_span_id,
+            call_id="call-1",
+            entry_json=reply_scope._entry_json(
+                ToolTraceEntry(
+                    type="tool_call_completed" if completed else "tool_call_started",
+                    tool_name="counter",
+                    tool_call_id="call-1",
+                ),
+            ),
+            now_ns=1,
+        )
+        owner = old
+        if ending != "stop":
+            owner = _bot(tmp_path)
+            unique_room_send_responses(owner.client)
+            await owner._take_over_replies()
+        if ending == "replay":
+            await _replayed_body(owner, response)
+        else:
+            await _pending_turn(owner)
+            assert await owner._user_stop_reconciler.finalize(reply.event_id, 7, room_id=_target().room_id)
+            if ending == "stop":
+                await asyncio.wait_for(response, timeout=5)
+            assert await owner._delivery_gateway.settle_reply_debt(reply.reply_id)
+
+        [event] = _last_trace_events(owner)
+        assert event["type"] == "tool_call_completed"
+        assert "⏳" not in _sent_bodies(owner)[-1]
+        if completed:
+            assert "is_error" not in event
+            assert "result_preview" not in event
+        else:
+            assert event["is_error"] is True
+            assert event["result_preview"] == "Interrupted before returning a result; outcome unknown."
+    finally:
+        response.cancel()
+        with suppress(asyncio.CancelledError):
+            await response
 
 
 async def test_a_replay_of_an_attempt_that_showed_only_its_placeholder_is_warned_its_work_is_unknown(
@@ -2379,6 +2478,7 @@ async def test_a_replay_of_an_attempt_that_showed_only_its_placeholder_is_warned
         account = prompt.split('<item key="interrupted_attempt" cache_policy="volatile">\n', 1)[1]
         assert account.startswith("A previous attempt at replying to the current message was interrupted")
         assert "what that attempt did is unknown" in account
+        assert "do not report any unconfirmed action as succeeded unless verified" in account
         assert _sent_bodies(restarted)[-1] == "The complete report."
     finally:
         response.cancel()
@@ -2687,7 +2787,7 @@ async def test_a_prompt_deleted_before_the_model_runs_removes_its_placeholder(tm
             return SourcePreparation(surviving=("$event",))
         await bot.journal_principal().admit(
             _inbound_event(room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+            projected_event(room_id, redaction),
         )
         return SourcePreparation(invalid=("$event",))
 
@@ -2731,7 +2831,7 @@ async def test_deleting_the_prompt_mid_stream_removes_its_reply(tmp_path: Path) 
     assert isinstance(redaction, nio.RedactionEvent)
     await bot.journal_principal().admit(
         _inbound_event(room.room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-        _projected_event(room.room_id, redaction, EventKind.REDACTION, self_sender=room.own_user_id),
+        projected_event(room.room_id, redaction),
     )
     runner = unwrap_extracted_collaborator(bot._response_runner)
     with patch.object(runner.deps.logger, "error") as logged_error:
@@ -3112,7 +3212,7 @@ async def test_terminal_driving_edit_redaction_during_preparation_settles_withou
         button_id = shown
         await bot.journal_principal().admit(
             _inbound_event(room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+            projected_event(room_id, redaction),
         )
         return SourcePreparation(invalid=("$edit",))
 

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import backend.routes.provisioner as prov
 import backend.services.provisioner_service as prov_service
+import pytest
 from fastapi.testclient import TestClient
 from main import app
 
@@ -20,6 +21,7 @@ def test_start_requires_auth() -> None:
     assert r.status_code == 401
 
 
+@pytest.mark.usefixtures("byok_start_db")
 def test_start_ok_with_valid_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start route succeeds when provisioner auth is accepted."""
     # Set expected API key before client creation

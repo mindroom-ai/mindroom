@@ -95,8 +95,18 @@ describe('InstancePage', () => {
 
     expect(await screen.findByRole('button', { name: 'Open billing' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Start Instance/ })).not.toBeInTheDocument()
-    expect(screen.getByText('Instance is stopped. Add or restore billing to start it again.')).toBeInTheDocument()
+    expect(screen.getByText('Instance is stopped. Check whether you can restore billing to start it again.')).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Members' })).toBeInTheDocument()
+  })
+
+  it('does not promise recovery after teardown on an ended plan', async () => {
+    ;(useSubscription as jest.Mock).mockReturnValue({ subscription: { tier: 'hobby', stripe_subscription_ended: true }, loading: false })
+    ;(listInstances as jest.Mock).mockResolvedValue({ instances: [{ ...instanceWithMissingSubdomain, status: 'deprovisioned' }] })
+
+    render(<InstancePage />)
+
+    expect(await screen.findByText('Instance has been removed.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Open billing' })).toBeInTheDocument()
   })
 
   it('offers reprovisioning a deprovisioned instance while the plan runs', async () => {
@@ -110,14 +120,14 @@ describe('InstancePage', () => {
     expect(screen.queryByRole('heading', { name: 'Members' })).not.toBeInTheDocument()
   })
 
-  it('asks an account without a plan to choose one', async () => {
+  it('points an account without a plan to billing', async () => {
     ;(useSubscription as jest.Mock).mockReturnValue({ subscription: { tier: 'free', can_run_instances: false, stripe_subscription_ended: true }, loading: false })
     ;(listInstances as jest.Mock).mockResolvedValue({ instances: [] })
 
     render(<InstancePage />)
 
-    expect(await screen.findByRole('button', { name: 'Choose a plan' })).toBeInTheDocument()
-    expect(screen.getByText(/Choose a plan to run a hosted instance\./)).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'View billing' })).toBeInTheDocument()
+    expect(screen.getByText(/A subscription is required to run a hosted instance\./)).toBeInTheDocument()
   })
 
   it('does not stringify a missing subdomain in instance details or support mailto body', async () => {

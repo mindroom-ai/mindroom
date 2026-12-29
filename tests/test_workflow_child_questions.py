@@ -14,8 +14,8 @@ from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.answers import answer_question
 from mindroom.workflow_runs.models import WorkflowNodeState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.workflow_helpers import WorkflowStack, workflow_stack
 
 if TYPE_CHECKING:
@@ -152,21 +152,33 @@ async def test_child_question_waits_while_another_lane_keeps_running(stack: Work
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("posted", [True, False], ids=["posted", "retry-before-replay"])
 async def test_child_question_unanswered_across_a_restart_is_asked_once(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    posted: bool,
 ) -> None:
     """Restarting while a child waits in ask_user continues the child without posting a second card."""
+    room = stack.room
+    assert room is not None
+    room.refuse_sends = not posted
     stack.child_script(
         calls(tool_call("ask_user", "q1", question="Which branch?")),
         answer("unexpected"),
     )
     await stack.submit("@0", "agent", {"prompt": "x"}, meta={"name": "worker"})
-    await stack.until(lambda: bool(_open_ask_nodes(stack)))
-    assert len(_card_posts(stack)) == 1
+    if posted:
+        await stack.until(lambda: bool(_open_ask_nodes(stack)))
+    else:
+        await stack.until(lambda: any(node.kind == "ask" for node in stack.store.nodes(stack.run_id)))
+    assert len(_card_posts(stack)) == int(posted)
 
     # Restart MindRoom while the question is still unanswered.
     stack = await stack.restart()
+    room.refuse_sends = False
+    await stack.views.show(stack.run_id)
+    assert len(_card_posts(stack)) == 1
     monkeypatch.setattr(engine_module, "RECHECK_SECONDS", 0.05)
     monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
     stack.script_agents(monkeypatch)

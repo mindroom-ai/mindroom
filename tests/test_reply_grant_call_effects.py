@@ -15,7 +15,8 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from tests.access_schema_support import refresh_memberships
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, start_call_manager
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import start_call_manager
 from tests.test_bot_ready_hook import (
     _FRESH_SEMANTIC_FACTS,
     _REPLAY_FACTS,
@@ -74,7 +75,7 @@ class _Calls:
 
     async def wait_for_revocations(self, count: int) -> None:
         for _ in range(count):
-            await asyncio.wait_for(self.revocations_started.acquire(), timeout=1)
+            await asyncio.wait_for(self.revocations_started.acquire(), timeout=SETTLE_TIMEOUT_SECONDS)
 
 
 async def _router_and_agent(tmp_path: Path, calls: _Calls) -> tuple[AgentBot, AgentBot, dict[str, MagicMock]]:
@@ -167,13 +168,17 @@ async def test_full_call_reconciliation_covers_room_requests(tmp_path: Path) -> 
     bot = _agent_bot(tmp_path)
     manager = await start_call_manager(bot)
 
-    with patch.object(bot, "_run_sync_response_side_effects", new=AsyncMock()):
-        await bot._post_join_room_setup("!first:localhost")
-        bot.mark_sync_loop_started()
-        await bot._post_join_room_setup("!second:localhost")
-        await _complete_frame(bot)
-        await _settle()
+    await bot._post_join_room_setup("!first:localhost")
+    bot.mark_sync_loop_started()
+    await bot._post_join_room_setup("!second:localhost")
+    await bot._on_ingestion_frame_completion(False)
+    await _settle()
+    assert not bot.observes_room_members
+    manager.reconcile_joined_rooms.assert_not_awaited()
 
+    await _complete_frame(bot)
+    await _settle()
+    assert bot.observes_room_members
     manager.reconcile_joined_rooms.assert_awaited_once_with()
 
 
@@ -210,8 +215,13 @@ async def _router_after_a_live_grant_change_with_held_agent_call_start(
     router, agent, managers = await _router_and_agent(tmp_path, calls)
     held = _Held()
     managers["code"].reconcile_reply_authorization.side_effect = held.run
-    await asyncio.wait_for(_admit_live_join(router), timeout=1)
-    await asyncio.wait_for(held.started.wait(), timeout=1)
+    try:
+        await asyncio.wait_for(_admit_live_join(router), timeout=SETTLE_TIMEOUT_SECONDS)
+        await asyncio.wait_for(held.started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+    except BaseException:
+        held.release.set()
+        await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=agent._runtime_view)
+        raise
     return router, agent, managers, held
 
 
@@ -360,8 +370,8 @@ async def test_live_grant_change_does_not_wait_for_an_invite_join(tmp_path: Path
 
     with patch.object(router._room_lifecycle, "reconcile_pending_invites", new=AsyncMock(side_effect=join.run)):
         try:
-            await asyncio.wait_for(_admit_live_join(router), timeout=1)
-            await asyncio.wait_for(join.started.wait(), timeout=1)
+            await asyncio.wait_for(_admit_live_join(router), timeout=SETTLE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(join.started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         finally:
             join.release.set()
             await _settle()

@@ -1,29 +1,33 @@
 """Live progress text that a running tool call reports to whatever owns the call.
 
 A dispatched call and a background job mask the latest report before showing it in live reply frames and job
-summaries, respectively; a sandbox runner forwards it to the primary. Reports reach tool code through the call's
-context, which tool offloading copies into its threads; a thread a tool starts itself must capture
-``report_tool_progress`` from that context.
+summaries, respectively; a sandbox runner forwards it to the primary. Reports are retained whole within the
+redaction scan budget and withheld above it. The listener is bound to the call's context, which tool offloading
+copies into its threads; a thread a tool starts itself must capture ``report_tool_progress`` from that context.
 A call reports structured facts about its result, such as a command's exit status, the same way.
 """
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import asyncio
+import threading
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.redaction import redact_sensitive_text
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator
 
 __all__ = [
     "OUTPUT_WRITE_STARTED",
     "OUTPUT_WRITE_TRACKING_HEADER",
-    "cap_progress",
-    "cap_report",
+    "LatestProgress",
+    "append_bounded_text",
+    "display_progress",
     "note_tool_output_write",
     "output_write_tracking_headers",
     "report_tool_metadata",
@@ -36,14 +40,8 @@ __all__ = [
     "track_tool_output_writes",
 ]
 
-# Enough for the last screenful of output, small enough to show in every job summary.
-_MAX_PROGRESS_CHARS = 2000
 # A live reply shows this much of a running call's output.
 _SHOWN_PROGRESS_CHARS = 1000
-# Leave 6,000 characters of lookbehind for job progress and 7,000 for live replies.
-# Keep the window bounded: a secret name that ends its line hides everything after it until it scrolls out.
-_REPORT_WINDOW_CHARS = 8000
-
 _REPORTER: ContextVar[Callable[[str], None] | None] = ContextVar("tool_progress_reporter", default=None)
 _RESULT_METADATA: ContextVar[dict[str, object] | None] = ContextVar("tool_result_metadata", default=None)
 
@@ -88,30 +86,148 @@ def note_tool_output_write() -> None:
         writes.started = True
 
 
-def cap_progress(text: str) -> str:
-    """Mask credentials in a report before keeping the latest characters for a job summary."""
-    return redact_sensitive_text(text)[-_MAX_PROGRESS_CHARS:]
+def append_bounded_text(previous: str | None, delta: str) -> str | None:
+    """Append intact text within the scan budget; None withholds this run and all its later deltas."""
+    if previous is None or len(previous) + len(delta) > REDACTION_MAX_TEXT_INPUT_CHARS:
+        return None
+    return previous + delta
+
+
+def _bounded_report(text: str) -> str:
+    return text if len(text) <= REDACTION_MAX_TEXT_INPUT_CHARS else REDACTION_FAILED
+
+
+def _collapse_carriage_returns(text: str) -> str:
+    return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n"))
 
 
 def shown_progress(text: str, *, limit: int = _SHOWN_PROGRESS_CHARS) -> str:
-    """Mask credentials in a report and keep the latest characters the caller can show.
+    """Mask intact output and resolve carriage-return redraws before keeping the visible tail."""
+    redacted = redact_sensitive_text(text)
+    if redacted == REDACTION_FAILED:
+        return redacted
+    if "\r" in text:
+        collapsed = _collapse_carriage_returns(redacted)
+        if collapsed != redact_sensitive_text(_collapse_carriage_returns(text)):
+            return REDACTED
+        redacted = collapsed
+    return redacted[-limit:]
 
-    Masking sees the whole report, so a long credential keeps the label that identifies it.
-    """
-    return redact_sensitive_text(text)[-limit:]
+
+class LatestProgress:
+    """One bounded latest report from any thread; an optional loop-owned reader takes it on notification."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        self._loop = loop
+        self._lock = threading.Lock()
+        self._text: str | None = None
+        self._sealed = False
+        self._wake_scheduled = False
+        self.changed = asyncio.Event() if loop is not None else None
+
+    def report(self, text: str) -> None:
+        """Replace the latest value, waking the reader only when the slot first becomes pending."""
+        with self._lock:
+            self._drop_if_loop_closed()
+            if self._sealed:
+                return
+            wake = self._text is None and not self._wake_scheduled
+            self._text = _bounded_report(text)
+            if self._loop is not None and wake:
+                try:
+                    self._loop.call_soon_threadsafe(self._wake)
+                except RuntimeError:  # The loop closed before it could accept this report.
+                    self._text, self._sealed = None, True
+                else:
+                    self._wake_scheduled = True
+
+    def _drop_if_loop_closed(self) -> None:
+        if self._loop is not None and self._loop.is_closed():
+            self._text, self._sealed = None, True
+
+    def _wake(self) -> None:
+        with self._lock:
+            self._wake_scheduled = False
+            if self._text is not None and self.changed is not None:
+                self.changed.set()
+
+    def read(self) -> str | None:
+        """Read the latest report without consuming it."""
+        with self._lock:
+            self._drop_if_loop_closed()
+            return self._text
+
+    def take(self) -> str | None:
+        """Consume the latest report and clear its notification on the reader's loop."""
+        with self._lock:
+            self._drop_if_loop_closed()
+            text, self._text = self._text, None
+            if self.changed is not None:
+                self.changed.clear()
+            return text
+
+    def seal(self) -> None:
+        """Stop accepting reports while preserving the final value; wake any waiting reader on its loop."""
+        with self._lock:
+            self._sealed = True
+            if self.changed is not None:
+                self.changed.set()
 
 
-def cap_report(text: str) -> str:
-    """Keep the unmasked report's latest characters, with lookbehind for credential redaction."""
-    return text[-_REPORT_WINDOW_CHARS:]
+@asynccontextmanager
+async def display_progress(
+    deliver: Callable[[str], None],
+    *,
+    limit: int = _SHOWN_PROGRESS_CHARS,
+    interval: float = 0,
+) -> AsyncIterator[Callable[[str], None]]:
+    """Own one serial off-loop display reader, draining its final report before a successful exit."""
+    loop = asyncio.get_running_loop()
+    slot = LatestProgress(loop)
+    changed = slot.changed
+    assert changed is not None
+    closed = False
+    aborted = False
+
+    async def read() -> None:
+        due = loop.time()
+        while True:
+            if not closed:
+                await changed.wait()
+                # Keep replacing the pending report during the throttle window. Only closure shortens it.
+                while not closed and loop.time() < due:
+                    changed.clear()
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout_at(due):
+                            await changed.wait()
+            text = slot.take()
+            if text is not None:
+                shown = await asyncio.to_thread(shown_progress, text, limit=limit)
+                if not aborted:
+                    deliver(shown)
+                due = loop.time() + interval
+            elif closed:
+                return
+
+    reader = asyncio.create_task(read(), name="tool-progress-display")
+    try:
+        yield slot.report
+        closed = True
+        slot.seal()
+        # Route cancellation through the same cleanup even while draining, before cancelling the reader.
+        await asyncio.shield(reader)
+    except BaseException:
+        aborted = True
+        slot.seal()
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        raise
+    finally:
+        slot.take()
 
 
 def report_tool_progress(text: str) -> None:
-    """Report the call's latest progress, replacing the previous report; nothing happens when nobody listens.
-
-    Progress filters see the whole report before listeners receive its bounded tail. ``cap_progress`` and
-    ``shown_progress`` mask it before taking the visible tail.
-    """
+    """Report the call's latest progress, replacing the previous report; nothing happens when nobody listens."""
     reporter = _REPORTER.get()
     if reporter is not None:
         reporter(text)
@@ -132,19 +248,23 @@ def tool_progress_through(change: Callable[[str], str]) -> Iterator[None]:
 
 
 @contextmanager
-def tool_progress_reporter(reporter: Callable[[str], None], *, forward: bool = False) -> Iterator[None]:
+def tool_progress_reporter(
+    reporter: Callable[[str], None],
+    *,
+    forward: bool = False,
+) -> Iterator[None]:
     """Receive the progress of tool calls run in this context; the reporter may be called from any thread.
 
-    With ``forward``, the reporter this one shadows receives every report too, as the call that starts a job does
-    while it waits for the job.
+    Keep reports whole within the redaction budget so listeners can mask credentials before taking a visible tail.
+    Replace reports over that budget with ``REDACTION_FAILED`` rather than cutting away credential context.
+    With ``forward``, the shadowed reporter receives the original report so its own filters can see it intact.
     """
     shadowed = _REPORTER.get() if forward else None
 
     def report(text: str) -> None:
-        bounded = cap_report(text)
-        reporter(bounded)
+        reporter(_bounded_report(text))
         if shadowed is not None:
-            shadowed(bounded)
+            shadowed(text)
 
     token = _REPORTER.set(report)
     try:

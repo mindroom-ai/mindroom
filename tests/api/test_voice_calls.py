@@ -19,7 +19,7 @@ from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, up
 from mindroom.matrix_rtc.call_manager import ActiveWsCall, CallBusyError, WsCallEnd
 from mindroom.matrix_rtc.transcript import CallTranscript
 from tests.api.test_plugin_room_agents import ALICE, BOB, CAROL, DAVE, ROOM, _agents, _Room, _room
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_generated_agents import _load, _personal, _with_template
 
 if TYPE_CHECKING:
@@ -106,6 +106,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Client]
     room.config.calls = _calls("coder")
     room.app.add_middleware(main._RuntimeDashboardCorsMiddleware, api_app=room.app, fallback_runtime_paths=room.paths)
     room.app.include_router(voice_calls.router)
+    room.app.include_router(voice_calls.direct_router)
     room.app.include_router(client_sessions.router)
     probe = _Probe()
     monkeypatch.setattr(room.bots["coder"], "call_manager", probe, raising=False)
@@ -193,6 +194,7 @@ def test_contact_room_does_not_offer_the_owners_agent_or_accept_a_call(tmp_path:
     room.config.calls = _calls("mind_alice")
     probe = room.bots["mind_alice"].call_manager = _Probe()
     room.app.include_router(voice_calls.router)
+    room.app.include_router(voice_calls.direct_router)
     token = client_sessions.client_session_store(room.app).create(ALICE).token
     headers = {"Authorization": f"Bearer {token}"}
     with TestClient(room.app) as http:

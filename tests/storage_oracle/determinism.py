@@ -100,8 +100,13 @@ _DATETIME_MODULES: tuple[ModuleType, ...] = (history_storage,)
 
 
 def _without_fsync(connect: Callable[..., sqlite3.Connection]) -> Callable[..., sqlite3.Connection]:
-    def connect_without_fsync(path: Path, *, timeout: float = store.BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection:
-        connection = connect(path, timeout=timeout)
+    def connect_without_fsync(
+        path: Path,
+        *,
+        timeout: float = store.BUSY_TIMEOUT_SECONDS,
+        create: bool = True,
+    ) -> sqlite3.Connection:
+        connection = connect(path, timeout=timeout, create=create)
         connection.execute("PRAGMA synchronous = OFF")
         return connection
 

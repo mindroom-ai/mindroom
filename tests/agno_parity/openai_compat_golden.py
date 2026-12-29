@@ -23,9 +23,9 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from tests.api.conftest import publish_api_config
-from tests.conftest import bind_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.runtime_fakes import openai_compat_app
+from tests.runtime_fixture_helpers import bind_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

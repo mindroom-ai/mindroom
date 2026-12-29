@@ -158,7 +158,7 @@ function InstanceDetails({ userId, authLoading }: { userId: string | null; authL
       case 'error':
         return 'Instance not found in cluster. It may have been removed during maintenance. Please contact support to reprovision your instance.'
       case 'deprovisioned':
-        if (subscriptionLoading) return 'Instance has been removed.'
+        if (subscriptionLoading || state === 'ended') return 'Instance has been removed.'
         if (!nextStep) return 'Instance has been removed. Click "Reprovision Instance" to set it up again.'
         return `Instance has been removed. ${nextStep.step} to set it up again.`
       default:

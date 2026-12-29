@@ -12,25 +12,21 @@ import pytest
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.agent import AgentConfig
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.thread_summary.automatic import maybe_generate_thread_summary
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
 from mindroom.thread_summary.state import SummaryState, current_thread_summary_from_history, human_summary_authorizer
 from tests.access_schema_support import membership_config, membership_index
-from tests.conftest import (
-    fresh_thread_summary_baselines,
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    runtime_paths_for,
-    serve_conversation_reader,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, runtime_paths_for
+from tests.support.delivery import serve_conversation_reader
+from tests.support.turn_inputs import fresh_thread_summary_baselines
+from tests.support.turn_mocks import install_model_providers
 from tests.test_thread_summary import _make_summary_notice_message, _make_thread_history, serve_source_thread
 
 if TYPE_CHECKING:

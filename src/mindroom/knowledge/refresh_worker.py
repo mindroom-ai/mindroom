@@ -36,6 +36,7 @@ from mindroom.knowledge.registry import (
     source_root_for_published_index_key,
 )
 from mindroom.logging_config import get_logger, setup_subprocess_logging
+from mindroom.tool_system.plugins import load_headless_plugins
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
@@ -257,6 +258,8 @@ async def _run_subprocess_refresh_request(payload: bytes) -> RefreshChildResult:
     if request.runtime_knowledge_base is not None:
         base_config = KnowledgeBaseConfig.model_validate(request.runtime_knowledge_base)
         config = config.with_runtime_knowledge_base_overlay(request.base_id, base_config)
+    if config.model_stage is not None:
+        load_headless_plugins(config, runtime_paths)
     await _prime_subprocess_github_app_token(
         request,
         config=config,

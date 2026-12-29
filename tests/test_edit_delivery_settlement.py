@@ -17,19 +17,17 @@ from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.types import HistoryScope
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_record import TurnRecord
-from tests.conftest import (
-    make_ingress_facts,
-    patch_response_runner_module,
-    replace_response_runner_deps,
-    unwrap_extracted_collaborator,
-)
 from tests.reply_span_helpers import seed_finished_reply
 from tests.response_runner_helpers import _bot, _noop_typing, streamed_answer
+from tests.support.turn_deps import replace_response_runner_deps, unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts
+from tests.support.turn_mocks import patch_response_runner_module
 from tests.test_turn_store import _store
 
 if TYPE_CHECKING:
@@ -97,7 +95,7 @@ async def test_delivered_edit_survives_shutdown_during_post_response(  # noqa: P
     )
     await principal.admit(
         _inbound_event(room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-        _projected_event(room_id, event, EventKind.MESSAGE, self_sender=bot.matrix_id.full_id),
+        projected_event(room_id, event),
     )
     gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
     gateway = replace(

@@ -318,14 +318,18 @@ require_notarization_env() {
 notarize_dmg() {
     local dmg_path="$1"
     local app_path="$2"
+    local helper_path="$3"
     require_notarization_env
     xcrun notarytool submit "$dmg_path" \
         --apple-id "$APPLE_ID" \
         --password "$APPLE_APP_SPECIFIC_PASSWORD" \
         --team-id "$APPLE_TEAM_ID" \
         --wait
+    xcrun stapler staple "$helper_path"
+    xcrun stapler validate "$helper_path"
     xcrun stapler staple "$app_path"
     xcrun stapler validate "$app_path"
+    codesign --verify --deep --strict "$app_path"
     xcrun stapler staple "$dmg_path"
     xcrun stapler validate "$dmg_path"
 }
@@ -475,7 +479,7 @@ if [[ "$CREATE_DMG" == true ]]; then
         codesign --force --sign "$CODESIGN_IDENTITY" --timestamp "$DMG_PATH"
     fi
     if [[ "$NOTARIZE" == "1" ]]; then
-        notarize_dmg "$DMG_PATH" "$APP_DIR"
+        notarize_dmg "$DMG_PATH" "$APP_DIR" "$HELPER_APP"
     fi
     echo "Built $DMG_PATH"
 fi

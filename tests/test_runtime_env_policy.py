@@ -33,6 +33,13 @@ _PYTHON_STRING_LITERAL_RE = re.compile(
     r"""(?P<prefix>[rubfRUBF]*)?(?P<quote>["'])(?P<value>[A-Z][A-Z0-9_]+)(?P=quote)""",
 )
 _PROJECTION_MATRIX_EXPECTATIONS = {
+    runtime_env_policy.ALLOW_UNAUTHENTICATED_DASHBOARD_ENV: {
+        "public_worker_startup_env": False,
+        "isolated_worker_runtime_env": False,
+        "trusted_tool_runtime_paths": False,
+        "execution_tool_runtime_paths": False,
+        "shell_passthrough_env": False,
+    },
     runtime_env_policy.MATRIX_APPSERVICE_TOKEN_ENV: {
         "public_worker_startup_env": False,
         "isolated_worker_runtime_env": False,
@@ -424,8 +431,6 @@ def test_sandbox_runner_startup_process_env_keeps_ambient_values_and_drops_contr
         "MINDROOM_SANDBOX_RUNNER_PORT": "8766",
         "MINDROOM_SANDBOX_RUNNER_SUBPROCESS_TIMEOUT_SECONDS": "9",
         "MINDROOM_SANDBOX_SHARED_STORAGE_ROOT": "/shared/storage",
-        "MINDROOM_SANDBOX_WORKER_ENDPOINT": "/api/sandbox-runner",
-        "MINDROOM_SANDBOX_WORKER_IDLE_TIMEOUT_SECONDS": "60",
         "MINDROOM_SANDBOX_STARTUP_MANIFEST_PATH": "/app/.runtime/startup.json",
         "MINDROOM_KUBERNETES_WORKER_ENV_JSON": json.dumps({"OPENAI_API_KEY": "nested-secret"}),
         "MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX": "workers",
@@ -441,8 +446,6 @@ def test_sandbox_runner_startup_process_env_keeps_ambient_values_and_drops_contr
         "MINDROOM_SANDBOX_RUNNER_PORT": "8766",
         "MINDROOM_SANDBOX_RUNNER_SUBPROCESS_TIMEOUT_SECONDS": "9",
         "MINDROOM_SANDBOX_SHARED_STORAGE_ROOT": "/shared/storage",
-        "MINDROOM_SANDBOX_WORKER_ENDPOINT": "/api/sandbox-runner",
-        "MINDROOM_SANDBOX_WORKER_IDLE_TIMEOUT_SECONDS": "60",
     }
 
 
@@ -467,6 +470,8 @@ def test_worker_backend_config_names_are_classified_and_filter_public_startup() 
     """Only worker runtime state survives public startup filtering for backend config env names."""
     backend_names = {
         runtime_env_policy.WORKER_BACKEND_ENV,
+        runtime_env_policy.SCRATCH_WORKER_BACKEND_ENV,
+        runtime_env_policy.SCRATCH_WORKER_AUTH_TOKEN_ENV,
         *runtime_env_policy.KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY.values(),
         *runtime_env_policy.DOCKER_WORKER_BACKEND_CONFIG_ENV_BY_KEY.values(),
     }

@@ -188,6 +188,18 @@ class AgentReplyMembershipIndex:
             for room in snapshot.rooms
         )
 
+    def cojoined_rooms_by_user_id(self, user_id: str, config: Config) -> dict[str, str]:
+        """Map each exact MXID to one ready room it shares with the given account under the current policy."""
+        snapshot = self._snapshot
+        if snapshot.policy_signature != _agent_reply_membership_policy_signature(config):
+            return {}
+        return {
+            peer_id: room.room_id
+            for room in snapshot.rooms
+            if room.ready and room.room_id is not None and user_id in room.raw_joined_user_ids
+            for peer_id in room.raw_joined_user_ids
+        }
+
     def knows_joined_rooms(self) -> bool:
         """Return whether the snapshot knows the observers' rooms, which an invalidation or a failed room list unsets."""
         return self._snapshot.possible_joined_room_ids is not None

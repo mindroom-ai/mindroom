@@ -108,6 +108,7 @@ async def serve_tailnet_ssh_gateway_listener(
     api_port: int,
     api_app: FastAPI,
     log_level: str,
+    stop_event: asyncio.Event | None = None,
 ) -> AsyncIterator[None]:
     """Run the separate listener only when configured with a gateway token."""
     token = (runtime_paths.env_value(_TOKEN_ENV) or "").strip()
@@ -129,6 +130,7 @@ async def serve_tailnet_ssh_gateway_listener(
             log_level=log_level,
             ws="none",
             access_log=False,
+            stop_event=stop_event,
         ):
             yield
     finally:

@@ -1,4 +1,4 @@
-"""Shared finite policy for application-local input: the apps it may never target, keys, and scroll directions."""
+"""Shared finite input policy; system shortcuts are separate from application-local keys."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-# MindRoom's own windows grant shell auto-approval, control leases, and app access, so agent input must never reach them.
-MINDROOM_APP_IDS = frozenset(
+# MindRoom's own windows grant shell auto-approval, control leases, and app access, so agents must not target them directly.
+_MINDROOM_APP_IDS = frozenset(
     {
         "chat.mindroom.menubar",
         "chat.mindroom.desktophelper",
+        "chat.mindroom.control-hud",
+        "chat.mindroom.update-hud",
         "chat.mindroom.app",
         "chat.mindroom.app.helper",
         "chat.mindroom.app.helper.Renderer",
@@ -20,7 +22,7 @@ MINDROOM_APP_IDS = frozenset(
     },
 )
 
-_MINDROOM_APP_IDS_LOWER = frozenset(app_id.lower() for app_id in MINDROOM_APP_IDS)
+_MINDROOM_APP_IDS_LOWER = frozenset(app_id.lower() for app_id in _MINDROOM_APP_IDS)
 
 DESKTOP_SAFE_KEYS = frozenset(
     {
@@ -43,6 +45,9 @@ DESKTOP_SAFE_KEYS = frozenset(
     },
 )
 DESKTOP_SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
+MAX_SCROLL_PIXELS = 2000
+MAX_DRAG_WAYPOINTS = 16
+ALLOWED_SYMBOLIC_HOTKEYS = {"next_window": 27, "input_source_prev": 60, "input_source_next": 61, "spotlight": 64}
 CLICK_MODIFIERS = frozenset({"cmd", "shift", "alt", "ctrl"})
 PASTE_FORMATS = frozenset({"text", "md", "html"})
 _SELECTION_KEYS = frozenset(
@@ -63,8 +68,9 @@ _CLICK_MODIFIER_ALIASES = {
 
 
 def is_mindroom_app(app_id: str) -> bool:
-    """Match reserved MindRoom bundle IDs without requiring canonical capitalization."""
-    return app_id.lower() in _MINDROOM_APP_IDS_LOWER
+    """Match known MindRoom bundle IDs or the reserved namespace, ignoring case."""
+    normalized = app_id.lower()
+    return normalized in _MINDROOM_APP_IDS_LOWER or normalized.startswith("chat.mindroom.")
 
 
 def normalize_key_chord(keys: list[str]) -> tuple[str, ...]:
@@ -111,10 +117,12 @@ def normalize_click_modifiers(modifiers: Sequence[str] | None) -> tuple[str, ...
 
 
 __all__ = [
+    "ALLOWED_SYMBOLIC_HOTKEYS",
     "CLICK_MODIFIERS",
     "DESKTOP_SAFE_KEYS",
     "DESKTOP_SCROLL_DIRECTIONS",
-    "MINDROOM_APP_IDS",
+    "MAX_DRAG_WAYPOINTS",
+    "MAX_SCROLL_PIXELS",
     "PASTE_FORMATS",
     "is_mindroom_app",
     "normalize_click_modifiers",

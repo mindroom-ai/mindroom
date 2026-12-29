@@ -26,14 +26,7 @@ from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import Command, CommandType, command_parser, get_command_help
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.constants import (
-    MID_TURN_MODE_KEY,
-    ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTER_AGENT_NAME,
-    SOURCE_KIND_KEY,
-    tracking_dir,
-)
+from mindroom.constants import MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, tracking_dir
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -50,6 +43,7 @@ from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
@@ -67,24 +61,22 @@ from mindroom.room_settings import (
 )
 from tests.authorization_helpers import make_test_command_handler_context
 from tests.bot_helpers import _room_file_event, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_generate_response_mock,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    make_visible_message,
-    message_origin,
-    parsed_route,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_state_helpers import save_matrix_state
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.room_settings_helpers import RoomStateHomeserver as _Homeserver
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import parsed_route
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing, message_origin
+from tests.support.turn_mocks import install_generate_response_mock, make_visible_message
 from tests.test_turn_policy import _context, _dispatch, _entity_id, _policy_for, _room_with_members
 
 if TYPE_CHECKING:
@@ -1923,7 +1915,8 @@ async def test_editing_a_waiting_message_away_from_general_and_back_does_not_rea
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
         running.bind_active_requester(SENDER)
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", "general"))
+        message = _in_thread(paths, "$follow-up", "look at this", "general", **{MID_TURN_MODE_KEY: "auto"})
+        await bot._turn_ingress.handle_text_event(room, message)
         await _queued(bot, "$follow-up")
         (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         notice = pending.notice

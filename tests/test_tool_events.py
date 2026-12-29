@@ -2,18 +2,20 @@
 
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from mindroom import redaction
 from mindroom.constants import DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS as _MAX_TOOL_RESULT_DISPLAY_CHARS
 from mindroom.constants import MAX_TOOL_TRACE_PREVIEW_CHARS, ToolTracePreviewLimits
-from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
+from mindroom.history.interrupted_replay import build_interrupted_replay_snapshot
 from mindroom.judgment.state import JudgmentMessage, build_judgment_request
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.mid_turn import MID_TURN_QUESTION
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
@@ -997,7 +999,7 @@ def test_format_tool_started_redacts_top_level_key_value_secret_args() -> None:
 def test_format_tool_started_survives_structured_redaction_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed argument redaction must not abort tool event formatting."""
 
-    def raise_redaction_error(_value: str) -> str:
+    def raise_redaction_error(_value: str, **_kwargs: object) -> str:
         raise RuntimeError
 
     monkeypatch.setattr(redaction, "_redact_secret_assignments", raise_redaction_error)
@@ -1294,3 +1296,39 @@ def test_tool_marker_thematic_break_and_heading_render_in_order() -> None:
     hr_index = html.index("<hr>")
     heading_index = html.index("<h2>Recap</h2>")
     assert marker_index < hr_index < heading_index
+
+
+def test_shell_handoff_survives_public_and_durable_trace_round_trips_without_an_execution_result() -> None:
+    """The wire slot is static, keeps its index, and is never replayed as a success or as interrupted work."""
+    fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("nested-tool-handoff.json").read_text())
+    assert list(fixture) == ["trace"]
+    job_id = fixture["trace"]["events"][1]["background_job_id"]
+    outer = ReportedCall("outer-shell", "shell", {"command": "mindroom-agent demo"})
+    inner = ReportedCall("inner-call", "demo", {"message": "hello"})
+    origin = ToolCallOrigin("outer-shell", "demo")
+    presentation = CollectedStreamPresentation(show_tool_calls=True)
+    for chunk in (
+        ToolStarted(outer),
+        ToolStarted(inner, origin),
+        ToolCompleted(replace(inner, background_job_id=job_id), origin),
+        ToolCompleted(outer),
+    ):
+        presentation.apply_chunk(chunk)
+    assert build_tool_trace_content(presentation.tool_trace) == {_TOOL_TRACE_KEY: fixture["trace"]}
+    assert presentation.response_text.split()[-1] == "[2]"
+    stored = serialize_tool_trace(presentation.tool_trace, include_internal=True)
+    restored = deserialize_tool_trace(stored)
+    assert serialize_tool_trace(restored, include_internal=True) == stored
+    for visible in (presentation, CollectedStreamPresentation(show_tool_calls=True, tool_trace=restored)):
+        assert not visible.tool_tracker.pending_tools
+        assert [call.tool_call_id for call in visible.tool_tracker.completed_tools] == [outer.tool_call_id]
+
+    replay = build_interrupted_replay_snapshot(
+        user_message="Run a command",
+        partial_text=None,
+        completed_tools=restored,
+        interrupted_tools=(),
+        run_metadata=None,
+    )
+    assert replay.completed_tools == (restored[0],)
+    assert not replay.interrupted_tools

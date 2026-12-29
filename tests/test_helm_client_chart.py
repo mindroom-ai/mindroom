@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import ensure_docker_library_image
+from tests.support.postgres import ensure_docker_library_image
 from tests.test_helm_instance_worker_isolation import _render_chart, _resource, _run_helm_template, _values_files
 
 _NGINX_IMAGE = "nginx:alpine"

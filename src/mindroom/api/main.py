@@ -1,4 +1,5 @@
-# ruff: noqa: D100
+"""Assemble the HTTP API and manage its application lifecycle."""
+
 from __future__ import annotations
 
 import asyncio
@@ -19,24 +20,32 @@ from mindroom.agent_policy import PolicyInputs, build_agent_policy_seeds, resolv
 from mindroom.api import config_lifecycle
 from mindroom.api.agent_cli import bind_agent_cli_registry
 from mindroom.api.agent_cli import router as agent_cli_router
-from mindroom.api.agent_profiles import router as agent_profiles_router
-from mindroom.api.agent_terminals import router as agent_terminals_router
 from mindroom.api.app_state import EmbeddedRuntime, ExternalTriggerRuntime, ensure_app_state
 from mindroom.api.app_state import app_state as get_app_state
-from mindroom.api.auth import dashboard_cors_origins, verify_user
+from mindroom.api.auth import CONNECTIONS_USER_HEADER, dashboard_cors_origins, verify_user
 from mindroom.api.auth import router as auth_router
 from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves route annotations.
 from mindroom.api.budgets import router as budgets_router
+from mindroom.api.client_agents import matrix_devices_router
+from mindroom.api.client_api import create_client_api_app, install_client_api_routes
 from mindroom.api.client_sessions import router as client_sessions_router
-from mindroom.api.computers import active_computer_worker_keys, withdraw_computer_runtime
 from mindroom.api.computers import router as computers_router
+from mindroom.api.computers import withdraw_computer_runtime
 from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.config_reload import router as config_reload_router
 from mindroom.api.config_schema import router as config_schema_router
 from mindroom.api.connections import router as connections_router
+from mindroom.api.connections_api_session import (
+    connections_api_cors_origins,
+    is_connections_data_path,
+)
+from mindroom.api.connections_api_session import (
+    router as connections_api_session_router,
+)
 from mindroom.api.connections_contacts import router as connections_contacts_router
+from mindroom.api.connections_matrix_account import router as connections_matrix_account_router
+from mindroom.api.connections_matrix_device import router as connections_matrix_device_router
 from mindroom.api.connections_model_accounts import router as connections_model_accounts_router
-from mindroom.api.connections_native import router as connections_native_router
 from mindroom.api.connections_session import router as connections_session_router
 
 # Import routers
@@ -44,7 +53,6 @@ from mindroom.api.credentials import router as credentials_router
 from mindroom.api.desktop_ownership import OWNED_AGENTS_PATH
 from mindroom.api.desktop_ownership import router as desktop_ownership_router
 from mindroom.api.dictation import close_dictation_http_client
-from mindroom.api.dictation import router as dictation_router
 from mindroom.api.egress_broker import router as egress_broker_router
 from mindroom.api.egress_credentials import router as egress_credentials_router
 from mindroom.api.external_triggers import event_sources_router
@@ -63,24 +71,22 @@ from mindroom.api.provider_setup import router as provider_setup_router
 from mindroom.api.report_publishing import public_router as report_publishing_public_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.response_activity import router as response_activity_router
-from mindroom.api.room_triggers import client_router as client_triggers_router
-from mindroom.api.room_triggers import router as room_triggers_router
+from mindroom.api.runs import router as runs_router
 from mindroom.api.schedules import router as schedules_router
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
 from mindroom.api.secret_requests import router as secret_requests_router
+from mindroom.api.shared_model_accounts import SHARED_MODEL_ACCOUNTS_PATH, SHARED_MODEL_ACCOUNTS_RESPONSE_HEADERS
+from mindroom.api.shared_model_accounts import router as shared_model_accounts_router
 from mindroom.api.skills import router as skills_router
-from mindroom.api.tailnet_ssh_gateway import active_tailnet_ssh_worker_keys
 from mindroom.api.thread_exports import router as thread_exports_router
 from mindroom.api.tools import router as tools_router
 from mindroom.api.usage import router as usage_router
 from mindroom.api.usage_export import close_usage_export_runner
-from mindroom.api.workers import maintain_leased_workers
 from mindroom.api.workers import router as workers_router
+from mindroom.api.workers import workers_held_open
 from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.api.workflow_gateway import router as workflow_gateway_router
-from mindroom.api.workspace_files import router as workspace_files_router
-from mindroom.call_transcripts.routes import router as call_transcripts_router
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.personal_agents import personal_agent_data
 from mindroom.embeddings.health_state import get_embedder_failure
@@ -95,7 +101,9 @@ from mindroom.origins import allowed_client_origins
 from mindroom.personal_agents import read_personal_agent_user_ids
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
-from mindroom.voice_calls import router as voice_calls_router
+from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
+from mindroom.usage.codex_connections import CodexUsageReader
+from mindroom.workers.in_use import maintain_leased_workers
 from mindroom.workers.runtime import (
     idle_worker_cleanup_owner,
     lease_configured_primary_worker_manager,
@@ -119,6 +127,7 @@ __all__ = [
     "app",
     "bind_embedded_runtime",
     "bind_external_trigger_runtime",
+    "client_api_app",
     "get_agent_policies",
     "get_personal_agents",
     "get_raw_config_source",
@@ -133,29 +142,37 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
-_NATIVE_SIGN_IN_PATH = f"{connections_native_router.prefix}/"
 # Paths a Matrix web client calls from its own origin with a bearer token and no cookies, and the paths under them.
 _CALL_TRANSCRIPTS_PATH = "/api/call-transcripts"
 _DICTATION_PATH = "/api/dictation"
+_COMPOSER_PATH = "/api/composer"
+_RECALL_PATH = "/api/recall/v1"
 _CLIENT_ORIGIN_PATHS = (
+    "/api/audit",
     "/api/computers",
     OWNED_AGENTS_PATH,
     "/api/client-sessions",
+    "/api/client/agents",
+    "/api/client/codex-usage",
     "/api/client/triggers",
+    "/api/personal-status",
     "/api/plugins",
     _CALL_TRANSCRIPTS_PATH,
     "/api/calls",
     _DICTATION_PATH,
+    _COMPOSER_PATH,
+    _RECALL_PATH,
+    "/api/reminders",
     "/api/rooms",
     "/api/github",
 )
 # The trailing slash keeps a sibling such as /api/pluginsX out.
 _CLIENT_ORIGIN_PREFIXES = tuple(f"{path}/" for path in _CLIENT_ORIGIN_PATHS)
-_IOS_APP_ORIGIN = "capacitor://localhost"
 _DASHBOARD_CORS_EXPOSE_HEADERS = (
     config_lifecycle.CONFIG_GENERATION_HEADER,
     config_lifecycle.CONFIG_USES_INCLUDES_HEADER,
     config_lifecycle.CONFIG_PENDING_RESTART_HEADER,
+    config_lifecycle.CONFIG_JOURNAL_PENDING_RESTART_HEADER,
 )
 
 
@@ -173,8 +190,8 @@ def _is_client_origin_path(path: str) -> bool:
 
 
 def _client_origin_expose_headers(path: str) -> tuple[str, ...]:
-    """Return the headers a client on another origin may read on ``path``: call transcripts and dictation say when to try again."""
-    if path.startswith((f"{_CALL_TRANSCRIPTS_PATH}/", f"{_DICTATION_PATH}/")):
+    """Return the headers a client on another origin may read, including retry timing on rate-limited features."""
+    if path.startswith((f"{_CALL_TRANSCRIPTS_PATH}/", f"{_DICTATION_PATH}/", f"{_COMPOSER_PATH}/", f"{_RECALL_PATH}/")):
         return ("WWW-Authenticate", "Retry-After")
     return ("WWW-Authenticate",)
 
@@ -183,6 +200,8 @@ def _forced_response_headers(path: str) -> tuple[tuple[bytes, bytes], ...]:
     """Return the headers that replace a route's own of the same name on ``path``'s responses."""
     if path == "/api/plugins" or path.startswith("/api/plugins/"):
         return _PLUGIN_RESPONSE_HEADERS
+    if path == SHARED_MODEL_ACCOUNTS_PATH or path.startswith(f"{SHARED_MODEL_ACCOUNTS_PATH}/"):
+        return SHARED_MODEL_ACCOUNTS_RESPONSE_HEADERS
     return _NO_STORE if _is_client_origin_path(path) else ()
 
 
@@ -213,7 +232,17 @@ class _RuntimeDashboardCorsMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         # Under a proxy's root path ``path`` starts with it, so classify the path routes match, as Starlette does.
         path = scope.get("path", "").removeprefix(scope.get("root_path", ""))
-        middleware = self._middleware_for_current_runtime(path)
+        if scope["type"] == "http" and is_connections_data_path(path):
+            # Default local-origin policy can allow arbitrarily many origins; don't cache per-Origin middleware.
+            middleware = CORSMiddleware(
+                self.app,
+                allow_origins=connections_api_cors_origins(Request(scope), self._current_runtime_paths()),
+                allow_methods=["GET", "HEAD", "POST", "PUT", "DELETE"],
+                allow_headers=["Authorization", "Content-Type", "If-None-Match", CONNECTIONS_USER_HEADER],
+                expose_headers=["WWW-Authenticate"],
+            )
+        else:
+            middleware = self._middleware_for_current_runtime(path)
         forced = _forced_response_headers(path)
         if not forced:
             await middleware(scope, receive, send)
@@ -232,24 +261,20 @@ class _RuntimeDashboardCorsMiddleware:
 
     def _middleware_for_current_runtime(self, path: str) -> CORSMiddleware:
         paths = self._current_runtime_paths()
-        if path.startswith(_NATIVE_SIGN_IN_PATH):
-            # Only MindRoom Chat's iOS app calls these routes from a page, and it sends no cookies.
-            settings = _DashboardCorsSettings((_IOS_APP_ORIGIN,), allow_credentials=False)
-        else:
-            origins = (
-                allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
-                if _is_client_origin_path(path)
-                else gateway_cors_origins(paths, path)
+        origins = (
+            allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
+            if _is_client_origin_path(path)
+            else gateway_cors_origins(paths, path)
+        )
+        settings = (
+            _DashboardCorsSettings(
+                origins,
+                allow_credentials=False,
+                expose_headers=_client_origin_expose_headers(path),
             )
-            settings = (
-                _DashboardCorsSettings(
-                    origins,
-                    allow_credentials=False,
-                    expose_headers=_client_origin_expose_headers(path),
-                )
-                if origins is not None
-                else _dashboard_cors_settings(paths)
-            )
+            if origins is not None
+            else _dashboard_cors_settings(paths)
+        )
         middleware = self._middleware_by_settings.get(settings)
         if middleware is None:
             middleware = CORSMiddleware(
@@ -310,12 +335,19 @@ def _cleanup_workers_once(
     *,
     touch_live_workers: Callable[[WorkerBackend], None],
     held_worker_keys: frozenset[str] = frozenset(),
+    auxiliary_scratch: bool = False,
+    cancelled: threading.Event | None = None,
 ) -> int:
     """Run one worker maintenance pass when a backend is configured; return how many idle workers it cleaned."""
-    worker_lease = lease_configured_primary_worker_manager(runtime_paths)
+    if cancelled is not None and cancelled.is_set():
+        return 0
+    worker_lease = lease_configured_primary_worker_manager(runtime_paths, auxiliary_scratch=auxiliary_scratch)
     if worker_lease is None:
         return 0
     with worker_lease as worker_manager:
+        # First use can block in Kubernetes startup fencing, even before there is a manager to maintain.
+        if cancelled is not None and cancelled.is_set():
+            return 0
         maintenance = maintain_leased_workers(
             worker_manager,
             touch_live_workers=touch_live_workers,
@@ -342,31 +374,68 @@ async def _worker_cleanup_loop(
     *,
     touch_live_workers: Callable[[WorkerBackend], None],
     idle_poll_interval_seconds: float = 1.0,
+    auxiliary_scratch: bool = False,
 ) -> None:
     """Periodically clean idle workers using the app's current runtime paths, owning this process's cleanup meanwhile."""
-    with idle_worker_cleanup_owner():
+
+    def run_pass(
+        runtime_paths: constants.RuntimePaths,
+        held_worker_keys: frozenset[str],
+        cancelled: threading.Event | None = None,
+    ) -> None:
+        try:
+            _cleanup_workers_once(
+                runtime_paths,
+                touch_live_workers=touch_live_workers,
+                held_worker_keys=held_worker_keys,
+                auxiliary_scratch=auxiliary_scratch,
+                cancelled=cancelled,
+            )
+        except Exception:
+            # Log even if the auxiliary daemon thread finishes after its async waiter was cancelled.
+            logger.exception("Background worker cleanup failed", auxiliary_scratch=auxiliary_scratch)
+
+    with idle_worker_cleanup_owner(auxiliary_scratch=auxiliary_scratch):
         while not stop_event.is_set():
             runtime_paths = _app_runtime_paths(api_app)
-            interval_seconds = worker_cleanup_interval_seconds(runtime_paths)
-            if interval_seconds <= 0:
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=idle_poll_interval_seconds)
-                    break
-                except TimeoutError:
-                    continue
+            interval = worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch)
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
-                break
+                await asyncio.wait_for(stop_event.wait(), timeout=interval or idle_poll_interval_seconds)
             except TimeoutError:
+                if not interval:
+                    continue
+            else:
+                break
+
+            if stop_event.is_set():
+                break
+            runtime_paths = _app_runtime_paths(api_app)
+            if not worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch):
+                continue
+            held_worker_keys = frozenset() if auxiliary_scratch else workers_held_open(api_app)
+            if auxiliary_scratch:
+                # Await each pass, but do not make Docker's executor shutdown join stalled Kubernetes I/O.
+                cancelled = threading.Event()
                 try:
-                    await asyncio.to_thread(
-                        _cleanup_workers_once,
-                        _app_runtime_paths(api_app),
-                        touch_live_workers=touch_live_workers,
-                        held_worker_keys=active_computer_worker_keys(api_app) | active_tailnet_ssh_worker_keys(api_app),
+                    await asyncio.get_running_loop().run_in_executor(
+                        WORKER_PROXY_CALL_EXECUTOR,
+                        run_pass,
+                        runtime_paths,
+                        held_worker_keys,
+                        cancelled,
                     )
-                except Exception:
-                    logger.exception("Background worker cleanup failed")
+                finally:
+                    cancelled.set()
+            else:
+                await asyncio.to_thread(run_pass, runtime_paths, held_worker_keys)
+
+
+async def _auxiliary_scratch_cleanup_loop(stop_event: asyncio.Event, api_app: FastAPI) -> None:
+    """Report a stopped scratch loop without taking Docker and the dashboard down with it."""
+    try:
+        await _worker_cleanup_loop(stop_event, api_app, touch_live_workers=lambda _: None, auxiliary_scratch=True)
+    except Exception:
+        logger.exception("Auxiliary scratch cleanup loop stopped unexpectedly")
 
 
 def _app_context(api_app: FastAPI) -> ApiSnapshot:
@@ -388,15 +457,20 @@ def initialize_api_app(api_app: FastAPI, runtime_paths: constants.RuntimePaths) 
             snapshot=ApiSnapshot(generation=0, runtime_paths=runtime_paths),
         )
     elif config_lifecycle.publish_runtime_paths(app_state.api_state, runtime_paths):
+        app_state.connections_sessions = None
         app_state.external_trigger_runtime = None
         app_state.dictation_limiter = None
+        app_state.composer_limiter = None
+        app_state.recall_limiter = None
         withdraw_computer_runtime(api_app)
     config_lifecycle.register_api_app(api_app)
 
 
 def bind_embedded_runtime(api_app: FastAPI, runtime: EmbeddedRuntime) -> None:
     """Lend the dashboard API what `mindroom run` shares with it, until `unbind_embedded_runtime`."""
-    ensure_app_state(api_app).embedded = runtime
+    state = ensure_app_state(api_app)
+    state.embedded = runtime
+    state.codex_usage = CodexUsageReader()
     bind_agent_cli_registry(api_app, runtime.agent_cli_registry)
     bind_script_tool_broker(api_app, runtime.script_broker)
     bind_workflow_engine(api_app, runtime.workflow_engine)
@@ -407,7 +481,10 @@ def unbind_embedded_runtime(api_app: FastAPI) -> None:
     bind_workflow_engine(api_app, None)
     bind_script_tool_broker(api_app, None)
     bind_agent_cli_registry(api_app, None)
-    ensure_app_state(api_app).embedded = None
+    state = ensure_app_state(api_app)
+    state.connections_sessions = None
+    state.codex_usage = None
+    state.embedded = None
 
 
 @asynccontextmanager
@@ -427,17 +504,25 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     worker_cleanup = asyncio.create_task(
         _worker_cleanup_loop(stop_event, _app, touch_live_workers=runtime.script_worker_keepalive),
     )
-
-    async with gateway_lifespan(_app):
-        yield
-
-    withdraw_computer_runtime(_app)
-    stop_event.set()
-    worker_cleanup.cancel()
-    with suppress(asyncio.CancelledError):
-        await worker_cleanup
-    close_usage_export_runner(_app)
-    await close_dictation_http_client(_app)
+    scratch_cleanup = asyncio.create_task(_auxiliary_scratch_cleanup_loop(stop_event, _app))
+    try:
+        async with gateway_lifespan(_app):
+            yield
+    finally:
+        app_state.connections_sessions = None
+        app_state.recall_limiter = None
+        withdraw_computer_runtime(_app)
+        stop_event.set()
+        worker_cleanup.cancel()
+        scratch_cleanup.cancel()
+        try:
+            # Drain the isolated scratch task before surfacing any unexpected failure from ordinary cleanup.
+            for cleanup in (scratch_cleanup, worker_cleanup):
+                with suppress(asyncio.CancelledError):
+                    await cleanup
+        finally:
+            close_usage_export_runner(_app)
+            await close_dictation_http_client(_app)
 
 
 def bind_external_trigger_runtime(
@@ -543,13 +628,16 @@ async def _commit_dashboard_save(
 # Include routers
 app.include_router(auth_router)
 app.include_router(connections_session_router)
-app.include_router(connections_native_router)
+app.include_router(connections_api_session_router)
 app.include_router(connections_router)
 app.include_router(connections_contacts_router)
+app.include_router(connections_matrix_device_router)
+app.include_router(connections_matrix_account_router)
 app.include_router(connections_model_accounts_router)
 app.include_router(egress_credentials_router)
 install_gateway_routes(app)
 app.include_router(credentials_router, dependencies=[Depends(verify_user)])
+app.include_router(shared_model_accounts_router, dependencies=[Depends(verify_user)])
 app.include_router(egress_broker_router, dependencies=[Depends(verify_user)])
 app.include_router(provider_setup_router, dependencies=[Depends(verify_user)])
 app.include_router(homeassistant_router, dependencies=[Depends(verify_user)])
@@ -568,6 +656,7 @@ app.include_router(usage_router)  # Routes require dashboard, signed personal, o
 app.include_router(budgets_router)  # Routes require dashboard or dedicated budget-service authentication.
 app.include_router(workers_router, dependencies=[Depends(verify_user)])
 app.include_router(openai_compat_router)  # Uses its own bearer auth, not verify_user
+app.include_router(runs_router)
 app.include_router(report_publishing_public_router)
 app.include_router(external_triggers_router)
 app.include_router(event_sources_router)
@@ -575,15 +664,9 @@ for integration_router in integration_routers():
     app.include_router(integration_router)  # Each integration authenticates its own requests.
 app.include_router(computers_router)
 app.include_router(desktop_ownership_router)  # Authenticates with a standard Matrix OpenID token.
-app.include_router(agent_terminals_router)  # Authenticates client sessions.
 app.include_router(client_sessions_router)  # Authenticates with a Matrix OpenID token, not verify_user.
-app.include_router(call_transcripts_router)  # Authenticates client sessions; 404 while call transcripts are off.
-app.include_router(voice_calls_router)  # Authenticates client sessions.
-app.include_router(dictation_router)  # Authenticates client sessions; 404 while dictation is off.
-app.include_router(workspace_files_router)  # Authenticates client sessions.
-app.include_router(agent_profiles_router)  # Authenticates client sessions.
-app.include_router(room_triggers_router)  # Authenticates client sessions.
-app.include_router(client_triggers_router)  # Authenticates client sessions.
+app.include_router(matrix_devices_router)  # Trusted device pins are direct-session only.
+install_client_api_routes(app, include_websockets=True)
 app.include_router(secret_requests_router)  # Authenticates client sessions.
 app.include_router(github_requests_router)  # Authenticates client sessions.
 app.include_router(script_gateway_router)
@@ -647,14 +730,15 @@ async def load_config(
     generation = config_lifecycle.committed_generation(request)
     config, _ = config_lifecycle.read_committed_runtime_config(request)
     _set_config_generation_header(response, generation)
-    # The payload is the config itself, so the includes flag rides in a header
-    # like the generation does, and so does the notice that the saved
-    # event_journal is not the one this process has open.
+    # Keep config state metadata in headers so the payload is the config itself.
     response.headers[config_lifecycle.CONFIG_USES_INCLUDES_HEADER] = (
         "true" if config_lifecycle.config_uses_includes(request) else "false"
     )
     response.headers[config_lifecycle.CONFIG_PENDING_RESTART_HEADER] = (
         "true" if config_lifecycle.config_pending_restart(request) else "false"
+    )
+    response.headers[config_lifecycle.CONFIG_JOURNAL_PENDING_RESTART_HEADER] = (
+        "true" if config_lifecycle.config_journal_pending_restart(request) else "false"
     )
     return config.authored_model_dump()
 
@@ -754,3 +838,4 @@ async def get_personal_agents(
 # Before the frontend catch-all, which would otherwise answer GET and HEAD under /api/plugins.
 mount_plugin_routes(app)  # Each plugin route authenticates its own requests.
 app.include_router(frontend_router)
+client_api_app = create_client_api_app(app)

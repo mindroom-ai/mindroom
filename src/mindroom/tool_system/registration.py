@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.tool_system.declarations import (
     ApprovalAlias,
     ConfigField,
+    FunctionDisableRule,
     SetupType,
     ToolAuthoredOverrideValidator,
     ToolCategory,
@@ -53,6 +54,8 @@ def register_tool_with_metadata(
     approval_aliases: Mapping[str, ApprovalAlias] | None = None,
     action_scoped_grants: Sequence[str] = (),
     retired_functions: Mapping[str, str] | None = None,
+    function_action_toggles: Mapping[str, tuple[str, ...]] | None = None,
+    disabled_function_rules: Sequence[FunctionDisableRule] = (),
     worker_inert_agent_functions: tuple[str, ...] = (),
     managed_init_args: tuple[ToolManagedInitArg, ...] = (),
     supports_toolkit_filters: bool = True,
@@ -62,6 +65,18 @@ def register_tool_with_metadata(
     if isinstance(action_scoped_grants, str):
         msg = "action_scoped_grants must be a sequence of function names, not a string"
         raise TypeError(msg)
+    if any(isinstance(toggles, str) for toggles in (function_action_toggles or {}).values()):
+        msg = "function_action_toggles values must be tuples of setting names, not strings"
+        raise TypeError(msg)
+    if any(not isinstance(rule, FunctionDisableRule) for rule in disabled_function_rules):
+        msg = "disabled_function_rules must contain FunctionDisableRule instances"
+        raise TypeError(msg)
+    if any(isinstance(rule.functions, str) for rule in disabled_function_rules):
+        msg = "FunctionDisableRule.functions must be a tuple of function names, not a string"
+        raise TypeError(msg)
+    if any(rule.when not in ("falsy", "empty_list") for rule in disabled_function_rules):
+        msg = "FunctionDisableRule.when must be 'falsy' or 'empty_list'"
+        raise ValueError(msg)
     if oauth_fallback_fields:
         if setup_type != SetupType.OAUTH:
             msg = "OAuth fallback fields require setup_type=oauth"
@@ -103,6 +118,8 @@ def register_tool_with_metadata(
             approval_aliases=dict(approval_aliases or {}),
             action_scoped_grants=tuple(action_scoped_grants),
             retired_functions=dict(retired_functions or {}),
+            function_action_toggles=dict(function_action_toggles or {}),
+            disabled_function_rules=tuple(disabled_function_rules),
             managed_init_args=managed_init_args,
             supports_toolkit_filters=supports_toolkit_filters,
             factory=factory,

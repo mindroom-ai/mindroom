@@ -52,9 +52,17 @@ if TYPE_CHECKING:
     )
     from mindroom.llm.usage import MessageMetrics
 
-__all__ = ["RequestProjection", "Retry", "WrappedProvider", "attempts", "with_carried_usage"]
+__all__ = [
+    "ModelStage",
+    "RequestProjection",
+    "Retry",
+    "WrappedProvider",
+    "attempts",
+    "with_carried_usage",
+]
 
 type _Stage = Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]
+type ModelStage = tuple[_Stage, RequestProjection]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +76,7 @@ class RequestProjection:
     """
 
     rewrite: Callable[[ModelProvider, ModelRequest], ModelRequest]
-    inputs: Callable[[ModelProvider], object] | None = None
+    inputs: Callable[[ModelProvider, ModelRequest], object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +86,7 @@ class WrappedProvider:
     inner: ModelProvider
     stage: _Stage
     projection: RequestProjection | None = None
+    portable_history: bool = False
 
     @property
     def identity(self) -> ModelIdentity:
@@ -91,8 +100,8 @@ class WrappedProvider:
 
     @property
     def native_history_route(self) -> NativeHistoryRoute | None:
-        """The wrapped provider's native-history route."""
-        return self.inner.native_history_route
+        """The wrapped provider's native-history route, unless this stage requires portable history."""
+        return None if self.portable_history else self.inner.native_history_route
 
     @property
     def token_counter(self) -> TokenCounter:
@@ -128,7 +137,7 @@ class WrappedProvider:
             return None
         pieces: list[object] = [inner_key]
         if self.projection is not None and self.projection.inputs is not None:
-            pieces.append(self.projection.inputs(self.inner))
+            pieces.append(self.projection.inputs(self.inner, request))
         if len(projected.messages) != len(request.messages):
             own = {id(message) for message in request.messages}
             added = [[at, message.content] for at, message in enumerate(projected.messages) if id(message) not in own]
@@ -164,13 +173,11 @@ async def attempts(
     inner: ModelProvider,
     request: ModelRequest,
     retry: Callable[[ProviderError], Retry | None | Awaitable[Retry | None]],
-    *,
-    next_event: Callable[[AsyncIterator[StreamEvent]], Awaitable[StreamEvent]] = anext,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request``, reissuing it as ``retry`` decides after a failure that came before the attempt committed.
 
     ``retry`` sees only the failures of attempts that committed nothing, and returns how to reissue the request, or
-    None to let the failure propagate; ``next_event`` reads each event, so a stage can bound the wait for it. A failed
+    None to let the failure propagate. A failed
     attempt's partial usage is settled before the retry, and the finished turn carries the failed attempts' usage.
     Once an attempt went without provider-encrypted replay state, every reissue goes without it too.
     An attempt whose stream ends without ``TurnCompleted`` ended before the provider finished the turn, on every
@@ -178,6 +185,7 @@ async def attempts(
     """
     carried: MessageMetrics | None = None
     sent = request
+    rewritten = False
     while True:
         committed = False
         finished = False
@@ -185,15 +193,11 @@ async def attempts(
         try:
             events = inner.stream(request)
             async with closing_async_stream(events):
-                while True:
-                    try:
-                        event = await next_event(events)
-                    except StopAsyncIteration:
-                        break
+                async for event in events:
                     usage.observe(event)
                     committed = committed or commits_attempt(event)
                     finished = finished or isinstance(event, TurnCompleted)
-                    if isinstance(event, TurnCompleted) and request is not sent:
+                    if isinstance(event, TurnCompleted) and rewritten:
                         # The attempt was another request than the caller's, so its usage sizes none of the caller's.
                         event.message.meta = replace(event.message.meta, attempt_rewritten=True)
                     yield with_carried_usage(event, carried)
@@ -214,9 +218,10 @@ async def attempts(
         if reissue.delay_seconds:
             await asyncio.sleep(reissue.delay_seconds)
         carried = add_usage(carried, usage.settled)
-        request = (
-            replace(reissue.request, strip_encrypted_replay=True, retry_budget=budget) if stripped else reissue.request
-        )
+        rewritten = stripped or reissue.request is not sent
+        request = replace(reissue.request, force_fresh_allowance=True)
+        if stripped:
+            request = replace(request, strip_encrypted_replay=True, retry_budget=budget)
 
 
 def with_carried_usage(event: StreamEvent, carried: MessageMetrics | None) -> StreamEvent:

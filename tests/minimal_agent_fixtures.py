@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.agent_cli.bash import minimal_bash_toolkit
-from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
+from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, current_agent_cli_shell_env
 from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState
 from mindroom.agent_loop.run import run_agent
@@ -24,13 +25,15 @@ from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.metadata import get_tool_by_name
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import SYNTHETIC, ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import fake_token_counter
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from uuid import UUID
 
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_loop.spec import RunContext
@@ -95,6 +98,21 @@ async def settled_receipt(owner: LiveTurnTools, call_id: str) -> dict[str, objec
     except TimeoutError:
         pytest.fail(f"Call {call_id} did not settle within {SETTLE_TIMEOUT_SECONDS} s; last receipt: {receipt}")
     return receipt
+
+
+async def settled_shell_call(owner: LiveTurnTools, window: str, call_id: UUID, command: str) -> dict[str, object]:
+    """Submit a shell call through its CLI window and return its settled receipt."""
+    await owner.operation(
+        ToolCallOperation(
+            operation="tools.call",
+            call_id=call_id,
+            toolkit="shell",
+            function=SHELL_FUNCTION,
+            arguments={"args": command},
+        ),
+        window=window,
+    )
+    return await settled_receipt(owner, str(call_id))
 
 
 PLUGIN = """from dataclasses import replace

@@ -248,7 +248,7 @@ class TestGmailTools:
         bounded_request = refresh.call_args.args[0]
         assert isinstance(bounded_request, partial)
         assert bounded_request.func is mock_request
-        assert bounded_request.keywords == {"timeout": 20.0}
+        assert bounded_request.keywords == {"timeout": 20.0, "allow_redirects": False}
         saved_creds = load_oauth_credentials_snapshot_sync(
             gmail_tools._oauth_credential_context(),
         ).credentials
@@ -966,6 +966,40 @@ def test_send_email_reply_rejects_empty_subject_without_calling_send(
     service.users.return_value.messages.return_value.send.assert_not_called()
 
 
+@pytest.mark.parametrize("field", ["thread_id", "message_id"])
+@pytest.mark.parametrize("invalid_target", [None, "", " \t\n", 123])
+def test_send_email_reply_requires_both_target_ids(
+    field: str,
+    invalid_target: object,
+    mock_credentials_manager: CredentialsManager,
+    runtime_paths: RuntimePaths,
+) -> None:
+    """A reply-only tool cannot send without both IDs or load attachments for an invalid reply."""
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=mock_credentials_manager,
+        send_email=False,
+        send_email_reply=True,
+    )
+    gmail_tools._authenticate()
+    service = MagicMock()
+    gmail_tools.service = service
+    target_ids = {"thread_id": "thread-1", "message_id": "<msg-1@example.com>", field: invalid_target}
+    with patch.object(gmail_tools, "_load_attachments", return_value=[]) as load_attachments:
+        result = gmail_tools.gmail_send(
+            action="reply",
+            to="alice@example.com",
+            subject="Quarterly review",
+            body="Following up.",
+            attachments="report.txt",
+            **target_ids,
+        )
+
+    service.users.assert_not_called()
+    load_attachments.assert_not_called()
+    assert field in json.loads(result)["error"]
+
+
 @pytest.mark.parametrize(
     ("subject", "expected_subject"),
     [
@@ -989,8 +1023,8 @@ def test_send_email_reply_prefixes_valid_subject_once(
     result = json.loads(
         gmail_tools.gmail_send(
             action="reply",
-            thread_id="thread-1",
-            message_id="msg-1",
+            thread_id=" thread-1 ",
+            message_id=" <msg-1@example.com> ",
             to="alice@example.com",
             subject=subject,
             body="Following up.",
@@ -1001,6 +1035,7 @@ def test_send_email_reply_prefixes_valid_subject_once(
     sent_body = service.users.return_value.messages.return_value.send.call_args.kwargs["body"]
     parsed = BytesParser(policy=policy.default).parsebytes(base64.urlsafe_b64decode(sent_body["raw"]))
     assert parsed["subject"] == expected_subject
+    assert parsed["In-Reply-To"] == parsed["References"] == "<msg-1@example.com>"
     assert sent_body["threadId"] == "thread-1"
 
 
@@ -1333,6 +1368,55 @@ def test_gmail_manage_label_actions_reject_message_id_without_api_call(
     assert "message_id" in result["error"]
     assert "query" in result["error"]
     service.users.assert_not_called()
+
+
+def test_gmail_apply_label_looks_up_an_existing_label_once(runtime_paths: RuntimePaths) -> None:
+    """apply_label finds a label by name in any case and asks Gmail for the labels only the first time."""
+    gmail_tools, service = _filter_tools(runtime_paths)
+    users = service.users.return_value
+    messages = users.messages.return_value
+
+    messages.list.return_value.execute.return_value = {}
+    result = gmail_tools.gmail_manage(action="apply_label", query="from:shop@example.com", label_name="receipts")
+    assert result == "No emails found matching: 'from:shop@example.com'"
+    users.labels.return_value.list.assert_not_called()
+
+    messages.list.return_value.execute.return_value = {"messages": [{"id": "msg-1"}]}
+    for _ in range(2):
+        result = gmail_tools.gmail_manage(action="apply_label", query="from:shop@example.com", label_name="receipts")
+        assert result == "Applied label 'receipts' to 1 emails matching 'from:shop@example.com'."
+        messages.modify.assert_called_with(userId="me", id="msg-1", body={"addLabelIds": ["Label_1"]})
+
+    assert messages.modify.call_count == 2
+    users.labels.return_value.list.assert_called_once_with(userId="me")
+    users.labels.return_value.create.assert_not_called()
+
+
+def test_gmail_apply_label_creates_a_missing_label(runtime_paths: RuntimePaths) -> None:
+    """apply_label creates a label that does not exist yet and applies the new label's ID."""
+    gmail_tools, service = _filter_tools(runtime_paths)
+    users = service.users.return_value
+    users.messages.return_value.list.return_value.execute.return_value = {"messages": [{"id": "msg-1"}]}
+    users.labels.return_value.create.return_value.execute.return_value = {"id": "Label_2", "name": "Travel"}
+
+    gmail_tools.gmail_manage(action="apply_label", query="itinerary", label_name="Travel")
+
+    users.labels.return_value.create.assert_called_once()
+    users.messages.return_value.modify.assert_called_once_with(
+        userId="me",
+        id="msg-1",
+        body={"addLabelIds": ["Label_2"]},
+    )
+
+
+def test_gmail_remove_label_reports_an_unknown_label(runtime_paths: RuntimePaths) -> None:
+    """remove_label stops at an unknown label without searching for messages."""
+    gmail_tools, service = _filter_tools(runtime_paths)
+
+    result = gmail_tools.gmail_manage(action="remove_label", query="itinerary", label_name="Travel")
+
+    assert result == "Label 'Travel' not found."
+    service.users.return_value.messages.assert_not_called()
 
 
 def test_gmail_send_reply_rejects_bcc_without_api_call(

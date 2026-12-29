@@ -15,7 +15,8 @@ from mindroom.desktop.identity import (
     controller_identity_for_live_bot,
 )
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.conftest import swap_fleet_bot, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.config_reload import swap_fleet_bot
 
 if TYPE_CHECKING:
     from pathlib import Path

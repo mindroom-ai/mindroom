@@ -313,7 +313,9 @@ def test_cli_run_keeps_relative_browser_path_support(
     browser = run_bridge.await_args.kwargs["config"].browser
     assert browser.enabled is True
     assert browser.executable_path == (root / "browser").resolve()
-    assert browser.user_data_dir == root.resolve()
+    assert browser.profile_dir is None
+    assert "--browser-user-data-dir is deprecated and ignored" in result.output
+    assert "--browser-user-data-dir" not in CliRunner().invoke(desktop_cli.desktop_app, ["run", "--help"]).output
 
 
 def test_idle_host_refreshes_external_changes_and_removal(tmp_path: Path) -> None:

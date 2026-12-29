@@ -18,6 +18,7 @@ from structlog.testing import capture_logs
 
 from mindroom import personal_agents
 from mindroom.config import generated_agents
+from mindroom.config import runtime as config_runtime
 from mindroom.config.agent import AgentConfig
 from mindroom.config.generated_agents import GeneratedAgentInfo, _generated_agent_data
 from mindroom.config.main import Config, ConfigRuntimeValidationError
@@ -32,7 +33,7 @@ from mindroom.config.personal_agents import (
     read_personal_agent_roster_file,
 )
 from mindroom.config.resolution import authored_tool_entries
-from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.config.runtime import validate_config_with_runtime, validate_config_with_runtime_tools
 from mindroom.config.slack import slack_answering_agents
 from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.workers import dedicated_worker_refusal
@@ -50,15 +51,16 @@ from mindroom.personal_agents import (
     provision_created_agent,
     update_generated_agent,
 )
+from mindroom.tool_system import plugins
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.workers.runtime import _build_worker_launch_config, idle_worker_cleanup_owner
-from tests.conftest import test_runtime_paths
 from tests.delegation_helpers import turn_tool_context
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_plugins import _publish, _write_broken_tool_plugin
 
 if TYPE_CHECKING:
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
     from aioresponses import aioresponses
 
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.registry import ToolRegistry
 
 OWNER = "@alice:localhost"
 CO_OWNER = "@bob:localhost"
@@ -200,10 +203,12 @@ def test_a_created_agent_replaces_identity_fields(tmp_path: Path) -> None:
     raw = deepcopy(BASE)
     raw["agents"]["creator"].update(
         credential_managers=["@carol:localhost"],
+        desktop_pairing_users=["@carol:localhost"],
         automations=[],
         contacts={},
         matrix_username="jarvis",
         named_workers=2,
+        thread_workers=True,
         worker_scope="user_agent",
     )
     config = validate_config_with_runtime(raw, test_runtime_paths(tmp_path))
@@ -212,12 +217,14 @@ def test_a_created_agent_replaces_identity_fields(tmp_path: Path) -> None:
     owners = [OWNER, CO_OWNER]
     assert data["access"] == {"users": owners, "members_of_rooms": []}
     assert data["credential_managers"] == ["@carol:localhost"]
+    assert "desktop_pairing_users" not in data
     assert data["accept_invites"] == owners
     assert data["rooms"] == []
     assert data["automations"] is None
     assert data["contacts"] is None
     assert data["delegate_to"] == [created.agent_name]
     assert data["named_workers"] == 0
+    assert data["thread_workers"] is False
     assert data["allow_self_config"] is False
     assert data["created_agents_per_owner"] == 0
     assert data["matrix_username"] is None
@@ -322,6 +329,43 @@ def _load(
 
 def _with_template() -> dict[str, Any]:
     return deepcopy(BASE) | {"personal_agents": {"mind": deepcopy(PERSONAL_TEMPLATE)}}
+
+
+def test_personal_probe_and_generated_agents_share_only_the_raw_candidate_registry(tmp_path: Path) -> None:
+    """Each pass validates and overlays its own agents without a second plugin execution."""
+    raw_tools = builtin_tool_registry()
+    overlays: list[tuple[Config, ToolRegistry]] = []
+
+    def overlay(config: Config, tools: ToolRegistry) -> ToolRegistry:
+        assert tools is raw_tools
+        result = replace(tools)
+        overlays.append((config, result))
+        return result
+
+    with (
+        patch.object(plugins, "candidate_tool_registry", return_value=(raw_tools, ())) as candidate,
+        patch.object(
+            config_runtime,
+            "_validate_tool_registry",
+            wraps=config_runtime._validate_tool_registry,
+        ) as validate,
+    ):
+        config, tools, _ = validate_config_with_runtime_tools(
+            _with_template(),
+            test_runtime_paths(tmp_path),
+            roster=PersonalAgentRoster(created=[_created()]),
+            tool_registry_overlay=overlay,
+        )
+
+    candidate.assert_called_once()
+    base, probe, generated = [pass_config for pass_config, _ in overlays]
+    assert set(base.agents) == {"creator"}
+    assert len(probe.agents) == 2
+    assert "creator_research" not in probe.agents
+    assert set(generated.agents) == {"creator", "creator_research"}
+    assert generated is config
+    assert tools is overlays[-1][1]
+    assert [call.args for call in validate.call_args_list] == overlays
 
 
 def _slack_creator() -> dict[str, Any]:

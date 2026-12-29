@@ -9,11 +9,13 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from mindroom.matrix_content_keys import is_tool_approval_notice
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import (
     ApprovalGrant,
     ApprovalGrantRevocation,
     approval_timestamp,
+    is_current_grant_operation,
     valid_auto_approve_seconds,
 )
 
@@ -211,7 +213,12 @@ def apply_active(
 ) -> bool:
     """Approve a new call under an active grant of its scope and reserve its receipt in the offered card's place."""
     card, scope = offer.card, offer.scope
-    if scope is None or not _current(transaction, room_id, scope.responder_principal_id, scope.responder_epoch):
+    if (
+        scope is None
+        or card.grant_operation is None
+        or not is_current_grant_operation(card.grant_operation.tool_name, scope.operation)
+        or not _current(transaction, room_id, scope.responder_principal_id, scope.responder_epoch)
+    ):
         return False
     now = time.time_ns()
     grant_row = transaction.fetchone(
@@ -285,7 +292,7 @@ def apply_active(
 # The live request cards that offer a timed approval, with their call and consent.
 _OFFERING_CARDS = """
     SELECT cards.delivery_id, cards.room_id, cards.thread_id,
-           cards.owner_id, cards.generation, cards.tool_call_id,
+           cards.owner_id, cards.generation, cards.tool_call_id, calls.tool_name,
            scope.scope_key, scope.operation, scope.requester_id, scope.entity_name, scope.invoking_agent,
            scope.responder_principal_id, scope.responder_epoch
     FROM approval_cards AS cards
@@ -327,6 +334,7 @@ def create(
         row is None
         or str(row["requester_id"]) != sender_id
         or not _row_current(transaction, row)
+        or not is_current_grant_operation(str(row["tool_name"]), str(row["operation"]))
         or (current_binding is not None and not str(row["operation"]).startswith(current_binding + ":"))
     ):
         return ()
@@ -483,6 +491,8 @@ def maintain(transaction: Transaction, principal_id: str, *, grant_id: str | Non
             continue
         content = json.loads(str(row["resolution_json"]))
         content["auto_approval"] = grant.wire()
+        if is_tool_approval_notice(content):
+            approval_cards.set_card_body(content, f"{content['body']} · Auto-approval stopped")
         outbox.enqueue(
             transaction,
             principal_id,

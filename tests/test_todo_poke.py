@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools import todo_poke as todo_poke_module
@@ -28,14 +29,30 @@ from mindroom.custom_tools.todo_poke import (
 )
 from mindroom.custom_tools.todo_state import read_json
 from mindroom.entity_resolution import current_entity_id
+from mindroom.event_journal.models import ConversationPage
+from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix.message_builder import markdown_to_html
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
+from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
+from tests.identity_helpers import entity_ids
+from tests.polls.conftest import admit_live, wire_event
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.test_todo_poke_runtime_binding import _bot, _coordinator, _restricted_config, _thread_message
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
     from typing import Any
+
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.matrix.conversation_hydration import ConversationHydrator
 
 _NOW = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
 _AGENT_REQUESTER = "@mindroom_planner:localhost"
@@ -1123,6 +1140,97 @@ async def test_unchanged_work_resumes_only_after_a_new_human_message(tmp_path: P
     assert record["last_fingerprint"] == next(iter(json.loads(first_record)["scopes"].values()))["last_fingerprint"]
     now += timedelta(hours=6)
     assert await _scan_todo_pokes(policy, deps) == 0
+    assert len(sent) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("marker", [True, False, 1, "true"], ids=["true", "false", "integer", "string"])
+async def test_federated_member_notification_does_not_repoke_unchanged_work(tmp_path: Path, marker: object) -> None:
+    """An otherwise authorized remote sender's notification is not new human activity."""
+    config = _restricted_config(tmp_path)
+    paths = runtime_paths_for(config)
+    remote_sender = "@mindroom_poster:example.org"
+    config.agents["secret"].access = ResponderAccessConfig(users=[remote_sender])
+    bot_id = entity_ids(config, paths)["secret"].full_id
+    bot = _bot()
+    reader = bot.conversation_reader = make_conversation_reader_mock()
+    coordinator = _coordinator(paths, config, {"secret": bot})
+
+    todo_root = tmp_path / "todo"
+    _write_thread(todo_root, "scope", items=[_item("scope", assigned_agent="secret")])
+    now = _NOW
+    deps, _, sent = _deps(todo_root, clock=lambda: now)
+    deps = replace(deps, thread_activity_query=coordinator._thread_activity_query)
+    policy = TodoPokePolicy()
+    reader.read.return_value = ConversationPage((), (), None)
+    assert await _scan_todo_pokes(policy, deps) == 1
+
+    poke_ts = int(now.timestamp() * 1000)
+    poke = _thread_message("$event-1", poke_ts, bot_id, msgtype="m.notice")
+    post = _thread_message("$post", poke_ts + 1, remote_sender, **{MEMBER_NOTIFICATION_CONTENT_KEY: marker})
+    reader.read.return_value = ConversationPage((poke, post), (), None)
+    now += timedelta(hours=2)
+
+    activity = await coordinator._thread_activity_query("secret", "!room:localhost", "$thread", "$event-1", poke_ts)
+    expected_cursor = None if marker is True else (poke_ts + 1, "$post")
+    assert activity == ThreadHumanActivity(expected_cursor, (poke_ts, "$event-1"))
+    assert await _scan_todo_pokes(policy, deps) == (0 if marker is True else 1)
+    assert len(sent) == (1 if marker is True else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("event_type", POLL_START_EVENT_TYPES)
+async def test_native_poll_does_not_repoke_unchanged_work(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    event_type: str,
+) -> None:
+    """A human poll after a poke does not wake unchanged todos, but a human reply does."""
+    config = _restricted_config(tmp_path)
+    paths = runtime_paths_for(config)
+    bot_id = entity_ids(config, paths)["secret"].full_id
+    bot = _bot()
+    journal = journal_store.principal("secret")
+    bot.conversation_reader = ConversationReader(store=journal, hydrator=cast("ConversationHydrator", Mock()))
+    coordinator = _coordinator(paths, config, {"secret": bot})
+
+    room_id = "!room:localhost"
+    _write_thread(tmp_path, "scope", items=[_item("scope", assigned_agent="secret")])
+    now = _NOW
+    deps, _, sent = _deps(tmp_path, clock=lambda: now)
+    deps = replace(deps, thread_activity_query=coordinator._thread_activity_query)
+    policy = TodoPokePolicy()
+    assert await _scan_todo_pokes(policy, deps) == 1
+
+    poke_ts = int(now.timestamp() * 1000)
+    relation = {"m.relates_to": {"rel_type": "m.thread", "event_id": "$thread"}}
+    poke = {"msgtype": "m.notice", "body": "Todo poke", **relation}
+    poll = PollStart("Lunch?", (PollAnswer("a", "Pizza"), PollAnswer("b", "Soup")), event_type=event_type)
+    await admit_live(
+        journal,
+        wire_event("$event-1", poke, event_type="m.room.message", sender=bot_id, ts=poke_ts),
+        wire_event(
+            "$poll",
+            build_poll_start_content(poll) | relation,
+            event_type=event_type,
+            sender="@alice:localhost",
+            ts=poke_ts + 1,
+        ),
+        room_id=room_id,
+    )
+    now += timedelta(hours=2)
+    assert await _scan_todo_pokes(policy, deps) == 0
+    assert len(sent) == 1
+
+    reply = {"msgtype": "m.text", "body": "Please continue.", **relation}
+    await admit_live(
+        journal,
+        wire_event("$reply", reply, event_type="m.room.message", sender="@alice:localhost", ts=poke_ts + 2),
+        room_id=room_id,
+    )
+    assert await _scan_todo_pokes(policy, deps) == 1
     assert len(sent) == 2
 
 

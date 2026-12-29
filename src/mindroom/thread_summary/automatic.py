@@ -15,6 +15,7 @@ from mindroom.ai_policy import (
     entity_ai_policy_scope,
     with_ai_policy_scope,
 )
+from mindroom.contacts.turns import is_active_remote_agent_in_room
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import refetched_thread_history, with_delivered_response
@@ -28,7 +29,7 @@ from mindroom.matrix.thread_forks import (
     fork_root_message,
     thread_fork_reference,
 )
-from mindroom.requester_identity import is_managed_entity_id
+from mindroom.requester_identity import is_historical_managed_entity_id, is_managed_entity_id
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.generation import (
     GeneratedSummary,
@@ -54,7 +55,6 @@ from mindroom.thread_summary.state import (
 )
 from mindroom.thread_tag_vocabulary import (
     format_tag_vocabulary_with_counts,
-    load_tag_vocabulary_snapshot,
     maybe_rebuild_tag_vocabulary,
 )
 from mindroom.thread_tags import (
@@ -64,7 +64,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
-from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions
+from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions, extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -393,6 +393,8 @@ async def _refresh_tag_vocabulary(
     room_id: str,
     config: Config,
     runtime_paths: RuntimePaths,
+    *,
+    return_verified: bool = False,
 ) -> str | None:
     """Refresh vocabulary and return text when the check already loaded a snapshot."""
     try:
@@ -402,6 +404,7 @@ async def _refresh_tag_vocabulary(
             config,
             runtime_paths,
             now=datetime.now(UTC),
+            return_verified=return_verified,
         )
     except Exception:
         logger.exception("Tag vocabulary rebuild failed", room_id=room_id)
@@ -485,16 +488,14 @@ async def read_countable_thread_history(
 
     An automatic pass records the counted size as its baseline on every outcome
     except an untitled thread's failed generation pass (which sets a short retry
-    cooldown instead), so it must not run at all on a count it cannot trust. Both reasons it
-    cannot are handled the same way -- the history is unavailable, or it is a
-    page of a longer thread -- because both leave the pass with no number worth
-    recording.
+    cooldown instead), so it skips unavailable or incomplete history rather
+    than recording a count it cannot trust.
     """
     try:
         return await load_complete_thread_history(conversation_reader, room_id, thread_id)
     except TruncatedThreadHistoryError:
         logger.info(
-            "Skipping thread summary for a thread longer than one projected page",
+            "Skipping thread summary: complete thread history unavailable",
             room_id=room_id,
             thread_id=thread_id,
         )
@@ -541,8 +542,8 @@ async def _untitled_prompt(
         for message in state.ordinary_messages
         if message.event_id in prompt_event_ids or not is_managed_entity_id(message.sender, config, runtime_paths)
     ]
-    prompt_message = next((message for message in ordinary if message.event_id in prompt_event_ids), None)
-    if prompt_message is None:
+    prompts = [message for message in ordinary if message.event_id in prompt_event_ids]
+    if not prompts or any(_is_no_tools_input(message, config, runtime_paths, room_id) for message in prompts):
         return None
     # An edit keeps a message's event ID but changes its text, so the prompt
     # this title would be made from is no longer what the thread shows.
@@ -554,7 +555,20 @@ async def _untitled_prompt(
     # Resolution lives in room state, which a history read cannot see.
     if await _thread_is_resolved(client, room_id, thread_id):
         return None
-    return prompt_message
+    return prompts[0]
+
+
+def _is_no_tools_input(
+    message: ResolvedVisibleMessage,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    room_id: str,
+) -> bool:
+    """Do not generate titles or enrichment from an authenticated draft-only input."""
+    return extract_derived_turn_restrictions(message.content).no_tools and (
+        is_historical_managed_entity_id(message.sender, config, runtime_paths)
+        or is_active_remote_agent_in_room(config, runtime_paths, room_id, message.sender)
+    )
 
 
 def _summary_ai_policy_scope(
@@ -598,16 +612,20 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
     It is None too with ``prompt_as_shown``, for a routed prompt whose turn holds no text: the thread's own shows it.
     """
     baselines = schedule.THREAD_SUMMARY_BASELINES
-    if (prompt is not None and not prompt.strip()) or not baselines.claim_provisional_title(room_id, thread_id):
+    if (prompt is not None and not prompt.strip()) or not baselines.claim_provisional_title(
+        room_id,
+        thread_id,
+        prompt_event_ids,
+    ):
         return
     try:
         async with baselines.lock(room_id, thread_id):
             # A baseline means this process already summarized the thread, maybe
             # before that notice reached any history read. A prompt title only
-            # covers the wait for the first reply, so a delivered reply makes it stale.
+            # covers the wait for the first reply and only needs to be sent once.
             if baselines.count(room_id, thread_id) > 0 or baselines.provisional_title_superseded(room_id, thread_id):
                 return
-            # The claim stops this process's other bots. Another runtime's title,
+            # The claim stops duplicate attempts for these prompts. Another runtime's title,
             # or a pin from Chat, may not have reached this client's sync yet, so
             # read the server's history before claiming absence.
             history = await refetched_thread_history(
@@ -683,13 +701,10 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
             if not history.is_full_history:
                 return
             # Everything that made the thread eligible can change while the model
-            # runs: another title or pin, a resolution, or a deleted or edited prompt.
-            if await untitled_prompt(history) is None:
+            # runs: another title or pin, a resolution, a deleted or edited prompt, or a delivered reply.
+            if await untitled_prompt(history) is None or baselines.provisional_title_superseded(room_id, thread_id):
                 return
-            # The reply can be delivered while the model runs; its post-reply pass titles the thread instead.
-            if baselines.provisional_title_superseded(room_id, thread_id):
-                return
-            await send_thread_summary_notice(
+            delivered = await send_thread_summary_notice(
                 client,
                 room_id,
                 thread_id,
@@ -699,6 +714,8 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 conversation_reader,
                 provenance=_AUTOMATIC_TITLE_OUTPUT,
             )
+            if delivered is not None:
+                baselines.supersede_provisional_title(room_id, thread_id)
     except Exception:
         logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)
 
@@ -729,8 +746,8 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
 ) -> None:
     """Generate an early summary, then one final title check with one-shot initial tags, then stop.
 
-    A passive pass counts only projected messages and needs at least two. With a delivered response, ``retitle``
-    summarizes regardless of count for a message that changes the subject, such as a call's notes. A pinned or
+    A passive pass counts only projected messages and needs at least two eligible inputs. With a delivered response,
+    ``retitle`` summarizes regardless of count for a message that changes the subject, such as a call's notes. A pinned or
     resolved thread keeps its title all the same. Retitles use global AI policy unless explicitly overridden.
     """
     refreshed_tag_vocabulary = await _refresh_tag_vocabulary(client, room_id, config, runtime_paths)
@@ -784,11 +801,20 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
         if not retitle and state.initial_enrichment_complete:
             baselines.mark_finalized(room_id, thread_id)
             return
-        threshold = max(
-            schedule.PASSIVE_THREAD_SUMMARY_MIN_MESSAGES if delivered_response is None else 0,
-            baselines.next_threshold(room_id, thread_id, config),
-        )
-        if (not retitle or delivered_response is None) and message_count < threshold:
+        # A later eligible pass can title the thread, but the model must not see restricted inputs.
+        title_inputs = [
+            message
+            for message in state.ordinary_messages
+            if not _is_no_tools_input(message, config, runtime_paths, room_id)
+        ]
+        # The first title needs enough eligible context. Later passes compare ordinary-message counts,
+        # matching the baseline persisted on the previous title notice.
+        cadence_count = message_count if baselines.count(room_id, thread_id) > 0 else len(title_inputs)
+        passive = delivered_response is None
+        minimum_inputs = schedule.PASSIVE_THREAD_SUMMARY_MIN_MESSAGES if passive else 1
+        if len(title_inputs) < minimum_inputs or (
+            (not retitle or passive) and cadence_count < baselines.next_threshold(room_id, thread_id, config)
+        ):
             return
         if await _thread_is_resolved(client, room_id, thread_id):
             logger.debug(
@@ -803,8 +829,10 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
         is_enrichment_pass = not retitle and state.last_summary_count > 0 and not state.initial_enrichment_complete
         tag_vocabulary = None
         if is_enrichment_pass:
-            tag_vocabulary = refreshed_tag_vocabulary or format_tag_vocabulary_with_counts(
-                load_tag_vocabulary_snapshot(runtime_paths, room_id),
+            tag_vocabulary = (
+                refreshed_tag_vocabulary
+                or await _refresh_tag_vocabulary(client, room_id, config, runtime_paths, return_verified=True)
+                or format_tag_vocabulary_with_counts(None)
             )
         # Pass 1 (last_summary_count == 0) titles the conversation without keeping a provisional title.
         # Pass 2 offers the current title to keep unless it exceeds the short-title rule or this is a retitle.
@@ -818,7 +846,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
                 entity_name=entity_name,
             )
             generated = await generate_summary(
-                state.ordinary_messages,
+                title_inputs,
                 config,
                 runtime_paths,
                 model_name=model_name,

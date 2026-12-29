@@ -182,6 +182,12 @@ def test_non_math_markdown_escaping_behavior_is_unchanged() -> None:
     assert "<p>outside _ math</p>" in html
 
 
+def test_inline_math_can_contain_a_link_label_delimiter() -> None:
+    """Link lookahead skips inline math before looking for the actual end of the label."""
+    source = "[math $a ] b$](https://example.org)"
+    assert markdown_to_html(source) == '<p><a href="https://example.org">math $a ] b$</a></p>\n'
+
+
 # --- Links, images, lists, blockquotes ---
 
 

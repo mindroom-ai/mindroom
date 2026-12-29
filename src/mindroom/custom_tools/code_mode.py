@@ -25,6 +25,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.desktop.client import DesktopRequestError
+from mindroom.inline_byte_limits import MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, MAX_TOTAL_MEDIA_BYTES
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.nested_callability import inline_nested_callable
@@ -32,7 +33,6 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
     AgentToolCallStep,
-    HeadlessToolAuthority,
     PreparedAgentToolCatalog,
     execute_agent_tool_call,
 )
@@ -41,15 +41,14 @@ from mindroom.tool_system.call_record import recording_tool_call_summaries, tool
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.invocation import client_tool_result
-from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, MAX_TOTAL_MEDIA_BYTES
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
-from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity, current_plugins
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, BoundToolRun, ToolOutcome
 from mindroom.tool_system.tool_hooks import mask_given_secret_text
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     import pydantic_monty as monty
 
@@ -82,6 +81,7 @@ _BLOCKED_TOOLKITS = {
     "workflow_peers",  # Native workflow waits can yield the agent's workflow slot.
 }
 _BLOCKED_FUNCTIONS = {
+    ("boxd", "boxd_run"),
     ("daytona", "daytona_run"),
     ("desktop", "run_desktop_shell"),
     ("e2b", "e2b_run"),
@@ -90,6 +90,7 @@ _BLOCKED_FUNCTIONS = {
     ("temporary_secrets", "request_temporary_secret"),
 }
 _REJECTED_ARGUMENTS = {"background_after", OUTPUT_PATH_ARGUMENT}
+_TOOL_UNAVAILABLE = "This tool is not available to Code Mode in this run. Use list_tools() or search_tools(query) to see available tools."
 
 
 def code_mode_callable(function: ToolFunction, *, tools: ToolRegistry) -> bool:
@@ -201,7 +202,7 @@ class _CodeModeSession:
                 identity = current_execution_identity()
                 if detached is None or identity is None or identity.channel != "headless":
                     raise RuntimeError(_UNAVAILABLE)
-                authority = HeadlessToolAuthority(detached, identity)
+                authority = DetachedToolRuntime(detached, identity)
             elif authority.agent_reply_memberships is None:
                 raise RuntimeError(_UNAVAILABLE)
             else:
@@ -252,6 +253,16 @@ def _name(value: object) -> str:
 
 def _toolkit_name(value: object) -> str:
     return canonical_tool_name(_name(value))
+
+
+def _selector(parts: Sequence[object]) -> ToolKey | str:
+    if len(parts) == 1 and isinstance(selector := parts[0], str):
+        toolkit, dot, function = selector.rpartition(".")
+        return ToolKey(_toolkit_name(toolkit), _name(function)) if dot else _name(selector)
+    if len(parts) == 2:
+        return ToolKey(_toolkit_name(parts[0]), _name(parts[1]))
+    msg = "Expected a function name or toolkit and function."
+    raise RuntimeError(msg)
 
 
 def _limit(value: object, maximum: int) -> int:
@@ -483,6 +494,17 @@ class _ScriptCalls:
                     hint = "Hint: Use batch([(toolkit, function, kwargs), ...], max_concurrent=8) for concurrent tool calls."
                 elif module == "pprint":
                     hint = "Hint: Use print(json.dumps(value, indent=2)) instead of pprint."
+            elif re.search(r"(?m)^PermissionError:", message):
+                can_read_files = any(
+                    binding.key.function == "read_file" for binding in await self._available_bindings("filesystem")
+                )
+                read_hint = "tool('filesystem.read_file', ...) within its allowed scope, or " if can_read_files else ""
+                hint = (
+                    "Hint: Code Mode has no direct host filesystem access. "
+                    f"For saved files, use {read_hint}file or shell tools outside Code Mode, if available. "
+                    "For large results, call a read-only tool available in Code Mode via tool(...) to filter its full "
+                    "result in memory without saving to disk."
+                )
         if not hint:
             return exc.bounded_message(_MAX_ERROR_BYTES)
         return f"{exc.bounded_message(_MAX_ERROR_BYTES - len(hint.encode('utf-8')) - 1)}\n{hint}"
@@ -510,16 +532,25 @@ class _ScriptCalls:
                     self._media.record(index, media)
                     self.calls[index] = name, "ok"
                     return result, None
-                return None, f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
+                requested_name = self.calls[index][0]
+                return None, f"Tool {requested_name} returned data Code Mode cannot use. Call it directly instead."
         return None, await _guest_failure(event, binding) or ""
 
-    async def _invoke(self, index: int, toolkit: object, function: object, arguments: object) -> object:
+    async def _invoke(self, index: int, parts: Sequence[object], arguments: object) -> object:
         self.calls[index] = "invalid", "failed"
-        key = ToolKey(_toolkit_name(toolkit), _name(function))
+        selector = _selector(parts)
         kwargs = _tool_arguments(arguments)
-        name = f"{key.toolkit}.{key.function}"
-        failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
+        if isinstance(selector, ToolKey):
+            name = f"{selector.toolkit}.{selector.function}"
+            step_failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
+            failure = step_failure
+        else:
+            name, failure = selector, _TOOL_UNAVAILABLE
+            step_failure = "Tool failed or rejected its arguments; check the tool's schema."
         try:
+            key = self.catalog.exact_key(selector) if isinstance(selector, str) else selector
+            if key is None:
+                raise UnknownToolError(failure)  # noqa: TRY301 - share the filtered refusal path
             binding = await self.catalog.bind(key)
             self.calls[index] = name, "failed"
             authorize = partial(self._authorize, binding, invoking=True)
@@ -542,6 +573,7 @@ class _ScriptCalls:
                         if isinstance(event, AgentToolCallMedia):
                             pending_media = event.media
                         elif isinstance(event, AgentToolCallStep) and event.kind == "completed":
+                            failure = step_failure
                             result, err = await self._finish_step(index, binding, event, pending_media)
                             if err is None:
                                 return result
@@ -549,14 +581,15 @@ class _ScriptCalls:
                             break
         except (PermissionError, UnknownToolError):
             self.calls[index] = "unavailable", "failed"
-            # Unknown and refused calls must expose the same live-authorized surface.
-            if available := sorted(binding.key.function for binding in await self._available_bindings(key.toolkit)):
-                failure = f"This tool is not available to Code Mode in this run; available functions in {key.toolkit!r}: {', '.join(available)}."
-            else:
-                failure = (
-                    "This tool is not available to Code Mode in this run. "
-                    "Use list_tools() or search_tools(query) to see available tools."
+            # Only a caller-supplied toolkit may get a scoped hint, and only for its live authorized functions.
+            if isinstance(selector, ToolKey) and (
+                available := sorted(
+                    binding.key.function for binding in await self._available_bindings(selector.toolkit)
                 )
+            ):
+                failure = f"This tool is not available to Code Mode in this run; available functions in {selector.toolkit!r}: {', '.join(available)}."
+            else:
+                failure = _TOOL_UNAVAILABLE
         except Exception as exc:
             # Host exceptions may contain credentials or guest payloads.
             logger.warning(
@@ -569,20 +602,11 @@ class _ScriptCalls:
         raise RuntimeError(failure)
 
     async def tool(self, /, *args: object, **kwargs: object) -> object:
-        index = self._reserve(1)
-        if len(args) == 1 and isinstance(args[0], str) and "." in args[0]:
-            toolkit, _, function = args[0].rpartition(".")
-        elif len(args) == 2:
-            toolkit, function = args
-        else:
-            self.calls[index] = "invalid", "failed"
-            msg = "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)."
-            raise RuntimeError(msg)
-        return await self._invoke(index, toolkit, function, kwargs)
+        return await self._invoke(self._reserve(1), args, kwargs)
 
     async def batch(self, calls: object, max_concurrent: int = 8) -> list[dict[str, object]]:
         if not isinstance(calls, list):
-            msg = "batch() requires a list of (toolkit, function, kwargs) triples."
+            msg = "batch() requires a list of tool selectors with argument dicts."
             raise RuntimeError(msg)  # noqa: TRY004 - catchable script error
         if type(max_concurrent) is not int or max_concurrent < 1:
             msg = "Expected max_concurrent to be a positive integer (clamped to 8)."
@@ -591,12 +615,12 @@ class _ScriptCalls:
         first = self._reserve(len(calls))
 
         async def item(index: int, call: object) -> dict[str, object]:
-            if not isinstance(call, (list, tuple)) or len(call) != 3:
+            if not isinstance(call, (list, tuple)) or len(call) not in (2, 3):
                 self.calls[index] = "invalid", "failed"
-                return {"ok": False, "error": "Expected a (toolkit, function, kwargs) triple."}
+                return {"ok": False, "error": "Expected a tool selector and an argument dict."}
             async with slots:
                 try:
-                    return {"ok": True, "result": await self._invoke(index, *call)}
+                    return {"ok": True, "result": await self._invoke(index, call[:-1], call[-1])}
                 except RuntimeError as exc:
                     return {"ok": False, "error": str(exc)}
 
@@ -652,14 +676,20 @@ class _ScriptCalls:
                     break
         return visible
 
+    def _single_definition(self, binding: PreparedAgentToolBinding) -> dict[str, object]:
+        return _guest_definition(binding, include_instructions=binding.function.name in self.hidden_functions)
+
     async def describe_tool(self, toolkit: str, function: str | None = None) -> object:
-        if function is None and isinstance(toolkit, str) and "." in toolkit:
-            toolkit, _, function = toolkit.rpartition(".")
-        toolkit = _toolkit_name(toolkit)
-        if function is not None:
-            binding = await self.catalog.bind(ToolKey(toolkit, _name(function)))
+        selector = _selector((toolkit,) if function is None else (toolkit, function))
+        if isinstance(selector, ToolKey):
+            binding = await self.catalog.bind(selector)
             await self._authorize(binding)
-            return _guest_definition(binding, include_instructions=binding.function.name in self.hidden_functions)
+            return self._single_definition(binding)
+        toolkit = canonical_tool_name(selector)
+        if not self.catalog.knows_toolkit(toolkit) and (key := self.catalog.exact_key(selector)) is not None:
+            binding = await self.catalog.bind(key)
+            if await self._available(binding):
+                return self._single_definition(binding)
         definitions = []
         emitted_instructions = False
         for binding in await self._available_bindings(toolkit):

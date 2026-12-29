@@ -57,7 +57,7 @@ def test_a_claude_code_response_reports_its_cache_tokens_outside_its_input(
         answer,
         provider=provider,
         configured_provider=configured_provider,
-        model_id="claude-sonnet-5-5",
+        model_id="claude-sonnet-5-6",
     ) == ContextTokens(105, cache_read_tokens=90, cache_write_tokens=5)
 
 
@@ -117,7 +117,7 @@ def test_uncached_input_counts_cache_writes_where_cache_is_reported_outside_inpu
             cache_write_tokens=50,
             provider="Anthropic",
             configured_provider="anthropic",
-            model_id="claude-sonnet-5-5",
+            model_id="claude-sonnet-5-6",
         )
         == 1_050
     )

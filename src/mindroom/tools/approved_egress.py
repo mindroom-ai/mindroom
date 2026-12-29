@@ -15,7 +15,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from urllib import error, parse, request
 
-from mindroom.config.resolution import agent_policy
 from mindroom.egress.policy import (
     EgressGrantSubject,
     canonical_hostname,
@@ -36,8 +35,8 @@ from mindroom.tool_system.declarations import (
     bool_config_field,
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tool_system.worker_routing import normal_worker_key, subagent_worker_key
-from mindroom.workers.placements import placement_for_session
+from mindroom.tool_system.worker_routing import normal_worker_key, placement_worker_key
+from mindroom.workers.placements import DedicatedWorkerPlacement
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -205,22 +204,18 @@ def _effective_ttl_seconds(runtime_paths: RuntimePaths, requested_ttl_seconds: i
 
 def _grant_subject(context: ToolRuntimeContext) -> EgressGrantSubject:
     agent_name = context.agent_name
-    scope = agent_policy(context.config, agent_name).effective_execution_scope
-    placement = placement_for_session(context.session_id)
-    # TODO: No grant reaches a reply's named workers (`workers.named`), nor does an agent's or normal worker's grant
-    # reach a subagent's own worker: the egress proxy matches a pod by its own worker key. Teach mindroom-egress-proxy
-    # to also match the normal key a pinned key (`named=` or `subagent=`) serves, then drop the branch below.
-    if placement is not None:
-        # A subagent with a worker of its own reaches the network from that worker, which the proxy knows by its key.
-        normal_key = normal_worker_key(context.resolve_worker_target())
+    target = context.resolve_worker_target()
+    scope = target.worker_scope
+    placement = target.placement
+    # The proxy matches a pod's own worker key, not the state scope it borrows. Automatic placement does
+    # not make a user-scoped worker agent-private; keep only the existing explicit subagent exception.
+    if placement is not None and (scope != "user" or isinstance(placement, DedicatedWorkerPlacement)):
+        normal_key = normal_worker_key(target)
         if normal_key is None:
-            msg = "could not resolve the worker of this subagent for this request"
+            msg = "could not resolve the dedicated worker key for this request"
             raise RuntimeError(msg)
-        return EgressGrantSubject(
-            subject_type="worker_key",
-            subject=subagent_worker_key(normal_key, placement.subagent_id),
-        )
-    execution_identity = context.execution_identity if scope == "user_agent" else None
+        return EgressGrantSubject(subject_type="worker_key", subject=placement_worker_key(normal_key, placement))
+    execution_identity = target.execution_identity if scope == "user_agent" else None
     return resolve_grant_subject(
         agent_name=agent_name,
         worker_scope=scope,

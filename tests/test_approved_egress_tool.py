@@ -5,33 +5,38 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from dataclasses import replace
+from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ToolConfigEntry
+from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import resolve_runtime_paths
-from mindroom.egress import policy as egress_policy_module
 from mindroom.egress.policy import EgressGrantSubject
-from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import ToolConfigOverrideError
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, subagent_worker_key
+from mindroom.tool_system.worker_routing import subagent_worker_key, thread_worker_key
 from mindroom.tools import approved_egress as approved_egress_module
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from tests.agent_tool_helpers import blocking_entrypoint, toolkit_offers
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.authoring import Toolkit
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.worker_routing import WorkerScope
 
 
 def _runtime_paths(tmp_path: Path, env: dict[str, str] | None = None) -> RuntimePaths:
@@ -102,7 +107,11 @@ def test_full_access_posts_one_scoped_timed_grant(
         return {"expires_at": 123}
 
     monkeypatch.setattr(approved_egress_module, "_post_grant", post_grant)
-    monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", _shared_worker_context)
+    monkeypatch.setattr(
+        approved_egress_module,
+        "get_tool_runtime_context",
+        partial(_worker_context, tmp_path, "shared"),
+    )
     tool = _approved_egress_tool(
         tmp_path,
         allow_full_access=True,
@@ -280,28 +289,8 @@ def test_request_network_access_posts_worker_key_grant(
         "MINDROOM_APPROVED_EGRESS_TOKEN": "token",
     }
 
-    config = Config(
-        agents={"assistant": AgentConfig(display_name="Assistant", worker_scope="user_agent")},
-        models={"default": ModelConfig(provider="openai", id="test-model")},
-    )
-
-    context = SimpleNamespace(
-        agent_name="assistant",
-        session_id=None,
-        room_id="!room:server",
-        resolved_thread_id=None,
-        thread_id="$thread",
-        requester_id="@user:server",
-        config=config,
-        runtime_paths=object(),
-        execution_identity=object(),
-    )
+    context = _worker_context(tmp_path, "user_agent")
     monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", lambda: context)
-    monkeypatch.setattr(
-        egress_policy_module,
-        "resolve_worker_key",
-        lambda *_args, **_kwargs: "v1:default:user_agent:@user:server:assistant",
-    )
 
     try:
         result = asyncio.run(
@@ -327,7 +316,7 @@ def test_request_network_access_posts_worker_key_grant(
         "reason": "Need docs",
         "requester_id": "@user:server",
         "room_id": "!room:server",
-        "subject": "v1:default:user_agent:@user:server:assistant",
+        "subject": "v1:default:user_agent:~@user:server:assistant",
         "subject_type": "worker_key",
         "thread_id": "$thread",
         "ttl_seconds": 300,
@@ -345,26 +334,14 @@ def test_request_network_access_posts_worker_key_grant(
 )
 def test_a_subagent_with_its_own_worker_is_granted_access_for_that_worker(
     tmp_path: Path,
-    worker_scope: str | None,
+    worker_scope: WorkerScope | None,
     normal_key: str,
 ) -> None:
     """The proxy knows a subagent's own worker by its key, so its grant names that key instead of its agent."""
     subagent_id = "a" * 32
     session_id = f"delegate:assistant:assistant:{subagent_id}"
-    config = Config(agents={"assistant": AgentConfig(display_name="Assistant", worker_scope=worker_scope)})
-    identity = ToolExecutionIdentity("matrix", "assistant", "@user:server", "!room:server", None, None, session_id)
-    runtime_paths = _runtime_paths(tmp_path)
-    context = SimpleNamespace(
-        agent_name="assistant",
-        session_id=session_id,
-        config=config,
-        execution_identity=identity,
-        runtime_paths=runtime_paths,
-        # As ToolRuntimeContext.resolve_worker_target resolves it for an agent dispatch.
-        resolve_worker_target=lambda: (
-            resolve_agent_execution("assistant", config, runtime_paths, identity).worker_target
-        ),
-    )
+    context = _worker_context(tmp_path, worker_scope, thread_workers=True)
+    context = replace(context, target=replace(context.target, session_id=session_id))
 
     with dedicated_worker_placement(session_id, DedicatedWorkerPlacement(subagent_id)):
         subject = approved_egress_module._grant_subject(context)
@@ -424,7 +401,11 @@ def test_a_bare_run_reads_the_policy_settings_from_the_env_file(
         runs_in_worker=False,
         worker_target=None,
     )
-    monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", _shared_worker_context)
+    monkeypatch.setattr(
+        approved_egress_module,
+        "get_tool_runtime_context",
+        partial(_worker_context, tmp_path, "shared"),
+    )
 
     try:
         result = asyncio.run(tool.request_network_access(["docs.example.com", "api.example.org"], 5, "Need docs"))
@@ -497,7 +478,11 @@ def test_request_network_access_posts_grant_without_blocking_event_loop(
         return {"expires_at": 123}
 
     monkeypatch.setattr(approved_egress_module, "_post_grant", post_grant)
-    monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", _shared_worker_context)
+    monkeypatch.setattr(
+        approved_egress_module,
+        "get_tool_runtime_context",
+        partial(_worker_context, tmp_path, "shared"),
+    )
 
     async def invoke_tool() -> str:
         task = asyncio.create_task(
@@ -516,21 +501,36 @@ def test_request_network_access_posts_grant_without_blocking_event_loop(
     assert result.startswith("Approved temporary network access to docs.example.com")
 
 
-def _shared_worker_context() -> SimpleNamespace:
-    config = Config(
-        agents={"assistant": AgentConfig(display_name="Assistant", worker_scope="shared")},
-        models={"default": ModelConfig(provider="openai", id="test-model")},
-    )
-    return SimpleNamespace(
+def _worker_context(
+    tmp_path: Path,
+    scope: WorkerScope | None,
+    *,
+    thread_workers: bool = False,
+) -> ToolRuntimeContext:
+    agent = AgentConfig(display_name="Assistant", worker_scope=scope, thread_workers=thread_workers)
+    return make_test_tool_runtime_context(
         agent_name="assistant",
-        session_id=None,
-        room_id="!room:server",
-        resolved_thread_id=None,
-        thread_id="$thread",
+        target=MessageTarget.resolve("!room:server", "$thread", "$reply"),
         requester_id="@user:server",
-        config=config,
-        runtime_paths=object(),
+        client=AsyncMock(),
+        config=Config(agents={"assistant": agent}),
+        runtime_paths=_runtime_paths(tmp_path, {"MINDROOM_WORKER_BACKEND": "docker"}),
+        conversation_reader=make_conversation_reader_mock(),
+        relations=make_relation_lookup(),
+        turn_id="$request",
     )
+
+
+def test_thread_worker_grants_use_the_exact_key_without_allowing_user_scope(tmp_path: Path) -> None:
+    """A grant follows the active thread's compute, not the normal key or another thread."""
+    context = _worker_context(tmp_path, "user_agent", thread_workers=True)
+
+    assert approved_egress_module._grant_subject(context) == EgressGrantSubject(
+        subject_type="worker_key",
+        subject=thread_worker_key("v1:default:user_agent:~@user:server:assistant", "!room:server", "$thread"),
+    )
+    with pytest.raises(RuntimeError, match="not supported for worker_scope=user"):
+        approved_egress_module._grant_subject(_worker_context(tmp_path, "user", thread_workers=True))
 
 
 def test_request_network_access_posts_one_grant_per_blocked_hostname(
@@ -545,7 +545,11 @@ def test_request_network_access_posts_one_grant_per_blocked_hostname(
         return {"expires_at": 123}
 
     monkeypatch.setattr(approved_egress_module, "_post_grant", post_grant)
-    monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", _shared_worker_context)
+    monkeypatch.setattr(
+        approved_egress_module,
+        "get_tool_runtime_context",
+        partial(_worker_context, tmp_path, "shared"),
+    )
 
     result = asyncio.run(
         _approved_egress_tool(
@@ -575,7 +579,11 @@ def test_request_network_access_reports_per_host_expiry_when_grants_differ(
         return {"expires_at": next(expiries)}
 
     monkeypatch.setattr(approved_egress_module, "_post_grant", post_grant)
-    monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", _shared_worker_context)
+    monkeypatch.setattr(
+        approved_egress_module,
+        "get_tool_runtime_context",
+        partial(_worker_context, tmp_path, "shared"),
+    )
 
     result = asyncio.run(
         _approved_egress_tool(tmp_path).request_network_access(
@@ -604,7 +612,11 @@ def test_request_network_access_reports_partial_grants_on_failure(
         return {"expires_at": 123}
 
     monkeypatch.setattr(approved_egress_module, "_post_grant", post_grant)
-    monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", _shared_worker_context)
+    monkeypatch.setattr(
+        approved_egress_module,
+        "get_tool_runtime_context",
+        partial(_worker_context, tmp_path, "shared"),
+    )
 
     with pytest.raises(
         RuntimeError,

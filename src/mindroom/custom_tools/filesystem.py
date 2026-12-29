@@ -688,6 +688,11 @@ def _pagination_hint(start: int, end: int, total: int) -> str:
     return ""
 
 
+def _search_result_path(path: str) -> str:
+    """Keep relative paths distinct from the error prefixes reserved by filesystem calls."""
+    return f"./{path}" if path.startswith(("Error: ", "Error ")) else path
+
+
 def _list_directory(target: Path, limit: int, *, escape_leading_tilde: bool = False) -> str:
     """List directory contents with directory indicators."""
     entries: list[str] = []
@@ -699,7 +704,7 @@ def _list_directory(target: Path, limit: int, *, escape_leading_tilde: bool = Fa
                 name = f"./{item.name}"
             else:
                 name = item.name
-            entries.append(name + ("/" if item.is_dir() else ""))
+            entries.append(_search_result_path(name) + ("/" if item.is_dir() else ""))
             if len(entries) > limit:
                 break
     except OSError as e:
@@ -728,7 +733,7 @@ def _format_find_results(
 ) -> str:
     """Format matched file paths with limit enforcement and truncation notice."""
     matches = [
-        format_path_for_output(candidate, base_dir, escape_leading_tilde=escape_leading_tilde)
+        _search_result_path(format_path_for_output(candidate, base_dir, escape_leading_tilde=escape_leading_tilde))
         for candidate in itertools.islice(matched, limit + 1)
     ]
     if not matches:
@@ -1385,7 +1390,9 @@ def _run_ripgrep(
 def _format_rg_line(event: _RgEvent, base_dir: Path, *, escape_leading_tilde: bool = False) -> str:
     """Format a ripgrep event as one output line."""
     marker = ":" if event.event_type == "match" else "-"
-    rel_path = format_path_for_output(event.path_text, base_dir, escape_leading_tilde=escape_leading_tilde)
+    rel_path = _search_result_path(
+        format_path_for_output(event.path_text, base_dir, escape_leading_tilde=escape_leading_tilde),
+    )
     return f"{rel_path}{marker}{event.line_number}{marker}{_truncate_line(event.line_text.rstrip())}"
 
 
@@ -1520,7 +1527,7 @@ def _grep_file(
     except (OSError, ValueError):
         return match_count
 
-    rel = format_path_for_output(filepath, base_dir, escape_leading_tilde=not restrict_to_base_dir)
+    rel = _search_result_path(format_path_for_output(filepath, base_dir, escape_leading_tilde=not restrict_to_base_dir))
 
     lines = text.splitlines()
     emitted_through = context_through = -1

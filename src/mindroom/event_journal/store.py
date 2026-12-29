@@ -1,14 +1,15 @@
 """The principal-bound store view runtime code is given.
 
-One database may hold many bots, but no runtime caller ever sees the column
-that separates them. Operational methods take no ``principal_id`` at all, so
-reading or settling another bot's rows is not something a caller can express,
-rather than something it is trusted not to do.
+One database may hold many bots. A bot's operational methods take no
+``principal_id`` at all, so reading or settling another bot's rows is not
+something it can express. Cross-principal reads belong to the shared store.
 """
 
 from __future__ import annotations
 
+import json
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -25,7 +26,9 @@ from . import (
     tool_jobs,
     turn_rows,
 )
+from .api_runs import ApiRunStore
 from .approval_signals import ApprovalSignals
+from .goals import GoalStore
 from .identity import agent_of_principal
 from .models import (
     IngestionConsumer,
@@ -42,20 +45,19 @@ from .views import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
     from datetime import datetime
     from pathlib import Path
 
     from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
-    from mindroom.turn_record import TurnRecord
     from mindroom.turn_restrictions import TurnRestrictions
 
     from .approval_continuations import ApprovalContinuation
-    from .backend import Backend, Transaction
+    from .backend import Backend, Transaction, TransactionBackend
+    from .interactive_questions import AnswerableQuestion
     from .models import (
         AdmissionResult,
         InboundEvent,
-        ResponseRecoveryState,
         RoomMembershipPosition,
     )
     from .projection import ProjectedEvent
@@ -110,6 +112,11 @@ class PrincipalStore(
 
     _approval_signals: ApprovalSignals
 
+    @property
+    def goals(self) -> GoalStore:
+        """The conversation slot is shared across all responders."""
+        return GoalStore(self._backend)
+
     async def load_or_create_ingestion_consumer(self, *, new_generation: UUID) -> IngestionConsumer:  # noqa: D102
         return await self._write(_consumer, new_generation, None)
 
@@ -139,10 +146,6 @@ class PrincipalStore(
     ) -> TurnRestrictions:
         """Persist and return the combined restrictions for a pending job follow-up."""
         return await self._write(journal.record_follow_up_turn_restrictions, event_id, restrictions)
-
-    async def response_recovery_state(self, turn_record: TurnRecord) -> ResponseRecoveryState:
-        """Read one response's durable handoff through the reserved recovery lane."""
-        return await self._recovery_read(journal.response_recovery_state, turn_record)
 
     async def ingestion_membership_position(self, room_id: str) -> RoomMembershipPosition | None:
         """Return the producer position, or None until its first membership admission."""
@@ -184,7 +187,7 @@ class PrincipalStore(
         excluded_senders: frozenset[str],
         whole_room: bool = False,
     ) -> bool:
-        """Return whether someone outside ``excluded_senders`` wrote in the conversation after these sources."""
+        """Return whether someone outside ``excluded_senders`` posted a non-poll message after these sources."""
         return await self._read(
             reads.later_message_exists,
             room_id=room_id,
@@ -219,6 +222,16 @@ class EventJournalStore:
         signals = ApprovalSignals()
         return cls(backend=PostgresBackend.open(database_url, publish=signals.publish), approval_signals=signals)
 
+    @property
+    def goals(self) -> GoalStore:
+        """The conversation slot is shared across all responders."""
+        return GoalStore(self.backend)
+
+    @property
+    def api_runs(self) -> ApiRunStore:
+        """The journal tables owned by the detached run API."""
+        return ApiRunStore(self.backend)
+
     def principal(self, principal_id: str) -> PrincipalStore:
         """Return the bound view for one bot."""
         if not principal_id:
@@ -249,6 +262,70 @@ class EventJournalStore:
                 source_event_id=source_event_id,
                 eligible_principal_ids=eligible_principal_ids,
             ),
+        )
+
+    async def answerable_interactive_question(
+        self,
+        question_event_id: str,
+        *,
+        revision_event_id: str,
+        principal_ids: tuple[str, ...],
+    ) -> AnswerableQuestion | None:
+        """Return the named revision if it is still visible to its owner."""
+        return await self.backend.read(
+            partial(
+                interactive_questions.answerable_question,
+                question_event_id=question_event_id,
+                revision_event_id=revision_event_id,
+                principal_ids=principal_ids,
+            ),
+        )
+
+    async def redacted_event_ids(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+        """Look up a page's Matrix event references across journal principals in one short read."""
+        _, redacted = await self.audit_redactions_snapshot((), refs)
+        return redacted
+
+    async def audit_redactions_snapshot(
+        self,
+        room_ids: Sequence[str],
+        refs: Sequence[tuple[str, str]],
+    ) -> tuple[set[str], set[tuple[str, str]]]:
+        """Read unfinished history recovery and redacted event references from the same snapshot."""
+        if not room_ids and not refs:
+            return set(), set()
+        rooms = tuple(room_ids)
+        pairs = ", ".join("(?, ?)" for _ in refs)
+        params = tuple(part for ref in refs for part in ref)
+
+        def read(transaction: Transaction) -> tuple[set[str], set[tuple[str, str]]]:
+            unfinished = (
+                set(journal.unfinished_room_history_recovery_principals(transaction, rooms)) if rooms else set()
+            )
+            if not pairs:
+                return unfinished, set()
+            redacted = {
+                (str(row["room_id"]), str(row["event_id"]))
+                for row in transaction.fetchall(
+                    f"""WITH refs(room_id, event_id) AS (VALUES {pairs})
+                    SELECT refs.room_id, refs.event_id FROM refs
+                    WHERE EXISTS (
+                        SELECT 1 FROM event_redactions AS redaction
+                        WHERE redaction.room_id = refs.room_id AND redaction.event_id = refs.event_id
+                    )""",  # noqa: S608 - only placeholder tuples are interpolated
+                    params,
+                )
+            }
+            return unfinished, redacted
+
+        return await self.backend.read(read)
+
+    async def unfinished_room_history_recovery_principals(self, room_ids: Sequence[str]) -> dict[str, set[str]]:
+        """List the principals that still owe history recovery in each room, including offline ones."""
+        if not room_ids:
+            return {}
+        return await self.backend.read(
+            partial(journal.unfinished_room_history_recovery_principals, room_ids=tuple(room_ids)),
         )
 
     async def load_approval_signals(self) -> None:
@@ -302,6 +379,12 @@ class EventJournalStore:
         """Return the owner saved for one room event's purpose, saving none."""
         return await self.backend.read(lambda t: room_claims.saved_owner(t, room_id, event_id, purpose))
 
+    async def command_events_among(self, room_id: str, event_ids: tuple[str, ...]) -> frozenset[str]:
+        """Return claimed command events in this history, regardless of which bot owned them."""
+        if not event_ids:
+            return frozenset()
+        return await self.backend.read(lambda t: room_claims.command_events_among(t, room_id, event_ids))
+
     async def generation(self, *, new_generation: str) -> str:
         """Return this database's identity, minting it the first time it is opened.
 
@@ -346,6 +429,24 @@ class EventJournalStore:
         """
         return ToolJobStore(_backend=self.backend, _runtime_generation=runtime_generation)
 
+    async def load_tool_job_adapter_field(self, job_id: str, key: str) -> object:
+        """Read one job's committed adapter field without owning its runtime or loading its result payload."""
+
+        def read(transaction: Transaction) -> object:
+            saved = tool_jobs.load_by_id(transaction, job_id=job_id)
+            if saved is None:
+                return None
+            try:
+                snapshot = json.loads(saved.job_json)
+            except ValueError:
+                return None
+            if not isinstance(snapshot, dict) or snapshot.get("job_id") != job_id:
+                return None
+            adapter = snapshot.get("adapter")
+            return adapter.get(key) if isinstance(adapter, dict) else None
+
+        return await self.backend.read(read)
+
     async def close(self) -> None:
         """Release every connection the backend owns."""
         await self.backend.close()
@@ -353,14 +454,26 @@ class EventJournalStore:
 
 @dataclass(frozen=True, slots=True)
 class ToolJobStore:
-    """The install's background tool jobs, written only by the runtime generation that last took them over.
+    """Background tool jobs, written only by the runtime generation that last took ownership.
 
     A snapshot and its outcome payload commit together, so a reader never sees
     one without the other, and a crash leaves no payload that nothing references.
     """
 
-    _backend: Backend
+    _backend: TransactionBackend
     _runtime_generation: str
+
+    @classmethod
+    @asynccontextmanager
+    async def private_memory(cls, runtime_generation: str) -> AsyncIterator[ToolJobStore]:
+        """Open a private job store that discards its journal on exit."""
+        from .sqlite_backend import MemorySqliteBackend  # noqa: PLC0415 - backend chosen at runtime
+
+        backend = MemorySqliteBackend.open()
+        try:
+            yield cls(_backend=backend, _runtime_generation=runtime_generation)
+        finally:
+            await backend.close()
 
     async def take_ownership(self) -> None:
         """Become the only writer of every job; an older runtime's later saves are refused."""
@@ -381,6 +494,10 @@ class ToolJobStore:
     async def load_startup(self) -> tuple[SavedToolJob, ...]:
         """Return only active, unconsumed, workflow, or workflow-node jobs."""
         return await self._backend.read(tool_jobs.load_startup)
+
+    async def load_cold_ids(self, *, length: int) -> set[str]:
+        """Return cold job IDs of the requested length without their snapshots."""
+        return await self._backend.read(partial(tool_jobs.load_cold_ids, length=length))
 
     async def load_ended_rooms(self) -> frozenset[tuple[str, str]]:
         """Return distinct ``(recipient, room_id)`` pairs retaining cold terminal jobs."""

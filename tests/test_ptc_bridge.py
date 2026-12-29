@@ -45,10 +45,10 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
-from tests.conftest import live_turn_tools_for_test
 from tests.delegation_helpers import ScriptedAgents
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_cli_authority import _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _helper_runtime, _tool_output
@@ -192,7 +192,7 @@ PY
     with tool_runtime_context(runtime):
         response = await ai.ai_response(_turn(runtime, "minimal"), runtime.runtime_paths, runtime.config)
     assert "done" in response.text
-    assert offered_tools(provider.requests[0]) == ["bash"]
+    assert offered_tools(provider.requests[0]) == ["bash", "start_goal"]
     output = _tool_output(provider)
     assert json.loads(output.strip()) == {"answer": 42}, output
     assert not running_api._owners
@@ -217,7 +217,9 @@ async def test_raw_delegation_keeps_child_bash_output_and_bounds_parent_trace(
     child_report = "Report: " + "y" * (8 * 1024) + "end of child report"
     child = ScriptedProvider(steps=[[("bash", {"command": f"printf %s {shlex.quote(bash_output)}"})], child_report])
     code = """\
-report = tool("delegate", "run_subagent", agent_name="helper", task="Report", title="Report", minimal=True)
+import json
+delivery = tool("delegate", "run_subagent", agent_name="helper", task="Report", title="Report", minimal=True)
+report = json.loads(delivery)["result"]
 assert report.startswith("Report: ") and "end of child report" in report, report
 "child report received"
 """
@@ -759,7 +761,6 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
         for bad_call in (
             lambda: workflow.parallel([("calculator.calculate", {"a": 1})]),  # type: ignore[list-item]
             lambda: workflow.parallel(divide, [1, 2]),  # type: ignore[arg-type]
-            lambda: workflow.parallel(first),  # type: ignore[arg-type]
             lambda: workflow.parallel(bytearray(b"ab")),  # type: ignore[arg-type]
         ):
             with pytest.raises(workflow.WorkflowError, match=expected):

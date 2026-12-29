@@ -11,7 +11,6 @@ from structlog.testing import capture_logs
 
 from mindroom.history.compaction import _rewrite_working_session_for_compaction
 from mindroom.session_storage.agent_storage import create_session_storage
-from tests.conftest import seed_session
 from tests.fakes.scripted_model import ScriptedModel
 from tests.fakes.summary_model import summary_model as _summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
@@ -22,6 +21,7 @@ from tests.history_helpers import (  # noqa: F401
     _session,
     _summarizer,
 )
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from pathlib import Path

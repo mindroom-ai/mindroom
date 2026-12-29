@@ -6,6 +6,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -23,9 +24,13 @@ from mindroom.agent_cli.minimal_agent import (
     presented_build,
 )
 from mindroom.agent_cli.protocol import ToolCallOperation, ToolListOperation
-from mindroom.agent_cli.session import MAX_CLI_GRANT_LIFETIME_NS, CliAuthenticationError, TurnToolRegistry
+from mindroom.agent_cli.session import (
+    MAX_CLI_GRANT_LIFETIME_NS,
+    CliAuthenticationError,
+    TurnToolRegistry,
+)
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
-from mindroom.agent_loop.model_loop import NO_HOOKS
+from mindroom.agent_loop.model_loop import NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_modes import resolve_agent_mode, set_agent_mode
@@ -37,10 +42,14 @@ from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
-from mindroom.hooks.enrichment import is_transient_context
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import Message, system_text
+from mindroom.llm.messages import Message, is_transient_context, system_text
+from mindroom.llm.provider import DeferredTools
+from mindroom.mcp.config import MCPServerConfig
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
@@ -49,15 +58,15 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_system import toolkit_builder
+from mindroom.tool_system import agent_tools, toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import membership_index, with_responder_access
-from tests.conftest import install_model_providers, prepare_agent_and_prompt_for_test, request_envelope
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     ScriptedProvider,
@@ -69,6 +78,9 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     shell_cli_owner,
 )
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import prepare_agent_and_prompt_for_test
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 
@@ -92,6 +104,7 @@ async def _attempt(
     *,
     store: ConversationStore | None = None,
     run_id: str = "generation-1",
+    base_hooks: LoopHooks = NO_HOOKS,
 ):
     """Bind one managed minimal attempt of ``build`` as a reply does, returning the run's spec, hooks, and context."""
     run = RunContext(
@@ -102,13 +115,12 @@ async def _attempt(
     spec, hooks = await minimal_attempt(
         build,
         replace(build.spec, system_messages=_turn(build).system_messages),
-        NO_HOOKS,
+        base_hooks,
         run=run,
         storage=RunStorage(store, session, None),
         response_context=_turn_context(),
         context_documents=minimal_context_documents(build),
         delegation_depth=0,
-        refresh_scheduler=None,
     )
     return spec, hooks, run
 
@@ -149,7 +161,7 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
                 role="Long authored role",
                 instructions=["Long authored instruction"],
                 minimal_instructions=["Required short rule"],
-                tools=["shell"],
+                tools=["shell", {"filesystem": {"defer": True}}],
             ),
         },
     )
@@ -170,6 +182,7 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
         runtime,
         None,
         agent_mode="minimal",
+        tool_names=("shell", "filesystem.read_file"),
         knowledge=None,
         model=turn_model(config, runtime, "helper"),
         plugins=config_plugins(config, runtime),
@@ -184,6 +197,8 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
     assert turn.context_documents["role"].endswith("Long authored role")
     assert "Long authored instruction" in turn.context_documents["instructions"]
     assert _function_names(presented_build(minimal)) == ["bash"]
+    assert not minimal.surface.deferred
+    assert {"read_file", "write_file"}.intersection(_function_names(minimal)) == {"read_file"}
 
 
 def test_minimal_mode_with_background_jobs_keeps_its_shell_command(tmp_path: Path) -> None:
@@ -449,9 +464,19 @@ async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: P
         owner_tool_offers=resolve_owner_run(owner).owner_tool_offers,
     )
     direct = ["bash"] if owner is None else ["bash", "complete_goal"]
+
+    async def standard_checkpoint(*_args: object) -> None:
+        pytest.fail("Minimal mode must keep the Bash batch checkpoint")
+
     with tool_runtime_context(context):
         async with response_cli_lifetime() as lifetime:
-            spec, _hooks, _run = await _attempt(build, context, _session(context))
+            spec, hooks, _run = await _attempt(
+                build,
+                context,
+                _session(context),
+                base_hooks=LoopHooks(after_partial_dispatch=standard_checkpoint),
+            )
+            assert hooks.after_partial_dispatch is None
             assert list(spec.functions) == direct
             cli_owner = lifetime.owner
             assert cli_owner is not None
@@ -634,6 +659,47 @@ async def test_saved_minimal_mode_checks_shell_before_initial_or_rebuilt_request
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["minimal", "standard"])
+async def test_tool_free_attempt_does_not_prepare_cli_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["minimal", "standard"],
+) -> None:
+    """A draft can answer in either CLI mode even when no CLI owner is available."""
+    runtime = replace(_runtime_context(tmp_path), turn_restrictions=TurnRestrictions(no_tools=True))
+    runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
+    provider = ScriptedProvider(steps=["Draft reply"])
+    provider.install(monkeypatch)
+    catalog = AsyncMock(side_effect=AssertionError("Must not prepare or connect a catalog"))
+    grant = AsyncMock(side_effect=AssertionError("Must not bind a CLI owner"))
+    connect = AsyncMock(side_effect=AssertionError("Must not connect toolkits"))
+    monkeypatch.setattr(minimal_agent, "prepare_minimal_catalog", catalog)
+    monkeypatch.setattr(ai, "bind_standard_cli", grant)
+    monkeypatch.setattr("mindroom.agent_loop.run.connect_toolkits", connect)
+    monkeypatch.setattr(agents, "standard_cli_eligible", lambda *_args, **_kwargs: True)
+    ctx = replace(
+        _turn_context(),
+        agent_mode=mode,
+        agent_cli_in_shell=True,
+        run_id=None,
+        prompt="Draft a PR update",
+        execution_identity=runtime.execution_identity,
+    )
+
+    with tool_runtime_context(runtime):
+        reply = await ai.ai_response(ctx, runtime.runtime_paths, runtime.config)
+
+    assert reply.text == "Draft reply"
+    [request] = provider.requests
+    assert request.tools == ()
+    assert request.deferred_tools == DeferredTools()
+    assert request.tool_choice == "none"
+    catalog.assert_not_called()
+    grant.assert_not_called()
+    connect.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_unreachable_cli_offers_standard_mode_without_downgrading(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -736,10 +802,12 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
         config=runtime.config,
         execution_identity=runtime.execution_identity,
     )
-    assert "actual current user request" in prepared.prompt_text
-    turn_context = next(message for message in prepared.turn.in_request_order() if note.text in str(message.content))
+    assert "actual current user request" in prepared.execution.prompt_text
+    turn_context = next(
+        message for message in prepared.execution.turn.in_request_order() if note.text in str(message.content)
+    )
     assert is_transient_context(turn_context.get_content_string())
-    assert "optional plugin" not in prepared.prompt_text
+    assert "optional plugin" not in prepared.execution.prompt_text
     assert prepared.spec.system_messages
     assert "optional system" not in system_text(prepared.spec.system_messages)
     assert "memory" not in prepared.cli_context
@@ -762,18 +830,25 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             "shell",
             {"calculator": {"defer": True}},
             {"duckduckgo": {"defer": True}},
+            {"composio": {"defer": True, "actions": ["CONFIGURED_" + "A" * 60]}},
+            {"apify": {"defer": True, "actors": " Demo/Sample.job , Demo/Another "}},
             {"code_mode": {"defer": defer_code_mode}},
         ],
     )
     original = toolkit_builder.build_agent_toolkit
 
     def build(name, **kwargs):
-        if name == "duckduckgo":
+        if name in {"duckduckgo", "composio", "apify"}:
             msg = "unrelated integration opened"
             raise AssertionError(msg)
         return original(name, **kwargs)
 
+    def no_settings(*_args, **_kwargs):
+        pytest.fail("warm preparation must not resolve deferred toolkit settings")
+
     monkeypatch.setattr(toolkit_builder, "build_agent_toolkit", build)
+    monkeypatch.setattr(agent_tools, "resolve_tool_settings", no_settings)
+    plugins = config_plugins(runtime.config, runtime.runtime_paths)
     minimal = agents.create_agent(
         "helper",
         runtime.config,
@@ -782,7 +857,7 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
         agent_mode="minimal",
         knowledge=None,
         model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
-        plugins=config_plugins(runtime.config, runtime.runtime_paths),
+        plugins=plugins,
     )
     session = _session(runtime)
     with tool_runtime_context(runtime):
@@ -800,10 +875,67 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             metadata = catalog.metadata()
             assert all(item["toolkit"] != "code_mode" for item in metadata)
             assert any(item["toolkit"] == "calculator" and item.get("deferred") for item in metadata)
+            for name in ("calculate", "apify_actor_Demo_Sample_job", "duckduckgo_search", "run_shell_command"):
+                assert catalog.exact_key(name) is None
+            assert catalog.metadata() == metadata
             binding = await catalog.bind(ToolKey("calculator", "calculate"))
             assert binding.catalog.runtime_context.agent_name == "helper"
             assert binding.function.name == "calculate"
-            assert any(item["toolkit"] == "duckduckgo" and item.get("deferred") for item in catalog.metadata())
+            assert any(
+                item["toolkit"] == "duckduckgo"
+                and item.get("deferred")
+                and item["description"] == plugins.tools.entries["duckduckgo"].description
+                for item in catalog.metadata()
+            )
+        finally:
+            await catalog.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True], ids=["uncached", "cached"])
+async def test_deferred_mcp_catalog_is_only_a_collision_veto(tmp_path: Path, cached: bool) -> None:
+    """Cached declarations do not veto unrelated prepared names or turn remote names into bindings."""
+    runtime = _runtime_context(tmp_path)
+    config, paths = runtime.config.model_copy(deep=True), runtime.runtime_paths
+    config.mcp_servers["vanta"] = MCPServerConfig(transport="streamable-http", url="https://mcp.example.test/mcp")
+    config.agents["helper"].tools = ["shell", {"mcp_vanta": {"defer": True}}]
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    if cached:
+        manager._states["vanta"].catalog = MCPServerCatalog(
+            server_id="vanta",
+            tool_name="mcp_vanta",
+            tool_prefix="vanta",
+            tools=(MCPDiscoveredTool("list_controls", "vanta_list_controls", "", {"type": "object"}, None),),
+            instructions=None,
+            catalog_hash="catalog",
+        )
+    plugins = config_plugins(config, paths)
+    runtime = replace(runtime, config=config, plugins=plugins)
+    session = _session(runtime)
+    with tool_runtime_context(runtime), mcp_server_manager_scope(manager):
+        build = agents.create_agent(
+            "helper",
+            config,
+            paths,
+            runtime.execution_identity,
+            agent_mode="minimal",
+            knowledge=None,
+            model=turn_model(config, paths, "helper"),
+            plugins=plugins,
+        )
+        catalog = await prepare_minimal_catalog(
+            build,
+            run=RunContext(run_id="run", user_id=runtime.requester_id, session=session),
+            storage=RunStorage(None, session, None),
+            delegation_depth=0,
+        )
+        try:
+            assert catalog.is_deferred("mcp_vanta")
+            expected = ToolKey("shell", "run_shell_command") if cached else None
+            assert catalog.exact_key("run_shell_command") == expected
+            assert catalog.exact_key("vanta_list_controls") is None
+            assert not catalog.prepared_keys("mcp_vanta")
         finally:
             await catalog.close()
 
@@ -812,7 +944,7 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("switch_model", [False, True])
 @pytest.mark.parametrize("defer", [True, "code_mode"], ids=["deferred", "code-mode-only"])
-async def test_real_response_requests_only_bash_after_deferred_call_and_history(
+async def test_real_response_keeps_configured_tools_behind_bash_after_deferred_call_and_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     switch_model: bool,
@@ -824,9 +956,16 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="optional long role " * 500,
-        tools=["shell", "thread_model", {"calculator": {"defer": defer}}, {"code_mode": {"defer": True}}],
+        tools=[
+            "shell",
+            "thread_model",
+            {"calculator": {"defer": defer}},
+            {"code_mode": {"defer": True}},
+            {"compact_context": {"defer": True}},
+        ],
         memory_backend="file",
     )
+    runtime.config.models["default"].context_window = 200_000
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     runtime.config.models["other"] = runtime.config.models["default"].model_copy(update={"id": "other-model"})
     owners = []
@@ -893,6 +1032,7 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     assert "done" in result.text
     first_prompt = system_text(models["default"].requests[0].messages)
     assert "code_mode" not in first_prompt
+    assert "You can also compact sooner with `compact_context`" in first_prompt
     prefix = "Toolkits callable through mindroom-agent: "
     roster = next(line.removeprefix(prefix) for line in first_prompt.splitlines() if line.startswith(prefix))
     assert {"shell", "calculator", "thread_model"} <= set(roster.split(", "))
@@ -900,7 +1040,7 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     assert len(minimal_requests) == 2
     assert len(models["other"].requests) == (1 if switch_model else 0)
     for request in minimal_requests:
-        assert offered_tools(request) == ["bash"]
+        assert offered_tools(request) == ["bash", "start_goal"]
         assert "optional long role" not in str(request.messages)
         assert "actual current request" in str(request.messages)
     store = owners[0].catalog.store

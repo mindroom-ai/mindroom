@@ -16,10 +16,29 @@ from mindroom.config.models import EmbedderConfig, normalize_api_key_setting
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.path_globs import validate_safe_relative_pattern
 from mindroom.providers.names import normalized_provider_name
+from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME
 
 __all__ = ["AgentMemorySearchConfig", "MemoryAutoFlushConfig", "MemoryBackend", "MemoryConfig", "MemorySearchConfig"]
 
-MemoryBackend = Literal["mem0", "file", "none"]
+
+def _validate_plugin_selector(selector: str) -> str:
+    if selector == f"plugin:{LOCAL_HOOK_PLUGIN_NAME}":
+        msg = f"{selector} is reserved for local hooks"
+        raise ValueError(msg)
+    return selector
+
+
+MemoryBackend = (
+    Literal["mem0", "file", "none"]
+    | Annotated[
+        str,
+        Field(
+            pattern=r"^plugin:[a-z0-9_-]+$",
+            json_schema_extra={"not": {"const": f"plugin:{LOCAL_HOOK_PLUGIN_NAME}"}},
+        ),
+        AfterValidator(_validate_plugin_selector),
+    ]
+)
 _MemorySearchMode = Literal["keyword", "semantic"]
 
 # Rerankers that passed the file-memory recall benchmark and are used when ``memory.search.rerank`` is unset.
@@ -313,7 +332,8 @@ class MemoryConfig(BaseModel):
     backend: MemoryBackend = Field(
         default="mem0",
         description=(
-            "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), or 'none' (disabled memory)"
+            "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), "
+            "or 'plugin:<name>' (enabled memory plugin)"
         ),
     )
     embedder: _MemoryEmbedderConfig = Field(

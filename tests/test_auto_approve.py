@@ -37,7 +37,8 @@ from mindroom.steward_duties import put_room_state_as_steward
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from tests.approval_card_helpers import card_view
 from tests.authorization_helpers import make_test_command_handler_context
-from tests.conftest import approval_manager_for_test, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.approvals import approval_manager_for_test
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -157,7 +158,7 @@ async def test_auto_approve_window_that_ends_during_the_policy_check_approves_no
     runtime_paths = test_runtime_paths(tmp_path)
     _start(runtime_paths)
 
-    async def evaluate(*_args: object) -> tuple[bool, float]:
+    async def evaluate(*_args: object, **_kwargs: object) -> tuple[bool, float]:
         end_auto_approve(runtime_paths, room_id=ROOM_ID, thread_id=THREAD_ID, requester_id=HUMAN)
         return True, 60.0
 

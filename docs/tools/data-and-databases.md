@@ -22,7 +22,6 @@ Use it to pick a tool, configure its connection, and understand why a tool is un
 | [`google_drive`](#google_drive) | Listing, searching, reading, downloading, uploading, and organizing Drive files | Google Drive OAuth |
 | [`google_docs`](#google_docs) | Creating, reading, and editing Google Docs | Google Docs OAuth |
 | [`google_sheets`](#google_sheets) | Reading, creating, updating, and formatting spreadsheets | Google Sheets OAuth |
-| [`openbb`](#openbb) | Stock quotes, symbol search, news, profiles, and price targets from switchable providers | Optional OpenBB PAT |
 | [`yfinance`](#yfinance) | Yahoo Finance quotes, fundamentals, statements, news, and history | None |
 | [`financial_datasets_api`](#financial_datasets_api) | Financial statements, filings, ownership, earnings, and crypto prices | API key |
 
@@ -60,7 +59,10 @@ PostgreSQL URLs require an explicit host (including Unix-socket `?host=...`), us
 ## [`postgres`]
 
 `postgres` provides `postgres_inspect(action, table=None, query=None)` (actions `show_tables`, `describe_table`, `summarize_table`, `inspect_query`), `postgres_run_query()`, and `postgres_export_table_to_path()`.
-The connection is read-only, so queries cannot modify the database.
+`postgres` runs each query as a single statement inside a read-only transaction that it rolls back, blocking multi-statement batches and transaction or session control statements.
+Use a database-enforced read-only PostgreSQL role for privilege isolation; the toolkit's read-only transaction is not a substitute for database permissions.
+If you supply a psycopg connection directly, commit or roll back any open transaction before calling the toolkit.
+The `postgres` extra bundles a compatible libpq client library; if you use a system libpq instead, use version 14 or newer.
 `postgres_inspect(action="inspect_query", ...)` runs `EXPLAIN`, which is a cheap check before a large `postgres_run_query()`.
 `postgres_export_table_to_path()` writes a table as CSV to a path on the machine running MindRoom.
 
@@ -347,33 +349,6 @@ agents:
       - google_sheets:
           spreadsheet_id: 1AbCdEfGhIjKlMnOpQrStUvWxYz
           spreadsheet_range: Sheet1!A1:G200
-```
-
-## [`openbb`]
-
-`openbb` provides `openbb_get(action, symbol=None, company_name=None, num_stories=10)` with actions `stock_price`, `search_symbol`, `company_news`, `company_profile`, and `price_targets`.
-Symbols can be comma-separated, such as `AAPL,MSFT`.
-The default `yfinance` provider works out of the box without credentials; credentialed providers are not supported via `openbb_pat` (or `OPENBB_PAT`) in OpenBB 4.7.2 (which removed `obb.account.login`) and fail closed rather than reading host environment variables or `~/.openbb_platform/user_settings.json`.
-Choose `openbb` over [`yfinance`](#yfinance) when you need to switch data providers.
-
-| Option | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `provider` | `text` | `yfinance` | One of `yfinance`, `benzinga`, `fmp`, `intrinio`, `polygon`, `tiingo`, or `tmx`. |
-| `openbb_pat` | `password` | `null` | OpenBB personal access token for premium providers. |
-| `enable_get_stock_price` | `boolean` | `true` | Enable the `stock_price` action. |
-| `enable_search_company_symbol` | `boolean` | `false` | Enable the `search_symbol` action. |
-| `enable_get_company_news` | `boolean` | `false` | Enable the `company_news` action. |
-| `enable_get_company_profile` | `boolean` | `false` | Enable the `company_profile` action. |
-| `enable_get_price_targets` | `boolean` | `false` | Enable the `price_targets` action. |
-| `all` | `boolean` | `false` | Enable every action. |
-
-```yaml
-agents:
-  market:
-    tools:
-      - openbb:
-          enable_search_company_symbol: true
-          enable_get_company_news: true
 ```
 
 ## [`yfinance`]

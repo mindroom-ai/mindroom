@@ -9,9 +9,9 @@ import pytest
 from kubernetes.client.exceptions import ApiException
 from kubernetes.config import ConfigException
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.orchestrator import main
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends import legacy_state_root_mounts
 from mindroom.workers.backends.kubernetes_resources import KubernetesResourceManager
 from mindroom.workers.backends.legacy_state_root_mounts import retire_state_root_worker_mounts
@@ -55,7 +55,7 @@ def test_startup_retires_old_workers_only_on_dedicated_backends(
     )
     monkeypatch.setattr(
         legacy_state_root_mounts,
-        "_stop_kubernetes_workers_mounting_state_roots",
+        "retire_kubernetes_state_root_worker_mounts",
         lambda _resources: calls.append("kubernetes"),
     )
 
@@ -68,9 +68,9 @@ def test_startup_retires_old_workers_only_on_dedicated_backends(
     ("method", "error"),
     [
         ("_load_clients", ConfigException("Service host/port is not set.")),
-        ("list_deployments", ApiException(status=503, reason="Service Unavailable")),
-        ("list_deployments", WorkerBackendError("Kubernetes Deployment list returned invalid JSON.")),
-        ("list_deployments", ConnectionResetError("connection reset by peer")),
+        ("list_legacy_mount_candidates", ApiException(status=503, reason="Service Unavailable")),
+        ("list_legacy_mount_candidates", WorkerBackendError("Kubernetes Deployment list returned invalid JSON.")),
+        ("list_legacy_mount_candidates", ConnectionResetError("connection reset by peer")),
     ],
     ids=["config", "api", "backend", "transport"],
 )
@@ -101,7 +101,7 @@ async def test_failed_retirement_fails_startup_before_anything_serves(tmp_path: 
             side_effect=WorkerBackendError("Could not stop workers that mount whole state roots: old-worker"),
         ),
         patch("mindroom.orchestration.storage_preparation.migrate_conversation_storage") as convert,
-        patch("mindroom.orchestrator.migrate_team_memory") as merge_team_memory,
+        patch("mindroom.orchestration.storage_preparation.migrate_team_memory") as merge_team_memory,
         patch("mindroom.orchestrator._MultiAgentOrchestrator") as orchestrator,
         pytest.raises(WorkerBackendError, match="old-worker"),
     ):

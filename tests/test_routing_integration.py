@@ -18,16 +18,16 @@ from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.matrix.users import AgentMatrixUser
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
+from tests.response_runner_helpers import streamed_answer
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    drain_coalescing,
-    install_runtime_journal_support,
     make_matrix_client_mock,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.response_runner_helpers import streamed_answer
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing
 
 if TYPE_CHECKING:
     from pathlib import Path

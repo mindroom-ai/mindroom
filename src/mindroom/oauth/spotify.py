@@ -47,6 +47,16 @@ def spotify_oauth_provider() -> OAuthProvider:
     )
 
 
-async def migrate_legacy_spotify_credentials(runtime_paths: RuntimePaths, config: Config) -> int:
+async def migrate_legacy_spotify_credentials(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    blockers: list[str] | None = None,
+) -> int:
     """Converge legacy Spotify credential scopes during startup."""
-    return await migrate_legacy_spotify_credentials_for_provider(spotify_oauth_provider(), runtime_paths, config)
+    return await migrate_legacy_spotify_credentials_for_provider(
+        spotify_oauth_provider(),
+        runtime_paths,
+        config,
+        blockers=blockers,
+    )

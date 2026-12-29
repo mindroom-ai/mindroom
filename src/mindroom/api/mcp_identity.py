@@ -40,7 +40,7 @@ async def resolve_gateway_browser_owner(
         accounts = GatewayAccounts(provider.store)
         if user.email is not None:
             account_id = await accounts.resolve_active(user.email)
-        elif user.source is AuthSource.MATRIX_OPENID and (
+        elif user.source in {AuthSource.MATRIX_OPENID, AuthSource.CONNECTIONS_BEARER} and (
             email_to_matrix_user_id := trusted_upstream_email_to_matrix_user_id(request)
         ):
             # A portal opened from Chat proves only its Matrix user, so its account is the one whose email a signed

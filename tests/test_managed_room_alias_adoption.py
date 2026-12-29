@@ -16,8 +16,8 @@ from mindroom.matrix.client_room_admin import RoomJoinOutcome
 from mindroom.matrix.state import MatrixState, load_rooms
 from mindroom.matrix_identifiers import managed_room_alias_localpart, managed_space_alias_localpart
 from tests.access_schema_support import membership_config
-from tests.conftest import runtime_paths_for
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable

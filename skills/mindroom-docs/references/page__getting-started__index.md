@@ -10,7 +10,6 @@ Pick one setup:
 | [Full stack Docker Compose](#full-stack-docker-compose) | You want everything on your own machine: dashboard, Matrix homeserver, and chat app |
 | [Agent-managed NixOS container](#advanced-agent-managed-nixos-container) | You want an agent to manage its own persistent machine while the host controls what it can see |
 | [Manual install](#manual-install-with-your-own-matrix-homeserver) | You already run a Matrix homeserver |
-| [Hosted MindRoom](https://mindroom.chat/#hosted) | You want nothing to install, and MindRoom runs your agents for you |
 
 
 
@@ -36,13 +35,15 @@ When no config exists and MindRoom runs in a terminal, it checks for local login
 1. Choose a Matrix server.
    Press Enter for MindRoom Chat (`mindroom.chat`), or select `Custom Matrix server` to connect to your own homeserver by domain or URL (`.well-known` discovery and local pairing are detected automatically, or you can enter a registration token, shared secret, separate provisioning URL, and owner Matrix user ID).
 2. Pick a model provider from the menu.
-   Detected logins, keys, and running Ollama models appear at the top; when both Claude Code and Codex are signed in, `Claude + Codex` is offered as the recommended combined preset and lets you pick `Mind`'s default model (`Claude Sonnet 5.5`, `Codex Sol`, or `Claude Opus 5.5`).
+   Detected logins, keys, and running Ollama models appear at the top; when both Claude Code and Codex are signed in, `Claude + Codex` is offered as the recommended combined preset and lets you pick `Mind`'s default model (`Claude Sonnet 5.6`, `Codex Sol`, or `Claude Opus 5.6`).
    When nothing is detected, the default menu starts with OpenAI.
 3. Finish provider setup when needed:
    - For Anthropic, OpenAI, or OpenRouter, paste the API key (input is hidden).
      MindRoom verifies it with a cheap, non-billable check (unless a custom endpoint variable such as `OPENAI_BASE_URL` is set) and lets you retry or press Enter to skip, then connect later through the [dashboard](https://docs.mindroom.chat/dashboard/#connect-your-ai-provider) or by editing `~/.mindroom/.env` and restarting `mindroom run`.
      MindRoom does not ask when the key is already set in your environment.
-   - If the selected CLI is installed but signed out, MindRoom can run `codex login`, `claude auth login`, or `copilot login` inline.
+   - For Codex, start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**.
+     If the Codex CLI is installed, the wizard can also run `codex login` inline as an optional host fallback.
+   - If Claude Code or GitHub Copilot is installed but signed out, MindRoom can run `claude auth login` or `copilot login` inline.
    - For `ollama` when local chat models are already pulled, pick the default model directly from your pulled models.
    - Other presets print their remaining step instead, such as `ollama pull` or the Azure, Bedrock, or Vertex AI settings to add to `~/.mindroom/.env` before restarting.
 
@@ -201,7 +202,7 @@ agents:
 models:
   default:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
 
 defaults:
   tools: [scheduler]

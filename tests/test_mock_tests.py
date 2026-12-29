@@ -31,6 +31,7 @@ from aioresponses import CallbackResult, aioresponses
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
 TIMEOUT = 0.2
 
 
@@ -50,11 +51,16 @@ class TestMockingStrategy:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_login_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_login_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that login actually requires HTTP mocking to succeed."""
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 m.post(
                     f"{client.homeserver}/_matrix/client/v3/login",
                     status=200,
@@ -87,7 +93,12 @@ class TestMockingStrategy:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_room_send_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_room_send_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that room_send actually requires HTTP mocking to succeed."""
         room_id = "!test:example.org"
 
@@ -96,7 +107,7 @@ class TestMockingStrategy:
 
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 # Match the exact URL pattern nio uses
 
                 # nio appends a transaction ID to the URL, so we need to match with regex
@@ -136,13 +147,18 @@ class TestMockingStrategy:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_sync_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_sync_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that sync actually requires HTTP mocking to succeed."""
         client.access_token = "test_token"  # noqa: S105
 
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 # Mock with regex to match any query parameters - nio adds timeout, since, filter, etc.
                 m.get(
                     re.compile(rf"{re.escape(client.homeserver)}/_matrix/client/v3/sync.*"),
@@ -175,14 +191,19 @@ class TestMockingStrategy:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_join_room_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_join_room_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that join actually requires HTTP mocking to succeed."""
         room_id = "!test:example.org"
         client.access_token = "test_token"  # noqa: S105
 
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 m.post(
                     f"{client.homeserver}/_matrix/client/v3/join/{room_id}",
                     status=200,
@@ -206,12 +227,16 @@ class TestMockingStrategy:
                 pass
 
     @pytest.mark.asyncio
-    async def test_multiple_operations_require_all_mocks(self, client: nio.AsyncClient) -> None:
+    async def test_multiple_operations_require_all_mocks(
+        self,
+        client: nio.AsyncClient,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that complex operations require all HTTP calls to be mocked."""
         homeserver = client.homeserver
 
         # Try with incomplete mocking - should fail
-        with aioresponses() as m:
+        with aioresponse_factory() as m:
             # Only mock login, not sync
             m.post(
                 f"{homeserver}/_matrix/client/v3/login",
@@ -237,7 +262,7 @@ class TestMockingStrategy:
                 pass
 
         # Now with complete mocking - should succeed
-        with aioresponses() as m:
+        with aioresponse_factory() as m:
             # Mock both login and sync
             m.post(
                 f"{homeserver}/_matrix/client/v3/login",
@@ -269,12 +294,12 @@ class TestMockingStrategy:
             assert sync_response.next_batch == "s789"
 
     @pytest.mark.asyncio
-    async def test_request_inspection(self, client: nio.AsyncClient) -> None:
+    async def test_request_inspection(self, client: nio.AsyncClient, aioresponse_factory: type[aioresponses]) -> None:
         """Test that we can inspect the actual HTTP requests made."""
         room_id = "!test:example.org"
         client.access_token = "test_token"  # noqa: S105
 
-        with aioresponses() as m:
+        with aioresponse_factory() as m:
             # Capture the request
             request_data = None
 
@@ -336,14 +361,19 @@ class TestMockingStrategyExtended:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_set_displayname_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_set_displayname_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that set_displayname actually requires HTTP mocking to succeed."""
         client.access_token = "test_token"  # noqa: S105
         display_name = "Test Bot"
 
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 m.put(
                     f"{client.homeserver}/_matrix/client/v3/profile/{client.user_id}/displayname",
                     status=200,
@@ -364,7 +394,12 @@ class TestMockingStrategyExtended:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_room_invite_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_room_invite_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that room_invite actually requires HTTP mocking to succeed."""
         room_id = "!test:example.org"
         user_id = "@invitee:example.org"
@@ -372,7 +407,7 @@ class TestMockingStrategyExtended:
 
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 m.post(
                     f"{client.homeserver}/_matrix/client/v3/rooms/{room_id}/invite",
                     status=200,
@@ -391,14 +426,19 @@ class TestMockingStrategyExtended:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_room_messages_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_room_messages_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that room_messages actually requires HTTP mocking to succeed."""
         room_id = "!test:example.org"
         client.access_token = "test_token"  # noqa: S105
 
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 # room_messages uses GET with query parameters
                 m.get(
                     re.compile(
@@ -437,14 +477,19 @@ class TestMockingStrategyExtended:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_joined_members_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_joined_members_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that joined_members actually requires HTTP mocking to succeed."""
         room_id = "!test:example.org"
         client.access_token = "test_token"  # noqa: S105
 
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 m.get(
                     f"{client.homeserver}/_matrix/client/v3/rooms/{room_id}/joined_members",
                     status=200,
@@ -479,13 +524,18 @@ class TestMockingStrategyExtended:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_joined_rooms_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_joined_rooms_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that joined_rooms actually requires HTTP mocking to succeed."""
         client.access_token = "test_token"  # noqa: S105
 
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 m.get(
                     f"{client.homeserver}/_matrix/client/v3/joined_rooms",
                     status=200,
@@ -516,7 +566,12 @@ class TestMockingStrategyExtended:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_room_put_state_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_room_put_state_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that room_put_state actually requires HTTP mocking to succeed."""
         room_id = "!test:example.org"
         event_type = "m.room.name"
@@ -525,7 +580,7 @@ class TestMockingStrategyExtended:
 
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 m.put(
                     f"{client.homeserver}/_matrix/client/v3/rooms/{room_id}/state/{event_type}",
                     status=200,
@@ -549,11 +604,16 @@ class TestMockingStrategyExtended:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_mock", [True, False])
-    async def test_login_info_mocking(self, client: nio.AsyncClient, use_mock: bool) -> None:
+    async def test_login_info_mocking(
+        self,
+        client: nio.AsyncClient,
+        use_mock: bool,
+        aioresponse_factory: type[aioresponses],
+    ) -> None:
         """Test that login_info actually requires HTTP mocking to succeed."""
         if use_mock:
             # WITH mocking - should succeed
-            with aioresponses() as m:
+            with aioresponse_factory() as m:
                 m.get(
                     f"{client.homeserver}/_matrix/client/v3/login",
                     status=200,

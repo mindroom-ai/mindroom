@@ -174,7 +174,7 @@ async def test_saved_capabilities_define_the_bridge_without_a_gui_provider(
     def forbidden_gui_provider(**_kwargs: object) -> None:
         pytest.fail("GUI provider constructed without application access")
 
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", forbidden_gui_provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", forbidden_gui_provider)
 
     session = await _start(
         tmp_path,
@@ -193,7 +193,6 @@ async def test_saved_capabilities_define_the_bridge_without_a_gui_provider(
         assert bridge.policy.control_lease_expires_at_ms is not None
         assert 590 < bridge.policy.control_lease_expires_at_ms / 1000 - time.time() <= 600
         assert bridge.journal_path == tmp_path / "desktop_bridge" / "commands.sqlite3"
-        assert bridge.legacy_journal_path == tmp_path / "desktop_bridge" / "command_journal.json"
         login_environment.assert_awaited_once()
         assert bridge.shell is not None
         bridge.shell.grant(60)
@@ -251,7 +250,7 @@ async def test_without_posix_screenshot_only_app_observation_still_starts(
     """Screenshot-only app observation is the Windows target and loads no POSIX-only shell module."""
     provider = object()
     gui_provider = Mock(return_value=provider)
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", gui_provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", gui_provider)
     monkeypatch.setattr(native_config, "_LOCAL_ACCESS_SUPPORTED", False)
     monkeypatch.setitem(sys.modules, "mindroom.desktop.login_environment", None)
     # App observation reads the session's macOS application events, which this test does not need.
@@ -549,7 +548,7 @@ async def test_shell_first_start_succeeds_without_gui_permissions(
             CGSessionCopyCurrentDictionary=lambda: {"CGSSessionScreenIsLocked": False},
         ),
     )
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", lambda **_kw: FakeProvider())
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", lambda **_kw: FakeProvider())
     monkeypatch.setattr("mindroom.desktop.bridge._run_macos_application_events", asyncio.Event().wait)
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
     monkeypatch.setattr("mindroom.desktop.bridge.authenticated_sender_matches", lambda *_a: True)
@@ -753,7 +752,7 @@ async def test_start_session_filters_protected_security_apps_from_provider_and_p
 ) -> None:
     """Protected macOS security bundle IDs are stripped before constructing GUI provider and bridge policy."""
     gui_provider = Mock(return_value=FakeProvider())
-    monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", gui_provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", gui_provider)
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
     owner = FakeMatrixOwner()
     config = _config(apps=("com.apple.TextEdit", "com.apple.keychainaccess", "com.apple.SecurityAgent"))

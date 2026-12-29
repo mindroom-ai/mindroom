@@ -10,7 +10,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Never
 from uuid import uuid4
 
 import httpx2
@@ -21,39 +21,49 @@ from structlog.testing import capture_logs
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import _resolve_history_execution_plan
-from mindroom.history.replay import configured_replay_plan
+from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.request_size import RequestFrame, RequestSize, RequestSizer, request_sizer
 from mindroom.history.runtime import compact_scope_now, prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import new_scope_session, read_scope_state, set_force_compaction
-from mindroom.history.summarizer import ChunkState, Summarizer, SummaryModel, summarize_chunk, summarize_runs
+from mindroom.history.summarizer import (
+    ChunkState,
+    Summarizer,
+    SummaryModel,
+    load_summarizer,
+    summarize_chunk,
+    summarize_runs,
+)
 from mindroom.history.summary_call import (
     CompactionForkToolCallError,
+    CompactionSummaryIncompleteError,
+    CompactionSummaryOutputLimitError,
+    SummaryBudgetExceededError,
     _CompactionSummaryTimeoutError,
     request_compaction_summary,
 )
-from mindroom.history.summary_fork import (
-    SummaryFork,
+from mindroom.history.summary_focus import format_compaction_focus
+from mindroom.history.summary_fork import SummaryFork, build_scope_fork, holds_fold_basis, prepare_fork_request
+from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary
+from mindroom.history.types import HistoryPreparationInputs, ScopeSummary
+from mindroom.history.warm_frames import (
     _clear_fork_frames,
-    build_scope_fork,
     has_fork_frame,
-    holds_fold_basis,
     lookup_fork_frame,
-    prepare_fork_request,
     remember_fork_frame,
     warm_frame_key,
 )
-from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary
-from mindroom.history.types import HistoryPreparationInputs, ScopeSummary
-from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
+    QUOTA_EXHAUSTED,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
     ProviderError,
@@ -63,11 +73,12 @@ from mindroom.llm.errors import (
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_transient_context
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
+    FIXED_24H_PROMPT_CACHE,
     PromptCachePolicy,
 )
 from mindroom.llm.provider import (
@@ -76,6 +87,8 @@ from mindroom.llm.provider import (
     ModelRequest,
     NativeCompactionReplay,
     RequestOverrides,
+    StreamProgress,
+    TextDelta,
     ToolCallReady,
     ToolSpec,
     TurnCompleted,
@@ -88,6 +101,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.prompts import CODEX_DEFAULT_INSTRUCTIONS, COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.guidance_retry import guidance_retry_stream
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -96,7 +110,6 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import delete_runs, install_model_providers, seed_session
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
@@ -116,6 +129,8 @@ from tests.providers.gemini_ollama_support import build_adapter as build_gemini_
 from tests.providers.gemini_ollama_support import runtime_paths_for
 from tests.providers.golden_support import httpx2_transport, pipeline_provider, sse_response, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, write_cli_logins
+from tests.support.sessions import delete_runs, seed_session
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -123,7 +138,7 @@ if TYPE_CHECKING:
 
     import httpx
 
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelProvider, StopReason
     from tests.providers.golden_support import SentRequest
 
 _ID = ModelIdentity(id="scripted-model", provider="Synthetic")
@@ -271,13 +286,14 @@ def _summarizer(
     fb = SummaryModel(fallback, "fallback", 50_000) if fallback else None
     return Summarizer(
         SummaryModel(primary, "primary", 50_000),
-        fb,
         COMPACTION_SUMMARY_PROMPT,
         timeout_s,
         _ALL_HISTORY_SETTINGS,
         sid,
         TEST_AGENT_SCOPE,
         on_usage,
+        primary_input_budget_tokens=50_000,
+        fallbacks=(fb,) if fb is not None else (),
     )
 
 
@@ -481,14 +497,21 @@ async def test_request_compaction_summary_warns_on_usage_error_and_propagates_ti
         ("openai", "deepseek", "deepseek-chat", {}, None, ELASTIC_PROMPT_CACHE),
         ("openai", "openai", "gpt-5", {}, "responses", ELASTIC_PROMPT_CACHE),
         ("openai", "openai", "gpt-5", {"cache_system_prompt": False}, "chat_completions", None),
-        ("openai", "openai", "gpt-5", {"prompt_cache_retention": "24h"}, "responses", PromptCachePolicy.fixed(86400)),
+        (
+            "openai",
+            "openai",
+            "gpt-5",
+            {"prompt_cache_retention": "24h"},
+            "responses",
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
         (
             "openai",
             "openai",
             "gpt-5",
             {"prompt_cache_retention": "24h"},
             "chat_completions",
-            PromptCachePolicy.fixed(86400),
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
         ),
         ("openai", "openai", "gpt-5", {"cache_system_prompt": False}, "responses", None),
         ("claude_code", "claude_code", "claude-sonnet-5", {}, None, None),
@@ -528,7 +551,7 @@ def test_provider_capabilities_prompt_cache_policy(
 
 def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path: Path) -> None:
     hold_path = tmp_path / "hold.json"
-    model, fork = _warm_fork(prompt_hold=hold_path, retry_budget=object())
+    model, fork = _warm_fork(prompt_hold=hold_path, retry_budget=object(), refused_routes={"primary"})
     fork_req, reason = prepare_fork_request(
         fork,
         summary_prompt="CUSTOM PROMPT",
@@ -540,12 +563,23 @@ def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path
     assert (fork_req.tools, fork_req.messages[:-1]) == (fork.request.tools, fork.request.messages)
     assert (fork_req.overrides.transient_retries, fork_req.overrides.prompt_cache) == ("caller", True)
     assert (fork_req.prompt_hold, fork_req.prompt_hold_pin, fork_req.retry_budget) == (hold_path, [], None)
+    assert fork_req.refused_routes is None
     prompt_text = str(fork_req.messages[-1].content)
     assert fork_req.messages[-1].role == "user"
     assert is_transient_context(fork_req.messages[-1].content)
     assert "CUSTOM PROMPT" in prompt_text
     assert "<mindroom_transient_context>" in prompt_text
     assert "Do NOT copy or project standing system-prompt rules" in prompt_text
+
+
+def test_warm_fork_excludes_ephemeral_messages() -> None:
+    _, fork = _warm_fork()
+    goal = Message(role="user", content="turn-only goal", ephemeral=True)
+    live = replace(fork.request, messages=(*fork.request.messages, goal))
+    request, reason = _gate(replace(fork, request=live, mid_turn=True))
+    assert reason is None
+    assert request is not None
+    assert request.messages[:-1] == fork.request.messages
 
 
 def test_prepare_fork_request_gates() -> None:
@@ -639,10 +673,13 @@ def test_summary_fork_can_reuse_warm_cache_even_with_aggregate_usage() -> None:
     assert _gate(fork, identity=model.identity) == (None, "cache_cold")
 
 
-def test_idle_fork_skips_when_provider_explicitly_cached_nothing() -> None:
+@pytest.mark.parametrize("context_unavailable", [False, True])
+def test_idle_fork_skips_when_provider_explicitly_cached_nothing(*, context_unavailable: bool) -> None:
     model = ScriptedModel([], capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE))
     _, fork = _warm_fork(model)
-    fork.request.messages[-1].metrics.context = TokenCounts(input_tokens=500)
+    metrics = fork.request.messages[-1].metrics
+    metrics.context_unavailable = context_unavailable
+    metrics.context = None if context_unavailable else TokenCounts(input_tokens=500)
     assert prepare_fork_request(
         fork,
         summary_prompt="Summarize",
@@ -689,13 +726,16 @@ def test_fork_frame_lru_isolation_sanitization_and_eviction(tmp_path: Path) -> N
         retry_budget=object(),
         on_send=custom_on_send,
         prompt_hold_pin=[{"h": 1}],
+        refused_routes={"primary"},
     )
     key_a = (tmp_path / "a.db", "agent:code", "sess-1")
     remember_fork_frame(key_a, tpl, _SYS)
+    remember_fork_frame(key_a, tpl.without_tools())
     found = lookup_fork_frame(key_a)
     assert found is not None
     stored_tpl, stored_sys = found
     assert (stored_tpl.messages, stored_tpl.retry_budget, stored_tpl.prompt_hold_pin) == ((), None, None)
+    assert stored_tpl.refused_routes is None
     assert stored_tpl.on_send is not custom_on_send
     assert (stored_tpl.tools, stored_sys) == (tpl.tools, _SYS)
     assert lookup_fork_frame((tmp_path / "b.db", "agent:code", "sess-1")) is None
@@ -780,7 +820,22 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
         live = ModelRequest(messages=(*_SYS, _msg("user", "Run tests.")), tools=(bg_tool,))
         turn = await complete(model, live)
         stamp_request_identity(turn.message, model, live)
-        summary = await _wire_fork(model, "anthropic", replace(live, messages=(*live.messages, turn.message)))
+        fork = SummaryFork(
+            RequestSizer(model, "anthropic"),
+            replace(live, messages=(*live.messages, turn.message)),
+            200_000,
+            16_384,
+            False,
+        )
+        prompt = COMPACTION_SUMMARY_PROMPT + format_compaction_focus("Keep completed checks.")
+        summary, _ = await summarize_runs(
+            replace(_summarizer(model), prompt=prompt),
+            None,
+            [_completed_run("one", messages=list(fork.request.messages[1:]))],
+            fork=fork,
+            model=model,
+            max_summary_tokens=estimate_summary_text_tokens("", model, upper_bound=True) + 256,
+        )
 
     assert summary == "## Goal\nForked Anthropic summary"
     live_body, fork_body = bodies
@@ -791,6 +846,9 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
     assert fork_body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
     assert (fork_body["system"], fork_body["thinking"]) == (live_body["system"], live_body["thinking"])
     assert "tool_choice" not in fork_body
+    assert fork_body["max_tokens"] == live_body["max_tokens"] > 256
+    directive = next(b["text"] for b in fork_body["messages"][-1]["content"] if "text" in b)
+    assert prompt + "\n\nWrite the summary body in at most 256 tokens." in directive
     assert all("cache_control" not in b for b in fork_body["messages"][-1]["content"])
     assert any(isinstance(b, dict) and "cache_control" in b for m in fork_body["messages"][:-1] for b in m["content"])
 
@@ -802,14 +860,15 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
         ("openrouter/auto-code", {}, "model_not_pinned"),
         ("openrouter/free", {}, "model_not_pinned"),
         ("@preset/fast", {}, "model_not_pinned"),
+        ("openai/gpt-6.2-sol", {"extra_body": {"fallbacks": []}}, "model_not_pinned"),
         ("openai/gpt-6.2-sol", {"extra_body": {"route": "fallback"}}, "model_not_pinned"),
         ("openai/gpt-6.2-sol", {"preset": "@preset/fast"}, "model_not_pinned"),
         (
-            "anthropic/claude-opus-5.5",
+            "anthropic/claude-opus-5.6",
             {"tools": [{"type": "function", "function": {"name": "search"}, "cache_control": {"type": "ephemeral"}}]},
             "authored_cache_markers",
         ),
-        ("anthropic/claude-opus-5.5", {}, "cache_cold"),
+        ("anthropic/claude-opus-5.6", {}, "cache_cold"),
     ],
 )
 async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
@@ -851,10 +910,7 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
 
     idle = replace(summarizer, before_request=expire_cache) if skip_reason == "cache_cold" else summarizer
     with capture_logs() as logs:
-        assert (
-            await summarize_chunk(idle, None, [run], state=ChunkState(idle.model, None, fork=fork, fork_only=True))
-            is None
-        )
+        assert await summarize_chunk(idle, None, [run], state=ChunkState(idle.model, fork=fork, fork_only=True)) is None
     assert not sent
     assert any(
         log.get("compaction_strategy") == "skipped" and log.get("fork_skip_reason") == skip_reason for log in logs
@@ -862,7 +918,7 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
 
     # The same candidate can still be sent by the manual path while its configured policy says it is warm.
     now = _TS + 50 if skip_reason == "cache_cold" else now
-    chunk = await summarize_chunk(summarizer, None, [run], state=ChunkState(summarizer.model, None, fork=fork))
+    chunk = await summarize_chunk(summarizer, None, [run], state=ChunkState(summarizer.model, fork=fork))
     assert chunk is not None
     assert chunk.summary == "Summary"
     assert len(sent) == 1
@@ -872,9 +928,9 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
 @pytest.mark.parametrize(
     ("model_id", "cache_details", "idle_sends"),
     [
-        ("~anthropic/claude-opus-5.5", {"cached_tokens": 0, "cache_write_tokens": 0}, 0),
-        ("anthropic/claude-opus-5.5", {"cached_tokens": 0}, 1),
-        ("anthropic/claude-opus-5.5", {"cached_tokens": 0, "cache_write_tokens": 400}, 1),
+        ("~anthropic/claude-opus-5.6", {"cached_tokens": 0, "cache_write_tokens": 0}, 0),
+        ("anthropic/claude-opus-5.6", {"cached_tokens": 0}, 1),
+        ("anthropic/claude-opus-5.6", {"cached_tokens": 0, "cache_write_tokens": 400}, 1),
         ("openai/gpt-6.2-sol", {"cached_tokens": 0}, 1),
         ("openai/gpt-6.2-sol", {"cached_tokens": 0, "cache_write_tokens": 0}, 1),
     ],
@@ -911,7 +967,7 @@ async def test_wire_idle_fork_checks_openrouter_breakpoint_cache_usage(
     live = replace(request, messages=(*request.messages, answer))
     fork = SummaryFork(RequestSizer(model, "openrouter"), live, 100_000, 4_096, False)
     summarizer = replace(_summarizer(model), clock=lambda: _TS + 50)
-    state = ChunkState(summarizer.model, None, fork=fork, fork_only=True)
+    state = ChunkState(summarizer.model, fork=fork, fork_only=True)
 
     assert answer.metrics.tokens.total_tokens == 525
     assert answer.metrics.context == (None if idle_sends else TokenCounts(input_tokens=500))
@@ -930,7 +986,7 @@ async def test_wire_idle_fork_checks_openrouter_breakpoint_cache_usage(
 @pytest.mark.asyncio
 async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Path) -> None:
     bodies: list[dict[str, Any]] = []
-    model_id = "anthropic/claude-opus-5.5"
+    model_id = "anthropic/claude-opus-5.6"
 
     def respond(request: Any) -> httpx.Response:  # noqa: ANN401
         bodies.append(json.loads(request.content))
@@ -1052,7 +1108,7 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(
         runs = [_completed_run("r1", messages=[live.messages[1], turn.message])]
         queued = SummaryFork(RequestSizer(reloaded, "codex"), live_prefix, 200_000, 8_192, False)
         summarizer = _summarizer(reloaded, sid="sess-codex")
-        state = ChunkState(summarizer.model, None, fork=queued, fork_only=True)
+        state = ChunkState(summarizer.model, fork=queued, fork_only=True)
         with capture_logs() as logs:
             assert await summarize_chunk(summarizer, None, runs, state=state) is None
         assert len(recorded) == 1
@@ -1660,6 +1716,56 @@ async def test_mid_turn_run_local_oversized_fork_falls_back_to_xml(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["backup", "default"], ids=["distinct-alias", "bound-alias"])
+async def test_promoted_fallback_uses_its_own_provider_even_with_a_warm_fork(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alias: str,
+) -> None:
+    config, paths, _ = _fork_config(tmp_path, model="other", reserve_tokens=500)
+    config.models["backup"] = config.models["default"].model_copy()
+    assert config.defaults.compaction is not None
+    config.models["other"].fallbacks = [alias]
+    active = ScriptedModel([summary_steps("Active fork summary")])
+    backup = summary_model("Backup XML summary", model_id=active.identity.id, provider=active.identity.provider)
+    install_model_providers(monkeypatch, {"default": active, "backup": backup})
+    inputs = _inputs(config)
+    summarizer = load_summarizer(
+        inputs.execution_plan,
+        inputs.history_settings,
+        config=config,
+        runtime_paths=paths,
+        session_id="session-1",
+        scope=TEST_AGENT_SCOPE,
+        active_model=active,
+        on_usage=None,
+    )
+    run = _warm_run(active, ModelRequest(messages=()), 1_000)
+    fork = SummaryFork(
+        RequestSizer(active, "openai"),
+        ModelRequest(messages=(*_SYS, *run.messages)),
+        100_000,
+        4_096,
+        False,
+    )
+    assert _gate(fork, now=time.time())[1] is None
+
+    summary, served = await summarize_runs(summarizer, None, [run], fork=fork)
+
+    assert served == alias
+    if alias == "backup":
+        assert not active.requests
+        [request] = backup.requests
+        assert "<new_conversation>" in request.messages[-1].get_content_string()
+        assert summary == "Backup XML summary"
+    else:
+        assert not backup.requests
+        [request] = active.requests
+        assert is_transient_context(request.messages[-1].content)
+        assert summary == "Active fork summary"
+
+
 def _fork_case(
     steps: list[Any],
     xml_primary: ScriptedModel,
@@ -1683,6 +1789,67 @@ def _fork_case(
         fork,
         [run],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fork_only", [True, False], ids=["idle", "run-local"])
+async def test_no_replay_body_room_skips_the_fork_but_allows_run_local_xml(*, fork_only: bool) -> None:
+    xml = summary_model("Run-local summary", model_id=_ID.id, provider=_ID.provider)
+    fork_model, summarizer, fork, runs = _fork_case(summary_steps("Should not be sent"), xml)
+    state = ChunkState(summarizer.model, fork=fork, fork_only=fork_only)
+    wrapper = estimate_summary_text_tokens("", fork_model, upper_bound=True)
+    summarize = partial(
+        summarize_chunk,
+        summarizer,
+        None,
+        runs,
+        state=state,
+        max_summary_tokens=wrapper,
+        model=fork_model,
+        xml_budget="each_chunk" if fork_only else "none",
+    )
+    if fork_only:
+        with pytest.raises(SummaryBudgetExceededError, match="replay wrapper leaves no room"):
+            await summarize()
+        assert not xml.requests
+    else:
+        chunk = await summarize()
+        assert chunk is not None
+        assert chunk.summary == "Run-local summary"
+        assert len(xml.requests) == 1
+    assert not fork_model.requests
+
+
+@pytest.mark.asyncio
+async def test_optional_guidance_cannot_displace_a_warm_fork() -> None:
+    xml = summary_model("Unneeded XML", model_id=_ID.id, provider=_ID.provider)
+    fork_model, summarizer, fork, runs = _fork_case(summary_steps("Short fork summary"), xml)
+    prepare = partial(prepare_fork_request, summary_model_identity=fork_model.identity)
+    unguided, reason = prepare(fork, summary_prompt=summarizer.prompt)
+    assert unguided is not None
+    assert reason is None
+    unguided_tokens = fork.sizer.size(unguided).tokens
+    # Lower the fork window until the unguided request just fits.
+    fork = next(
+        candidate
+        for window in range(1, fork.context_window + 1)
+        if (candidate := replace(fork, context_window=window)).input_limit_tokens >= unguided_tokens
+    )
+    chunk = await summarize_chunk(
+        summarizer,
+        None,
+        runs,
+        state=ChunkState(summarizer.model, fork=fork),
+        max_summary_tokens=estimate_summary_text_tokens("", fork_model, upper_bound=True) + 128,
+        model=fork_model,
+    )
+
+    assert chunk is not None
+    assert chunk.summary == "Short fork summary"
+    [request] = fork_model.requests
+    assert request.messages[:-1] == unguided.messages[:-1]
+    assert request.messages[-1].content == unguided.messages[-1].content
+    assert not xml.requests
 
 
 @pytest.mark.asyncio
@@ -1729,6 +1896,56 @@ async def test_fork_fallback_to_primary_xml() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [True, False], ids=["hosted-work", "buffered-text"])
+async def test_warm_fork_refusal_falls_back_only_before_committed_work(*, committed: bool) -> None:
+    refusal = ModelSafeguardRefusal(provider=_ID.provider)
+    xml_primary = summary_model("unused", model_id=_ID.id, provider=_ID.provider)
+    xml_fallback = summary_model("fallback summary")
+    first_event = StreamProgress(commits=True) if committed else TextDelta("discardable summary")
+    fork_model, summarizer, fork, runs = _fork_case(
+        [first_event, _raise_step(refusal)],
+        xml_primary,
+        xml_fallback=xml_fallback,
+    )
+
+    if committed:
+        with pytest.raises(ModelSafeguardRefusal) as raised:
+            await summarize_runs(summarizer, None, runs, fork=fork)
+        assert raised.value is refusal
+        assert not xml_fallback.requests
+    else:
+        assert await summarize_runs(summarizer, None, runs, fork=fork) == ("fallback summary", "fallback")
+        assert len(xml_fallback.requests) == 1
+    assert len(fork_model.requests) == 1
+    assert not xml_primary.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "error"),
+    [("output_limit", CompactionSummaryOutputLimitError), ("incomplete", CompactionSummaryIncompleteError)],
+)
+async def test_warm_fork_rejects_invalid_completion_without_fallback_after_committed_work(
+    stop_reason: StopReason,
+    error: type[Exception],
+) -> None:
+    xml_primary = summary_model("unused", model_id=_ID.id, provider=_ID.provider)
+    xml_fallback = summary_model("fallback summary")
+    fork_model, summarizer, fork, runs = _fork_case(
+        [StreamProgress(commits=True), summary_turn("unfinished", stop_reason=stop_reason)],
+        xml_primary,
+        xml_fallback=xml_fallback,
+    )
+
+    with pytest.raises(error):
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert len(fork_model.requests) == 1
+    assert not xml_primary.requests
+    assert not xml_fallback.requests
+
+
+@pytest.mark.asyncio
 async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     refusal = ModelSafeguardRefusal(
         provider="anthropic",
@@ -1741,7 +1958,7 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     _, summarizer, fork, runs = _fork_case([_raise_step(refusal)], xml_primary, xml_fallback=xml_fallback)
     with capture_logs() as logs:
         summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
-    assert (summary, served.name, xml_primary.requests, len(xml_fallback.requests)) == (
+    assert (summary, served, xml_primary.requests, len(xml_fallback.requests)) == (
         "xml-from-fallback",
         "fallback",
         [],
@@ -1761,6 +1978,197 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
             await summarize_runs(summarizer, None, runs, fork=fork)
         assert len(xml_primary.requests) == 1
         assert any(entry.get("fork_fallback_reason") == expected_reason for entry in logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        AuthenticationFailed("bad key", provider="openai"),
+        CodexIncludedUsageExhausted("Included usage exhausted", provider="codex"),
+        ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED),
+        ModelSafeguardRefusal(provider="openai"),
+    ],
+    ids=["auth", "codex-exhausted", "quota", "refusal"],
+)
+async def test_warm_fork_pins_the_primary_and_uses_fallback_only_for_cold_xml(error: ProviderError) -> None:
+    primary = summary_model(error, error, model_id=_ID.id, provider=_ID.provider, default=None)
+    fallback = summary_model("Fallback summary", model_id="outer-fallback", provider="openai", default=None)
+    chain = (ChainModel("fallback", None, lambda: fallback, "fork-outer-backup"),)
+    wrapped = WrappedProvider(
+        primary,
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key=f"fork-primary:{error}"),
+    )
+    run = _warm_run(primary, ModelRequest(messages=()), 1_000)
+    fork = SummaryFork(
+        RequestSizer(wrapped, "openai"),
+        ModelRequest(messages=(*_SYS, *run.messages)),
+        100_000,
+        4_096,
+        False,
+    )
+    summarizer = _summarizer(wrapped, fallback=fallback)
+
+    assert await summarize_runs(summarizer, None, [run], fork=fork) == ("Fallback summary", "fallback")
+    assert is_transient_context(primary.requests[0].messages[-1].content)
+    [request] = fallback.requests
+    assert "<new_conversation>" in request.messages[-1].get_content_string()
+    assert not request.portable_replay  # Direct XML dispatch, not the primary model's provider fallback.
+    assert len(primary.requests) == 1
+    assert not primary.requests[0].overrides.allow_fallbacks
+    assert not request.overrides.allow_fallbacks
+
+
+@pytest.mark.asyncio
+async def test_warm_fork_auth_failure_does_not_retry_cold_without_an_eligible_fallback() -> None:
+    error = AuthenticationFailed("bad key", provider="openai")
+    primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
+    backup = summary_model("Blocked fallback")
+    warm, summarizer, fork, runs = _fork_case([_raise_step(error)], primary, xml_fallback=backup)
+    [route] = summarizer.fallbacks
+    summarizer = replace(summarizer, fallbacks=(replace(route, eligible=lambda: False),))
+
+    with pytest.raises(AuthenticationFailed) as raised:
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert raised.value is error
+    assert len(warm.requests) == 1
+    assert not primary.requests
+    assert not backup.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        AuthenticationFailed("bad key", provider="openai"),
+        CodexIncludedUsageExhausted("Included usage exhausted", provider="codex"),
+    ],
+    ids=["auth", "codex-exhausted"],
+)
+@pytest.mark.parametrize("failure", ["dispatch", "load", "no-backup"])
+async def test_warm_fork_skips_primary_xml_when_backup_cannot_serve(error: ProviderError, failure: str) -> None:
+    quota = ProviderError("Backup quota exhausted", provider="openai", code=QUOTA_EXHAUSTED)
+    primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
+    backup = summary_model(quota, default=None)
+    warm, summarizer, fork, runs = _fork_case(
+        [_raise_step(error)],
+        primary,
+        xml_fallback=None if failure == "no-backup" else backup,
+    )
+    if failure == "load":
+
+        def fail_to_load() -> Never:
+            raise quota
+
+        [route] = summarizer.fallbacks
+        summarizer = replace(summarizer, fallbacks=(replace(route, model=None, loader=fail_to_load),))
+
+    with pytest.raises(ProviderError) as raised:
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert raised.value is (quota if failure == "dispatch" else error)
+    assert len(warm.requests) == 1
+    assert not primary.requests
+    assert len(backup.requests) == int(failure == "dispatch")
+
+
+@pytest.mark.asyncio
+async def test_warm_fork_codex_exhaustion_skips_the_bound_active_provider() -> None:
+    error = CodexIncludedUsageExhausted("Included usage exhausted", provider="codex")
+    primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
+    warm, summarizer, fork, runs = _fork_case([_raise_step(error)], primary)
+    summarizer = replace(summarizer, fallbacks=(SummaryModel(warm, "active", 50_000),))
+
+    with pytest.raises(CodexIncludedUsageExhausted) as raised:
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert raised.value is error
+    assert len(warm.requests) == 1
+    assert not primary.requests
+
+
+@pytest.mark.parametrize("backup_fails", [False, True], ids=["backup-serves", "primary-xml-last"])
+@pytest.mark.asyncio
+async def test_fork_timeout_downgrades_to_cold_xml(*, backup_fails: bool) -> None:
+    primary = summary_model("primary XML", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model(
+        ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED) if backup_fails else "fallback XML",
+        model_id="fallback-model",
+    )
+    fork_model, summarizer, fork, runs = _fork_case(
+        [_wait_step(asyncio.Event())],
+        primary,
+        xml_fallback=fallback,
+        timeout_s=0.01,
+    )
+    attempts: list[str] = []
+    summarizer = replace(summarizer, on_model_attempt=attempts.append)
+
+    summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert len(fork_model.requests) == len(fallback.requests) == 1
+    assert is_transient_context(fork_model.requests[0].messages[-1].content)
+    for request in [*fallback.requests, *primary.requests]:
+        assert "<new_conversation>" in request.messages[-1].get_content_string()
+    if backup_fails:
+        assert (summary, served) == ("primary XML", summarizer.model.name)
+        assert attempts == [summarizer.model.name, "fallback", summarizer.model.name]
+        assert len(primary.requests) == 1
+    else:
+        assert (summary, served) == ("fallback XML", "fallback")
+        assert attempts == [summarizer.model.name, "fallback"]
+        assert not primary.requests
+
+
+@pytest.mark.asyncio
+async def test_fork_refusal_does_not_revisit_primary_after_cold_fallback_fails() -> None:
+    primary = summary_model("unexpected primary XML", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model(ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED))
+    fork_model, summarizer, fork, runs = _fork_case(
+        [_raise_step(ModelSafeguardRefusal(provider="openai"))],
+        primary,
+        xml_fallback=fallback,
+    )
+
+    with pytest.raises(ProviderError, match="no quota"):
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    [warm_request] = fork_model.requests
+    [cold_request] = fallback.requests
+    assert is_transient_context(warm_request.messages[-1].content)
+    assert "<new_conversation>" in cold_request.messages[-1].get_content_string()
+    assert not primary.requests
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["warm-refusal", "cold-refusal"])
+@pytest.mark.asyncio
+async def test_pre_dispatch_policy_block_on_xml_fallback_does_not_replace_the_primary_failure(*, warm: bool) -> None:
+    refusal = ModelSafeguardRefusal(provider="openai")
+    primary = summary_model("Cold primary summary" if warm else refusal, model_id=_ID.id, provider=_ID.provider)
+    backup = summary_model("Unexpected backup summary")
+    warm_model, summarizer, fork, runs = _fork_case([_raise_step(refusal)], primary, xml_fallback=backup)
+    policy_error = AIPolicyError("chat", "models.fallback", ("cloud",), frozenset({"local"}), None)
+    denied: list[ModelRequest] = []
+
+    def deny_backup(_inner: ModelProvider, request: ModelRequest) -> Never:
+        denied.append(request)
+        raise policy_error
+
+    [route] = summarizer.fallbacks
+    guarded = replace(route, model=WrappedProvider(backup, deny_backup), eligible=lambda: True)
+    summarizer = replace(summarizer, fallbacks=(guarded,))
+
+    if warm:
+        assert await summarize_runs(summarizer, None, runs, fork=fork) == ("Cold primary summary", "primary")
+    else:
+        with pytest.raises(ModelSafeguardRefusal) as raised:
+            await summarize_runs(summarizer, None, runs)
+        assert raised.value is refusal
+
+    assert len(warm_model.requests) == int(warm)
+    assert len(primary.requests) == len(denied) == 1
+    assert not backup.requests
 
 
 @pytest.mark.asyncio
@@ -1851,8 +2259,6 @@ async def test_passing_warm_fork_summary_is_tokenized_only_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A warm fork summary passing max_summary_tokens is validated once in summarizer, not re-tokenized by callers."""
-    from mindroom.history.replay import estimate_summary_text_tokens  # noqa: PLC0415
-
     _, _, storage = _fork_config(tmp_path)
     template = ModelRequest(messages=())
     fork_model = ScriptedModel([summary_steps("## Goal\nConcise fork summary")], identity=_ID)
@@ -1870,12 +2276,12 @@ async def test_passing_warm_fork_summary_is_tokenized_only_once(
         summary=loaded.summary,
         runs=loaded.runs,
     )
-    calls_count = 0
+    checked: list[str] = []
 
-    def counted_estimate(*args: Any, **kwargs: Any) -> int:  # noqa: ANN401
-        nonlocal calls_count
-        calls_count += 1
-        return estimate_summary_text_tokens(*args, **kwargs)
+    def counted_estimate(summary: str, model: ModelProvider, *, upper_bound: bool) -> int:
+        assert upper_bound
+        checked.append(summary)
+        return estimate_summary_text_tokens(summary, model, upper_bound=upper_bound)
 
     monkeypatch.setattr("mindroom.history.summarizer.estimate_summary_text_tokens", counted_estimate)
 
@@ -1898,7 +2304,7 @@ async def test_passing_warm_fork_summary_is_tokenized_only_once(
         fork=fork,
     )
     assert outcome is not None
-    assert calls_count == 1
+    assert checked == ["## Goal\nConcise fork summary"]
     assert xml_primary.requests == []
 
 

@@ -19,11 +19,7 @@ from mindroom.constants import (
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    ROUTE_EVENT_TYPE,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    TOOL_TRACE_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
@@ -46,6 +42,12 @@ from mindroom.dispatch_source import (
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (
@@ -57,10 +59,11 @@ from mindroom.turn_restrictions import (
 )
 from mindroom.turns.facts import command_for, is_voice_echo
 from tests.access_schema_support import with_current_room_member_access
-from tests.conftest import bind_runtime_paths, parsed_route, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.delivery import parsed_route
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -288,6 +291,7 @@ def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_p
     assert not validator.classify_source("@user:localhost", source, room_id=room_id).restrictions.is_restricted
     assert validator.classify_source(sender, source, room_id=room_id).restrictions == TurnRestrictions(
         _MALFORMED_TURN_RESTRICTIONS.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
+        no_tools=True,
     )
 
 

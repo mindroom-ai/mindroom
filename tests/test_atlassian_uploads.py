@@ -27,6 +27,7 @@ from mindroom.custom_tools.atlassian import AtlassianTools
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.final_delivery import Completed
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
+from mindroom.oauth import atlassian_sites
 from mindroom.oauth.atlassian import atlassian_oauth_provider
 from mindroom.oauth.credential_lifecycle import oauth_credentials_usable
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -48,10 +49,11 @@ from tests.atlassian_test_support import (
     tool_context,
     worker_target,
 )
-from tests.conftest import install_model_providers, unwrap_extracted_collaborator
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.oauth_test_utils import serve_token_endpoint
 from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -524,7 +526,7 @@ async def test_upload_bounds_response_time_and_size(
         if mode == "transport":
             raise httpx.ReadError(TOKEN)
         if mode == "too_large":
-            monkeypatch.setattr(atlassian_client, "_MAX_JSON_RESPONSE_BYTES", 8)
+            monkeypatch.setattr(atlassian_sites, "MAX_JSON_RESPONSE_BYTES", 8)
         return httpx.Response(200, content=chunks())
 
     gateway.route("POST", JIRA_URL, respond)

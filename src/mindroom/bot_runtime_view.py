@@ -157,13 +157,13 @@ class BotRuntimeState:
         return self.phase is RunPhase.ACCEPTING and not self.ingestion_quiesced
 
     @asynccontextmanager
-    async def new_work_admission_fence(self) -> AsyncIterator[None]:
+    async def new_work_admission_fence(self, *, wait: bool = True) -> AsyncIterator[None]:
         """Require a live, accepting generation after taking the replacement slot."""
-        async with self.admission_fence():
+        async with self.admission_fence(wait=wait):
             if not self.accepting_work:
                 raise ResponseAdmissionRefusedError
             yield
 
-    def admission_fence(self) -> AbstractAsyncContextManager[None]:
+    def admission_fence(self, *, wait: bool = True) -> AbstractAsyncContextManager[None]:
         """Reserve runtime-replacement admission around one authorization decision and the effects it permits."""
-        return admitted_response_decision(self.response_admission_gate, self.wait_for_admission_or_shutdown)
+        return admitted_response_decision(self.response_admission_gate, self.wait_for_admission_or_shutdown, wait=wait)

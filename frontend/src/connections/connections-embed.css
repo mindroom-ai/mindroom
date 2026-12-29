@@ -1,0 +1,182 @@
+/* Compiled and scoped by vite.connections-library.config.ts, not the standalone build. */
+@import "tailwindcss/theme.css";
+/* Keep scoped resets below hosts' unlayered styles, including slot controls. */
+@import "tailwindcss/preflight.css" layer(mr-connections-reset);
+@import "../styles/connections.css";
+@source "./*.{ts,tsx}";
+@source not "./*.test.{ts,tsx}";
+@source not "./{main,ConnectionsSignIn,StandaloneConnectionsHost}.tsx";
+@source "../components/ui/{alert,badge,button,card,checkbox,dialog,dropdown-menu,input,label,textarea,toggle-group}.tsx";
+@source "../components/shared/AvatarImage.tsx";
+@custom-variant dark (&:where([data-theme="dark"] *, .dark *));
+@theme inline {
+  --color-background: var(--embed-background);
+  --color-foreground: var(--embed-foreground);
+  --color-muted: var(--embed-surface);
+  --color-muted-foreground: var(--embed-muted);
+  --color-border: var(--embed-border);
+  --color-input: var(--embed-control-line);
+  --color-card: var(--embed-card);
+  --color-card-foreground: var(--embed-foreground);
+  --color-popover: var(--embed-card);
+  --color-popover-foreground: var(--embed-foreground);
+  --color-secondary: var(--embed-surface);
+  --color-secondary-foreground: var(--embed-foreground);
+  --color-active: var(--embed-surface);
+  --color-accent: var(--embed-surface);
+  --color-accent-foreground: var(--embed-primary);
+  --color-ring: var(--embed-primary);
+  --color-primary: var(--embed-primary);
+  --color-primary-foreground: var(--embed-primary-foreground);
+  --color-destructive: var(--embed-destructive);
+  --color-destructive-foreground: var(--embed-background);
+}
+
+.mr-connections-root {
+  --embed-background: var(--mindroom-connections-background, #f7f6fa);
+  --embed-foreground: var(--mindroom-connections-foreground, #292337);
+  --embed-muted: var(--mindroom-connections-muted, #60596b);
+  --embed-border: var(--mindroom-connections-border, #e2dce8);
+  --embed-surface: var(--mindroom-connections-surface, #eeebf3);
+  --embed-primary: var(--mindroom-connections-accent, #6246c3);
+  --embed-primary-foreground: var(
+    --mindroom-connections-accent-foreground,
+    #fff
+  );
+  --embed-card: var(
+    --mindroom-connections-card,
+    color-mix(in srgb, var(--embed-background) 85%, #fff)
+  );
+  --embed-control-line: color-mix(
+    in oklab,
+    var(--embed-border) 38%,
+    var(--embed-foreground)
+  );
+  --embed-scrim: var(--mindroom-connections-scrim, rgb(27 23 42 / 44%));
+  --embed-destructive: #ae2722;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) 0;
+  flex: 1;
+  min-block-size: 0;
+  min-inline-size: 0;
+  font: inherit;
+  box-sizing: border-box;
+  color: var(--embed-foreground);
+  background: var(--embed-background);
+  color-scheme: light;
+}
+
+.mr-connections-root:where([data-theme="dark"] *, .dark *) {
+  --embed-background: var(--mindroom-connections-background, #17151b);
+  --embed-foreground: var(--mindroom-connections-foreground, #f6f2fa);
+  --embed-muted: var(--mindroom-connections-muted, #bdb5c6);
+  --embed-border: var(--mindroom-connections-border, #3b3542);
+  --embed-surface: var(--mindroom-connections-surface, #26212b);
+  --embed-primary: var(--mindroom-connections-accent, #c7b8ff);
+  --embed-primary-foreground: var(
+    --mindroom-connections-accent-foreground,
+    #21172f
+  );
+  --embed-card: var(
+    --mindroom-connections-card,
+    color-mix(in srgb, var(--embed-background) 94%, #fff)
+  );
+  --embed-control-line: color-mix(
+    in oklab,
+    var(--embed-border) 53%,
+    var(--embed-foreground)
+  );
+  --embed-destructive: #ff9a91;
+  color-scheme: dark;
+}
+
+@layer mr-connections-reset {
+  *,
+  ::before,
+  ::after {
+    border-color: var(--embed-border);
+  }
+}
+
+.glass-panel,
+.glass-overlay {
+  border: 1px solid var(--embed-border);
+  background: var(--embed-card);
+}
+
+.glass-control,
+.glass-input {
+  border: 1px solid var(--embed-control-line);
+  border-radius: 0.625rem;
+  background: color-mix(in srgb, var(--embed-card) 76%, var(--embed-surface));
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.glass-input {
+  background: color-mix(
+    in srgb,
+    var(--embed-background) 65%,
+    var(--embed-card)
+  );
+}
+
+button.glass-control {
+  border-color: var(--embed-border);
+  border-radius: 0.5625rem;
+  background: color-mix(in srgb, var(--embed-surface) 78%, var(--embed-card));
+}
+
+.glass-control:hover:not(:disabled),
+.glass-control:active:not(:disabled) {
+  background: color-mix(in srgb, var(--embed-primary) 12%, var(--embed-card));
+  border-color: var(--embed-primary);
+}
+
+.glass-overlay {
+  box-shadow: 0 16px 44px -14px rgb(0 0 0 / 35%);
+}
+
+/* Radix Overlay carries these position utilities inside the embed portal. */
+[data-connections-overlays] > .fixed.inset-0[data-state] {
+  background: color-mix(in srgb, var(--embed-scrim) 94%, var(--embed-card));
+  backdrop-filter: blur(3px) saturate(115%);
+}
+
+.glass-overlay[role="dialog"] {
+  background: color-mix(in srgb, var(--embed-card) 94%, transparent);
+  backdrop-filter: blur(12px) saturate(130%);
+  border-radius: 1rem;
+  max-inline-size: min(32rem, calc(100% - 2rem));
+  max-block-size: calc(100dvh - 2rem - var(--app-inset-top, 0px));
+  overflow: auto;
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  [data-connections-overlays] > .fixed.inset-0[data-state],
+  .glass-overlay[role="dialog"] {
+    backdrop-filter: none;
+  }
+
+  .glass-overlay[role="dialog"] {
+    background: var(--embed-card);
+  }
+}
+
+@media (forced-colors: active) {
+  :is(.glass-input, .glass-control):focus-visible {
+    outline: 2px solid Highlight !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@tailwind utilities source(none);

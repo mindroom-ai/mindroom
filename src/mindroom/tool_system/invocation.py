@@ -21,33 +21,37 @@ import ast
 import inspect
 import json
 from collections.abc import AsyncIterator, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.failure_text import failure_text
-from mindroom.oauth.providers import is_oauth_connection_required_result
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import bind_current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.output_files import saved_output_envelope
-from mindroom.tool_system.runtime_context import tool_runtime_model_context
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
+    SERVICE_ARGUMENT,
     ToolOutcome,
+    ToolReceiptText,
     ToolValue,
+    is_oauth_connection_required_result,
+    is_output_error_receipt,
     media_reference,
     normalize_output_path_argument,
+    read_service,
     read_tool_value,
     tool_outcome,
 )
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.toolkits import StreamCollector, model_arguments
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.types import HistoryScope
+    from mindroom.history.types import HistoryScope, MidTurnCompactionRequest
     from mindroom.tool_system.tool_function import ToolFunction
 
 # What the loop sends the model for a call that names no function it offered.
@@ -86,8 +90,8 @@ class ToolCallContext:
     ``model_name`` is the configured model the run resolved, which ``run_tool_call`` binds as the tool runtime
     context's ``active_model_name`` around the call's middleware; None leaves that as the surrounding context names it.
     A team member's call carries the leader's model; its innermost step (``teams.members``) shows the tool the member's.
-    ``compaction_requests`` is the enclosing run's shared mapping of scopes to an optional mid-turn compaction focus, or
-    None when the call runs outside a model loop. ``tool_output_reader`` recalls pruned or folded results.
+    ``compaction_requests`` is the enclosing run's shared mapping of scopes to queued mid-turn compaction requests, or
+    None when the call runs outside a model loop. ``tool_output_reader`` recalls live, pruned, or folded inline results.
     """
 
     run_id: str
@@ -98,10 +102,15 @@ class ToolCallContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     history_scope: HistoryScope | None = None
     model_name: str | None = None
-    compaction_requests: dict[HistoryScope, str | None] | None = None
+    compaction_requests: dict[HistoryScope, MidTurnCompactionRequest] | None = None
     tool_output_reader: ToolOutputReader | None = None
     # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
     human_approved: bool = False
+    # An exact worker approval binds the placement it showed, even if the name was still free.
+    approved_worker_digest: str | None = None
+    worker_approval_options: Mapping[str, object] | None = None
+    # A prepared dispatch can recheck its exact call on the owning loop after a blocking worker start.
+    reauthorize: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -159,6 +168,18 @@ def _call_result(value: object) -> CallResult:
 
 type ToolNext = Callable[[dict[str, Any]], Awaitable[object]]
 type ToolMiddleware = Callable[[ToolCall, ToolNext], Awaitable[object]]
+
+
+@dataclass(frozen=True, slots=True)
+class JobAdmission:
+    """Middleware that admits jobs before policy hooks, possibly inside an identity scope."""
+
+    admit: ToolMiddleware
+
+    async def __call__(self, call: ToolCall, call_next: ToolNext) -> object:
+        """Run admission before the rest of the call chain."""
+        return await self.admit(call, call_next)
+
 
 # One way a parameter schema admits a value: its allowed JSON types and its choices, each None when unrestricted.
 type _Alternative = tuple[frozenset[str] | None, tuple[object, ...] | None]
@@ -261,6 +282,13 @@ def _items(value: object) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def _strict_boolean_error(function: ToolFunction, arguments: Mapping[str, object]) -> str | None:
+    for name in function.strict_boolean_arguments:
+        if (value := arguments.get(name)) is not None and not isinstance(value, bool):
+            return f"{name} must be a boolean or null."
+    return None
+
+
 def parse_tool_arguments(
     raw_arguments: str | None,
     function: ToolFunction,
@@ -269,8 +297,8 @@ def parse_tool_arguments(
 
     JSON first, then a Python literal; ``[]`` means the call has no arguments and decodes to None; any other
     non-object is an error the model reads.
-    Top-level strings none, null, true, and false read as ``_argument_value`` decides; a paused call stores the
-    result and resumes with it, so a resumed call receives the same values.
+    Top-level strings none, null, true, and false read as ``_argument_value`` decides unless the function marks
+    the argument as literal. A paused call stores the result and resumes with the same values.
     Values the model sent for framework-reserved parameter names are dropped.
     """
     if not raw_arguments:
@@ -281,12 +309,22 @@ def parse_tool_arguments(
         except Exception:
             decoded = ast.literal_eval(raw_arguments)
     except Exception as error:
-        return ToolArgumentError(_DECODE_ERROR_TEXT.format(error=error), "decode")
+        detail = str(error)
+        if len(detail) > 200:
+            detail = f"{detail[:197]}..."
+        return ToolArgumentError(_DECODE_ERROR_TEXT.format(error=detail), "decode")
     if isinstance(decoded, list) and not decoded:
         return None
     if not isinstance(decoded, dict):
         return ToolArgumentError(_NOT_AN_OBJECT_ERROR_TEXT, "not_object")
-    cleaned = {name: _argument_value(name, value, function.parameters) for name, value in decoded.items()}
+    if error_text := _strict_boolean_error(function, decoded):
+        return ToolArgumentError(error_text, "decode")
+    cleaned = {
+        name: value
+        if name in function.literal_arguments or (function.offer_service and name == SERVICE_ARGUMENT)
+        else _argument_value(name, value, function.parameters)
+        for name, value in decoded.items()
+    }
     return model_arguments(cleaned, function)
 
 
@@ -306,13 +344,24 @@ async def run_tool_call(
     running from its stored arguments is as clean as a freshly parsed one.
     """
     call = ToolCall(function=function, arguments=model_arguments(arguments or {}, function), context=context)
+    if error_text := _strict_boolean_error(function, call.arguments):
+        return CallResult("failed", error=ValueError(error_text))
     runtime = get_tool_runtime_context()
     output_path = normalize_output_path_argument(call.arguments.get(OUTPUT_PATH_ARGUMENT))
     if runtime is not None and not runtime.tool_output_paths and output_path is not None:
         msg = f"{OUTPUT_PATH_ARGUMENT} is not available in this turn; the result stays in the call's answer."
         return CallResult("failed", error=ValueError(msg))
     try:
-        with bind_current_tool_call(call), tool_runtime_model_context(context.model_name):
+        # Identity wrappers can precede job admission. With no admission, refuse service intent before policy runs.
+        has_job_admission = any(isinstance(step, JobAdmission) for step in middleware)
+        read_service(function, call.arguments, allow=has_job_admission)
+        if runtime is None or context.model_name is None:
+            model_scope = nullcontext()
+        else:
+            from mindroom.tool_system.runtime_context import tool_runtime_model_context  # noqa: PLC0415 - loads Matrix
+
+            model_scope = tool_runtime_model_context(context.model_name)
+        with bind_current_tool_call(call), model_scope:
             value = await _run_chain(call, middleware)
     except Exception as error:
         return CallResult("failed", error=error)
@@ -362,7 +411,12 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
         return ToolOutcome(content=result.failure_text, stop_after_call=function.stop_after_call, is_error=True)
     if isinstance(result.value, ToolOutcome):
         return replace(result.value, stop_after_call=function.stop_after_call or result.value.stop_after_call)
-    value = result.value if isinstance(result.value, ToolValue) else ToolValue(content=str(result.value))
+    value = result.value
+    if not isinstance(value, ToolValue):
+        text = str(value)
+        if isinstance(value, ToolReceiptText) or is_output_error_receipt(value):
+            text = ToolReceiptText(text)
+        value = ToolValue(content=text)
     return tool_outcome(
         value,
         stop_after_call=function.stop_after_call,
@@ -372,13 +426,20 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
 
 
 async def _run_chain(call: ToolCall, middleware: Sequence[ToolMiddleware]) -> object:
+    handed_off = False
+
     async def leaf(arguments: dict[str, Any]) -> object:
-        return await _run_entrypoint(call.function, arguments)
+        nonlocal handed_off
+        value = await _run_entrypoint(call.function, arguments)
+        handed_off |= isinstance(value, ToolReceiptText)
+        return value
 
     call_next: ToolNext = leaf
     for step in reversed((*middleware, *call.function.middleware)):
         call_next = _link(step, call, call_next)
-    return await call_next(call.arguments)
+    value = await call_next(call.arguments)
+    # Masking and hooks change the shown text, not whether the job handed off.
+    return ToolReceiptText(value) if handed_off and isinstance(value, str) else value
 
 
 def _link(step: ToolMiddleware, call: ToolCall, call_next: ToolNext) -> ToolNext:
@@ -394,6 +455,10 @@ async def _run_entrypoint(function: ToolFunction, arguments: dict[str, Any]) -> 
     # Arguments skip ``parse_tool_arguments`` when a paused call resumes from its stored arguments or middleware
     # rewrites them, so values for reserved names are dropped here as well.
     kwargs = model_arguments(arguments, function)
+    # Job admission strips service metadata. No middleware may send service intent straight to the tool body.
+    read_service(function, kwargs, allow=False)
+    if function.offer_service:
+        kwargs.pop(SERVICE_ARGUMENT, None)
     if inspect.iscoroutinefunction(entrypoint) or inspect.isasyncgenfunction(entrypoint):
         result = entrypoint(**kwargs)
     else:
@@ -440,6 +505,7 @@ __all__ = [
     "MISSING_TOOL_ERROR_TEXT",
     "CallResult",
     "CallStatus",
+    "JobAdmission",
     "ToolArgumentError",
     "ToolCall",
     "ToolCallContext",

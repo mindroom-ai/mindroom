@@ -3,21 +3,34 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import sys
+from contextlib import suppress
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, TypeIs
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.background_tasks import create_background_task
+from mindroom.config.worker_backend import (
+    WorkerBackendError,
+    WorkerBackendKind,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
+from mindroom.delegation.fork_policy import SessionForkError
+from mindroom.delegation.personas import persona_allows
 from mindroom.delegation.state import child_execution_identity
 from mindroom.logging_config import get_logger
-from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_storage
+from mindroom.shell.local_sandbox import LocalSandboxError, LocalSandboxPolicy, local_sandbox_launch_settings
 from mindroom.tool_system.agent_tools import AgentTools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.worker_routing import subagent_worker_key, worker_log_id
-from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend import RetiringWorkerBackend
+from mindroom.workers.backend_kinds import requests_dedicated_worker
 from mindroom.workers.backends.kubernetes_config import (
     configured_named_workers_max,
     configured_sandbox_mount_blocking_runtime_class,
@@ -41,8 +54,14 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = [
+    "LOCAL_SANDBOX_ACCESS_REQUIRED",
     "child_placement",
+    "dedicated_worker_caller_refusal",
     "dedicated_worker_refusal",
+    "local_child_launch_settings",
+    "local_sandbox_caller_root",
+    "local_sandbox_eligible",
+    "local_sandbox_request",
     "parse_delegation_sandbox",
     "resource_profiles_available",
     "sandbox_persona_refusal",
@@ -53,6 +72,10 @@ __all__ = [
     "validate_sandbox_target",
 ]
 
+
+LOCAL_SANDBOX_ACCESS_REQUIRED = (
+    "Local directory sandbox requires unrestricted local shell access for both caller and target in the Linux primary."
+)
 
 _MINIMAL_SANDBOX_TOOLKITS = frozenset({"shell"})
 _INVALID_RESOURCE_PROFILE = "Cannot delegate: resource_profile must be small, standard, or large."
@@ -77,6 +100,95 @@ def _valid_resource_profile(value: object) -> TypeIs[ScriptResourceProfileName |
     return value is None or (isinstance(value, str) and value in SCRIPT_RESOURCE_PROFILE_NAMES)
 
 
+def _local_sandbox_host_ready(paths: RuntimePaths) -> bool:
+    with suppress(WorkerBackendError):
+        return (
+            sys.platform == "linux"
+            and worker_backend_kind(paths) is not WorkerBackendKind.KUBERNETES
+            and shutil.which("bwrap") is not None
+        )
+    return False
+
+
+def _agent_local_shell_eligible(
+    agent_name: str,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+    persona: SubagentPersona | None = None,
+) -> bool:
+    if agent_name not in config.agents:
+        return False
+    agent = config.resolve_agent(agent_name)
+    if not (
+        agent.file_access == "unrestricted"
+        and config.defaults.allow_shell_without_worker
+        and not tool_may_require_approval(config, SHELL_FUNCTION, agent_name=agent_name)
+        and (persona is None or persona.tools is None or persona_allows(persona.tools, "shell", SHELL_FUNCTION))
+    ):
+        return False
+    with suppress(WorkerBackendError, ValueError):
+        tools = AgentTools(config, agent.tools, live_plugins(config, paths).tools)
+        placement = tool_placement(paths, tools.tools)
+        if (
+            placement.proxy_config.runner_mode
+            or tools.ordinary_tool_route("shell", placement) is not False
+            or "shell" in tools.local_toolkits
+        ):
+            return False
+        for entry in tools.candidates():
+            if entry.name == "shell" and entry.defer != "code_mode":
+                bound_identity = replace(identity, agent_name=agent_name) if identity is not None else None
+                target = resolve_agent_execution(
+                    agent_name,
+                    config,
+                    paths,
+                    execution_identity=bound_identity,
+                ).worker_target
+                functions, _ = tools.functions_for(entry, paths, target)
+                primary_shell = tools.deferred_shell_uses_private_scratch(entry, paths, target)
+                return primary_shell and SHELL_FUNCTION in (functions or ())
+    return False
+
+
+def local_sandbox_eligible(
+    caller: str,
+    child: str,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+    persona: SubagentPersona | None = None,
+) -> bool:
+    """Check the placement grant and both agents' local shell authority, before probing the mount."""
+    return (
+        _local_sandbox_host_ready(paths)
+        and caller in config.agents
+        and child in config.agents[caller].delegate_to
+        and _agent_local_shell_eligible(caller, config, paths, identity, persona)
+        and (caller == child or _agent_local_shell_eligible(child, config, paths, identity))
+    )
+
+
+def local_sandbox_caller_root(
+    caller: str,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+) -> Path:
+    """Resolve the caller's workspace, the only workspace exempt from the hidden-storage block."""
+    bound_identity = replace(identity, agent_name=caller) if identity is not None else None
+    storage = resolve_agent_storage(caller, config, paths, execution_identity=bound_identity)
+    return storage.workspace(config, paths, create=False).root.resolve()
+
+
+def local_sandbox_request(args: Mapping[str, object], paths: RuntimePaths) -> bool:
+    """Recognize local-only options without changing existing dedicated-worker requests."""
+    return args.get("network") is not None or (
+        (args.get("mount_dir") is not None or args.get("mount_read_only") is True)
+        and worker_backend_kind(paths) is not WorkerBackendKind.KUBERNETES
+    )
+
+
 def parse_delegation_sandbox(
     args: Mapping[str, object],
     *,
@@ -92,6 +204,7 @@ def parse_delegation_sandbox(
             args.get("sandbox"),
             args.get("mount_dir"),
             args.get("mount_read_only"),
+            scratch_only=requests_dedicated_worker(args) and scratch_workers_enabled(runtime_paths),
             blocking_runtime_class_name=configured_sandbox_mount_blocking_runtime_class(runtime_paths),
         )
     except ValueError as exc:
@@ -123,7 +236,19 @@ def sandbox_persona_refusal(persona: SubagentPersona | None, agent_mode: AgentMo
     return None
 
 
-def dedicated_worker_refusal(  # noqa: PLR0911
+def dedicated_worker_caller_refusal(caller_name: str, config: Config, runtime_paths: RuntimePaths) -> str | None:
+    """Check the immediate caller's grant and participation in scratch mode against live config."""
+    caller = config.agents.get(caller_name)
+    if caller is None or not caller.dedicated_subagent_workers:
+        return f"Cannot delegate: {caller_name} may not run subagents in dedicated workers."
+    if scratch_workers_enabled(runtime_paths):
+        resolved = config.resolve_agent(caller_name)
+        if resolved.tools.worker_tools != () or resolved.policy.effective_execution_scope != "user_agent":
+            return "Cannot delegate: off-cluster workers require worker_tools: [] and user_agent scope."
+    return None
+
+
+def dedicated_worker_refusal(  # noqa: C901, PLR0911 - authorization and placement refusals
     caller_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -133,9 +258,8 @@ def dedicated_worker_refusal(  # noqa: PLR0911
     child_name: str | None = None,
 ) -> str | None:
     """Check caller and worker options without resolving the target's mount on disk."""
-    caller = config.agents.get(caller_name)
-    if caller is None or not caller.dedicated_subagent_workers:
-        return f"Cannot delegate: {caller_name} may not run subagents in dedicated workers."
+    if (refusal := dedicated_worker_caller_refusal(caller_name, config, runtime_paths)) is not None:
+        return refusal
     backend = worker_backend_kind(runtime_paths)
     if not backend.dedicated or not idle_worker_cleanup_runs(runtime_paths):
         return (
@@ -146,6 +270,10 @@ def dedicated_worker_refusal(  # noqa: PLR0911
         return _INVALID_RESOURCE_PROFILE
     if resource_profile is not None and backend is not WorkerBackendKind.KUBERNETES:
         return "Cannot delegate: resource_profile requires the kubernetes worker backend."
+    if scratch_workers_enabled(runtime_paths):
+        if sandbox not in (None, WorkerSandboxConfig()):
+            return "Cannot delegate: off-cluster workers require empty scratch."
+        sandbox = WorkerSandboxConfig()
     if sandbox is None:
         return None
     if backend is not WorkerBackendKind.KUBERNETES:
@@ -175,7 +303,22 @@ def dedicated_worker_refusal(  # noqa: PLR0911
     return None
 
 
-def _validate_sandbox_execution(  # noqa: PLR0911
+def local_child_launch_settings(
+    paths: RuntimePaths,
+    sandbox: WorkerSandboxConfig,
+    root: Path,
+) -> tuple[LocalSandboxPolicy, dict[str, str]]:
+    """Validate the mount and build only its dedicated shell policy."""
+    return local_sandbox_launch_settings(
+        paths,
+        mode="read_only" if sandbox.mount_read_only else "workspace_write",
+        network="broker_only" if sandbox.network else "off",
+        workspace=Path(sandbox.mount_dir or ""),
+        directory_sandbox=root,
+    )
+
+
+def _validate_sandbox_execution(  # noqa: C901, PLR0911, PLR0912 - shared placement checks
     *,
     caller_name: str,
     child_name: str,
@@ -190,6 +333,20 @@ def _validate_sandbox_execution(  # noqa: PLR0911
     check_mount: bool = True,
 ) -> str | None:
     """Validate sandbox execution eligibility; only authorized callers may check the mount on disk."""
+    if sandbox.network is not None:
+        if not local_sandbox_eligible(caller_name, child_name, config, runtime_paths, execution_identity):
+            return LOCAL_SANDBOX_ACCESS_REQUIRED
+        if caller_name != child_name and persona is not None:
+            return "Cannot delegate: persona overrides apply only to yourself."
+        if refusal := sandbox_persona_refusal(persona, "minimal"):
+            return refusal
+        if check_mount:
+            try:
+                root = local_sandbox_caller_root(caller_name, config, runtime_paths, execution_identity)
+                local_child_launch_settings(runtime_paths, sandbox, root)
+            except (LocalSandboxError, OSError, ValueError) as exc:
+                return f"Cannot run local directory sandbox: {exc}"
+        return None
     pre_refusal = (
         dedicated_worker_refusal(
             caller_name,
@@ -209,6 +366,8 @@ def _validate_sandbox_execution(  # noqa: PLR0911
     except ValueError as exc:
         return f"Cannot delegate: {exc}"
     worker_target = execution.worker_target
+    if scratch_workers_enabled(runtime_paths) and execution.execution_scope != "user_agent":
+        return "Cannot delegate: off-cluster children require user_agent scope."
     if execution.execution_scope is None or worker_target.worker_key is None:
         return "Cannot delegate: sandboxed subagents require an agent with a worker execution scope."
     tools = live_plugins(config, runtime_paths).tools
@@ -222,7 +381,7 @@ def _validate_sandbox_execution(  # noqa: PLR0911
     if not any(
         entry.name in allowed
         and (minimal or entry.defer != "code_mode")
-        and agent_tools.runs_in_worker(entry.name, placement)
+        and agent_tools.runs_in_sandbox(entry.name, placement)
         for entry in candidates
     ):
         return (
@@ -257,8 +416,13 @@ def validate_sandbox_child(
 ) -> str | None:
     """Recheck a saved child's sandbox requirements, skipping the mount probe during preauthorization lookup."""
     if (sandbox := child.worker_sandbox) is None:
+        if child.dedicated_worker and scratch_workers_enabled(runtime_paths):
+            return "Cannot resume a non-sandboxed dedicated subagent on off-cluster scratch workers."
         return None
-    if not child.dedicated_worker:
+    local = sandbox.network is not None
+    if local and (child.workflow_run_id is not None or child.dedicated_worker or child.worker_resource_profile):
+        return "Local directory sandboxes cannot run in workflows or dedicated workers."
+    if not local and not child.dedicated_worker:
         return "Cannot run sandboxed subagent without dedicated_worker placement."
     return _validate_sandbox_execution(
         caller_name=caller_name or child.caller_agent_name,
@@ -309,26 +473,20 @@ def child_placement(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> DedicatedWorkerPlacement | None:
-    """Return the worker placement for one attempt of ``child``, failing closed for sandboxed children.
-
-    Non-sandboxed dedicated children recheck caller permission and backend and fall back to their normal worker when
-    no longer eligible. Sandboxed children NEVER fall back: any missing requirement raises
-    ``_SandboxedSubagentUnavailableError``.
-    """
-    if child.worker_sandbox is not None:
-        if (refusal := validate_sandbox_child(child, config, runtime_paths)) is not None:
-            raise _SandboxedSubagentUnavailableError(refusal)
-    elif (
-        not child.dedicated_worker
-        or dedicated_worker_refusal(
-            child.caller_agent_name,
-            config,
-            runtime_paths,
-            resource_profile=child.worker_resource_profile,
-        )
-        is not None
-    ):
+    """Recheck placement for this attempt; only ordinary non-sandboxed children may fall back."""
+    sandbox = child.worker_sandbox
+    # Local mounts have no dedicated placement; their disk check belongs after response authorization.
+    check_mount = sandbox is None or sandbox.network is None
+    if refusal := validate_sandbox_child(child, config, runtime_paths, check_mount=check_mount):
+        raise _SandboxedSubagentUnavailableError(refusal)
+    if not child.dedicated_worker:
         return None
+    if sandbox is None:
+        caller, profile = child.caller_agent_name, child.worker_resource_profile
+        if refusal := dedicated_worker_refusal(caller, config, runtime_paths, resource_profile=profile):
+            if child.workflow_fork_policy is not None:
+                raise SessionForkError(refusal)
+            return None
     return DedicatedWorkerPlacement(child.subagent_id, child.worker_resource_profile, child.worker_sandbox)
 
 
@@ -338,7 +496,8 @@ def subagent_sandbox_worker_key(
     runtime_paths: RuntimePaths,
 ) -> str | None:
     """Return the exact Kubernetes worker key of a sandboxed child, or None if not sandboxed."""
-    if child.worker_sandbox is None or child.child_agent_name not in config.agents:
+    sandbox = child.worker_sandbox
+    if sandbox is None or sandbox.network is not None or child.child_agent_name not in config.agents:
         return None
     try:
         execution = resolve_agent_execution(

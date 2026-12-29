@@ -9,8 +9,9 @@ import time
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
+import aiohttp
 import nio
 import pytest
 from pydantic import ValidationError
@@ -28,15 +29,7 @@ from mindroom.config.judgment import (
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.triggers import TriggersConfig
-from mindroom.constants import (
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
-    SOURCE_KIND_KEY,
-    SUPPRESS_PUSH_KEY,
-)
+from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.hooks.sender import send_matrix_message
@@ -44,18 +37,25 @@ from mindroom.judgment.answers import JudgmentResult
 from mindroom.judgment.state import MAX_REQUEST_BYTES
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
-from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import (
+    REACTIVE_TRIGGER_ID_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
     _build_reactive_trigger_body,
     check_reactive_source_access,
+    check_reactive_target_access,
     dispatch_reactive_trigger,
 )
 from mindroom.reactive_triggers.matching import (
     REACTIVE_TRIGGER_DEDUPE_KEY,
-    REACTIVE_TRIGGER_ID_KEY,
     is_reactive_trigger_event_content,
     matches_external_event,
     matches_room_message,
@@ -71,9 +71,12 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTriggerStoreError
 from mindroom.reactive_triggers.triage import TriageOutcome, evaluate_triage
-from mindroom.thread_tags import ThreadTagsPermissionError
-from tests.conftest import bind_runtime_paths, loop_runs_while_blocked, runtime_paths_for, test_runtime_paths
+from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError, reopen_thread_if_resolved
+from tests.access_schema_support import joined_member_state_response
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import loop_runs_while_blocked
+from tests.trigger_store_helpers import refuse_resolved_tag_write
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
@@ -228,6 +231,7 @@ def _bot(
     client: object | None = None,
     latest_thread_event_id: str | None = "$latest-in-thread",
     joined_rooms: Collection[str] = (_ROOM_A, _ROOM_B),
+    joined_users: Collection[str] = (_OWNER,),
 ) -> SimpleNamespace:
     conversation_reader = SimpleNamespace(
         latest_thread_event_id=AsyncMock(return_value=latest_thread_event_id),
@@ -235,18 +239,14 @@ def _bot(
     resolved_client = AsyncMock() if client is None else client
     if client is None:
         resolved_client.rooms = {room_id: SimpleNamespace(room_id=room_id) for room_id in joined_rooms}
+        resolved_client.room_get_state_event.side_effect = partial(
+            joined_member_state_response,
+            joined_users=joined_users,
+        )
     return SimpleNamespace(
         running=running,
         client=resolved_client,
         conversation_reader=conversation_reader,
-    )
-
-
-def _joined_room_state(room_id: str, *user_ids: str) -> RoomStateSnapshot:
-    return RoomStateSnapshot(
-        room_id=room_id,
-        events={("m.room.member", user_id): {"membership": "join"} for user_id in user_ids},
-        creators=frozenset(),
     )
 
 
@@ -655,11 +655,12 @@ async def test_evaluate_triage_fails_closed_on_missing_credential_timeout_except
                 input_tokens=None,
                 output_tokens=None,
                 state_bytes=100,
+                retryable=True,
             ),
         ),
     )
     outcome = await evaluate_triage(rule, _room_event(), config=config, runtime_paths=runtime_paths)
-    assert outcome == TriageOutcome(act=False, reason=None, failure="timeout")
+    assert outcome == TriageOutcome(act=False, reason=None, failure="timeout", retryable=True)
 
     # Evaluator raises unexpected exception.
     monkeypatch.setattr(
@@ -803,6 +804,61 @@ async def test_dispatch_reactive_trigger_policy_and_bot_guards(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner_result", "alias_membership", "expected", "checks_alias"),
+    [
+        ("join", "leave", None, False),
+        ("M_NOT_FOUND", "join", None, True),
+        ("invite", "leave", DispatchResult(status="skipped", reason="owner_not_joined"), True),
+        ("M_FORBIDDEN", "join", DispatchResult(status="retry", reason="room_state_unreadable"), False),
+        ("M_UNKNOWN", "join", DispatchResult(status="retry", reason="room_state_unreadable"), False),
+        (aiohttp.ClientError(), "join", DispatchResult(status="retry", reason="room_state_unreadable"), False),
+        (TimeoutError(), "join", DispatchResult(status="retry", reason="room_state_unreadable"), False),
+        (ValueError(), "join", DispatchResult(status="retry", reason="room_state_unreadable"), False),
+    ],
+)
+async def test_target_membership_reads_only_owner_and_aliases(
+    tmp_path: Path,
+    owner_result: str | Exception,
+    alias_membership: str,
+    expected: DispatchResult | None,
+    *,
+    checks_alias: bool,
+) -> None:
+    """Only a definitive non-join falls through to another ID; unreadable state retries the firing."""
+    config = _config(tmp_path, agent_users=[_OWNER], aliases={_OWNER: [_OWNER_ALIAS]})
+    bot = _bot()
+    event_type = "m.room.member"
+    result = owner_result
+    if isinstance(owner_result, str):
+        result = (
+            nio.RoomGetStateEventError("unavailable", owner_result, room_id=_ROOM_B)
+            if owner_result.startswith("M_")
+            else nio.RoomGetStateEventResponse({"membership": owner_result}, event_type, _OWNER, _ROOM_B)
+        )
+    bot.client.room_get_state_event.side_effect = [
+        result,
+        nio.RoomGetStateEventResponse({"membership": alias_membership}, event_type, _OWNER_ALIAS, _ROOM_B),
+    ]
+
+    assert (
+        await check_reactive_target_access(
+            rule=_rule(),
+            target_bot=bot,
+            config=config,
+            runtime_paths=runtime_paths_for(config),
+            memberships=AgentReplyMembershipIndex(),
+        )
+        == expected
+    )
+    bot.client.room_get_state.assert_not_awaited()
+    assert bot.client.room_get_state_event.await_args_list == [
+        call(_ROOM_B, event_type, _OWNER),
+        *([call(_ROOM_B, event_type, _OWNER_ALIAS)] if checks_alias else []),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_dispatch_reactive_trigger_owner_auth_and_membership_checks(
     tmp_path: Path,
@@ -852,52 +908,17 @@ async def test_dispatch_reactive_trigger_owner_auth_and_membership_checks(
     )
     assert res == DispatchResult(status="retry", reason="membership_pending")
 
-    # Room state unreadable -> retry.
+    # Owner joined via bridge alias -> delivered!
     allowed_config = _config(tmp_path / "allowed", agent_users=[_OWNER], aliases={_OWNER: [_OWNER_ALIAS]})
     allowed_rp = runtime_paths_for(allowed_config)
     allowed_store = ReactiveTriggerStore(allowed_rp)
-    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.read_room_state", AsyncMock(return_value=None))
-    res = await dispatch_reactive_trigger(
-        rule=_rule(owner_user_id=_OWNER),
-        firing=_firing(),
-        triage_reason=None,
-        store=allowed_store,
-        target_bot=_bot(),
-        config=allowed_config,
-        runtime_paths=allowed_rp,
-        memberships=memberships,
-    )
-    assert res == DispatchResult(status="retry", reason="room_state_unreadable")
-
-    # Owner not joined -> skipped.
-    monkeypatch.setattr(
-        "mindroom.reactive_triggers.dispatch.read_room_state",
-        AsyncMock(return_value=_joined_room_state(_ROOM_B, _OTHER)),
-    )
-    res = await dispatch_reactive_trigger(
-        rule=_rule(owner_user_id=_OWNER),
-        firing=_firing(),
-        triage_reason=None,
-        store=allowed_store,
-        target_bot=_bot(),
-        config=allowed_config,
-        runtime_paths=allowed_rp,
-        memberships=memberships,
-    )
-    assert res == DispatchResult(status="skipped", reason="owner_not_joined")
-
-    # Owner joined via bridge alias -> delivered!
-    monkeypatch.setattr(
-        "mindroom.reactive_triggers.dispatch.read_room_state",
-        AsyncMock(return_value=_joined_room_state(_ROOM_B, _OWNER_ALIAS)),
-    )
     send_mock.return_value = DeliveredMatrixEvent(event_id="$delivered-alias", content_sent={})
     res = await dispatch_reactive_trigger(
         rule=_rule(owner_user_id=_OWNER),
         firing=_firing(),
         triage_reason=None,
         store=allowed_store,
-        target_bot=_bot(),
+        target_bot=_bot(joined_users=(_OWNER_ALIAS,)),
         config=allowed_config,
         runtime_paths=allowed_rp,
         memberships=memberships,
@@ -917,10 +938,6 @@ async def test_dispatch_reactive_trigger_fixed_thread_origin_and_send_failure(
     store = ReactiveTriggerStore(runtime_paths)
     memberships = AgentReplyMembershipIndex()
 
-    monkeypatch.setattr(
-        "mindroom.reactive_triggers.dispatch.read_room_state",
-        AsyncMock(return_value=_joined_room_state(_ROOM_B, _OWNER)),
-    )
     send_mock = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$sent-1", content_sent={}))
     monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send_mock)
 
@@ -953,10 +970,6 @@ async def test_dispatch_reactive_trigger_fixed_thread_origin_and_send_failure(
     assert content["m.mentions"]["user_ids"] == [current_entity_id("research", runtime_paths).full_id]
 
     # Origin thread when event is inside a thread.
-    monkeypatch.setattr(
-        "mindroom.reactive_triggers.dispatch.read_room_state",
-        AsyncMock(return_value=_joined_room_state(_ROOM_A, _OWNER)),
-    )
     origin_rule = _rule(
         trigger_id="origin_rule",
         source=RoomMessageSourceSpec(room_id=_ROOM_A),
@@ -1063,11 +1076,6 @@ async def test_dispatch_reactive_trigger_new_thread_and_thread_key_binding(
         config=config,
         runtime_paths=runtime_paths,
         memberships=memberships,
-    )
-
-    monkeypatch.setattr(
-        "mindroom.reactive_triggers.dispatch.read_room_state",
-        AsyncMock(return_value=_joined_room_state(_ROOM_B, _OWNER)),
     )
 
     # 1. Plain new_thread without thread_key.
@@ -1331,9 +1339,9 @@ async def test_dispatch_rejects_non_human_owner_unjoined_bot_origin_mismatch_and
     store = ReactiveTriggerStore(runtime_paths)
     memberships = AgentReplyMembershipIndex()
 
-    read_state_mock = AsyncMock(return_value=_joined_room_state(_ROOM_B, _OWNER))
+    bot = _bot()
+    unjoined_bot = _bot(joined_rooms=(_ROOM_A,))
     send_mock = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$never", content_sent={}))
-    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.read_room_state", read_state_mock)
     monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send_mock)
 
     # 1. Non-human owner (configured bot account) -> skipped / owner_not_human.
@@ -1342,35 +1350,31 @@ async def test_dispatch_rejects_non_human_owner_unjoined_bot_origin_mismatch_and
         firing=_firing(),
         triage_reason=None,
         store=store,
-        target_bot=_bot(),
+        target_bot=bot,
         config=config,
         runtime_paths=runtime_paths,
         memberships=memberships,
     )
     assert res_bot_owner == DispatchResult(status="skipped", reason="owner_not_human")
-    read_state_mock.assert_not_awaited()
+    bot.client.room_get_state_event.assert_not_awaited()
     send_mock.assert_not_awaited()
 
-    # 2. Target bot not joined to target room -> retry / target_bot_not_joined without calling read_room_state.
+    # 2. Target bot not joined to target room -> retry / target_bot_not_joined without reading membership.
     res_not_joined = await dispatch_reactive_trigger(
         rule=_rule(owner_user_id=_OWNER),
         firing=_firing(),
         triage_reason=None,
         store=store,
-        target_bot=_bot(joined_rooms=(_ROOM_A,)),
+        target_bot=unjoined_bot,
         config=config,
         runtime_paths=runtime_paths,
         memberships=memberships,
     )
     assert res_not_joined == DispatchResult(status="retry", reason="target_bot_not_joined")
-    read_state_mock.assert_not_awaited()
+    unjoined_bot.client.room_get_state_event.assert_not_awaited()
     send_mock.assert_not_awaited()
 
     # 3. Defensive origin room mismatch -> skipped / origin_room_mismatch.
-    monkeypatch.setattr(
-        "mindroom.reactive_triggers.dispatch.read_room_state",
-        AsyncMock(return_value=_joined_room_state(_ROOM_A, _OWNER)),
-    )
     origin_rule = _rule(
         trigger_id="origin_same_room",
         source=RoomMessageSourceSpec(room_id=_ROOM_A),
@@ -1384,19 +1388,17 @@ async def test_dispatch_rejects_non_human_owner_unjoined_bot_origin_mismatch_and
         ),
         triage_reason=None,
         store=store,
-        target_bot=_bot(),
+        target_bot=bot,
         config=config,
         runtime_paths=runtime_paths,
         memberships=memberships,
     )
     assert res_origin_mismatch == DispatchResult(status="skipped", reason="origin_room_mismatch")
+    bot.client.room_get_state_event.assert_awaited_once_with(_ROOM_A, "m.room.member", _OWNER)
+    bot.client.room_get_state.assert_not_awaited()
     send_mock.assert_not_awaited()
 
     # 4. ReactiveTriggerStoreError on get_thread_key_binding -> retry / store_error.
-    monkeypatch.setattr(
-        "mindroom.reactive_triggers.dispatch.read_room_state",
-        AsyncMock(return_value=_joined_room_state(_ROOM_B, _OWNER)),
-    )
     monkeypatch.setattr(
         store,
         "get_thread_key_binding",
@@ -1440,13 +1442,6 @@ async def test_dispatch_passes_exact_same_deterministic_transaction_id_on_retry(
 
     rule = _rule(trigger_id="txn_rule", owner_user_id=_OWNER)
     firing = _firing(trigger_id="txn_rule", rule_uid=rule.rule_uid, dedupe_key="dk-crash-retry")
-
-    room_state = RoomStateSnapshot(
-        room_id=_ROOM_B,
-        events={("m.room.member", _OWNER): {"membership": "join"}},
-        creators=frozenset(),
-    )
-    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.read_room_state", AsyncMock(return_value=room_state))
 
     seen_txns: list[str | None] = []
 
@@ -1497,10 +1492,18 @@ async def test_dispatch_passes_exact_same_deterministic_transaction_id_on_retry(
 
 
 @pytest.mark.asyncio
-async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    """mindroom.hooks.sender.send_matrix_message forwards keyword-only transaction_id to send_message_result."""
+@pytest.mark.parametrize("guarded", [False, True])
+async def test_hook_send_matrix_message_forwards_transaction_id(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    guarded: bool,
+) -> None:
+    """Forward the transaction ID and any write guard to the Matrix writer."""
     mock_send_result = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$ok", content_sent={}))
     monkeypatch.setattr("mindroom.matrix.client_delivery.send_message_result", mock_send_result)
+
+    def guard() -> bool:
+        return False
 
     client = AsyncMock()
     delivered = await send_matrix_message(
@@ -1509,6 +1512,7 @@ async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pyt
         {"msgtype": "m.text", "body": "hi"},
         provenance=SYSTEM_OUTPUT,
         transaction_id="rt_deadbeef",
+        **({"write_allowed": guard} if guarded else {}),
     )
     assert delivered is not None
     assert delivered.event_id == "$ok"
@@ -1519,6 +1523,7 @@ async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pyt
         message_type="m.room.message",
         provenance=SYSTEM_OUTPUT,
         transaction_id="rt_deadbeef",
+        write_allowed=guard if guarded else None,
     )
 
 
@@ -1772,10 +1777,6 @@ async def test_silent_reactive_wake_never_owns_or_reopens_a_thread(
     bot = _bot()
     send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$hidden", content_sent={}))
     reopen = AsyncMock()
-    monkeypatch.setattr(
-        "mindroom.reactive_triggers.dispatch.read_room_state",
-        AsyncMock(return_value=_joined_room_state(_ROOM_B, _OWNER)),
-    )
     monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send)
     monkeypatch.setattr("mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved", reopen)
     rule = _rule(
@@ -1818,7 +1819,7 @@ async def test_silent_reactive_wake_never_owns_or_reopens_a_thread(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_dispatch_reactive_trigger_reopen_on_fire_flows(
+async def test_dispatch_reactive_trigger_reopen_on_fire_flows(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1829,8 +1830,8 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(
     memberships = AgentReplyMembershipIndex()
     events_order: list[str] = []
 
-    async def fake_read_state(_client: object, room_id: str) -> RoomStateSnapshot:
-        return _joined_room_state(room_id, _OWNER)
+    sent_policies: list[bool] = []
+    reopen_policies: list[bool] = []
 
     async def fake_reopen(
         _client: object,
@@ -1838,14 +1839,29 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(
         thread_root_id: str,
         *,
         requester_user_id: str | None = None,
+        no_tools: bool = False,
     ) -> bool:
         assert requester_user_id == _OWNER
+        reopen_policies.append(no_tools)
         events_order.append(f"reopen:{room_id}:{thread_root_id}")
         return True
 
-    async def fake_send(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
+    async def fake_send(
+        _client: object,
+        _room: str,
+        content: dict[str, Any],
+        *,
+        provenance: TurnSource,
+        **_kwargs: object,
+    ) -> DeliveredMatrixEvent:
+        sent_policies.append(provenance.restrictions.no_tools)
+        if provenance.restrictions.no_tools:
+            assert "Draft-only wake:" in content["body"]
+            assert "mode=draft_only" in content["body"]
         events_order.append("send")
         return DeliveredMatrixEvent(event_id="$sent-root", content_sent={})
+
+    bot = _bot()
 
     async def run(rule: ReactiveTriggerRecord, firing: FiringRecord) -> DispatchResult:
         events_order.clear()
@@ -1854,13 +1870,12 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(
             firing=firing,
             triage_reason=None,
             store=store,
-            target_bot=_bot(),
+            target_bot=bot,
             config=config,
             runtime_paths=runtime_paths,
             memberships=memberships,
         )
 
-    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.read_room_state", fake_read_state)
     monkeypatch.setattr("mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved", fake_reopen)
     monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", fake_send)
 
@@ -1877,6 +1892,13 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(
     )
     assert (await run(fixed_rule, _firing(trigger_id="reopen_fixed"))).status == "delivered"
     assert events_order == [f"reopen:{_ROOM_B}:$fixed-root", "send"]
+    draft_rule = fixed_rule.model_copy(update={"target": fixed_rule.target.model_copy(update={"draft_only": True})})
+    fixed_firing = _firing(trigger_id="reopen_fixed")
+    assert (await run(draft_rule, fixed_firing)).status == "delivered"
+    assert events_order == [f"reopen:{_ROOM_B}:$fixed-root", "send"]
+
+    assert sent_policies == [False, True]
+    assert reopen_policies == [False, True]
 
     origin_rule = _rule(
         trigger_id="reopen_origin",
@@ -1933,6 +1955,21 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(
         assert (await run(fixed_rule, _firing(trigger_id="reopen_fixed"))).status == "delivered"
     assert events_order == ["send"]
     assert any(entry.get("log_level") == "warning" and entry.get("trigger_id") == "reopen_fixed" for entry in logs)
+    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved", reopen_thread_if_resolved)
+    bot.client.user_id = "@mindroom_research:localhost"
+    refuse_resolved_tag_write(bot.client, _ROOM_B, "$fixed-root", requester=_OWNER)
+    assert await run(draft_rule, fixed_firing) == DispatchResult(
+        status="failed",
+        reason="reopen_thread_permission_denied",
+    )
+    bot.client.room_put_state.assert_awaited_once()
+    assert events_order == []
+    monkeypatch.setattr(
+        "mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved",
+        AsyncMock(side_effect=ThreadTagsError("concurrent tag change")),
+    )
+    assert await run(draft_rule, fixed_firing) == DispatchResult(status="retry", reason="reopen_thread_failed")
+    assert events_order == []
 
     monkeypatch.setattr(
         "mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved",

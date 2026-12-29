@@ -47,8 +47,10 @@ from mindroom.voice import ingress as voice_ingress_module
 from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
 from tests.approval_continuation_helpers import approval_continuation
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import TEST_PASSWORD, test_runtime_paths, unwrap_extracted_collaborator
 from tests.response_runner_helpers import _bot, _config, _envelope, _plain_request, _target
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -411,7 +413,7 @@ async def test_response_typing_indicator_hooks_gating_pause_and_participation() 
     publisher = ActiveRunPublisher(get_client=lambda: client, user_id="@bot:localhost")
     req = _plain_request(_target(thread_id="$root"))
 
-    # 1. Silent schedule does not publish active runs.
+    # 1. The typing helper stays quiet; the locked silent turn owns the active-run lease.
     silent = replace(
         req,
         response_envelope=replace(
@@ -425,8 +427,8 @@ async def test_response_typing_indicator_hooks_gating_pause_and_participation() 
         response_run_id="r0",
         active_runs=publisher,
     ):
-        await asyncio.sleep(0.01)
-    assert client.puts == []
+        assert not publisher.active_thread_ids_for_room(silent.room_id)
+    client.room_typing.assert_not_awaited()
 
     # 2. Contact turn sends contact_receipt and does not publish active runs.
     contact_req = replace(req, contact=cast("Any", object()))
@@ -758,7 +760,7 @@ async def _admit_voice(
         response_runner=cast("Any", SimpleNamespace(lifecycle_coordinator=ResponseLifecycleCoordinator())),
         delivery_gateway=cast("Any", SimpleNamespace()),
         readiness=cast("Any", readiness),
-        turn_policy=cast("Any", SimpleNamespace(not_for_this_agent=lambda *_a: not may_be_for_me)),
+        turn_policy=cast("Any", SimpleNamespace(not_for_this_agent=lambda *_a, **_kw: not may_be_for_me)),
         room_send_guard=lambda _room_id: nullcontext(),
         active_runs=active_runs,
         **extra_deps,
@@ -1031,7 +1033,6 @@ async def test_response_runner_active_run_from_placeholder_through_finalization(
     """_run_locked_turn publishes before placeholder, shares lease with typing, and clears cleanly."""
     runner, client, publisher = _runner_with_publisher(tmp_path)
     req = _plain_request(_target(thread_id="$root"))
-    assert not req.quiet
     seen: list[object] = []
 
     async def send_placeholder(*_a: object, **_kw: object) -> str:
@@ -1100,8 +1101,8 @@ async def test_response_runner_active_run_from_placeholder_through_finalization(
 
 
 @pytest.mark.asyncio
-async def test_response_runner_active_run_gates_non_visible_and_unapproved_participation(tmp_path: Path) -> None:
-    """Empty, refused, silent, contact, and unapproved participation turns skip early active-run publication."""
+async def test_active_run_publishes_for_silent_wakes_but_not_contacts_or_unapproved_turns(tmp_path: Path) -> None:
+    """Silent automation publishes without typing; private, refused and unapproved turns do not publish."""
     runner, client, publisher = _runner_with_publisher(tmp_path)
     req = _plain_request(_target(thread_id="$root"))
     silent_req = replace(
@@ -1112,8 +1113,6 @@ async def test_response_runner_active_run_gates_non_visible_and_unapproved_parti
         ),
     )
     contact_req = replace(req, contact=cast("Any", (SimpleNamespace(status="active"), "a")))
-    assert silent_req.quiet
-    assert contact_req.quiet
 
     with (
         patch.object(
@@ -1125,9 +1124,8 @@ async def test_response_runner_active_run_gates_non_visible_and_unapproved_parti
     ):
         await runner._run_locked_turn(replace(req, prompt="   "), team=None, participation=None)
         await runner._run_locked_turn(req, team=None, participation=None)
-    for gated in (silent_req, contact_req):
-        with patch.object(runner, "_runs_nothing", return_value=None), _patch_turn_prep(runner, gated):
-            await runner._run_locked_turn(gated, team=None, participation=None)
+    with patch.object(runner, "_runs_nothing", return_value=None), _patch_turn_prep(runner, contact_req):
+        await runner._run_locked_turn(contact_req, team=None, participation=None)
     assert client.puts == []
 
     part_req = replace(req, participation=ParticipationConfig())
@@ -1177,13 +1175,24 @@ async def test_response_runner_active_run_gates_non_visible_and_unapproved_parti
     await _wait_workers_done(publisher)
     assert _threads_of(client.puts[-1]) == []
 
+    before = len(client.puts)
+
+    async def check_silent_run(_turn: object) -> None:
+        await _wait_for_puts(client, before + 1)
+        assert _threads_of(client.puts[-1]) == ["$root"]
+
+    with _patch_turn_prep(runner, silent_req, _generate_and_settle=check_silent_run):
+        assert await runner._run_locked_turn(silent_req, team=None, participation=None) == Owned()
+    await _wait_workers_done(publisher)
+    assert _threads_of(client.puts[-1]) == []
+
 
 @pytest.mark.asyncio
 async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """InteractiveSelections tracks ack + payload + nested response with one lease and matches bot wiring."""
+    """InteractiveSelections tracks ack and nested response with one lease and matches bot wiring."""
     client = _FakeClient()
     publisher = ActiveRunPublisher(get_client=lambda: client, user_id="@bot:localhost")
     room = nio.MatrixRoom("!room:localhost", "@bot:localhost")
@@ -1198,11 +1207,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
         ack_lease.append(_CURRENT_LEASE.get())
         return "$ack-1", "span-1"
 
-    async def build_payload(_req: object) -> object:
-        assert _CURRENT_LEASE.get() is ack_lease[0]
-        return SimpleNamespace(prompt="selected a", model_prompt=None, attachment_ids=())
-
-    async def generate_response(req: ResponseRequest) -> Owned:
+    async def generate_owner_response(req: ResponseRequest) -> Owned:
         async with (
             publisher.track(req.room_id, req.thread_id, active=False) as lease,
             publisher.deferred_activation(lease) as act,
@@ -1221,18 +1226,12 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
                 runtime_paths=test_runtime_paths(tmp_path),
                 agent_name="general",
                 resolver=cast("Any", SimpleNamespace(fetch_thread_history=AsyncMock(return_value=[]))),
-                normalizer=cast(
-                    "Any",
-                    SimpleNamespace(
-                        build_dispatch_payload_with_attachments=AsyncMock(side_effect=kw.get("payload", build_payload)),
-                    ),
-                ),
                 ingress=cast("Any", SimpleNamespace()),
                 response_runner=cast(
                     "Any",
                     SimpleNamespace(
                         placeholder_ai_run_content=lambda *_a, **_kw: None,
-                        generate_response=AsyncMock(side_effect=kw.get("generate", generate_response)),
+                        generate_owner_response=AsyncMock(side_effect=kw.get("generate", generate_owner_response)),
                     ),
                 ),
                 delivery_gateway=cast("Any", SimpleNamespace(settle_unclaimed_reply=AsyncMock())),
@@ -1289,19 +1288,16 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
     assert _threads_of(client.puts[-1]) == []
 
     before_skip = len(client.puts)
-    skip_payload = AsyncMock(return_value=SimpleNamespace(prompt="a", model_prompt=None, attachment_ids=()))
     skip_gen = AsyncMock(return_value=Owned())
     for sel in (
         build_selections(
             can_publish=lambda _r: False,
             ack=AsyncMock(return_value=("$ack", "sp")),
-            payload=skip_payload,
             generate=skip_gen,
         ),
         build_selections(
             active_runs=None,
             ack=AsyncMock(return_value=("$ack", "sp")),
-            payload=skip_payload,
             generate=skip_gen,
         ),
         build_selections(terminal=True),
@@ -1336,7 +1332,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
 
 @pytest.mark.asyncio
 async def test_approval_continuation_tracks_active_run_from_refresh_through_settlement(tmp_path: Path) -> None:
-    """Approval continuation publishes from refresh through settlement, shares pause lease, and skips silent schedules."""
+    """Approval continuation publishes from refresh through settlement, shares the pause lease, and publishes for silent schedules."""
     runner, client, publisher = _runner_with_publisher(tmp_path)
     approvals = runner.approvals
     target = _target(thread_id="$root", reply_to_event_id="$source")
@@ -1379,9 +1375,12 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
     assert _threads_of(client.puts[-1]) == []
 
     before_silent = len(client.puts)
+    typing_before_silent = client.room_typing.await_count
     silent_claimed = replace(claimed, origin=replace(claimed.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND))
 
     async def silent_settle(_req: ResponseRequest, *, progress: TurnProgress, **_kw: object) -> FinalDeliveryOutcome:
+        await _wait_for_puts(client, before_silent + 1)
+        assert _threads_of(client.puts[-1]) == ["$root"]
         progress.ending = Completed()
         return FinalDeliveryOutcome(ending=progress.ending)
 
@@ -1392,6 +1391,7 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
         patch.object(approvals, "_run_step", new=AsyncMock(return_value=True)),
         patch("mindroom.approval.continuation_runner.next_step", return_value=object()),
     ):
-        await approvals._run_claimed_approval_lifecycle(silent_claimed, target=target)
+        assert await approvals._run_claimed_approval_lifecycle(silent_claimed, target=target) == Completed()
     await _wait_workers_done(publisher)
-    assert len(client.puts) == before_silent
+    assert _threads_of(client.puts[-1]) == []
+    assert client.room_typing.await_count == typing_before_silent

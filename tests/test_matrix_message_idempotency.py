@@ -12,13 +12,14 @@ from typing import TYPE_CHECKING, Any, cast
 import nio
 import pytest
 
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
@@ -27,9 +28,9 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
 )
-from tests.conftest import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.support.delivery import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.test_background_delegation import _prepared_child
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import shlex
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.agent_cli.bash import minimal_bash_toolkit
@@ -18,37 +19,28 @@ from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.prompt import join_sections
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
-from mindroom.hooks.enrichment import (
-    render_enrichment_block,
-    render_system_enrichment_block,
-    render_transient_context,
-)
-from mindroom.llm.messages import Message, system_text
-from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
+from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.llm.messages import Message, is_transient_context, render_transient_context, system_text
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
-from mindroom.tool_system.runtime_context import current_execution_identity
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from mindroom.agent_cli.turn import LiveTurnTools
+    from mindroom.agent_cli.turn import ContextDocument, LiveTurnTools
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.spec import AgentSpec, RunContext
-    from mindroom.delegation.state import ChildResponseRunner
     from mindroom.hooks.types import EnrichmentItem
-    from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.invocation import ToolMiddleware
-    from mindroom.tool_system.output_files import ToolOutputFilePolicy
-    from mindroom.tool_system.skills import Skill
+    from mindroom.tool_system.skills import SkillsToolkit
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
 __all__ = [
@@ -71,17 +63,22 @@ class MinimalTurn:
 
     system_messages: tuple[Message, ...]
     transient_context: str
-    context_documents: dict[str, str]
+    context_documents: dict[str, ContextDocument]
 
 
-def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
+def minimal_context_documents(
+    build: AgentBuild,
+    *,
+    memory: str = "",
+    enrichment: list[EnrichmentItem] | None = None,
+) -> dict[str, ContextDocument]:
     """Return the agent's context `mindroom-agent context` reads: what the standard prompt would hold, piece by piece.
 
     ``agent-context`` is the build's whole standard system prompt, its stable and turn system messages a blank line
-    apart, toolkit and skill guidance included.
+    apart, toolkit and skill guidance included. A supplied turn's enrichment is readable even when empty.
     """
     surface = build.surface
-    documents = {
+    documents: dict[str, ContextDocument] = {
         "role": build.prompt.role or "",
         "instructions": "\n\n".join(build.prompt.instructions),
         "interactive": surface.interactive_prompt,
@@ -95,38 +92,40 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
         and not reader.direct_only
         and ToolKey(reader.registered_toolkit or "agent", reader.name) == _SKILL_TOOL
     )
-    for skill in surface.skills:
-        documents[f"skill:{skill.name}"] = _skill_document(
-            skill,
-            surface.output_file_policy,
-            has_skill_reader=has_skill_reader,
-        )
+    if (skills := surface.skill_toolkit) is not None:
+        for skill in skills.skills:
+            documents[f"skill:{skill.name}"] = partial(
+                _skill_document,
+                skills,
+                skill.name,
+                has_skill_reader=has_skill_reader,
+            )
     for index, toolkit in enumerate(build.spec.toolkits):
         if toolkit.guidance:
             documents[f"toolkit-{index + 1}"] = toolkit.guidance
     documents["agent-context"] = system_text(prompt_for_turn(build))
+    if memory:
+        documents["memory"] = memory
+    if enrichment is not None:
+        documents["enrichment"] = render_enrichment_block(enrichment)
     return documents
 
 
-def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None, *, has_skill_reader: bool) -> str:
-    """Name a skill and the directory its files live in, then give its instructions.
-
-    A skill in the workspace is named relative to it, where Bash starts, because a worker mounts the workspace at
-    another path than the primary's.
-    """
-    directory = skill.source_path
-    if policy is not None and not policy.tools_use_workdir and directory.is_relative_to(policy.workspace_root):
-        directory = directory.relative_to(policy.workspace_root)
-    lines = [skill.name, f"Directory: {directory.as_posix()}"]
-    for action, filenames in (("reference", skill.references), ("script", skill.scripts)):
-        if not filenames:
-            continue
-        listing = ", ".join(map(repr, filenames))
-        lines.append(f"{action.capitalize()}s: {listing}")
-        if has_skill_reader:
-            arguments = json.dumps({"action": action, "name": skill.name, "path": "<file>"})
-            lines.append(f"Read with `mindroom-agent tools call agent.skill --json {shlex.quote(arguments)}`.")
-    return "\n".join([*lines, "", skill.instructions])
+def _skill_document(skills: SkillsToolkit, name: str, *, has_skill_reader: bool) -> str:
+    """Render skill context from the same payload as the tool, without redirecting paged context reads."""
+    payload = skills.instructions_payload(name)
+    lines = [name]
+    if (directory := payload.get("directory")) is not None:
+        lines.append(f"Directory: {directory}")
+    if files := payload["files"]:
+        lines.append("Files: " + ", ".join(map(repr, files)))
+    files_truncated = payload.get("files_truncated", False)
+    if files_truncated:
+        lines.append("File listing truncated.")
+    if has_skill_reader and (files or files_truncated):
+        arguments = json.dumps({"name": name, "path": "<file>"})
+        lines.append(f"Read with `mindroom-agent tools call agent.skill --json {shlex.quote(arguments)}`.")
+    return "\n".join([*lines, "", payload["content"]])
 
 
 def _minimal_sandbox_note(build: AgentBuild) -> str:
@@ -148,15 +147,23 @@ def minimal_turn(
     transient_memory: str,
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
-    owner_enrichment: Sequence[EnrichmentItem] = (),
+    stored_turn_context: Sequence[Message] = (),
+    meter_instructions: str | None = None,
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
-    Only enrichment marked ``minimal_required`` reaches the model directly: system items in the turn part after the
-    date and session context, transient ones in the transient context. Everything else, memory included, is a context
-    document. Sandboxed minimal turns render only the allowlisted sandbox prompt and drop all ambient context.
+    System enrichment marked ``minimal_required`` goes in the system prompt; transient items marked the same way
+    go in the transient context alongside the date, unless that exact session context already stands on replay.
+    Everything else, memory included, is a context document.
+    Sandboxed minimal turns send the allowlisted sandbox prompt and the date, but drop other ambient context.
     """
     surface = build.surface
+    session_context = build.prompt.turn_context or ""
+    if session_context and any(
+        is_transient_context(text := message.get_content_string()) and f"\n{session_context}\n" in text
+        for message in stored_turn_context
+    ):
+        session_context = ""
     if surface.worker_sandbox is not None:
         bootstrap = minimal_system_message(
             agent_name=build.spec.id,
@@ -167,10 +174,9 @@ def minimal_turn(
             sandbox_note=_minimal_sandbox_note(build),
             subagent_context=surface.subagent_context,
         )
-        turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(owner_enrichment)))
         return MinimalTurn(
-            system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
-            transient_context="",
+            system_messages=_minimal_system_messages(bootstrap, "", meter_instructions),
+            transient_context=render_transient_context((session_context,)),
             context_documents={},
         )
     bootstrap = minimal_system_message(
@@ -180,25 +186,33 @@ def minimal_turn(
         toolkit_names=surface.toolkit_names,
         instructions=surface.minimal_instructions,
         context_files=surface.context_files,
-        skill_names=[skill.name for skill in surface.skills],
+        skill_names=[skill.name for skill in surface.skill_toolkit.skills] if surface.skill_toolkit is not None else (),
         memory_root=surface.memory_root,
         runtime_context=surface.runtime_context,
-        named_workers=surface.named_workers,
+        named_worker_mode=surface.named_worker_mode,
         subagent_context=surface.subagent_context,
     )
     required = [item for item in system_enrichment if item.minimal_required]
-    turn = join_sections((build.prompt.turn_context, render_system_enrichment_block((*required, *owner_enrichment))))
-    documents = minimal_context_documents(build)
-    if memory := render_transient_context((session_preamble, transient_memory)):
-        documents["memory"] = memory
-    documents["enrichment"] = render_enrichment_block([*system_enrichment, *transient_enrichment])
+    turn = render_system_enrichment_block(required)
     return MinimalTurn(
-        system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
+        system_messages=_minimal_system_messages(bootstrap, turn, meter_instructions),
         transient_context=render_transient_context(
-            (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),
+            (
+                session_context,
+                render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),
+            ),
         ),
-        context_documents=documents,
+        context_documents=minimal_context_documents(
+            build,
+            memory=render_transient_context((session_preamble, transient_memory)),
+            enrichment=[*system_enrichment, *transient_enrichment],
+        ),
     )
+
+
+def _minimal_system_messages(bootstrap: str, turn: str, meter_instructions: str | None) -> tuple[Message, ...]:
+    stable = f"{bootstrap}\n\n{meter_instructions}" if meter_instructions else bootstrap
+    return tuple(Message(role="system", content=text) for text in (stable, turn) if text)
 
 
 def _minimal_direct_toolkits(build: AgentBuild) -> tuple[AdaptedToolkit, ...]:
@@ -269,7 +283,7 @@ async def prepare_minimal_catalog(
         and run.user_id == detached.requester_id == identity.requester_id
         and headless_agent_cli_endpoint(identity) is not None
     ):
-        authority = HeadlessToolAuthority(detached, identity)
+        authority = DetachedToolRuntime(detached, identity)
     else:
         raise MinimalModeUnavailableError(
             _failure(build, delegation_depth, "Minimal catalog requires its authenticated requester"),
@@ -298,10 +312,8 @@ def bind_minimal_owner(
     catalog: PreparedAgentToolCatalog,
     *,
     response_context: ResponseTurnContext,
-    context_documents: Mapping[str, str],
+    context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    run_child: ChildResponseRunner | None = None,
 ) -> LiveTurnTools:
     """Bind the real managed turn to ``catalog``: its owner and grant on the first attempt, its catalog afterwards."""
     sandbox_only = build.surface.worker_sandbox is not None
@@ -316,10 +328,8 @@ def bind_minimal_owner(
         context_documents=context_documents,
         output_file_policy=build.surface.output_file_policy,
         delegation_depth=delegation_depth,
-        refresh_scheduler=refresh_scheduler,
         reload_ends_run=True,
         sandbox_only=sandbox_only,
-        run_child=run_child,
     )
 
 
@@ -331,10 +341,8 @@ async def minimal_attempt(
     run: RunContext,
     storage: RunStorage,
     response_context: ResponseTurnContext,
-    context_documents: Mapping[str, str],
+    context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    run_child: ChildResponseRunner | None = None,
 ) -> tuple[AgentSpec, LoopHooks]:
     """Bind the attempt's CLI owner, then return the spec and hooks with the provider-facing tools.
 
@@ -360,8 +368,6 @@ async def minimal_attempt(
             response_context=response_context,
             context_documents=context_documents,
             delegation_depth=delegation_depth,
-            refresh_scheduler=refresh_scheduler,
-            run_child=run_child,
         )
     except BaseException as exc:
         await catalog.close()
@@ -369,5 +375,6 @@ async def minimal_attempt(
     bash = minimal_bash_toolkit(owner.execute_bash, sandboxed=sandbox_only)
     return (
         replace(spec, toolkits=_minimal_wire_toolkits(build, bash, hooks.tool_middleware)),
-        replace(hooks, tool_middleware=(), before_dispatch=owner.checkpoint.capture),
+        # The Bash owner saves its own batch, before it runs and while one of its calls waits for approval.
+        replace(hooks, tool_middleware=(), before_dispatch=owner.checkpoint.capture, after_partial_dispatch=None),
     )

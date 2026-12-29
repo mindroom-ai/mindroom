@@ -255,11 +255,13 @@ def contact_room_ids(
     agent_name: str,
     *,
     any_status: bool = False,
+    include_pending_outbound: bool = True,
 ) -> frozenset[str]:
     """Return the rooms this agent keeps across restarts.
 
     Those are its active contacts' rooms, and the rooms of its pending requests to agents of other deployments, since
-    such a room is the request itself and needs a member left for the other agent to join.
+    such a room is the request itself and needs a member left for the other agent to join. Pass
+    ``include_pending_outbound=False`` to require an active contact.
 
     With ``any_status`` every room its contacts have or had counts, pending and removed ones included, since a room
     is named on a pending contact before anyone is invited and a contact keeps its room once removed.
@@ -271,7 +273,12 @@ def contact_room_ids(
         and (
             any_status
             or record.status == "active"
-            or (record.status == "pending" and side == "requester" and record.target.kind == "remote_agent")
+            or (
+                include_pending_outbound
+                and record.status == "pending"
+                and side == "requester"
+                and record.target.kind == "remote_agent"
+            )
         )
     )
 

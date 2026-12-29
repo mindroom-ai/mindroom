@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from mindroom.constants import resolve_primary_runtime_paths, subprocess_path_with_prepends
+from mindroom.constants import subprocess_path_with_prepends
 
-__all__ = ["ServiceConfigMissingError", "resolve_service_environment"]
+if TYPE_CHECKING:
+    from mindroom.constants import RuntimePaths
+
+__all__ = ["resolve_service_environment"]
 
 _USER_PATH_ENTRIES = (
     str(Path.home() / ".local" / "bin"),
@@ -20,19 +24,14 @@ _USER_PATH_ENTRIES = (
 )
 
 
-class ServiceConfigMissingError(RuntimeError):
-    """Raised when service installation cannot find an active MindRoom config."""
-
-
-def resolve_service_environment(uv_path: Path) -> dict[str, str]:
+def resolve_service_environment(uv_path: Path, runtime_paths: RuntimePaths) -> dict[str, str]:
     """Resolve the runtime path environment captured by installed services."""
-    runtime_paths = resolve_primary_runtime_paths()
     if not runtime_paths.config_path.exists():
         msg = (
             f"No config.yaml found at {runtime_paths.config_path}. "
             "Run `mindroom config init` to create one before installing the service."
         )
-        raise ServiceConfigMissingError(msg)
+        raise ValueError(msg)
 
     path = subprocess_path_with_prepends(
         runtime_paths.process_env.get("PATH"),

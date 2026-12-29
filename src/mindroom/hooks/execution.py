@@ -5,15 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import count
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.background_tasks import create_background_task
+from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import owner_matrix_id
 from mindroom.judgment.observation import bind_judgment_observer
@@ -22,12 +26,13 @@ from mindroom.matrix.guarded_rooms import detached_room_guard_context
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.timing import elapsed_ms_since
 from mindroom.tool_system.tool_environment import ToolEnvironment
-from mindroom.workflow_runs.limits import validate_max_cost_usd
 
 from .context import (
+    AfterAnswerContext,
     AgentLifecycleContext,
     ApprovalDecidedContext,
     ApprovalRequestedContext,
+    BeforeRequestContext,
     BeforeResponseContext,
     CallHookContext,
     CompactionHookContext,
@@ -40,6 +45,7 @@ from .context import (
     MessageEnrichContext,
     MessageReceivedContext,
     ReactionReceivedContext,
+    RequestMessage,
     ResponseDraft,
     RoomMemberJoinedContext,
     RoomMemberLeftContext,
@@ -56,12 +62,15 @@ from .context import (
 )
 from .registry import HookRegistryLifetime
 from .types import (
+    EVENT_AGENT_STARTED,
     EVENT_BOT_READY,
     EVENT_JUDGMENT_COMPLETED,
     EVENT_MESSAGE_RECEIVED,
     EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
+    EVENT_TURN_AFTER_ANSWER,
+    EVENT_TURN_BEFORE_REQUEST,
     EVENT_TURN_RESOLVE_PLAN,
     EnrichmentItem,
     RegisteredHook,
@@ -71,7 +80,7 @@ from .types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
     from contextlib import AbstractContextManager
 
     from mindroom.config.main import Config
@@ -85,6 +94,8 @@ if TYPE_CHECKING:
 __all__ = [
     "bot_judgment_observation",
     "emit",
+    "emit_after_answer",
+    "emit_before_request",
     "emit_collect",
     "emit_collect_environment",
     "emit_final_response_transform",
@@ -94,6 +105,7 @@ __all__ = [
     "emit_tool_result_transform",
     "emit_transform",
     "emit_turn_plan",
+    "has_service_bot_ready_hooks",
     "judgment_observation",
     "service_bot_ready_emission",
 ]
@@ -107,9 +119,6 @@ _MAX_PENDING_JUDGMENTS = 32
 _pending_judgments: set[asyncio.Task[None]] = set()
 _dropped_judgments = count(1)
 _EMIT_DEPTH: ContextVar[int] = ContextVar("mindroom_hook_emit_depth", default=0)
-
-type _TransformContext = BeforeResponseContext | FinalResponseTransformContext
-type _TransformDraft = ResponseDraft | FinalResponseDraft
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +250,8 @@ def _bind_hook_context(
     context: HookContext,
 ) -> HookContext:
     """Return the copy of ``context`` one hook receives, under that hook's plugin name, settings, and logger."""
-    replacement_kwargs: dict[str, object] = {
+    # The additional replacement fields depend on the concrete context type.
+    replacement_kwargs: dict[str, Any] = {
         "plugin_name": hook.plugin_name,
         "settings": deepcopy(hook.settings),
         "logger": _context_logger(hook),
@@ -261,6 +271,8 @@ def _bind_hook_context(
         replacement_kwargs["_items"] = []
     if isinstance(context, TurnLifecycleContext):
         replacement_kwargs["routing_metadata"] = deepcopy(context.routing_metadata)
+    if isinstance(context, ScheduleFiredContext):
+        replacement_kwargs["workflow"] = deepcopy(context.workflow)
     return replace(context, **replacement_kwargs)
 
 
@@ -296,8 +308,8 @@ async def _invoke_hook(hook: RegisteredHook, context: HookContext) -> _HookInvoc
         raise
     except (Exception, SystemExit) as error:
         duration_ms = elapsed_ms_since(started_at, ndigits=2)
-        # A batch planner can see every call's arguments; do not log its exception payload.
-        if hook.event_name == EVENT_TOOL_BEFORE_BATCH:
+        # These hooks can see arguments or conversation text.
+        if hook.event_name in (EVENT_TOOL_BEFORE_BATCH, EVENT_TURN_BEFORE_REQUEST, EVENT_TURN_AFTER_ANSWER):
             log_failure = context.logger.bind(
                 error_type=type(error).__name__,
                 timed_out=isinstance(error, TimeoutError),
@@ -310,7 +322,7 @@ async def _invoke_hook(hook: RegisteredHook, context: HookContext) -> _HookInvoc
             duration_ms=duration_ms,
             timeout_ms=_effective_timeout_ms(hook),
         )
-        if hook.required:
+        if hook.required and hook.event_name == EVENT_AGENT_STARTED:
             msg = f"Required startup hook {hook.plugin_name}:{hook.hook_name} failed"
             raise RuntimeError(msg) from error
         return _HookInvocationResult(succeeded=False)
@@ -322,6 +334,16 @@ async def _invoke_hook(hook: RegisteredHook, context: HookContext) -> _HookInvoc
         duration_ms=duration_ms,
     )
     return _HookInvocationResult(succeeded=True, value=result)
+
+
+async def _invoke_stoppable_hook(hook: RegisteredHook, context: HookContext) -> _HookInvocationResult:
+    task = asyncio.current_task()
+    assert task is not None
+    cancelling = task.cancelling()
+    result = await _invoke_hook(hook, context)
+    if task.cancelling() > cancelling:
+        raise asyncio.CancelledError
+    return result
 
 
 async def _eligible_hooks(
@@ -356,6 +378,28 @@ async def _eligible_hooks(
     return tuple(eligible_hooks)
 
 
+def _emit_too_deep(event_name: str, context: HookContext) -> bool:
+    if _EMIT_DEPTH.get() < _MAX_EMIT_DEPTH:
+        return False
+    logger.warning(
+        "Dropping nested hook emission after recursion limit",
+        event_name=event_name,
+        correlation_id=context.correlation_id,
+        max_depth=_MAX_EMIT_DEPTH,
+    )
+    return True
+
+
+@contextmanager
+def _nested_emission() -> Iterator[None]:
+    """Count what runs inside as one emission deeper, for the recursion limit."""
+    token = _EMIT_DEPTH.set(_EMIT_DEPTH.get() + 1)
+    try:
+        yield
+    finally:
+        _EMIT_DEPTH.reset(token)
+
+
 async def emit(
     registry: HookRegistry,
     event_name: str,
@@ -366,18 +410,10 @@ async def emit(
     should_continue: Callable[[], bool] | None = None,
 ) -> None:
     """Run observer hooks serially for one event; ``service`` marks the runtime's own once-per-process ``bot:ready``."""
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
-        logger.warning(
-            "Dropping nested hook emission after recursion limit",
-            event_name=event_name,
-            correlation_id=context.correlation_id,
-            max_depth=_MAX_EMIT_DEPTH,
-        )
+    if _emit_too_deep(event_name, context):
         return
 
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         for hook in await _eligible_hooks(registry, event_name, context, service=service):
             if should_continue is not None and not should_continue():
                 break
@@ -393,8 +429,6 @@ async def emit(
                 )
                 continue
             _merge_observer_context_changes(context, hook_context)
-    finally:
-        _EMIT_DEPTH.reset(token)
 
 
 def _json_snapshot(value: object, max_bytes: int) -> dict[str, Any]:
@@ -424,12 +458,10 @@ def _snapshot_workflow(plan: TurnPlan, context: TurnPlanContext) -> WorkflowPlan
 
 async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tuple[TurnPlan, str] | None:
     """Run the ordered planners until one returns a valid, whole proposal."""
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
+    if _EMIT_DEPTH.get() >= _MAX_EMIT_DEPTH:
         logger.warning("Dropping nested turn plan after recursion limit", correlation_id=context.correlation_id)
         return None
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         for hook in await _eligible_hooks(registry, EVENT_TURN_RESOLVE_PLAN, context):
             hook_context = _bind_hook_context(registry, hook, context)
             proposal = (await _invoke_hook(hook, hook_context)).value
@@ -450,8 +482,6 @@ async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tu
                 except Exception:
                     hook_context.logger.debug("Turn plan snapshot failed", exc_info=True)
             hook_context.logger.warning("Ignoring invalid turn plan", correlation_id=context.correlation_id)
-    finally:
-        _EMIT_DEPTH.reset(token)
     return None
 
 
@@ -534,13 +564,18 @@ def bot_judgment_observation(
     )
 
 
+def has_service_bot_ready_hooks(registry: HookRegistry) -> bool:
+    """Return whether startup has a service-scoped ready hook to notify."""
+    return any(hook.scope == "service" for hook in registry.hooks_for(EVENT_BOT_READY))
+
+
 def service_bot_ready_emission(orchestrator: OrchestratorRuntime) -> Callable[[], Awaitable[None]] | None:
     """Capture the runtime's one ``bot:ready`` for service-scoped hooks: the router entity, with the rooms bots joined.
 
     The hooks, config and joined rooms are this call's, so a replacement that begins before the result is called
     changes nothing the hooks see. None when no hook listens.
     """
-    if not orchestrator.hook_registry_state.registry.has_hooks(EVENT_BOT_READY):
+    if not has_service_bot_ready_hooks(orchestrator.hook_registry_state.registry):
         return None
     bindings = orchestrator.service_hook_bindings()
     joined = (room_id for bot in orchestrator.agent_bots.values() if bot.client for room_id in bot.client.rooms)
@@ -565,19 +600,13 @@ async def emit_gate(
     event_name: str,
     context: ToolBeforeCallContext,
 ) -> None:
-    """Run gate hooks serially and stop at the first explicit decline."""
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
-        logger.warning(
-            "Dropping nested hook emission after recursion limit",
-            event_name=event_name,
-            correlation_id=context.correlation_id,
-            max_depth=_MAX_EMIT_DEPTH,
-        )
+    """Run gate hooks serially and stop at an explicit decline or a required hook failure."""
+    if _emit_too_deep(event_name, context):
+        if any(hook.required for hook in await _eligible_hooks(registry, event_name, context)):
+            context.decline("Required tool hook nested too deeply.")
         return
 
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         for hook in await _eligible_hooks(registry, event_name, context):
             hook_context = cast(
                 "ToolBeforeCallContext",
@@ -585,13 +614,14 @@ async def emit_gate(
             )
             invocation = await _invoke_hook(hook, hook_context)
             if not invocation.succeeded:
+                if hook.required:
+                    context.decline("Required tool hook failed.")
+                    return
                 continue
             context.declined = hook_context.declined
             context.decline_reason = hook_context.decline_reason
             if context.declined:
                 return
-    finally:
-        _EMIT_DEPTH.reset(token)
 
 
 async def emit_policy(
@@ -605,8 +635,7 @@ async def emit_policy(
     ``send`` stops the chain.
     A hook that fails or times out denies the send, as does a policy run nested too deeply.
     """
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
+    if _EMIT_DEPTH.get() >= _MAX_EMIT_DEPTH:
         logger.warning(
             "Denying contact policy emission after recursion limit",
             event_name=event_name,
@@ -616,8 +645,7 @@ async def emit_policy(
         context.deny("Contact policy hooks nested too deeply.")
         return
 
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         for hook in await _eligible_hooks(registry, event_name, context):
             hook_context = cast(
                 "ContactBeforeSendContext",
@@ -632,8 +660,6 @@ async def emit_policy(
             context.feedback = hook_context.feedback
             if context.verdict != "send":
                 return
-    finally:
-        _EMIT_DEPTH.reset(token)
 
 
 def _valid_batch_decision(call: ToolBatchCall, updated: ToolBatchCall) -> bool:
@@ -651,25 +677,18 @@ def _valid_batch_decision(call: ToolBatchCall, updated: ToolBatchCall) -> bool:
 async def emit_tool_before_batch(registry: HookRegistry, context: ToolBeforeBatchContext) -> bool:
     """Commit each eligible planner's decisions atomically, or decline the remaining calls and return False."""
     event_name = EVENT_TOOL_BEFORE_BATCH
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
+    if _EMIT_DEPTH.get() >= _MAX_EMIT_DEPTH:
         logger.warning(
             "Denying tool batch after recursion limit",
             event_name=event_name,
             correlation_id=context.correlation_id,
         )
     else:
-        task = asyncio.current_task()
-        assert task is not None
-        token = _EMIT_DEPTH.set(depth + 1)
-        try:
+        with _nested_emission():
             for hook in await _eligible_hooks(registry, event_name, context):
                 hook_context = cast("ToolBeforeBatchContext", _bind_hook_context(registry, hook, context))
                 snapshot = hook_context.calls
-                cancelling = task.cancelling()
-                invocation = await _invoke_hook(hook, hook_context)
-                if task.cancelling() > cancelling:
-                    raise asyncio.CancelledError
+                invocation = await _invoke_stoppable_hook(hook, hook_context)
                 if not invocation.succeeded:
                     break
                 decisions = tuple(zip(context.calls, snapshot, strict=True))
@@ -682,8 +701,6 @@ async def emit_tool_before_batch(registry: HookRegistry, context: ToolBeforeBatc
                     call.set_stage(updated.stage)
             else:
                 return True
-        finally:
-            _EMIT_DEPTH.reset(token)
     for call in context.calls:
         call.decline("Tool batch planning failed")
     return False
@@ -706,20 +723,14 @@ async def emit_tool_result_transform(
     if not hooks:
         return context.result, False
     log_kwargs = {"tool_name": context.tool_name, "agent_name": context.agent_name}
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
+    if _EMIT_DEPTH.get() >= _MAX_EMIT_DEPTH:
         logger.warning("Withheld tool result", **log_kwargs, reason="hooks nested too deeply")
         return None, False
-    token = _EMIT_DEPTH.set(depth + 1)
-    task = asyncio.current_task()
-    try:
+    with _nested_emission():
         text = context.result
         for hook in hooks:
-            cancelling = 0 if task is None else task.cancelling()
             hook_context = _bind_hook_context(registry, hook, replace(context, result=text))
-            invocation = await _invoke_hook(hook, hook_context)
-            if task is not None and task.cancelling() > cancelling:
-                raise asyncio.CancelledError
+            invocation = await _invoke_stoppable_hook(hook, hook_context)
             value = invocation.value
             # A hook that took a control result's text out wants it gone; it cannot be rewritten, so it is withheld.
             removed = not rewritable and isinstance(value, str) and text not in value
@@ -736,8 +747,93 @@ async def emit_tool_result_transform(
             elif value is not None:
                 text = value
         return text, True
-    finally:
-        _EMIT_DEPTH.reset(token)
+
+
+def _tool_replay_issues(messages: Sequence[RequestMessage]) -> Counter[tuple[str, str | None]]:
+    broken: Counter[tuple[str, str | None]] = Counter()
+    pending: Counter[str | None] = Counter()
+    for message in messages:
+        if message.role != "tool":
+            broken.update(("call", call_id) for call_id in pending.elements())
+            pending = Counter(call.id for call in message.tool_calls if message.role == "assistant")
+        elif pending[message.tool_call_id]:
+            pending[message.tool_call_id] -= 1
+        else:
+            broken["result", message.tool_call_id] += 1
+    broken.update(("call", call_id) for call_id in pending.elements())
+    return broken
+
+
+def _request_rewrite(  # noqa: PLR0911 - reject each invalid shape without rendering it
+    value: object,
+    previous: tuple[RequestMessage, ...],
+    originals: Mapping[str, RequestMessage],
+) -> tuple[RequestMessage, ...] | None:
+    if not isinstance(value, Sequence):
+        return None
+    try:
+        messages = tuple(value)
+        if not all(isinstance(m, RequestMessage) and isinstance(m.text, str) for m in messages):
+            return None
+        if messages == previous:
+            return messages
+        if not any(message.role != "system" for message in messages):
+            return None
+        for message in messages:
+            original = originals.get(message.id)
+            if original is not None:
+                if replace(message, text=original.text) != original:
+                    return None
+            elif (
+                message.role not in ("system", "user", "assistant", "tool")
+                or (message.role != "assistant" and message.tool_calls)
+                or any(not isinstance(json.loads(call.arguments), dict) for call in message.tool_calls)
+            ):
+                return None
+        return None if _tool_replay_issues(messages) - _tool_replay_issues(previous) else messages
+    except Exception:
+        # Malformed views and custom sequence objects are hook failures too.
+        return None
+
+
+async def emit_before_request(
+    registry: HookRegistry,
+    context: BeforeRequestContext,
+) -> tuple[RequestMessage, ...] | None:
+    """Pass each valid rewrite to the next hook, or return None if none supplied one."""
+    if _emit_too_deep(context.event_name, context):
+        return None
+    with _nested_emission():
+        messages = None
+        originals = {message.id: message for message in context.messages}
+        for hook in await _eligible_hooks(registry, EVENT_TURN_BEFORE_REQUEST, context):
+            previous = context.messages if messages is None else messages
+            bound = _bind_hook_context(registry, hook, replace(context, messages=previous))
+            invocation = await _invoke_stoppable_hook(hook, bound)
+            if invocation.value is None:
+                continue
+            if (rewrite := _request_rewrite(invocation.value, previous, originals)) is not None:
+                messages = rewrite
+            else:
+                bound.logger.error("Invalid model request rewrite", correlation_id=context.correlation_id)
+        return messages
+
+
+async def emit_after_answer(registry: HookRegistry, context: AfterAnswerContext) -> str | Literal[False] | None:
+    """Return the first successful continuation or stop decision."""
+    if _emit_too_deep(context.event_name, context):
+        return None
+    with _nested_emission():
+        for hook in await _eligible_hooks(registry, EVENT_TURN_AFTER_ANSWER, context):
+            bound = cast("AfterAnswerContext", _bind_hook_context(registry, hook, context))
+            invocation = await _invoke_stoppable_hook(hook, bound)
+            if not invocation.succeeded:
+                continue
+            if invocation.value is not None:
+                bound.logger.error("Invalid after-answer return value", correlation_id=context.correlation_id)
+            elif bound._decision is not None:
+                return bound._decision
+        return None
 
 
 def _normalize_collector_result(
@@ -806,18 +902,14 @@ async def emit_transform(
     event_name: str,
     context: BeforeResponseContext,
 ) -> ResponseDraft:
-    """Run transformer hooks serially and return the final draft."""
-    return cast(
-        "ResponseDraft",
-        await _emit_serial_transform(
-            registry,
-            event_name,
-            context,
-            copy_on_write=False,
-            preserve_failed_draft=True,
-            continue_on_cancelled=False,
-        ),
-    )
+    """Run before-response hooks serially and return the final draft, with the changes a failed hook made."""
+    draft = context.draft
+    for hook in await _eligible_hooks(registry, event_name, context):
+        bound = cast("BeforeResponseContext", _bind_hook_context(registry, hook, replace(context, draft=draft)))
+        invocation = await _invoke_hook(hook, bound)
+        # The changes a failed hook made to the draft stay.
+        draft = invocation.value if invocation.succeeded and isinstance(invocation.value, type(draft)) else bound.draft
+    return draft
 
 
 async def emit_final_response_transform(
@@ -825,61 +917,21 @@ async def emit_final_response_transform(
     event_name: str,
     context: FinalResponseTransformContext,
 ) -> FinalResponseDraft:
-    """Run final-response transform hooks serially with best-effort isolation."""
-    return cast(
-        "FinalResponseDraft",
-        await _emit_serial_transform(
-            registry,
-            event_name,
-            context,
-            copy_on_write=True,
-            preserve_failed_draft=False,
-            continue_on_cancelled=True,
-        ),
-    )
-
-
-def _next_transform_draft(
-    current_draft: _TransformDraft,
-    hook_context: _TransformContext,
-    invocation: _HookInvocationResult,
-    *,
-    preserve_failed_draft: bool,
-) -> _TransformDraft:
-    if not invocation.succeeded:
-        return hook_context.draft if preserve_failed_draft else current_draft
-    if isinstance(invocation.value, type(current_draft)):
-        return invocation.value
-    return hook_context.draft
-
-
-async def _emit_serial_transform(
-    registry: HookRegistry,
-    event_name: str,
-    context: _TransformContext,
-    *,
-    copy_on_write: bool,
-    preserve_failed_draft: bool,
-    continue_on_cancelled: bool,
-) -> _TransformDraft:
-    current_draft = context.draft
+    """Run final-response hooks serially and return the final draft, without what a failed or cancelled hook changed."""
+    draft = context.draft
     for hook in await _eligible_hooks(registry, event_name, context):
-        hook_draft = deepcopy(current_draft) if copy_on_write else current_draft
-        hook_context = cast("_TransformContext", _bind_hook_context(registry, hook, replace(context, draft=hook_draft)))
+        bound = cast(
+            "FinalResponseTransformContext",
+            _bind_hook_context(registry, hook, replace(context, draft=deepcopy(draft))),
+        )
         try:
-            invocation = await _invoke_hook(hook, hook_context)
+            invocation = await _invoke_hook(hook, bound)
         except asyncio.CancelledError:
-            if not continue_on_cancelled:
-                raise
-            hook_context.logger.warning(
+            bound.logger.warning(
                 "Hook execution cancelled during best-effort response transform",
                 correlation_id=context.correlation_id,
             )
             continue
-        current_draft = _next_transform_draft(
-            current_draft,
-            hook_context,
-            invocation,
-            preserve_failed_draft=preserve_failed_draft,
-        )
-    return current_draft
+        if invocation.succeeded:
+            draft = invocation.value if isinstance(invocation.value, type(draft)) else bound.draft
+    return draft

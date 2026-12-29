@@ -25,10 +25,12 @@ from mindroom.tool_jobs.settings import background_tool_jobs_enabled, pending_ba
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import make_config_reload_lifecycle, make_turn_context, test_runtime_paths
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.config_reload import make_config_reload_lifecycle
+from tests.support.turn_mocks import make_turn_context
 from tests.tool_job_helpers import (
     completed_delegation_job,
     job_owner,
@@ -157,8 +159,8 @@ def test_disabled_delegation_describes_only_available_tools(tmp_path: Path) -> N
     assert "job(action=" not in instructions + description
     assert "continue_subagent" in instructions + description
     # Background semantics live only in the background-job addendum; the function description says the caller waits.
-    assert "The caller waits; this does not create a Matrix thread." in description
-    assert "In Matrix, approval-required child tools pause for the user's approval before continuing." in description
+    assert "Waits inline; no new Matrix thread." in description
+    assert "Tools needing approval are unavailable to the child." in description
 
 
 @pytest.mark.parametrize("initial", [False, True])

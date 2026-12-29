@@ -170,14 +170,16 @@ def _last_said(model: ScriptedModel) -> str:
 
 @pytest.mark.asyncio
 async def test_invalid_schema_fails_before_any_agent_starts(stack: WorkflowStack) -> None:
-    """A schema that is no JSON Schema fails its call with kind `schema`, and no agent runs for it."""
+    """An invalid schema fails with a redacted diagnostic before opening an agent connection."""
     model = stack.child_script()
+    sentinel = "REVIEW_ONLY_SENTINEL"
 
     with pytest.raises(NodeFailed) as failed:
-        await stack.result("@0", "agent", {"prompt": "x", "schema": {"type": "bool"}})
+        await stack.result("@0", "agent", {"prompt": "x", "schema": {"type": f"Bearer {sentinel}"}})
 
     assert failed.value.kind == "schema"
-    assert str(failed.value).startswith("schema is not valid JSON Schema: type: 'bool' is not valid")
+    assert str(failed.value).startswith("schema is not valid JSON Schema: type: 'Bearer ***redacted***' is not valid")
+    assert sentinel not in str(failed.value)
     assert (model.requests, list(stack.jobs.retained_jobs())) == ([], [])
 
 
@@ -223,7 +225,8 @@ async def test_correction_follows_a_turn_that_ran_a_subagent_of_its_own(stack: W
 async def test_five_bad_answers_fail_with_the_last_error(stack: WorkflowStack) -> None:
     """After five turns the call fails with kind `schema` and what was wrong with the last answer."""
     bad = [answer("```json\n{}\n```") for _ in range(SCHEMA_TURNS - 1)]
-    model = stack.child_script(*bad, answer('```json\n{"ok": "yes"}\n```'), answer(_GOOD))
+    draft = '```json\n{"ok": "yes"}\n```'
+    model = stack.child_script(*bad, answer(draft), answer(_GOOD))
 
     with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", _ASK, {"name": "checker"})
@@ -231,10 +234,36 @@ async def test_five_bad_answers_fail_with_the_last_error(stack: WorkflowStack) -
     assert failed.value.kind == "schema"
     assert str(failed.value) == (
         "Agent 'checker' did not return JSON matching the schema after 5 attempts. "
-        "Last error: ok: 'yes' is not of type 'boolean'."
+        "Last error: ok: 'yes' is not of type 'boolean'.\n\n"
+        f"Partial text (not a final answer):\n{draft}"
     )
     assert (len(model.requests), _turns(stack)) == (5, ["1", "2", "3", "4", "5"])
     assert stack.store.get_node(stack.run_id, "@0").state is WorkflowNodeState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_validation_diagnostics_redact_credentials_in_mismatched_answers(stack: WorkflowStack) -> None:
+    """Corrections and terminal schema errors must not repeat secrets from invalid values."""
+    sentinel = "REVIEW_ONLY_SENTINEL"
+    draft = f'```json\n"Bearer {sentinel}"\n```'
+    model = stack.child_script(*(answer(draft) for _ in range(SCHEMA_TURNS)))
+
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", {"prompt": "Give an integer", "schema": {"type": "integer"}})
+
+    message = str(failed.value)
+    assert failed.value.receipt.result is None
+    assert "Last error: 'Bearer ***redacted***' is not of type 'integer'" in message
+    assert 'Partial text (not a final answer):\n```json\n"Bearer ***redacted***"' in message
+    assert sentinel not in message
+    corrections = [
+        next(message.get_content_string() for message in reversed(request.messages) if message.role == "user")
+        for request in model.requests[1:]
+    ]
+    assert len(corrections) == SCHEMA_TURNS - 1
+    for correction in corrections:
+        assert "Your answer did not match the schema: 'Bearer ***redacted***' is not of type 'integer'" in correction
+        assert sentinel not in correction
 
 
 @pytest.mark.asyncio
@@ -354,17 +383,22 @@ async def _provider_fails() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ends", ["fails", "is cancelled", "times out", "never starts"])
+@pytest.mark.parametrize(
+    ("ends", "writes_again"),
+    [("fails", False), ("is cancelled", False), ("times out", False), ("times out", True), ("never starts", False)],
+)
 async def test_correction_that_ends_without_an_answer_keeps_what_the_first_turn_did(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     ends: str,
+    writes_again: bool,
 ) -> None:
     """No end of a further turn proves that the first turn's tool call did nothing: a resume does not repeat it."""
     gate = asyncio.Event()
     wrote, again = calls(tool_call("append", "c1", line="a")), calls(tool_call("append", "c2", line="b"))
     further = [Await(_provider_fails)] if ends == "fails" else [Await(gate.wait), *answer(_GOOD)]
-    model = stack.child_script(wrote, answer("no json here"), further, again, answer(_GOOD))
+    correction = [again, further] if writes_again else [further]
+    model = stack.child_script(wrote, answer("no json here"), *correction, again, answer(_GOOD))
     second = _turn_job_id(stack.store.get_run(stack.run_id), "@0", 1, 2)
     start = stack.jobs.start
 
@@ -390,7 +424,17 @@ async def test_correction_that_ends_without_an_answer_keeps_what_the_first_turn_
         await stack.result("@0", "agent", _ASK)
 
     assert failed.value.kind == "indeterminate"
-    assert stack.counting_tool.lines == ["a"]
+    node = stack.store.get_node(stack.run_id, "@0")
+    assert node is not None
+    assert node.state is WorkflowNodeState.INDETERMINATE
+    assert node.error is not None
+    assert failed.value.receipt.error == node.error
+    if ends == "times out":
+        assert node.error["cause"] == "timeout"
+        assert str(node.error["message"]).startswith(agent_nodes._TIMED_OUT)
+    else:
+        assert "cause" not in node.error
+    assert stack.counting_tool.lines == (["a", "b"] if writes_again else ["a"])
 
 
 @pytest.mark.asyncio
@@ -402,7 +446,10 @@ async def test_schema_and_output_path_are_refused_together(stack: WorkflowStack)
         await stack.result("@0", "agent", {**_ASK, "output_path": "answer.txt"})
 
     assert (failed.value.kind, model.requests) == ("schema", [])
-    assert str(failed.value) == "schema and output_path cannot be used together: return the value and write it."
+    assert str(failed.value) == (
+        "schema and output_path cannot be used together: return the value, then save it with "
+        'tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2)).'
+    )
     assert list(stack.tmp_path.rglob("answer.txt")) == []
 
 

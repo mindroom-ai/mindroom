@@ -34,7 +34,7 @@ from mindroom.tool_system.toolkits import (
     toolkit_functions,
     toolkit_worker_stand_ins,
 )
-from tests.conftest import preserved_builtin_tools
+from tests.support.plugins import preserved_builtin_tools
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

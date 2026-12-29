@@ -15,7 +15,13 @@ from uuid import uuid4
 from copilot import CopilotClient, JsonRpcError, ModelPolicyState, RuntimeConnection
 from copilot.rpc import ModelsListRequest
 
-from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import (
+    AuthenticationFailed,
+    InvalidRequest,
+    ModelStageError,
+    ProviderError,
+    ProviderUnavailable,
+)
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.providers.github_copilot.options import isolated_options, verify_isolation
@@ -23,7 +29,7 @@ from mindroom.providers.github_copilot.tool_naming import tool_names
 from mindroom.providers.live_sessions import LiveProcess, SessionRegistry
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from copilot import CopilotSession, SessionEvent
@@ -262,6 +268,7 @@ async def _launch(
     options: _LaunchOptions,
     system: str | None = None,
     tools: Sequence[ToolSpec] = (),
+    check_dispatch: Callable[[], None] | None = None,
 ) -> LiveSession | None:
     runtime = live = None
     try:
@@ -283,12 +290,14 @@ async def _launch(
                 reasoning_effort=options.reasoning_effort,
                 on_event=runtime.queue.put_nowait,
             )
+            if check_dispatch is not None:
+                check_dispatch()
             session = await runtime.client.create_session(**isolated)
             runtime.session = session
             await verify_isolation(session, names, options.provider)
         if not runtime.disconnected:
             live = LiveSession(session, runtime.queue, names, options.provider, runtime)
-    except ProviderError:
+    except (ModelStageError, ProviderError):
         raise
     except Exception as error:
         # Raw CLI diagnostics can include credentials, paths, or account details.
@@ -318,10 +327,16 @@ class _CopilotSessions(SessionRegistry[LiveSession]):
         cli_path: str | None,
         reasoning_effort: GitHubCopilotEffort | None,
         replaces: LiveSession | None = None,
+        check_dispatch: Callable[[], None] | None = None,
     ) -> LiveSession:
         """Start and verify a dedicated process using a new slot or the predecessor's slot."""
         options = _LaunchOptions(provider, storage_root, model, api_key, cli_path, reasoning_effort)
-        live = await self.open(provider, partial(_launch, options, system, tools), replaces=replaces)
+        live = await self.open(
+            provider,
+            partial(_launch, options, system, tools, check_dispatch),
+            storage_root=storage_root,
+            replaces=replaces,
+        )
         assert live is not None
         return live
 
@@ -337,7 +352,7 @@ class _CopilotSessions(SessionRegistry[LiveSession]):
     ) -> None:
         """Verify authentication and model access without creating a session or sending a prompt."""
         options = _LaunchOptions(provider, storage_root, model, api_key, cli_path, reasoning_effort)
-        await self.open(provider, partial(_launch, options))
+        await self.open(provider, partial(_launch, options), storage_root=storage_root)
 
 
 SESSIONS = _CopilotSessions("github_copilot", "GitHub Copilot")

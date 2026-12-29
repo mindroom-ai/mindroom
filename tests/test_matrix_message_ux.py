@@ -15,7 +15,7 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
-from tests.conftest import (
+from tests.support.delivery import (
     delivered_matrix_event,
     delivered_matrix_side_effect,
     make_latest_thread_event_id_mock,

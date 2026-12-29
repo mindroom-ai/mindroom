@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -17,10 +18,11 @@ import pytest_asyncio
 import mindroom.live_frames.subagents as subagents_module
 from mindroom.ai import TurnResult, ai_response, run_delegated_child_response
 from mindroom.approval import manager as approval_manager
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.constants import REDACTION_LOOKAHEAD_CHARS, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation import activity as activity_module
@@ -39,27 +41,30 @@ from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, 
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.events import ReportedCall, RunFinished, ToolCallOrigin, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers.identity import model_identity
-from mindroom.redaction import redact_sensitive_text
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
-from tests.conftest import make_turn_context
+from mindroom.usage.settlement import price_run_usage
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
 from tests.subagent_activity_helpers import FrameRoom, make_snapshot
+from tests.support.turn_mocks import make_turn_context
 from tests.test_background_delegation import _identity as _background_identity
 from tests.test_background_delegation import _registered_reports
 from tests.test_delegation_direct_audit import _identity
@@ -188,19 +193,67 @@ def test_a_secret_split_across_deltas_is_redacted() -> None:
     assert "***redacted***" in text
 
 
-def test_a_secret_stays_redacted_while_the_text_cap_cuts_through_it() -> None:
-    """The cap cuts the redacted text, so a secret whose head the cut passes never shows in any snapshot."""
+_PASSWORD_DELTAS = ("pass", "word=" + "x" * 5_000, "y" * 5_000 + "\nready\n")
+
+
+def test_oversized_text_stays_withheld_until_a_new_tool_row_starts() -> None:
+    """No uninspectable suffix of the same text run shows, but the next run can display text normally."""
     a = _activity()
-    link = "see https://x.sharepoint.com/a/download.aspx?UniqueId=1&tempauth=v1.secret done\n"
-    a.add_text(link)
-    a.add_text("x" * (6_000 - len(link) - 100))
-    snapshots = []
-    for _ in range((4_200 + len(link)) // 7 + 1):
-        a.add_text("x" * 7)
-        snapshots.append(a.snapshot())
-    assert not [snapshot for snapshot in snapshots if "v1.secret" in _text(snapshot)]
-    assert set(_text(snapshots[-1])) == {"x"}
-    assert 5_000 <= len(_text(snapshots[-1])) <= 6_000
+    a.add_text("x" * REDACTION_MAX_TEXT_INPUT_CHARS)
+    assert _text(a.snapshot()) == "x" * 5_000
+    a.add_text("x")
+    assert _text(a.snapshot()) == REDACTION_FAILED
+    a.add_text("uninspectable suffix")
+    assert _text(a.snapshot()) == REDACTION_FAILED
+
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    a.add_text("ready")
+    assert [(item.kind, item.text) for item in a.snapshot().items] == [
+        ("text", REDACTION_FAILED),
+        ("tool", ""),
+        ("text", "ready"),
+    ]
+
+
+def test_updating_an_earlier_tool_row_does_not_finalize_trailing_text() -> None:
+    """A completion that updates a running row leaves the current text run open for credential detection."""
+    a = _activity()
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    for delta in _PASSWORD_DELTAS[:-1]:
+        a.add_text(delta)
+    a.tool_completed(ToolCompleted(call=_call("c1", result="done")), now=2.0)
+    a.add_text(_PASSWORD_DELTAS[-1])
+    snapshot = a.snapshot()
+    assert snapshot.items[0].state == "done"
+    assert _text(snapshot) == f"password={REDACTED}\nready\n"
+
+
+def test_a_secret_stays_redacted_while_the_text_cap_cuts_through_it() -> None:
+    """A long split password is masked before the cap can detach the value from its label."""
+    a = _activity()
+    for delta in _PASSWORD_DELTAS:
+        a.add_text(delta)
+    assert _text(a.snapshot()) == f"password={REDACTED}\nready\n"
+    a.add_text("z" * 5_990)
+    assert _text(a.snapshot()) == "z" * 5_000
+
+
+@pytest.mark.parametrize(
+    ("old_size", "new_size"),
+    [(8_000, 6_100), (REDACTION_MAX_TEXT_INPUT_CHARS, 1_000)],
+    ids=["display-window", "scan-budget"],
+)
+def test_large_transcript_evicts_a_closed_text_run_whole(old_size: int, new_size: int) -> None:
+    """Raw retention never slices a secret away from its label, even to fit a new run under the scan budget."""
+    a = _activity()
+    a.add_text("password=" + "s" * (old_size - len("password=")))
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    a.add_text("a" * new_size)
+
+    snapshot = a.snapshot()
+    assert a.items_dropped == snapshot.items_dropped == 1
+    assert [item.kind for item in snapshot.items] == ["tool", "text"]
+    assert _text(snapshot) == "a" * (5_000 if new_size > 6_000 else new_size)
 
 
 def _checked_entry(item: _SubagentItem) -> ToolTraceEntry:
@@ -293,6 +346,44 @@ def test_failed_tool_call_is_an_error_row() -> None:
     assert (item.state, item.tool.type, item.tool.is_error) == ("error", "tool_call_completed", True)
 
 
+def test_retired_tool_activity_keeps_the_outcome_without_previews() -> None:
+    """The child feed does not publish previews retained for the child's own continuation."""
+    a = _activity()
+    call = ReportedCall("c1", "sharing_read", {"action": "get_item"}, result="fixture-error", is_error=True)
+    a.tool_completed(ToolCompleted(call=call), now=2.0)
+    (item,) = a.snapshot().items
+    assert item.tool is not None
+    assert item.tool.is_error
+    assert (item.tool.args_preview, item.tool.result_preview) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_subagent_frame_keeps_a_named_deferred_failure_diagnostic() -> None:
+    """The wire keeps the activity's public snapshot fields without restoring the call or rechecking its target."""
+    activity = _activity()
+    diagnostic = "Pass a JSON object"
+    for target in ("shared_directories_read", "sharing_read"):
+        call = ReportedCall(target, "call_tool", {"name": target, "arguments": 42}, result=diagnostic, is_error=True)
+        activity.tool_completed(ToolCompleted(call), now=2.0)
+    room = FrameRoom()
+    stream = subagents_module._Stream(sid="test", snapshot=activity.snapshot(), previews=True)
+
+    await stream.send_next(room.client, room.room_id, 3.0)
+
+    [frame] = room.sent
+    [ordinary, retired] = frame["snapshot"]["tools"]
+    assert ordinary["args_preview"] == "name=shared_directories_read, arguments=42"
+    assert ordinary["result_preview"] == diagnostic
+    assert ordinary["is_error"] is True
+    assert retired == {
+        "type": "tool_call_completed",
+        "tool_name": "call_tool",
+        "is_error": True,
+        "started_at": None,
+        "ended_at": 2.0,
+    }
+
+
 def test_text_past_6000_characters_is_cut_to_the_newest_5000() -> None:
     """The oldest text loses its head first; the order of items stays."""
     a = _activity()
@@ -312,6 +403,8 @@ def test_text_after_a_cut_keeps_its_start_until_the_next_cut() -> None:
     after_cut = _text(a.snapshot())
     a.add_text("b" * 900)
     grown = _text(a.snapshot())
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    assert _text(a.snapshot()) == grown
     a.add_text("c" * 200)
     next_cut = _text(a.snapshot())
     assert (len(after_cut), len(grown), len(next_cut)) == (5_000, 5_900, 5_000)
@@ -320,8 +413,8 @@ def test_text_after_a_cut_keeps_its_start_until_the_next_cut() -> None:
     assert next_cut == "a" * 3_900 + "b" * 900 + "c" * 200
 
 
-def test_raw_text_past_the_cap_and_its_margin_is_cut_and_shows_its_newest_5000() -> None:
-    """Text arriving faster than snapshots stays bounded, and the next snapshot cuts afresh."""
+def test_the_first_snapshot_after_a_large_burst_displays_only_the_newest_5000() -> None:
+    """If no intermediate frame was sent, the display cuts the whole burst to 5,000 at once."""
     a = _activity()
     a.add_text("a" * 6_000)
     a.add_text("b" * 5_000)
@@ -392,12 +485,15 @@ def test_a_call_resumed_after_the_cap_removed_its_row_is_counted_once() -> None:
     assert usage["tool_calls"] == 21
 
 
-def test_task_and_result_are_cut_to_1000_characters() -> None:
-    """Both previews are capped."""
-    a = _activity(task="t" * 3_000)
+def test_task_is_cut_by_json_size_after_redaction_and_result_by_characters() -> None:
+    """A credential spanning the display cut is masked before the task gets its ellipsis."""
+    lead = '"\n\\日😀' * 416 + "\nX "
+    token = "mrb1." + "Ab3_" * 40 + "." + "Z9y-" * 10 + "abc"
+    a = _activity(task=f"{lead}{token} please")
     a.set_status("completed", 5, result="r" * 3_000)
     snapshot = a.snapshot()
-    assert len(snapshot.task) == 1_000
+    assert snapshot.task == f"{lead}{REDACTED[:4]}…"
+    assert len(json.dumps(snapshot.task)) == 10_000
     assert snapshot.result_preview == "r" * 1_000
 
 
@@ -416,20 +512,15 @@ def test_tool_previews_are_cut_to_300_characters_and_marked_truncated() -> None:
     assert (short_row.args_preview, short_row.result_preview, short_row.truncated) == ("path=a.txt", None, False)
 
 
-def test_the_task_is_redacted_once_from_a_capped_head(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Starting redacts the task's head, capped with a margin past the preview, and snapshots reuse that preview."""
-    redacted: list[str] = []
-
-    def recording(text: str) -> str:
-        redacted.append(text)
-        return redact_sensitive_text(text)
-
-    monkeypatch.setattr(activity_module, "redact_sensitive_text", recording)
-    a = _activity(task="t" * 50_000)
-    a.snapshot()
-    a.snapshot()
-    assert [len(text) for text in redacted] == [5_000]
-    assert a.snapshot().task == "t" * 1_000
+def test_the_task_drops_a_partial_url_after_a_large_redaction() -> None:
+    """A redacted PEM block must not pull a credential at the scan boundary into view."""
+    scan_length = 20_000 + REDACTION_LOOKAHEAD_CHARS
+    url_head = "http://user:fake-"
+    pem = "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n"
+    head = pem.format("x" * (scan_length - len(pem.format("")) - len(url_head)))
+    # The password crosses the nominal scan boundary; the URL has no word break within the hard scan limit.
+    task = f"{head}{url_head}password@example.test/" + "x" * REDACTION_MAX_TEXT_INPUT_CHARS
+    assert _activity(task=task).snapshot().task == f"{REDACTED}\n... [truncated]"
 
 
 def test_a_restored_child_s_title_is_redacted_whole_then_cut_to_one_line_of_80() -> None:
@@ -655,12 +746,12 @@ async def test_a_resumed_attempt_publishes_to_its_own_sink() -> None:
 @pytest.mark.asyncio
 async def test_frames_carry_the_model_the_child_runs_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A mid-run model switch and a resume's model reach the next snapshot, and the switched one its run's meta."""
-    monkeypatch.setattr(lifecycle, "update_subagent_turn_sync", lambda *_args: None)
+    monkeypatch.setattr(lifecycle, "update_subagent_turn", AsyncMock())
     seen = _Sink()
     child = _child()
     feed = ActivityFeed.open(child, parent_delegation_id="p0", root_caller_agent_name="lead", sink=seen)
     assert (await seen.wait_for(1)).model_name == "fast"
-    lifecycle.note_child_run_id(child, "run-2", _runtime_paths(tmp_path), model_name="smart")
+    await lifecycle.note_child_run_id(child, "run-2", _runtime_paths(tmp_path), model_name="smart")
     switched = await seen.wait_for(2)
     assert subagents_module._run_meta(switched, full=False)["model"] == {"config": "smart"}
     feed.status("paused")
@@ -701,6 +792,7 @@ def _delegating_turn(
     *,
     grandchild_turns: list[Sequence[ScriptStep]] | None = None,
     child_model: ModelConfig | None = None,
+    task: str = "Add one and two",
 ) -> tuple[ResponseTurnContext, ToolRuntimeContext, RuntimePaths, Config]:
     """Return a `leader` turn that delegates one task to `child`, whose model plays ``child_turns``.
 
@@ -716,7 +808,7 @@ def _delegating_turn(
         agents["child"].delegate_to = ["grandchild"]
         agents["grandchild"] = AgentConfig(display_name="Grandchild", tools=["calculator"])
         models["grandchild"] = ScriptedModel(grandchild_turns)
-    config = native_delegation_config(agents=agents)
+    config = inline_delegation_config(agents=agents)
     if child_model is not None:
         config.models["default"] = child_model
         models["child"].identity = model_identity(child_model)
@@ -730,7 +822,7 @@ def _delegating_turn(
                     "run_subagent",
                     "delegate",
                     agent_name="child",
-                    task="Add one and two",
+                    task=task,
                     title=" Add\n numbers ",
                 ),
             ),
@@ -763,7 +855,28 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     seen: _Sink,
 ) -> None:
     """A child's run reaches the sink as it starts, with its tool and words, and finally with its result."""
-    child_turns = [calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Three")]
+    raw = "".join(_PASSWORD_DELTAS)
+    masked = f"password={REDACTED}\nready\n"
+    large_scans: list[tuple[str, int]] = []
+
+    def scan(text: str, *, max_length: int | None = None) -> str:
+        if len(text) >= len(raw):
+            large_scans.append((text, threading.get_ident()))
+        return redact_sensitive_text(text, max_length=max_length)
+
+    async def wait_for_live_text() -> None:
+        count = 1
+        while not _text(live := await seen.wait_for(count)).endswith("\nready\n"):
+            count += 1
+        assert live.status == "running"
+        assert _text(live) == masked
+
+    monkeypatch.setattr(activity_module, "redact_sensitive_text", scan)
+    calculation = calls(tool_call("calculate", "add", action="add", a=1, b=2), content=raw)
+    child_turns = [
+        [*(TextDelta(delta) for delta in _PASSWORD_DELTAS), Await(wait_for_live_text), *calculation[1:]],
+        answer("Three"),
+    ]
     turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns)
 
     with tool_runtime_context(runtime):
@@ -774,10 +887,12 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     assert seen.snapshots[0].status == "running"
     assert last is seen.snapshots[-1]
     assert last.result_preview == "Three"
-    assert [item.kind for item in last.items] == ["tool", "text"]
-    assert last.items[0].tool is not None
-    assert (last.items[0].tool.tool_name, last.items[0].state) == ("calculate", "done")
-    assert _text(last) == "Three"
+    assert [item.kind for item in last.items] == ["text", "tool", "text"]
+    assert last.items[1].tool is not None
+    assert (last.items[1].tool.tool_name, last.items[1].state) == ("calculate", "done")
+    assert _text(last) == masked + "Three"
+    assert large_scans
+    assert all(scanned == raw and thread != threading.get_ident() for scanned, thread in large_scans)
     assert (last.caller_agent_name, last.agent_name) == ("leader", "child")
     assert (last.task, last.title) == ("Add one and two", "Add numbers")
     assert last.parent_delegation_id is None
@@ -962,8 +1077,9 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     """
     room = FrameRoom(encrypted=encrypted)
     child_turns = [calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Three")]
-    turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns)
-    config.models["default"] = ModelConfig(provider="anthropic", id="claude-opus-5-5", display_name="Opus 5.5")
+    task = "Invent an example. " * 231 + "Finish."
+    turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns, task=task)
+    config.models["default"] = ModelConfig(provider="anthropic", id="claude-opus-5-6", display_name="Opus 5.6")
     context, _bot = _in_room(runtime, room)
 
     with tool_runtime_context(context):
@@ -972,10 +1088,11 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     assert result.text.endswith("Done")
     frames = await _run_frames(room)
     first, last = frames[0], frames[-1]
-    model = {"config": "default", "display_name": "Opus 5.5", "id": "claude-opus-5-5", "provider": "anthropic"}
+    model = {"config": "default", "display_name": "Opus 5.6", "id": "claude-opus-5-6", "provider": "anthropic"}
     assert all(frame["meta"]["model"] == model for frame in frames)
     assert {frame["run"] for frame in frames} == {first["run"]}
     assert "snapshot" in first
+    assert first["meta"]["task"] == last["meta"]["task"] == task
     assert (first["meta"]["status"], first["meta"]["caller"], first["meta"]["root"]) == ("running", "leader", "leader")
     assert "snapshot" in last
     assert (last["meta"]["status"], last["meta"]["result"]) == ("completed", "Three")
@@ -1042,8 +1159,9 @@ async def test_subagent_usage_prices_the_run_model(
     spent = RunMetrics()
     for request in requests:
         spent.add(request, model_id=answered_by.id, provider=answered_by.provider)
-    cost = run_cost_usd(
+    cost, unknown, _ = price_run_usage(
         spent,
+        (),
         model_provider=answered_by.provider,
         model_id=answered_by.id,
         prices=model_prices(config),
@@ -1053,7 +1171,7 @@ async def test_subagent_usage_prices_the_run_model(
         await ai_response(turn, paths, config)
 
     last = await seen.wait_for_status("completed")
-    assert cost == pytest.approx(150 * 1e-6 + 15 * 2e-6)
+    assert (cost, unknown) == (pytest.approx(150 * 1e-6 + 15 * 2e-6), False)
     assert last.usage == {"input_tokens": 150, "output_tokens": 15, "tool_calls": 1, "cost_usd": cost}
 
 
@@ -1063,7 +1181,7 @@ async def test_subagent_usage_prices_the_run_model(
     [
         # Anthropic's own API counts cache reads and writes outside the input.
         (
-            ModelConfig(provider="anthropic", id="claude-opus-5-5"),
+            ModelConfig(provider="anthropic", id="claude-opus-5-6"),
             usage(100, 10, cache_read_tokens=900, cache_write_tokens=50),
         ),
         # So does Claude on Vertex AI, whose usage names the provider Gemini shares and here an ID without "claude".
@@ -1077,7 +1195,7 @@ async def test_subagent_usage_prices_the_run_model(
             usage(100, 10, cache_read_tokens=900, cache_write_tokens=50),
         ),
         # OpenRouter counts them in it.
-        (ModelConfig(provider="openrouter", id="anthropic/claude-opus-5.5"), usage(1_050, 10, cache_read_tokens=900)),
+        (ModelConfig(provider="openrouter", id="anthropic/claude-opus-5.6"), usage(1_050, 10, cache_read_tokens=900)),
     ],
     ids=["anthropic", "vertex_claude_custom_id", "vertex_claude_spelled_otherwise", "openrouter"],
 )
@@ -1189,22 +1307,22 @@ async def test_a_run_the_child_does_not_own_reports_no_usage(seen: _Sink) -> Non
     """Only the child's own run counts as its usage, not another run whose loop runs in the child's context."""
     child = _child()
     _open(seen, delegation_id=child.delegation_id)
-    config = native_delegation_config(agents={"child": AgentConfig(display_name="Child")})
+    config = inline_delegation_config(agents={"child": AgentConfig(display_name="Child")})
     before_request = lifecycle.child_usage_hook(config)
     used = RunMetrics(tokens=TokenCounts(input_tokens=7, output_tokens=3))
 
-    def record(run_id: str) -> SimpleNamespace:
-        return SimpleNamespace(record=RunRecord(run_id=run_id, session_id=child.session_id, metrics=used))
+    def state(run_id: str) -> SimpleNamespace:
+        return SimpleNamespace(record=RunRecord(run_id=run_id, session_id=child.session_id, metrics=used), messages=[])
 
     # The hook reads no audit.
     token = lifecycle._CHILD_RUN.set(lifecycle.ChildRunObservation(child, None))  # type: ignore[arg-type]
     try:
-        await before_request(record("another-run"))  # type: ignore[arg-type]
+        await before_request(state("another-run"))  # type: ignore[arg-type]
         # Longer than the window a change goes out in.
         await asyncio.sleep(2 * activity_module._FLUSH_INTERVAL_SECONDS)
         shown = len(seen.snapshots)
         assert seen.snapshots[-1].usage == {"input_tokens": 0, "output_tokens": 0, "tool_calls": 0}
-        await before_request(record(child.run_id))  # type: ignore[arg-type]
+        await before_request(state(child.run_id))  # type: ignore[arg-type]
     finally:
         lifecycle._CHILD_RUN.reset(token)
     assert (await seen.wait_for(shown + 1)).usage == {"input_tokens": 7, "output_tokens": 3, "tool_calls": 0}
@@ -1405,7 +1523,7 @@ async def test_a_workflow_participant_reports_source_workflow(
 ) -> None:
     """A workflow child run on the direct path ends completed with source='workflow'."""
     paths = _runtime_paths(tmp_path)
-    config = native_delegation_config({"leader": AgentConfig(display_name="Leader", tools=["workflow"])})
+    config = inline_delegation_config({"leader": AgentConfig(display_name="Leader", tools=["workflow"])})
     entity_ids(config, paths)
     identity = _identity()
     ScriptedAgents({"leader": ScriptedModel([answer("Answer 0.")])}).install(monkeypatch)
@@ -1649,7 +1767,7 @@ async def test_observe_child_event_forwards_tool_progress_without_auditing(
         **_kwargs: object,
     ) -> TurnResult:
         assert sinks.on_attempt_start is not None
-        sinks.on_attempt_start("child-run", ctx.active_model_name)
+        await sinks.on_attempt_start("child-run", ctx.active_model_name)
         call = ReportedCall("call-bash", "bash", {"command": "echo hi"})
         await lifecycle.observe_child_event(ToolStarted(call=call))
         await lifecycle.observe_child_event(ToolProgress("call-bash", "line 1\nline 2"))
@@ -1660,6 +1778,7 @@ async def test_observe_child_event_forwards_tool_progress_without_auditing(
             session_id=ctx.session_id,
             status=RunStatus.completed,
             content="done",
+            messages=[Message(role="assistant", content="done", meta=MessageMeta(model=ModelProvenance("m", "p")))],
         )
         await lifecycle.observe_child_event(RunFinished(done_record))
         return TurnResult("done")

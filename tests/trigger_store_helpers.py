@@ -1,9 +1,11 @@
-"""Seed persisted trigger records for workflow reads."""
+"""Shared fixtures for trigger records and delivery."""
 
 from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
+
+import nio
 
 from mindroom.external_triggers.store import (
     ExternalTriggerRecord,
@@ -17,12 +19,51 @@ from mindroom.reactive_triggers.models import (
     RoomMessageSourceSpec,
     TriggerTargetSpec,
 )
+from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE, thread_tag_state_key
+from tests.access_schema_support import joined_member_state_response
 
 if TYPE_CHECKING:
+    from unittest.mock import AsyncMock
+
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.models import DisabledReason
 
 _PUBLIC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+
+def refuse_resolved_tag_write(
+    client: AsyncMock,
+    room_id: str,
+    thread_id: str,
+    *,
+    requester: str,
+) -> None:
+    """Report a resolved thread and permission to write it, then refuse the actual Matrix PUT."""
+    key = thread_tag_state_key(thread_id, RESOLVED_THREAD_TAG)
+    record = {"set_by": requester, "set_at": "2026-11-22T12:00:00+00:00"}
+    users = {client.user_id: 50, requester: 50}
+    powers = {"state_default": 50, "users": users}
+    states = {(THREAD_TAGS_EVENT_TYPE, key): record, ("m.room.power_levels", ""): powers}
+
+    def read_state(
+        room_id: str,
+        event_type: str,
+        state_key: str = "",
+    ) -> nio.RoomGetStateEventResponse | nio.RoomGetStateEventError:
+        if event_type == "m.room.member":
+            return joined_member_state_response(room_id, event_type, state_key, joined_users=users)
+        return nio.RoomGetStateEventResponse(states[event_type, state_key], event_type, state_key, room_id)
+
+    client.room_get_state_event.side_effect = read_state
+    client.joined_members.return_value = nio.JoinedMembersResponse.from_dict(
+        {"joined": {user: {"display_name": user} for user in users}},
+        room_id,
+    )
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [{"type": THREAD_TAGS_EVENT_TYPE, "state_key": key, "content": record}],
+        room_id,
+    )
+    client.room_put_state.return_value = nio.RoomPutStateError("Refused by homeserver", status_code="M_FORBIDDEN")
 
 
 def reactive_room_trigger(

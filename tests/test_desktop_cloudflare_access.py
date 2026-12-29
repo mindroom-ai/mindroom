@@ -23,7 +23,7 @@ from mindroom.desktop.cloudflare_access import (
 )
 from mindroom.desktop.session import DesktopMatrixSession, _open_owned_session
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
-from tests.conftest import test_runtime_paths as make_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -146,7 +146,7 @@ async def test_nio_refreshes_access_header_for_each_transport_attempt(monkeypatc
             raise aiohttp.ClientConnectionError(message)
         return SimpleNamespace(status=200)
 
-    client.client_session = SimpleNamespace(request=request)  # type: ignore[assignment]
+    client.client_session = SimpleNamespace(closed=False, request=request)  # type: ignore[assignment]
     monkeypatch.setattr(client, "create_matrix_response", AsyncMock(return_value=object()))
     monkeypatch.setattr(client, "receive_response", AsyncMock())
 
@@ -186,7 +186,7 @@ async def test_desktop_device_client_prepares_access_header_before_first_request
         return SimpleNamespace(status=200)
 
     try:
-        owner.client.client_session = SimpleNamespace(request=request)  # type: ignore[assignment]
+        owner.client.client_session = SimpleNamespace(closed=False, request=request)  # type: ignore[assignment]
         monkeypatch.setattr(owner.client, "create_matrix_response", AsyncMock(return_value=object()))
         monkeypatch.setattr(owner.client, "receive_response", AsyncMock())
 

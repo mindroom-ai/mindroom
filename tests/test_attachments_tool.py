@@ -12,18 +12,22 @@ import stat
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import nio
 import pytest
 
-from mindroom.attachments.storage import load_attachment, register_local_attachment
+from mindroom.attachments.media import attachment_records_to_media
+from mindroom.attachments.storage import format_attachments_prompt, load_attachment, register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import SKIP_MENTIONS_KEY, resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelRequest, complete
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import TurnOutput
@@ -48,13 +52,11 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    delivered_matrix_event,
-    make_latest_thread_event_id_mock,
-    make_relation_lookup,
-    patch_send_file_outcome,
-)
+from tests.providers.family_support import FAMILIES, sends
+from tests.providers.golden_support import Wire, pipeline_provider
+from tests.providers.openai_family_support import openai_family_adapter
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
+from tests.support.delivery import delivered_matrix_event, make_latest_thread_event_id_mock, patch_send_file_outcome
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
@@ -465,6 +467,78 @@ async def test_get_attachment_view_rejects_unusable_images(tmp_path: Path, case:
     }
     assert expected[case] in payload["message"]
     assert not (tmp_path / "copy.png").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "filename", "mime_type", "wire_mime"),
+    [
+        pytest.param("audio", "sound.mp3", None, "audio/mpeg", id="audio"),
+        pytest.param("audio", "sound.m4a", "application/octet-stream", "audio/mp4", id="audio-generic"),
+        pytest.param("video", "clip.mp4", None, "video/mp4", id="video"),
+    ],
+)
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_native_attachment_has_same_id_and_bytes_after_model_delivery(
+    tmp_path: Path,
+    kind: Literal["audio", "video"],
+    filename: str,
+    mime_type: str | None,
+    wire_mime: str,
+    rejected: bool,
+) -> None:
+    """Native delivery and provider rejection both leave the original retained bytes accessible by ID."""
+    sample = tmp_path / filename
+    original = b"original media bytes"
+    sample.write_bytes(original)
+    record = register_local_attachment(tmp_path, sample, kind=kind, attachment_id="att_sample", mime_type=mime_type)
+    assert record is not None
+    assert record.mime_type == mime_type
+    assert record.local_path.suffix == ".bin"
+    audio, images, files, videos = attachment_records_to_media([record])
+    message = Message(
+        role="user",
+        content=format_attachments_prompt([record]),
+        audio=audio,
+        images=images,
+        files=files,
+        videos=videos,
+    )
+    family = FAMILIES["openai_responses" if kind == "audio" else "openai_chat"]
+    config = (
+        {**family.config, "id": "gpt-6.3-astra", "extra_kwargs": {}}
+        if kind == "audio"
+        else {"provider": "llama_cpp", "id": "glimmer"}
+    )
+    error = httpx.Response(400, json={"error": {"message": f"Could not decode {kind} format"}})
+    wire = Wire(*([error] if rejected else []), family.reply())
+    await complete(
+        pipeline_provider(openai_family_adapter(config, tmp_path, wire.respond)),
+        ModelRequest(messages=[message]),
+    )
+
+    assert f"data:{wire_mime};base64,{base64.b64encode(original).decode()}" in json.dumps(wire.body(0))
+    assert record.attachment_id in json.dumps(wire.body(0))
+    assert len(wire.requests) == (2 if rejected else 1)
+    if rejected:
+        assert not sends(wire.body(), original)
+        assert record.attachment_id in json.dumps(wire.body())
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tool = AttachmentTools(tool_output_workspace_root=workspace)
+    with tool_runtime_context(
+        _tool_context(
+            tmp_path,
+            attachment_ids=(record.attachment_id,),
+            process_env={"MINDROOM_UNSAFE_ALLOW_LOCAL_EXECUTION_TOOLS": "true"},
+        ),
+    ):
+        saved = json.loads(
+            await tool.attachment(action="get", attachment_id=record.attachment_id, mindroom_output_path=sample.name),
+        )
+    assert saved["attachment_id"] == record.attachment_id
+    assert (workspace / sample.name).read_bytes() == original
 
 
 @pytest.mark.asyncio

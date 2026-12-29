@@ -4,7 +4,7 @@ def main(args):
     wt = args["worktree"]
     dev = spawn("dev")
     reviewer = spawn("reviewer", model=args.get("review_model"),
-                     system="You review diffs. Reply APPROVE or list blocking problems.")
+                     system_prompt="You review diffs. Reply APPROVE or list blocking problems.")
     phase("Implement")
     dev.ask(f"Implement this in {wt} with tests, and commit:\n{args['task']}")
     round, limit = 0, 5

@@ -23,10 +23,10 @@ from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, run_from_row
 from mindroom.session_storage.legacy_scope_metadata import _flattened_history_metadata
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import persist_runs
 from tests.llm.agno_dict_helpers import upgraded_run_record
 from tests.session_storage.agno_layout import named_owner
 from tests.session_storage.goldens import GoldenStore, agno_loaded_session, golden_sessions, golden_stores, stored_rows
+from tests.support.sessions import persist_runs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -341,7 +341,6 @@ def test_linking_a_delivered_reply_rewrites_only_that_run(tmp_path: Path) -> Non
         session_id,
         run.run_id,
         {"matrix_response_event_id": "$reply"},
-        session=session,
     )
 
     after = _log_rows(conversation.path, store.names, session_id)
@@ -349,7 +348,6 @@ def test_linking_a_delivered_reply_rewrites_only_that_run(tmp_path: Path) -> Non
     linked = {**(run.metadata or {}), "matrix_response_event_id": "$reply"}
     assert after_run == {**before_run, "metadata": json.dumps(linked)}
     assert after == before
-    assert [linked_run.to_dict() for linked_run in session.runs] == [{**run.to_dict(), "metadata": linked}]
 
 
 def test_a_resumed_team_run_keeps_its_empty_member_list_and_waits_on_nothing(tmp_path: Path) -> None:

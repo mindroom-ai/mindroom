@@ -103,7 +103,7 @@ def test_check_plugin_validates_all_registration_surfaces_and_restores_state(tmp
     plugin_root = _valid_plugin(tmp_path / "plugin")
     original_tool_metadata = dict(builtin_tool_registry().entries)
     published = plugins_module._PUBLISHED
-    original_module_import_cache = plugin_imports._MODULE_IMPORT_CACHE.copy()
+    original_module_import_cache = plugin_imports.MODULE_IMPORT_CACHE.copy()
     original_synthetic_modules = {name for name in sys.modules if name.startswith("mindroom_plugin_")}
 
     result = check_plugin(plugin_root)
@@ -114,7 +114,7 @@ def test_check_plugin_validates_all_registration_surfaces_and_restores_state(tmp
     assert result.skill_directories == ("skills",)
     assert original_tool_metadata == dict(builtin_tool_registry().entries)
     assert plugins_module._PUBLISHED is published
-    assert original_module_import_cache == plugin_imports._MODULE_IMPORT_CACHE
+    assert original_module_import_cache == plugin_imports.MODULE_IMPORT_CACHE
     assert {name for name in sys.modules if name.startswith("mindroom_plugin_")} == original_synthetic_modules
 
 
@@ -172,6 +172,34 @@ def test_check_plugin_rejects_broken_module_import(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="package_that_does_not_exist"):
         check_plugin(plugin_root)
+
+
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        (None, "Plugin model module execution failed.*No such file"),
+        ("raise RuntimeError('broken module')\n", "broken module"),
+        ("def create_model_stage(settings): pass\n", "must define synchronous create_model_stage"),
+        ("def create_model_stage(settings, state_root): return settings['required']\n", None),
+    ],
+    ids=["missing", "broken", "invalid-factory", "valid-factory"],
+)
+def test_check_plugin_validates_model_stage_factory_without_calling_it(
+    tmp_path: Path,
+    source: str | None,
+    error: str | None,
+) -> None:
+    """Check the declared model module even when no stage is selected or configured."""
+    root = _write_plugin(
+        tmp_path / "plugin",
+        manifest={"name": "example-stage", "model_module": "stage.py"},
+        modules={"stage.py": source} if source is not None else None,
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            check_plugin(root)
+    else:
+        assert check_plugin(root).name == "example-stage"
 
 
 def test_check_plugin_accepts_skill_only_plugin_and_keeps_builtin_tools(tmp_path: Path) -> None:
@@ -461,6 +489,35 @@ def test_plugins_check_cli_prints_compatibility_as_json(tmp_path: Path) -> None:
             {"path": "tools.py", "line": 3, "name": "mindroom.tool_system.registration.register_tool_with_metadata"},
         ],
     }
+
+
+def test_plugins_check_strict_accepts_a_public_oauth_verifier(tmp_path: Path) -> None:
+    """Plugins can register a typed access verifier using just the documented API."""
+    plugin_root = _write_plugin(
+        tmp_path / "plugin",
+        manifest={"name": "destination-demo", "oauth_module": "oauth.py", "mindroom_plugin_api": "1.61"},
+        modules={
+            "oauth.py": (
+                "from mindroom.plugin_api import OAuthAccessVerificationContext, OAuthAccessVerificationResult, OAuthProvider\n"
+                "\n"
+                "async def verify(context: OAuthAccessVerificationContext) -> OAuthAccessVerificationResult:\n"
+                "    return OAuthAccessVerificationResult('ok' if context.access_token else 'reauth_required')\n"
+                "\n"
+                "def register_oauth_providers(settings, runtime_paths):\n"
+                "    return [OAuthProvider(\n"
+                "        id='destination_demo', display_name='Destination demo',\n"
+                "        authorization_url='https://example.com/authorize', token_url='https://example.com/token',\n"
+                "        scopes=('read',), credential_service='destination_demo_oauth', access_verifier=verify,\n"
+                "        client_config_services=('destination_demo_oauth_client',),\n"
+                "    )]\n"
+            ),
+        },
+    )
+
+    result = runner.invoke(app, ["plugins", "check", "--strict", "--json", str(plugin_root)])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["internal_imports"] == []
 
 
 def test_plugins_check_cli_prints_failure_as_json(tmp_path: Path) -> None:

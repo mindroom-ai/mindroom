@@ -28,6 +28,7 @@ from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
     THREAD_TAGS_EVENT_TYPE,
+    is_thread_tag_tombstone,
     parse_thread_tag_record,
     parse_thread_tag_state_key,
     snooze_until,
@@ -86,7 +87,7 @@ def _classify_thread_workflow(status: Mapping[str, Any], now: int) -> dict[str, 
 
 
 def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], ThreadTagRecord]:
-    """Read thread tags; per-tag events override or (`{}`) remove legacy tags."""
+    """Read thread tags; per-tag records and tombstones override legacy state."""
     legacy: dict[tuple[str, str], ThreadTagRecord] = {}
     per_tag: dict[tuple[str, str], ThreadTagRecord | None] = {}
     for event in events:
@@ -96,8 +97,7 @@ def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str]
         if event.get("type") != THREAD_TAGS_EVENT_TYPE or not isinstance(content, dict):
             continue
         if (key := parse_thread_tag_state_key(state_key)) is not None:
-            record = parse_thread_tag_record(key[1], content) if content else None
-            if record is not None or not content:
+            if (record := parse_thread_tag_record(key[1], content)) is not None or is_thread_tag_tombstone(content):
                 per_tag[key] = record
         elif isinstance(state_key, str) and isinstance(tags := content.get("tags"), dict):
             for tag, value in tags.items():
@@ -141,6 +141,14 @@ def _published_jobs(events: list[dict[str, Any]], bot_ids: Collection[str]) -> l
         and all(isinstance(job.get(field), str) for field in _JOB_FIELDS)
         and isinstance(job.get("thread_id"), str)
     ]
+
+
+def _add_thread_job_facts(facts: defaultdict[str, dict[str, Any]], jobs: list[dict[str, Any]]) -> None:
+    for job in jobs:
+        if job["status"] == "awaiting_approval":
+            facts[job["thread_id"]]["has_background_approval"] = True
+        elif job.get("service") is not True:
+            facts[job["thread_id"]]["has_background_job"] = True
 
 
 def _visible_active_room_triggers(
@@ -255,9 +263,7 @@ def room_thread_facts(
             facts[thread_id]["is_resolved"] = True
         elif tag == SNOOZED_THREAD_TAG and (until := snooze_until(record)) is not None:
             facts[thread_id]["snoozed_until_ts"] = int(until.timestamp() * 1000)
-    for job in _published_jobs(events, bot_ids):
-        waits = job["status"] == "awaiting_approval"
-        facts[job["thread_id"]]["has_background_approval" if waits else "has_background_job"] = True
+    _add_thread_job_facts(facts, _published_jobs(events, bot_ids))
     runs: defaultdict[str, list[int | None]] = defaultdict(list)
     for task in task_records(room_id, state, runtime_paths):
         workflow = task.workflow

@@ -216,7 +216,15 @@ def test_an_override_disables_even_an_exact_anchor() -> None:
         ("ollama", {"keep_alive": 60}, PromptCachePolicy.fixed(60)),
         ("ollama", {"keep_alive": 30, "request_params": {"keep_alive": "0s"}}, None),
         ("gemini", {"cache_system_prompt": False}, None),
-        ("codex", {"extra_body": {"prompt_cache_retention": "24h"}}, PromptCachePolicy.fixed(86400)),
+        (
+            "codex",
+            {"extra_body": {"prompt_cache_retention": "24h"}},
+            PromptCachePolicy(
+                warm_ttl_seconds=240,
+                cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds,
+                fixed_ttl=False,
+            ),
+        ),
         ("synthetic", {}, None),
     ],
 )
@@ -235,8 +243,8 @@ def test_configured_cache_policy(provider: str, extra: dict[str, object], expect
         (ModelConfig(provider="openai", id="gpt-6.2-sol"), ELASTIC_PROMPT_CACHE),
         (ModelConfig(provider="openrouter", id="google/gemini-4-neon"), ELASTIC_PROMPT_CACHE),
         (ModelConfig(provider="openrouter", id="openai/gpt-6.2-sol"), ELASTIC_PROMPT_CACHE),
-        (ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.5"), EXTENDED_PROMPT_CACHE),
-        (ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.5", api="responses"), ELASTIC_PROMPT_CACHE),
+        (ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.6"), EXTENDED_PROMPT_CACHE),
+        (ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.6", api="responses"), ELASTIC_PROMPT_CACHE),
     ],
 )
 def test_configured_model_family_cache_policy(config: ModelConfig, expected: PromptCachePolicy) -> None:
@@ -279,7 +287,11 @@ def test_configured_model_family_cache_policy(config: ModelConfig, expected: Pro
                     "extra_body": {"prompt_cache_retention": "24h"},
                 },
             },
-            FIXED_24H_PROMPT_CACHE,
+            PromptCachePolicy(
+                warm_ttl_seconds=240,
+                cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds,
+                fixed_ttl=False,
+            ),
         ),
         (
             "codex",
@@ -346,7 +358,7 @@ def test_cache_policy_uses_effective_wire_overrides(
     expected: PromptCachePolicy | None,
 ) -> None:
     """Only fields that reach the SDK govern policy; a minimum lifetime is not a fixed TTL."""
-    model = "anthropic/claude-sonnet-5.5" if provider == "openrouter" else "test-model"
+    model = "anthropic/claude-sonnet-5.6" if provider == "openrouter" else "test-model"
     config = ModelConfig(provider=provider, id=model, api=api, extra_kwargs=extra)
     assert configured_prompt_cache_policy(config) == expected
 

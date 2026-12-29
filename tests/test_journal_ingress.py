@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import threading
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
+from nio.durable import RecordKind, SyncRecord
 from structlog.testing import capture_logs
 
 from mindroom.constants import (
@@ -19,21 +21,7 @@ from mindroom.constants import (
     AGENT_AUTHORED_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_HAS_MEDIA_KEY,
-    ROUTE_PROMPT_FILE_KEY,
-    ROUTE_REVISION_KEY,
-    ROUTE_TEAM_OWNER_KEY,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -60,19 +48,42 @@ from mindroom.matrix.journal_ingress import (
     _event_kind,
     _inbound_event,
     _ingested_kind,
-    _projected_event,
     ingestion_timeline_views,
     parse_journal_event,
+)
+from mindroom.matrix.large_messages import prepare_large_message
+from mindroom.matrix.message_content import resolve_event_source_content
+from mindroom.matrix.projected_events import projected_event
+from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    ROUTE_EVENT_TYPE,
+    ROUTE_HAS_MEDIA_KEY,
+    ROUTE_PROMPT_FILE_KEY,
+    ROUTE_REVISION_KEY,
+    ROUTE_TEAM_OWNER_KEY,
+    ROUTE_VOICE_TRANSCRIPTS_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    TOOL_APPROVAL_CONTENT_KEY,
 )
 from mindroom.pending_event_worker import _BATCH_SIZE, _MAX_RETRY_DELAY_SECONDS, PendingEventWorker
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator, response_lifecycle_reservation_context
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY
 from tests.approval_card_helpers import resolve_card_event
 from tests.approval_continuation_helpers import claim_continuation
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, make_matrix_client_mock, parsed_route, request_envelope
 from tests.journal_helpers import admit_dispatch_event
-from tests.journal_membership_helpers import admit_room_membership, room_membership_admission
+from tests.journal_membership_helpers import admit_room_membership, ingestion_batch, room_membership_admission
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import parsed_route
+from tests.support.turn_inputs import request_envelope
 from tests.test_event_journal_store import CARD_SENDER, corrupt
 from tests.test_event_journal_store import TestApprovalContinuations as _ApprovalContinuations
 
@@ -131,7 +142,7 @@ async def admit_message(
     """Admit one actionable event with its projection, as sync admits a person's message."""
     await store.admit(
         _inbound_event(room_id, event, kind, EventClass.ACTIONABLE),
-        _projected_event(room_id, event, kind, self_sender=BOT),
+        projected_event(room_id, event),
     )
 
 
@@ -507,7 +518,6 @@ class TestAdmissionAdapter:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=event.source,
-            self_sender=BOT,
             provenance=provenance,
         )
 
@@ -537,7 +547,6 @@ class TestAdmissionAdapter:
             views = ingestion_timeline_views(
                 room_id=ROOM,
                 source=event.source,
-                self_sender=BOT,
                 provenance=nio.TimelineEventProvenance.RECOVERED,
             )
 
@@ -561,7 +570,6 @@ class TestAdmissionAdapter:
             views = ingestion_timeline_views(
                 room_id=ROOM,
                 source=source,
-                self_sender=BOT,
                 provenance=nio.TimelineEventProvenance.RECOVERED,
             )
 
@@ -582,7 +590,6 @@ class TestAdmissionAdapter:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
 
@@ -597,7 +604,6 @@ class TestAdmissionAdapter:
             ingestion_timeline_views(
                 room_id=ROOM,
                 source=source,
-                self_sender=BOT,
                 provenance=nio.TimelineEventProvenance.LIVE,
                 security_metadata={"decrypted": True, "verified": True} if decrypted else None,
                 sender_is_managed=lambda _: True,
@@ -622,6 +628,8 @@ class TestAdmissionAdapter:
             ("m.reaction", {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$root", "key": "👍"}}, None),
             ("m.room.member", {"membership": "join"}, EventKind.ROOM_LIFECYCLE),
             (CALL_MEMBER_EVENT_TYPE, {}, EventKind.RTC),
+            ("io.mindroom.agent_call", {}, EventKind.RTC),
+            ("m.room.join_rules", {"join_rule": "public"}, EventKind.RTC),
         ],
     )
     async def test_timeline_only_kinds_reject_state_but_membership_does_not(
@@ -634,7 +642,7 @@ class TestAdmissionAdapter:
         source = {
             "event_id": "$state",
             "type": event_type,
-            "state_key": BOT,
+            "state_key": "" if event_type == "m.room.join_rules" else BOT,
             "sender": BOT,
             "content": content,
             "origin_server_ts": 1,
@@ -642,7 +650,6 @@ class TestAdmissionAdapter:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.LIVE,
             sender_is_managed=lambda _: True,
         )
@@ -662,7 +669,6 @@ class TestAdmissionAdapter:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
 
@@ -697,7 +703,7 @@ class TestAdmissionAdapter:
         )
         assert isinstance(event, nio.Event)
 
-        projected = _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT)
+        projected = projected_event(ROOM, event)
 
         assert projected is not None
         assert projected.transaction_id == "tx-final"
@@ -714,13 +720,49 @@ class TestAdmissionAdapter:
             },
         )
         assert isinstance(event, nio.Event)
-        assert _projected_event(ROOM, event, EventKind.REACTION, self_sender=BOT) is None
+        assert projected_event(ROOM, event) is None
+
+    @pytest.mark.parametrize("shape", ["original", "edit", "marked-text"])
+    async def test_only_marked_notice_layers_stay_out_of_the_projection(self, shape: str) -> None:
+        """An approval card and its edits are context-only without becoming visible conversation history."""
+        content = {"msgtype": "m.text" if shape == "marked-text" else "m.notice", "body": "Review the arguments"}
+        if shape == "edit":
+            content = {
+                "msgtype": "m.text",
+                "body": "* Approved",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$card"},
+                "m.new_content": {**content, TOOL_APPROVAL_CONTENT_KEY: True},
+            }
+        else:
+            content[TOOL_APPROVAL_CONTENT_KEY] = True
+        source = {**text_event("$event").source, "content": content}
+        views = ingestion_timeline_views(room_id=ROOM, source=source, provenance=nio.TimelineEventProvenance.LIVE)
+
+        assert views is not None
+        inbound, projected = views
+        if shape == "marked-text":
+            assert inbound.event_class is EventClass.ACTIONABLE
+            assert projected is not None
+        else:
+            assert inbound.event_class is EventClass.CONTEXT_ONLY
+            assert projected is None
 
     async def test_a_redaction_projects_onto_its_target(self) -> None:
         """A redaction projects onto its target."""
-        projected = _projected_event(ROOM, redaction_event("$r", "$m"), EventKind.REDACTION, self_sender=BOT)
+        projected = projected_event(ROOM, redaction_event("$r", "$m"))
         assert projected is not None
         assert projected.redacts_event_id == "$m"
+
+    async def test_a_redaction_claiming_to_be_an_edit_is_only_a_deletion(self) -> None:
+        """A sender writes a redaction's content, so an edit relation there must not make it an edit."""
+        event = redaction_event("$r", "$m")
+        event.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": "$other"}
+
+        projected = projected_event(ROOM, event)
+
+        assert projected is not None
+        assert projected.redacts_event_id == "$m"
+        assert projected.replaces_event_id is None
 
     async def test_a_redaction_without_a_target_never_reaches_the_journal(self) -> None:
         """Nio's schema requires the target, so such an event is never parsed.
@@ -772,7 +814,6 @@ class TestAgentAuthoredMarker:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.LIVE,
             sender_is_managed=lambda sender: sender == MARKING_AGENT,
         )
@@ -973,6 +1014,88 @@ def sidecar_event(event_id: str, preview: str, mxc: str, *, ts: int = 5_000) -> 
     return event
 
 
+@pytest.mark.parametrize("sender", [ALICE, MARKING_AGENT], ids=["human", "managed"])
+@pytest.mark.parametrize("shape", ["text", "file-preview", "edit"])
+async def test_member_notifications_are_admitted_as_context(sender: str, shape: str) -> None:
+    """Neither sender identity nor transport shape changes the notification's dispatch opt-out."""
+    mentions = {"user_ids": [ALICE]}
+    content: dict[str, Any] = {
+        "msgtype": "m.text",
+        "body": "Build finished",
+        "m.mentions": mentions,
+        MEMBER_NOTIFICATION_CONTENT_KEY: True,
+    }
+    if shape == "file-preview":
+        content["body"] += "x" * 70_000
+        client = AsyncMock(spec=nio.AsyncClient)
+        client.user_id = sender
+        client.device_id = "DEVICE"
+        client.olm = None
+        client.upload.return_value = (nio.UploadResponse("mxc://server/notification"), None)
+        content = await prepare_large_message(client, ROOM, content, room_encrypted=False)
+        assert content["msgtype"] == "m.file"
+        assert content["m.mentions"] == mentions
+        assert content[MEMBER_NOTIFICATION_CONTENT_KEY] is True
+    elif shape == "edit":
+        content = {
+            "msgtype": "m.text",
+            "body": "* Build finished",
+            "m.new_content": content,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+        }
+
+    views = ingestion_timeline_views(
+        room_id=ROOM,
+        source=timeline_source("m.room.message", content, sender=sender),
+        provenance=nio.TimelineEventProvenance.LIVE,
+        sender_is_managed=lambda user_id: user_id == MARKING_AGENT,
+    )
+    assert views is not None
+    inbound, projected = views
+    assert inbound.kind is (EventKind.MEDIA if shape == "file-preview" else EventKind.MESSAGE)
+    assert inbound.event_class is EventClass.CONTEXT_ONLY
+    assert projected is not None
+
+
+@pytest.mark.parametrize("placement", ["top", "replacement", "conflicting-edit", "absent", "absent-edit"])
+async def test_member_notification_marker_belongs_to_wire_preview(placement: str) -> None:
+    """A downloaded sidecar can neither strip nor forge the marker, including on edits."""
+    wire = sidecar_event("$long", "Preview", "mxc://server/notification").source
+    preview = wire["content"]
+    payload: dict[str, Any] = {"msgtype": "m.text", "body": "Full notification"}
+    is_edit = placement in {"replacement", "conflicting-edit", "absent-edit"}
+    if is_edit:
+        wire["content"] = {
+            "msgtype": "m.text",
+            "body": "* Preview",
+            "m.new_content": preview,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+        }
+        payload["m.new_content"] = dict(payload)
+    if placement == "replacement":
+        preview[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+    elif placement in {"top", "conflicting-edit"}:
+        wire["content"][MEMBER_NOTIFICATION_CONTENT_KEY] = True
+        if placement == "conflicting-edit":
+            preview[MEMBER_NOTIFICATION_CONTENT_KEY] = False
+    else:
+        # The sidecar claims it's a notification, even though neither wire layer does.
+        payload[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+        if placement == "absent-edit":
+            payload["m.new_content"][MEMBER_NOTIFICATION_CONTENT_KEY] = True
+
+    with patch("mindroom.matrix.message_content.download_mxc_bytes", return_value=json.dumps(payload).encode()):
+        resolved = await resolve_event_source_content(wire, AsyncMock(spec=nio.AsyncClient))
+
+    content = resolved["content"]
+    assert content["body"] == "Full notification"
+    for layer in (content, content["m.new_content"]) if is_edit else (content,):
+        if placement.startswith("absent"):
+            assert MEMBER_NOTIFICATION_CONTENT_KEY not in layer
+        else:
+            assert layer[MEMBER_NOTIFICATION_CONTENT_KEY] is True
+
+
 class TestSidecarContent:
     """A message too large for one Matrix event never reaches a prompt truncated."""
 
@@ -995,7 +1118,7 @@ class TestSidecarContent:
         event = sidecar_event("$long", preview, "mxc://server/long-answer")
         await alice.admit(
             _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, event),
         )
 
         page = await alice.read_conversation(room_id=ROOM, thread_id=None, limit=10)
@@ -1018,7 +1141,7 @@ class TestSidecarContent:
         for event in (plain, sidecar):
             await alice.admit(
                 _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-                _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT),
+                projected_event(ROOM, event),
             )
 
         page = await alice.read_conversation(room_id=ROOM, thread_id=None, limit=10)
@@ -1040,7 +1163,7 @@ class TestSidecarContent:
         event = text_event("$long", whole, ts=5_000)
         await alice.admit(
             _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, event),
         )
 
         page = await alice.read_conversation(room_id=ROOM, thread_id=None, limit=10)
@@ -1066,7 +1189,7 @@ class TestEchoOrdering:
         echo = bot_event("$answer", "the answer")
         await alice.admit(
             _inbound_event(ROOM, echo, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, echo, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, echo),
         )
 
         page = await alice.read_conversation(room_id=ROOM, thread_id=None, limit=10)
@@ -1086,7 +1209,7 @@ class TestEchoOrdering:
         ):
             await alice.admit(
                 _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-                _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT),
+                projected_event(ROOM, event),
             )
 
         page = await alice.read_conversation(room_id=ROOM, thread_id=None, limit=10)
@@ -1114,7 +1237,7 @@ class TestEchoOrdering:
             *(
                 alice.admit(
                     _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-                    _projected_event(ROOM, event, EventKind.MESSAGE, self_sender=BOT),
+                    projected_event(ROOM, event),
                 )
                 for event in batch
             ),
@@ -1143,7 +1266,6 @@ class TestEchoOrdering:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=bot_event("$answer", "the answer").source,
-            self_sender=BOT,
             provenance=provenance,
         )
         assert views is not None
@@ -1164,12 +1286,12 @@ class TestEchoOrdering:
         recovered = bot_event("$answer", "the answer", ts=3_100)
         await alice.admit(
             _inbound_event(ROOM, recovered, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, recovered, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, recovered),
         )
         live = text_event("$follow_up", "and then?", ts=3_200)
         await alice.admit(
             _inbound_event(ROOM, live, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, live, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, live),
         )
 
         page = await alice.read_conversation(room_id=ROOM, thread_id=None, limit=10)
@@ -1196,15 +1318,12 @@ class TestStreamingProgressIsTransport:
 
     @staticmethod
     async def _admit_live(store: PrincipalStore, *events: nio.Event) -> None:
-        for event in events:
-            views = ingestion_timeline_views(
-                room_id=ROOM,
-                source=event.source,
-                self_sender=BOT,
-                provenance=nio.TimelineEventProvenance.LIVE,
-            )
-            assert views is not None
-            await store.admit(*views)
+        """Admit events as this bot's sync does, where the filter for its own progress edits runs."""
+        records = tuple(
+            SyncRecord(RecordKind.TIMELINE, ROOM, event.source, provenance=nio.TimelineEventProvenance.LIVE)
+            for event in events
+        )
+        await store.admit_ingestion_batch(await ingestion_batch(store, records, account_id=BOT))
 
     @staticmethod
     async def _one_visible(store: PrincipalStore) -> VisibleMessage:
@@ -1392,15 +1511,14 @@ class TestStreamingProgressIsTransport:
         assert visible.content["body"] == "the whole answer"
         assert page.refresh_pending == ()
 
-    async def test_a_skipped_progress_edit_is_still_an_admitted_event(
+    async def test_a_progress_edit_leaves_no_journal_row(
         self,
         alice: PrincipalStore,
     ) -> None:
-        """Skipping is a projection policy, not a refusal to accept the event.
+        """Sync settles this bot's own progress edit without journaling it, beside a placeholder it does journal.
 
-        Admission is what deduplicates a redelivered echo and what a restart
-        replays from. Dropping the event instead of only its projection would
-        make nio's redelivery of it look like something new.
+        A streamed answer costs one row for its placeholder and one for its
+        ending, not one for every edit between them.
         """
         await self._admit_live(
             alice,
@@ -1415,12 +1533,11 @@ class TestStreamingProgressIsTransport:
             ),
         )
 
-        # Admitted, and neither is work: a bot answering its own streaming
-        # frames is the loop the echo drop exists to prevent, refused here one
-        # layer earlier by admitting them as context.
+        # Neither is work: a bot answering its own streaming frames is the loop
+        # the echo drop exists to prevent, refused here one layer earlier.
         assert await alice.pending() == ()
         assert await alice.load_event(PLACEHOLDER_ID) is not None
-        assert await alice.load_event("$progress") is not None
+        assert await alice.load_event("$progress") is None
 
     async def test_the_placeholder_is_the_message_the_answer_lands_on(
         self,
@@ -1543,7 +1660,7 @@ class TestStreamingProgressIsTransport:
         self,
         alice: PrincipalStore,
     ) -> None:
-        """A notice-typed progress echo reaches this rule and is refused by it.
+        """A notice-typed progress echo is refused before it can be projected.
 
         This test used to assert the opposite, and the difference was a real
         bug. MindRoom sends in-progress updates as ``m.notice`` so they raise
@@ -1554,10 +1671,9 @@ class TestStreamingProgressIsTransport:
         original to reduce onto, and parked in `unresolved_edits`, which meant
         the live projection was missing every streamed answer this bot gave.
 
-        Admission now owns this bot's own stream frames, and the projection
-        policy is what drops the intermediate ones -- which is where that
-        decision belonged all along, rather than resting on a
-        notification-semantics choice made on the delivery side.
+        Admission now owns this bot's own stream frames, and a rule about their
+        status is what drops the intermediate ones, whatever their msgtype,
+        rather than a notification-semantics choice made on the delivery side.
         """
         await self._admit_live(
             alice,
@@ -1584,7 +1700,7 @@ class TestReplayFidelity:
         original = text_event("$m", "hello")
         await alice.admit(
             _inbound_event(ROOM, original, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, original, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, original),
         )
 
         stored = (await alice.pending())[0]
@@ -1608,7 +1724,7 @@ class TestReplayFidelity:
 
         await alice.admit(
             _inbound_event(ROOM, original, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(ROOM, original, EventKind.MESSAGE, self_sender=BOT),
+            projected_event(ROOM, original),
         )
         replayed = parse_journal_event((await alice.pending())[0])
 
@@ -1631,7 +1747,7 @@ class TestReplayFidelity:
         original = image_event("$img", "diagram.png")
         await alice.admit(
             _inbound_event(ROOM, original, EventKind.MEDIA, EventClass.ACTIONABLE),
-            _projected_event(ROOM, original, EventKind.MEDIA, self_sender=BOT),
+            projected_event(ROOM, original),
         )
 
         replayed = parse_journal_event((await alice.pending())[0])
@@ -1649,7 +1765,6 @@ class TestReplayFidelity:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=original.source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.RECOVERED,
         )
         assert views is not None
@@ -1684,7 +1799,7 @@ class TestReplayFidelity:
             kind = EventKind.MESSAGE if isinstance(source, nio.RoomMessageText) else EventKind.MEDIA
             await alice.admit(
                 _inbound_event(ROOM, source, kind, EventClass.ACTIONABLE),
-                _projected_event(ROOM, source, kind, self_sender=BOT),
+                projected_event(ROOM, source),
             )
 
         replayed = [parse_journal_event(stored) for stored in await alice.pending()]
@@ -4989,7 +5104,6 @@ class TestAdmittedWorkReachesItsCallback:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=event.source,
-            self_sender=BOT,
             provenance=provenance,
             sender_is_managed=lambda sender: sender == BOT,
         )
@@ -5167,11 +5281,12 @@ class TestAdmittedWorkReachesItsCallback:
         assert mismatches[0]["payload_type"] == "ReactionEvent"
         assert await alice.unsettled_event_ids() == frozenset()
 
-    async def test_live_call_event_reaches_its_durable_callback(self, alice: PrincipalStore) -> None:
+    @pytest.mark.parametrize("kind", [CALL_MEMBER_EVENT_TYPE, "m.room.join_rules"])
+    async def test_live_call_event_reaches_its_durable_callback(self, alice: PrincipalStore, kind: str) -> None:
         """A supported call event stays pending until its callback completes."""
-        handled: list[nio.UnknownEvent] = []
+        handled: list[nio.UnknownEvent | nio.RoomJoinRulesEvent] = []
 
-        async def on_call_event(_room: nio.MatrixRoom, event: nio.UnknownEvent) -> None:
+        async def on_call_event(_room: nio.MatrixRoom, event: nio.UnknownEvent | nio.RoomJoinRulesEvent) -> None:
             handled.append(event)
 
         dispatcher = self._dispatcher(alice, cast("Any", _noop_callback))
@@ -5183,14 +5298,13 @@ class TestAdmittedWorkReachesItsCallback:
             "event_id": "$call",
             "sender": ALICE,
             "origin_server_ts": 1,
-            "type": CALL_MEMBER_EVENT_TYPE,
-            "state_key": "_call",
-            "content": {},
+            "type": kind,
+            "state_key": "_call" if kind == CALL_MEMBER_EVENT_TYPE else "",
+            "content": {} if kind == CALL_MEMBER_EVENT_TYPE else {"join_rule": "public"},
         }
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None
@@ -5222,7 +5336,6 @@ class TestAdmittedWorkReachesItsCallback:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None
@@ -5262,7 +5375,7 @@ class TestScheduleTriggerDispatch:
         """Store one already-classified event for dispatcher-focused tests."""
         await store.admit(
             _inbound_event(ROOM, event, kind, event_class),
-            _projected_event(ROOM, event, kind, self_sender=BOT),
+            projected_event(ROOM, event),
         )
 
     async def test_schedule_trigger_dispatch_preserves_the_admitted_event(
@@ -5371,7 +5484,6 @@ class TestScheduleTriggerDispatch:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=event.source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.LIVE,
             sender_is_managed=lambda sender: sender == BOT,
         )
@@ -5497,7 +5609,6 @@ class TestRouteDispatch:
         views = ingestion_timeline_views(
             room_id=ROOM,
             source=event.source,
-            self_sender=BOT,
             provenance=nio.TimelineEventProvenance.LIVE,
             security_metadata=(
                 {"decrypted": True, "verified": False, "sender_key": "sender-key", "session_id": "session-id"}

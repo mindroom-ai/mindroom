@@ -38,7 +38,6 @@ from mindroom.response_turn import (
     TurnSinks,
     stream_response_turn,
 )
-from tests.conftest import patch_response_runner_module, unwrap_extracted_collaborator
 from tests.response_runner_helpers import (
     _bot,
     _noop_typing,
@@ -47,6 +46,8 @@ from tests.response_runner_helpers import (
     completed_outcome,
     stream_completion,
 )
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable
@@ -99,15 +100,6 @@ def _stream_turn(
             unexpected_error_text=str,
         ),
         sinks,
-        continuation=TurnContinuationRunState.initial(
-            prompt=ctx.prompt,
-            model_prompt=ctx.model_prompt,
-            current_timestamp_ms=ctx.current_timestamp_ms,
-            current_prompt_is_structured=ctx.current_prompt_is_structured,
-            current_event_id=None,
-            run_id=None,
-            continuation_model_prompt_tail="",
-        ),
     )
 
 
@@ -117,7 +109,7 @@ async def test_non_streaming_continuation_delivers_final_exactly_once_after_last
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     events: list[str] = []
-    attempts: list[str] = []
+    attempts: list[str | None] = []
     delivered: list[FinalDeliveryRequest] = []
 
     async def spy_deliver_final(_self: DeliveryGateway, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:
@@ -129,7 +121,7 @@ async def test_non_streaming_continuation_delivers_final_exactly_once_after_last
         _run: TurnRunState,
         continuation: TurnContinuationRunState,
     ) -> AsyncGenerator[str | AttemptResolved]:
-        attempts.append(continuation.active_prompt)
+        attempts.append(continuation.notice)
         events.append(f"attempt:{len(attempts)}")
         # No final delivery may happen before the last attempt settles.
         assert not delivered
@@ -174,9 +166,9 @@ async def test_non_streaming_continuation_delivers_final_exactly_once_after_last
     ):
         fate = await coordinator.generate_response(_plain_request(_target()))
 
-    assert attempts[0] == "hello"
+    assert attempts[0] is None
     assert len(attempts) == 2
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in attempts[1]
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in (attempts[1] or "")
     assert len(delivered) == 1
     assert delivered[0].response_text == "final answer"
     assert events == ["attempt:1", "attempt:2", "deliver_final"]
@@ -191,7 +183,7 @@ async def test_streaming_continuation_finalizes_exactly_once_after_last_attempt(
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     events: list[str] = []
-    attempts: list[str] = []
+    attempts: list[str | None] = []
     streamed_chunks: list[str] = []
     finalize_requests: list[FinalDeliveryRequest] = []
 
@@ -213,7 +205,7 @@ async def test_streaming_continuation_finalizes_exactly_once_after_last_attempt(
         _run: TurnRunState,
         continuation: TurnContinuationRunState,
     ) -> AsyncGenerator[str | AttemptResolved]:
-        attempts.append(continuation.active_prompt)
+        attempts.append(continuation.notice)
         events.append(f"attempt:{len(attempts)}")
         # No stream finalization may happen between attempts.
         assert not finalize_requests
@@ -259,9 +251,9 @@ async def test_streaming_continuation_finalizes_exactly_once_after_last_attempt(
     ):
         fate = await coordinator.generate_response(_plain_request(_target()))
 
-    assert attempts[0] == "hello"
+    assert attempts[0] is None
     assert len(attempts) == 2
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in attempts[1]
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in (attempts[1] or "")
     # The first attempt's terminal text is superseded by the rerun and never delivered.
     assert streamed_chunks == ["switching models… ", "final answer"]
     assert len(finalize_requests) == 1

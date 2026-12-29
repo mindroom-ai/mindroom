@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +14,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import patch
 
 import pytest
@@ -23,11 +24,13 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory._semantic_file_search as semantic_file_search
 import mindroom.memory.file_backend as file_backend_module
 import mindroom.memory.functions as memory_functions
+from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeRerankerConfig, RerankerConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import AgentMemorySearchConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.memory import MemoryTools
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.file_memory_knowledge import resolve_file_memory_knowledge
 from mindroom.knowledge.read_protocol import DISTANCE_KEY, SearchHit
@@ -44,7 +47,7 @@ from mindroom.memory.functions import list_all_agent_memories as public_list_all
 from mindroom.memory.functions import search_agent_memories as public_search_agent_memories
 from mindroom.memory.functions import store_conversation_memory as public_store_conversation_memory
 from mindroom.memory.functions import update_agent_memory as public_update_agent_memory
-from mindroom.memory.shared import MemoryNotFoundError
+from mindroom.memory.shared import FILE_MEMORY_ENTRY_PATTERN, MemoryNotFoundError
 from mindroom.prompt_templates import render_prompt_template
 from mindroom.prompts import PROMPT_DEFAULTS
 from mindroom.timing import timing_scope
@@ -52,15 +55,15 @@ from mindroom.token_counting.families import load_o200k
 from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
-    agent_state_root_path,
+    agent_scope_root_path,
     agent_workspace_root_path,
     private_instance_scope_root_path,
     resolve_worker_key,
 )
-from tests.conftest import bind_runtime_paths, runtime_paths_for
 from tests.fakes.knowledge import install_recording_refresh_scheduler
 from tests.knowledge_test_support import collection_meta
-from tests.memory_test_support import MockTeamConfig
+from tests.memory_test_support import MockTeamConfig, memory_context
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -624,28 +627,77 @@ async def test_file_backend_lists_unstructured_daily_memory_lines(storage_path: 
     ]
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- [id= raw id ]\t first   second \N{NO-BREAK SPACE}",
+        "- [id=foo] \t \n\n",
+        "- [id=foo]\n",
+        "- [id=foo]",
+        "- [id=foo]\n text \r next \n",
+        "- [id=foo] text \n next",
+        "  - [id=foo] indented  ",
+        "- [id=] empty id",
+        "- [id=foo] " + "x" * 7600 + "\t ",
+    ],
+)
+def test_file_memory_entry_pattern_preserves_legacy_captures(line: str) -> None:
+    legacy = re.compile(r"^- \[id=(?P<id>[^\]]+)\]\s*(?P<memory>.+?)\s*$")
+    # The backend strips its lines, but the team-memory migration does not.
+    for snippet in (line, line.strip()):
+        expected = legacy.match(snippet)
+        actual = FILE_MEMORY_ENTRY_PATTERN.match(snippet)
+        assert ((actual.regs, actual.groupdict()) if actual else None) == (
+            (expected.regs, expected.groupdict()) if expected else None
+        )
+
+
 @pytest.mark.asyncio
-async def test_file_backend_deduplicates_unstructured_lines_with_internal_whitespace(
+@pytest.mark.parametrize("limit", [2, 3, 100])
+async def test_file_backend_lists_in_one_off_loop_scan(
     storage_path: Path,
     config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
 ) -> None:
-
-    await add_agent_memory("Bas prefers repo-grounded answers.", "general", config)
-
     workspace = agent_workspace_root_path(storage_path, "general")
-    daily_file = workspace / "memory" / "2026-06-13.md"
-    daily_file.parent.mkdir(parents=True, exist_ok=True)
-    daily_file.write_text(
-        "Bas   prefers\trepo-grounded   answers.\nUnique raw note.\n",
+    daily = workspace / "memory"
+    daily.mkdir(parents=True)
+    (workspace / "MEMORY.md").write_text("Curated text\n  - [id=one] Same fact\n", encoding="utf-8")
+    (daily / "a.md").write_text(" SAME\tFACT \nFirst raw note\n\n# Heading\n", encoding="utf-8")
+    (daily / "b.md").write_text(
+        "first  RAW note\n- [id=two] Same fact\n- [id= ] ignored\n- [id=empty]  \nSecond raw note\n",
         encoding="utf-8",
     )
+    loop_thread = threading.get_ident()
+    reader = file_backend_module.read_scope_memory_files
+    normalize = file_backend_module._normalize_memory_text_for_dedup
+    reads: list[int] = []
+    dedup_threads: list[int] = []
 
-    results = await list_all_agent_memories("general", config)
+    def read(root: Path) -> list[file_backend_module._ScopeMemoryFile]:
+        reads.append(threading.get_ident())
+        return reader(root)
 
-    assert [result["memory"] for result in results] == [
-        "Bas prefers repo-grounded answers.",
-        "Unique raw note.",
-    ]
+    def normalize_off_loop(text: str) -> str:
+        dedup_threads.append(threading.get_ident())
+        return normalize(text)
+
+    monkeypatch.setattr(file_backend_module, "read_scope_memory_files", read)
+    monkeypatch.setattr(file_backend_module, "_normalize_memory_text_for_dedup", normalize_off_loop)
+
+    results = await list_all_agent_memories("general", config, limit=limit)
+
+    assert [(result["id"], result["memory"], result["metadata"]) for result in results] == [
+        ("one", "Same fact", {"source_file": "MEMORY.md", "line": 2}),
+        ("two", "Same fact", {"source_file": "memory/b.md", "line": 2}),
+        ("file:memory/a.md:2", "First raw note", {"source_file": "memory/a.md", "line": 2}),
+        ("file:memory/b.md:4", "- [id=empty]", {"source_file": "memory/b.md", "line": 4}),
+        ("file:memory/b.md:5", "Second raw note", {"source_file": "memory/b.md", "line": 5}),
+    ][:limit]
+    assert len(reads) == 1
+    assert reads[0] != loop_thread
+    assert dedup_threads == [reads[0]] * {2: 0, 3: 4, 100: 7}[limit]
 
 
 @pytest.mark.asyncio
@@ -1621,7 +1673,7 @@ async def test_file_backend_team_conversation_memory_lives_once_in_the_team_stor
     team_text = _team_memory_file(storage_path, "team_calculator+general").read_text(encoding="utf-8")
     assert team_text.count("Alice-authored shared team memory") == 1
     for member in ("general", "calculator"):
-        assert not (agent_state_root_path(storage_path, member) / "memory_files").exists()
+        assert not (agent_scope_root_path(storage_path / "agent_state", member) / "memory_files").exists()
         assert not (agent_workspace_root_path(storage_path, member) / "MEMORY.md").exists()
 
 
@@ -2049,6 +2101,46 @@ async def test_file_backend_conversation_keeps_its_entrypoint_whose_first_line_i
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("préfère café", {"L'utilisateur préfère le café noir"}),
+        ("Москве", {"Пользователь живёт в Москве"}),
+        ("東京", {"ユーザーは東京に住んでいる"}),
+        ("dark mode", {"User prefers dark mode"}),
+        ("cafe\u0301", {"L'utilisateur préfère le café noir"}),
+        ("thé", {"Le the\u0301 vert"}),
+        ("हिन्दी", {"हिन्दी में नोट"}),
+        ("عَرَبِيّ", {"نَصّ عَرَبِيّ"}),
+        ("Pythonについて", {"Python runner_2"}),
+        ("東京runner_2", {"ユーザーは東京に住んでいる", "Python runner_2"}),
+        ("runner_2東京", {"ユーザーは東京に住んでいる", "Python runner_2"}),
+        ("☕\ufe0frunner_2", {"Python runner_2"}),
+    ],
+)
+async def test_file_backend_keyword_search_matches_non_ascii_words(
+    config: Config,
+    query: str,
+    expected: set[str],
+) -> None:
+    """Keyword search splits the query into whole Unicode words, so accented and non-Latin words find their memory."""
+    for content in (
+        "User prefers dark mode",
+        "L'utilisateur préfère le café noir",
+        "Пользователь живёт в Москве",
+        "ユーザーは東京に住んでいる",
+        "Cafeteria runner",
+        "Le the\u0301 vert",
+        "हिन्दी में नोट",
+        "نَصّ عَرَبِيّ",
+        "Python runner_2",
+    ):
+        await add_agent_memory(content, "general", config)
+
+    assert {result["memory"] for result in await search_agent_memories(query, "general", config)} == expected
+
+
+@pytest.mark.asyncio
 async def test_file_backend_search_skips_structured_line_duplicates(storage_path: Path, config: Config) -> None:
 
     await add_agent_memory("Project owner is Bas", "general", config)
@@ -2088,6 +2180,90 @@ async def test_file_backend_memory_crud_and_scope(config: Config) -> None:
     assert await get_agent_memory(private_id, "calculator", config) is None
     with pytest.raises(ValueError, match=f"No memory found with id={private_id}"):
         await update_agent_memory(private_id, "Tampered", "calculator", config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("daily", [False, True], ids=["entrypoint", "daily"])
+@pytest.mark.parametrize("action", ["update", "delete"])
+async def test_file_backend_keeps_acknowledged_append_during_edit(
+    action: Literal["update", "delete"],
+    daily: bool,
+    storage_path: Path,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An edit of one snapshot must not replace away another caller's appended fact."""
+    config.memory.search.mode = "keyword"
+    runtime_paths = runtime_paths_for(config)
+    editor = MemoryTools("general", config, runtime_paths)
+    writer = MemoryTools("general", config, runtime_paths)
+    workspace = agent_workspace_root_path(storage_path, "general")
+    target = workspace / ("memory/2026-06-13.md" if daily else "MEMORY.md")
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        "Old note.\nKeep this note.\n" if daily else "# Memory\n\n- [id=m_old] Old note.\n",
+        encoding="utf-8",
+    )
+    memory_id = "file:memory/2026-06-13.md:1" if daily else "m_old"
+
+    rewrite_ready = threading.Event()
+    resume_rewrite = threading.Event()
+    append_started = threading.Event()
+    append_line = file_backend_module._append_scope_markdown_line
+
+    def pause_publish(directory_fd: int, filename: str, payload: bytes, *, file_mode: int | None) -> None:
+        rewrite_ready.set()
+        assert resume_rewrite.wait(10), "test did not release the edit"
+        atomic_write_bytes_at(directory_fd, filename, payload, file_mode=file_mode)
+
+    def observe_append(scope_path: Path, relative_path: Path, line: str, *, initial_text: bytes) -> None:
+        if scope_path == workspace:
+            append_started.set()
+        append_line(scope_path, relative_path, line, initial_text=initial_text)
+
+    async def append_fact() -> str:
+        if daily:
+            result = await asyncio.to_thread(append_agent_daily_memory, "New fact.", "general", config)
+            assert result["metadata"]["source_file"] == target.relative_to(workspace).as_posix()
+            return result["memory"]
+        return await writer.memory("add", content="New fact.")
+
+    monkeypatch.setattr(file_backend_module, "atomic_write_bytes_at", pause_publish)
+    monkeypatch.setattr(file_backend_module, "_append_scope_markdown_line", observe_append)
+    with patch.object(file_backend_module, "datetime") as clock:
+        clock.now.return_value = datetime(2026, 6, 13, 12, tzinfo=UTC)
+        async with asyncio.TaskGroup() as tasks:
+            edit = tasks.create_task(
+                editor.memory(action, memory_id=memory_id, content="Corrected note." if action == "update" else None),
+            )
+            try:
+                assert await asyncio.to_thread(rewrite_ready.wait, 5), "edit did not reach publication"
+                append = tasks.create_task(append_fact())
+                assert await asyncio.to_thread(append_started.wait, 5), "append did not reach the writer"
+                assert (
+                    await asyncio.wait_for(
+                        MemoryTools("calculator", config, runtime_paths).memory("add", content="Independent fact."),
+                        5,
+                    )
+                    == "Memorized: Independent fact."
+                )
+                # An unlocked append can acknowledge while the stale replacement is paused.
+                await asyncio.wait({append}, timeout=0.5)
+            finally:
+                resume_rewrite.set()
+
+    assert edit.result() == (
+        f"Updated memory [id={memory_id}]: Corrected note."
+        if action == "update"
+        else f"Deleted memory [id={memory_id}]"
+    )
+    assert append.result() == ("New fact." if daily else "Memorized: New fact.")
+    reopened = MemoryTools("general", config, runtime_paths)
+    assert "New fact." in await reopened.memory("list"), "an acknowledged append disappeared"
+    if action == "update":
+        assert await reopened.memory("get", memory_id=memory_id) == f"[id={memory_id}] Corrected note."
+    else:
+        assert await reopened.memory("get", memory_id=memory_id) == f"No memory found with id={memory_id}"
 
 
 @pytest.mark.asyncio
@@ -2183,6 +2359,13 @@ async def test_file_backend_rejects_unstructured_entrypoint_path_ids(
         await delete_agent_memory("file:MEMORY.md:3", "general", config)
 
     assert memory_file.read_text(encoding="utf-8") == original_content
+
+
+@pytest.mark.asyncio
+async def test_file_backend_ignores_empty_conversation(config: Config) -> None:
+    """A direct provider call with no messages stores nothing."""
+    await FileMemoryBackend().store_conversation(memory_context(config, "general", "store_conversation"), [])
+    assert await list_all_agent_memories("general", config) == []
 
 
 @pytest.mark.asyncio
@@ -2489,6 +2672,42 @@ async def test_file_backend_append_writes_header_and_separator(storage_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_file_backend_concurrent_first_appends_share_one_header(
+    storage_path: Path,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config.memory.search.mode = "keyword"
+    payload_ready = threading.Event()
+    resume_append = threading.Event()
+    build_payload = file_backend_module._appended_payload
+
+    def pause_first_payload(descriptor: int, file_stat: os.stat_result, line: str, *, initial_text: bytes) -> bytes:
+        payload = build_payload(descriptor, file_stat, line, initial_text=initial_text)
+        if line.endswith("First fact."):
+            payload_ready.set()
+            assert resume_append.wait(10), "test did not release the first append"
+        return payload
+
+    monkeypatch.setattr(file_backend_module, "_appended_payload", pause_first_payload)
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(add_agent_memory("First fact.", "general", config))
+        try:
+            assert await asyncio.to_thread(payload_ready.wait, 5)
+            second = tasks.create_task(add_agent_memory("Second fact.", "general", config))
+            await asyncio.wait({second}, timeout=0.5)
+        finally:
+            resume_append.set()
+
+    entrypoint = agent_workspace_root_path(storage_path, "general") / "MEMORY.md"
+    assert entrypoint.read_text(encoding="utf-8").count("# Memory\n") == 1
+    assert {item["memory"] for item in await list_all_agent_memories("general", config)} == {
+        "First fact.",
+        "Second fact.",
+    }
+
+
+@pytest.mark.asyncio
 async def test_file_backend_rewrite_keeps_file_permissions(storage_path: Path, config: Config) -> None:
 
     workspace = agent_workspace_root_path(storage_path, "general")
@@ -2595,7 +2814,7 @@ async def test_agent_and_team_matches_rank_together_within_the_limit(config: Con
 async def test_file_backend_refuses_an_agent_without_file_memory(config: Config) -> None:
     """Only an agent on file memory gets a file-memory root, the one this backend reads and writes."""
     config.agents["general"].memory_backend = "mem0"
-    backend = FileMemoryBackend(runtime_paths=runtime_paths_for(config))
+    backend = FileMemoryBackend()
 
     with pytest.raises(ValueError, match="did not resolve a file-memory root"):
-        await backend.list_all("general", config, limit=5)
+        await backend.list_all(memory_context(config, "general", "list_all"), limit=5)

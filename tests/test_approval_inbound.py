@@ -13,13 +13,13 @@ from mindroom.approval.manager import ApprovalActionResult
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.main import Config
 from mindroom.logging_config import get_logger
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.approval.tool_approval import MatrixApprovalAction
+    from mindroom.approval.card_actions import MatrixApprovalAction
 
 
 def _response(content: object, **source: object) -> nio.UnknownEvent:

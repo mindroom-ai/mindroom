@@ -1,29 +1,31 @@
-"""Tool-call approval rule evaluation and public approval API."""
+"""Apply tool approval policy to runtime calls, their aliases, and approval scripts."""
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import inspect
-import json
 import threading
 from collections.abc import Buffer, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
-from mindroom.approval import manager as approval_manager
+from mindroom.approval import policy
 from mindroom.approval.auto_approve_windows import auto_approve_expires_at
-from mindroom.approval.manager import (
-    ApprovalActionResult,
-)
-from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.approval.placement import approval_arguments, approval_card_arguments
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import RuntimePaths, resolve_config_relative_path
 from mindroom.logging_config import get_logger
+from mindroom.mcp.config import normalize_mcp_tool_name_filter, resolved_mcp_tool_prefix
+from mindroom.mcp.toolkit import require_mcp_server_manager
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
-from mindroom.tool_approval_grants import grant_operation
+from mindroom.tool_approval_grants import grant_operation, requires_exact_worker_approval
 from mindroom.tool_system.approval_exemptions import tool_call_is_approval_exempt
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.filters import tool_name_allowed
+from mindroom.tool_system.runtime_context import current_execution_identity
+from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target, build_requester_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -31,32 +33,28 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from mindroom.config.main import Config
+    from mindroom.config.resolution import ResolvedAgent
     from mindroom.tool_system.declarations import ApprovalAlias
     from mindroom.tool_system.registry import ToolRegistry
+    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = [
     "NO_APPROVER_REASON",
     "BackgroundScriptToolOrigin",
-    "MatrixApprovalAction",
     "ToolApprovalDecision",
     "ToolApprovalScriptError",
     "approval_policy_names",
+    "clear_approval_script_cache",
     "effective_tool_approval_policy",
     "evaluate_tool_approval",
-    "handle_matrix_approval_action",
     "human_gate",
-    "is_process_active_approval_card",
     "resolve_tool_approval_approver",
     "scheduled_call_offers_any_arguments",
-    "shutdown_approval_runtime",
     "tool_may_require_approval",
     "toolkit_approval_alias",
 ]
 
 NO_APPROVER_REASON = "No approval recipient is configured; the tool was denied safely."
-# The terminal card edit carries the reason twice, and nio encrypts it as ASCII-escaped JSON that base64 grows by 4/3.
-# Escaping turns one emoji into 12 bytes, so the reply is bounded by escaped size to keep the edit below the event limit.
-_MAX_RESOLUTION_REASON_JSON_BYTES = 2000
 _SCRIPT_CACHE: dict[tuple[str, int], ModuleType] = {}
 _SCRIPT_CACHE_LOCK = threading.Lock()
 logger = get_logger(__name__)
@@ -85,20 +83,10 @@ class ToolApprovalDecision:
     reason: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class MatrixApprovalAction:
-    """One Matrix approval action emitted by a reaction, reply, or custom event."""
-
-    room_id: str
-    sender_id: str
-    card_event_id: str | None
-    status: Literal["approved", "denied"] | None
-    reason: str | None
-    auto_approve_seconds: int | None = None
-    action: Literal["revoke_auto_approval"] | None = None
-    grant_id: str | None = None
-    current_binding: str | None = None
-    scheduled_scope: str | None = None
+def clear_approval_script_cache() -> None:
+    """Discard script state when the approval runtime shuts down."""
+    with _SCRIPT_CACHE_LOCK:
+        _SCRIPT_CACHE.clear()
 
 
 def _load_script_module(
@@ -140,78 +128,87 @@ def _load_script_module(
     return module, resolved_path
 
 
-# The approved-egress switch's tool asks before each network grant unless an authored rule already requires approval.
-_APPROVED_EGRESS_RULE = ApprovalRuleConfig(match="request_network_access", action="require_approval")
+def _mcp_approval_worker_target(
+    agent: ResolvedAgent,
+    agent_name: str,
+    runtime_paths: RuntimePaths,
+    requester_id: str | None,
+) -> ResolvedWorkerTarget | None:
+    identity = current_execution_identity()
+    if identity is None:
+        if requester_id is None and (context := get_tool_runtime_context()) is not None:
+            requester_id = context.requester_id
+        identity = build_requester_execution_identity(
+            agent_name=agent_name,
+            runtime_paths=runtime_paths,
+            requester_id=requester_id,
+        )
+    try:
+        return build_agent_toolkit_worker_target(
+            agent.policy.effective_execution_scope,
+            agent_name,
+            is_private=agent.policy.is_private,
+            execution_identity=identity,
+            runtime_paths=runtime_paths,
+        )
+    except ValueError:
+        return None
 
 
-def _requires_default_workdir(tool_name: str, rule: ApprovalRuleConfig) -> bool:
-    """Treat command allowlists as scoped to the default cwd unless they name a workdir matcher."""
-    return (
-        tool_name == SHELL_FUNCTION
-        and rule.action == "auto_approve"
-        and rule.arguments is not None
-        and "args" in rule.arguments
-        and "workdir" not in rule.arguments
+def _mcp_tool_allowed(agent: ResolvedAgent | None, owner: str, remote_name: str) -> bool:
+    overrides = next(
+        (entry.tool_config_overrides for entry in (agent.tools.authored if agent else ()) if entry.name == owner),
+        {},
+    )
+    return tool_name_allowed(
+        remote_name,
+        include=normalize_mcp_tool_name_filter(cast("list[str] | str | None", overrides.get("include_tools"))),
+        exclude=normalize_mcp_tool_name_filter(cast("list[str] | str | None", overrides.get("exclude_tools"))),
     )
 
 
-def _candidate_rules(
+async def _is_mcp_read_only(
     config: Config,
+    runtime_paths: RuntimePaths,
     tool_name: str,
+    arguments: Mapping[str, Any],
+    agent_name: str,
     *,
-    agent_name: str | None = None,
-    fixed_arguments: Mapping[str, Any] | None = None,
-) -> tuple[tuple[ApprovalRuleConfig, ...], bool]:
-    """Return ordered rules that could match ``tool_name`` (and ``agent_name`` / ``fixed_arguments``) and whether default is reachable."""
-    applicable: list[ApprovalRuleConfig] = []
-    for rule in config.tool_approval.rules:
-        if not rule.matches_tool(tool_name):
-            continue
-        if agent_name is not None and not rule.matches_agent(agent_name):
-            continue
-        if fixed_arguments is not None:
-            arg_match = rule.fixed_arguments_match(fixed_arguments)
-            if arg_match == "no":
-                continue
-            arguments_unconditional = arg_match == "full"
-            if _requires_default_workdir(tool_name, rule):
-                if fixed_arguments.get("workdir") is not None:
-                    continue
-                arguments_unconditional &= "workdir" in fixed_arguments
-        else:
-            arguments_unconditional = rule.arguments is None
-        applicable.append(rule)
-        if arguments_unconditional and (agent_name is not None or rule.agents is None):
-            return tuple(applicable), False
-    return tuple(applicable), True
+    requester_id: str | None,
+    toolkit_name: str | None,
+) -> bool:
+    if toolkit_name is None and (call := current_tool_call()) is not None and call.function.name == tool_name:
+        toolkit_name = call.function.registered_toolkit
+    if toolkit_name is None or not toolkit_name.startswith("mcp_"):
+        return False
+    server_id = toolkit_name.removeprefix("mcp_")
+    server = config.mcp_servers.get(server_id)
+    if server is None or not server.enabled or (manager := require_mcp_server_manager()) is None:
+        return False
 
+    prefix = resolved_mcp_tool_prefix(server_id, server)
+    if server.auth is not None and tool_name == f"{prefix}_call_tool":
+        remote_name = arguments.get("tool_name")
+        if not isinstance(remote_name, str):
+            return False
+        tool_name = f"{prefix}_{remote_name}"
 
-def _matching_tool_approval_rule(
-    config: Config,
-    tool_name: str,
-    *,
-    agent_name: str | None = None,
-    arguments: Mapping[str, Any] | None = None,
-) -> ApprovalRuleConfig | None:
-    overrides_workdir = arguments is not None and arguments.get("workdir") is not None
-    rule = next(
-        (
-            candidate
-            for candidate in config.tool_approval.rules
-            if candidate.matches_tool(tool_name)
-            and (candidate.agents is None or (agent_name is not None and candidate.matches_agent(agent_name)))
-            and not (overrides_workdir and _requires_default_workdir(tool_name, candidate))
-            and (candidate.arguments is None or (arguments is not None and candidate.matches_arguments(arguments)))
-        ),
-        None,
-    )
-    if (
-        config.approved_egress_enabled
-        and _APPROVED_EGRESS_RULE.matches_tool(tool_name)
-        and (rule is None or rule.action != "require_approval")
+    agent = config.resolve_agent(agent_name) if agent_name in config.agents else None
+    worker_target = None
+    if server.auth is not None and (
+        agent is None
+        or (worker_target := _mcp_approval_worker_target(agent, agent_name, runtime_paths, requester_id)) is None
     ):
-        return _APPROVED_EGRESS_RULE
-    return rule
+        return False
+    catalog = await manager.trusted_catalog_for_approval(server_id, expected_config=config, worker_target=worker_target)
+    if catalog is None:
+        return False
+    return any(
+        tool.function_name == tool_name
+        and tool.read_only_hint is True
+        and _mcp_tool_allowed(agent, toolkit_name, tool.remote_name)
+        for tool in catalog.tools
+    )
 
 
 def effective_tool_approval_policy(
@@ -221,51 +218,12 @@ def effective_tool_approval_policy(
     agent_name: str | None = None,
 ) -> tuple[tuple[str, ...], str | None, bool]:
     """Return the canonical approval policy affecting ``tool_name`` (and ``agent_name`` when given)."""
-    applicable, reaches_default = _candidate_rules(config, tool_name, agent_name=agent_name)
-    canonical_rules = tuple(json.dumps(rule.model_dump(), sort_keys=True, separators=(",", ":")) for rule in applicable)
-    return (
-        canonical_rules,
-        config.tool_approval.default if reaches_default else None,
-        config.approved_egress_enabled and _APPROVED_EGRESS_RULE.matches_tool(tool_name),
-    )
-
-
-def _rule_outcome(config: Config, rule: ApprovalRuleConfig | None) -> tuple[bool, float]:
-    """Return whether ``rule``, or the default when no rule matches, may ask about a call, and how long its card stays open."""
-    may_ask = config.tool_approval.default == "require_approval" if rule is None else rule.action != "auto_approve"
-    timeout_days = config.tool_approval.timeout_days if rule is None or rule.timeout_days is None else rule.timeout_days
-    return may_ask, timeout_days * 24 * 60 * 60
-
-
-def _rules_may_ask(
-    config: Config,
-    tool_name: str,
-    *,
-    agent_name: str | None = None,
-    fixed_arguments: Mapping[str, Any] | None = None,
-) -> tuple[bool, float]:
-    """Return whether the rules matching ``tool_name`` may ask about a call of it, and how long its card stays open."""
-    applicable, reaches_default = _candidate_rules(
-        config,
+    return policy.effective_policy(
+        config.tool_approval,
         tool_name,
+        approved_egress_enabled=config.approved_egress_enabled,
         agent_name=agent_name,
-        fixed_arguments=fixed_arguments,
     )
-    default_timeout = config.tool_approval.timeout_days
-    if config.approved_egress_enabled and _APPROVED_EGRESS_RULE.matches_tool(tool_name):
-        asking_timeouts = [
-            (rule.timeout_days or default_timeout) if rule.action == "require_approval" else default_timeout
-            for rule in applicable
-        ]
-        if reaches_default:
-            asking_timeouts.append(default_timeout)
-    else:
-        asking_timeouts = [rule.timeout_days or default_timeout for rule in applicable if rule.action != "auto_approve"]
-        if reaches_default and config.tool_approval.default == "require_approval":
-            asking_timeouts.append(default_timeout)
-    if not asking_timeouts:
-        return False, default_timeout * 24 * 60 * 60
-    return True, min(asking_timeouts) * 24 * 60 * 60
 
 
 def tool_may_require_approval(
@@ -280,9 +238,13 @@ def tool_may_require_approval(
 
     A function with an approval ``alias`` must also when the function it is judged as must.
     """
-    return _rules_may_ask(config, tool_name, agent_name=agent_name, fixed_arguments=fixed_arguments)[0] or (
-        alias is not None and _rules_may_ask(config, alias.judged_as, agent_name=agent_name)[0]
+    may_ask = partial(
+        policy.rules_may_ask,
+        config.tool_approval,
+        approved_egress_enabled=config.approved_egress_enabled,
+        agent_name=agent_name,
     )
+    return may_ask(tool_name, fixed_arguments=fixed_arguments)[0] or (alias is not None and may_ask(alias.judged_as)[0])
 
 
 def toolkit_approval_alias(
@@ -364,24 +326,74 @@ async def evaluate_tool_approval(
     arguments: dict[str, Any],
     agent_name: str,
     alias: ApprovalAlias | None,
+    *,
+    default_timeout_seconds: float | None = None,
+    requester_id: str | None = None,
+    toolkit_name: str | None = None,
+    arguments_projected: bool = False,
 ) -> tuple[bool, float]:
     """Return the approval decision for one tool call, and how long its card stays open.
 
     A call of a function with an approval ``alias`` also needs approval when a call of the function it is judged as,
     one its ``judge`` names, would under that function's own rules; when its arguments cannot tell, whenever those
-    rules may ask.
+    rules may ask. ``default_timeout_seconds`` overrides the wait only where a rule does not set its own.
+    MCP hints require a registered toolkit owner, supplied via ``toolkit_name`` or the matching active call.
+    A function name alone never establishes MCP ownership.
     """
-    requires_approval, timeout_seconds = await _evaluate_rules(config, runtime_paths, tool_name, arguments, agent_name)
+    default_timeout = (
+        config.tool_approval.timeout_days * 86400 if default_timeout_seconds is None else default_timeout_seconds
+    )
+    if not arguments_projected:
+        arguments = approval_arguments(
+            tool_name,
+            arguments,
+            runtime_paths,
+            toolkit_name=toolkit_name,
+            agent_name=agent_name,
+        )
+    requires_approval, timeout_seconds = await _evaluate_rules(
+        config,
+        runtime_paths,
+        tool_name,
+        arguments,
+        agent_name,
+        default_timeout=default_timeout,
+        toolkit_name=toolkit_name,
+        resolve_mcp_read_only=partial(
+            _is_mcp_read_only,
+            config,
+            runtime_paths,
+            tool_name,
+            arguments,
+            agent_name,
+            requester_id=requester_id,
+            toolkit_name=toolkit_name,
+        ),
+    )
     if requires_approval or alias is None:
         return requires_approval, timeout_seconds
-    judged_may_ask, judged_timeout_seconds = _rules_may_ask(config, alias.judged_as, agent_name=agent_name)
+    judged_may_ask, judged_timeout_seconds = policy.rules_may_ask(
+        config.tool_approval,
+        alias.judged_as,
+        approved_egress_enabled=config.approved_egress_enabled,
+        agent_name=agent_name,
+        default_timeout_seconds=default_timeout,
+    )
     if not judged_may_ask:
         return False, timeout_seconds
     judged_calls = await _judged_calls(alias, tool_name, arguments)
     if judged_calls is None:
         return True, judged_timeout_seconds
     for judged_arguments in judged_calls:
-        judged = await _evaluate_rules(config, runtime_paths, alias.judged_as, dict(judged_arguments), agent_name)
+        # An alias projects another function's policy, not a witnessed call to an MCP catalog entry.
+        judged = await _evaluate_rules(
+            config,
+            runtime_paths,
+            alias.judged_as,
+            dict(judged_arguments),
+            agent_name,
+            default_timeout=default_timeout,
+        )
         if judged[0]:
             return judged
     return False, timeout_seconds
@@ -397,7 +409,7 @@ async def _judged_calls(
     The judge runs in a worker thread, so a slow one holds up only the call it judges.
     """
     try:
-        judged_calls = await asyncio.to_thread(alias.judge, arguments)
+        judged_calls = await run_blocking_until_complete(alias.judge, arguments)
     except Exception as exc:
         logger.warning("Approval alias judge raised", tool_name=tool_name, exc_info=True)
         msg = f"Approval alias judge of '{tool_name}' failed with {type(exc).__name__}"
@@ -421,15 +433,29 @@ async def _evaluate_rules(
     tool_name: str,
     arguments: dict[str, Any],
     agent_name: str,
+    *,
+    default_timeout: float,
+    toolkit_name: str | None = None,
+    resolve_mcp_read_only: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[bool, float]:
     """Return the decision of the rules that match ``tool_name`` itself for one call of it."""
     if tool_call_is_approval_exempt(tool_name, arguments, runtime_paths):
-        return False, config.tool_approval.timeout_days * 24 * 60 * 60
+        return False, default_timeout
 
-    rule = _matching_tool_approval_rule(config, tool_name, agent_name=agent_name, arguments=arguments)
-    may_ask, timeout_seconds = _rule_outcome(config, rule)
-    if rule is None or rule.script is None:
-        return may_ask, timeout_seconds
+    rule = await policy.match_rule(
+        config.tool_approval,
+        tool_name,
+        approved_egress_enabled=config.approved_egress_enabled,
+        agent_name=agent_name,
+        arguments=arguments,
+        worker_shell=requires_exact_worker_approval(tool_name, toolkit_name),
+        resolve_mcp_read_only=resolve_mcp_read_only,
+    )
+    if rule is None:
+        return config.tool_approval.default == "require_approval", default_timeout
+    timeout_seconds = policy.rule_timeout(rule, default_timeout)
+    if rule.script is None:
+        return rule.action != "auto_approve", timeout_seconds
 
     module, resolved_path = _load_script_module(rule.script, runtime_paths)
     check = getattr(module, "check", None)
@@ -450,69 +476,6 @@ async def _evaluate_rules(
     return result, timeout_seconds
 
 
-def _bounded_resolution_reason(reason: str) -> str:
-    """Return the longest prefix whose ASCII-escaped JSON string body fits the reason budget."""
-    escaped_bytes = 0
-    for index, character in enumerate(reason):
-        escaped_bytes += len(json.dumps(character)) - 2
-        if escaped_bytes > _MAX_RESOLUTION_REASON_JSON_BYTES:
-            return reason[:index]
-    return reason
-
-
-async def handle_matrix_approval_action(
-    action: MatrixApprovalAction,
-    *,
-    authorize_responder: Callable[[str], bool],
-    before_consume: Callable[[], Awaitable[None]] | None = None,
-) -> ApprovalActionResult:
-    """Resolve a durable continuation card anchored to its Matrix event."""
-    manager = approval_manager.get_approval_store()
-    if manager is None:
-        return ApprovalActionResult(consumed=False)
-    sanitized_reason = (
-        _bounded_resolution_reason(action.reason.strip())
-        if isinstance(action.reason, str) and action.reason.strip()
-        else None
-    )
-    if action.card_event_id is None:
-        return ApprovalActionResult(consumed=False)
-    if (
-        action.action == "revoke_auto_approval"
-        and action.grant_id is not None
-        and action.status is None
-        and action.auto_approve_seconds is None
-        and action.scheduled_scope is None
-    ):
-        return await manager.handle_grant_revocation(
-            room_id=action.room_id,
-            sender_id=action.sender_id,
-            card_event_id=action.card_event_id,
-            grant_id=action.grant_id,
-            authorize_responder=authorize_responder,
-            before_consume=before_consume,
-        )
-    if (
-        action.status is None
-        or action.action is not None
-        or action.grant_id is not None
-        or (action.scheduled_scope is not None and action.auto_approve_seconds is not None)
-    ):
-        return ApprovalActionResult(consumed=False)
-    return await manager.handle_card_response(
-        room_id=action.room_id,
-        sender_id=action.sender_id,
-        card_event_id=action.card_event_id,
-        status=action.status,
-        reason=sanitized_reason,
-        before_consume=before_consume,
-        authorize_responder=authorize_responder,
-        auto_approve_seconds=action.auto_approve_seconds,
-        current_binding=action.current_binding,
-        scheduled_scope=action.scheduled_scope,
-    )
-
-
 def scheduled_call_offers_any_arguments(
     config: Config,
     tool_name: str,
@@ -523,6 +486,8 @@ def scheduled_call_offers_any_arguments(
     authored_confirmation: bool,
     tools: ToolRegistry | None = None,
     toolkit_name: str | None = None,
+    runtime_paths: RuntimePaths | None = None,
+    agent_name: str | None = None,
 ) -> bool:
     """Return whether a scheduled call's card may offer approving any arguments.
 
@@ -533,20 +498,19 @@ def scheduled_call_offers_any_arguments(
     """
     if not config.tool_approval.scheduled_any_arguments or approver_id != requester_id or authored_confirmation:
         return False
-    operation = grant_operation(config, tool_name, arguments, tools=tools, toolkit_name=toolkit_name)
+    if runtime_paths is not None and (
+        approval_card_arguments(tool_name, arguments, runtime_paths, toolkit_name=toolkit_name, fresh_worker=True)[1]
+        is not None
+    ):
+        return False
+    operation = grant_operation(
+        config,
+        tool_name,
+        arguments,
+        tools=tools,
+        toolkit_name=toolkit_name,
+        runtime_paths=runtime_paths,
+        agent_name=agent_name,
+        requester_id=requester_id,
+    )
     return operation is not None and operation.mcp_server_id is None
-
-
-def is_process_active_approval_card(card_event_id: str) -> bool:
-    """Return whether one approval card is being settled in this process."""
-    manager = approval_manager.get_approval_store()
-    return manager is not None and manager.has_active_in_memory_approval_card(card_event_id)
-
-
-async def shutdown_approval_runtime() -> None:
-    """Stop approval transport work, drop runtime state, and clear script state."""
-    try:
-        await approval_manager.shutdown_approval_manager()
-    finally:
-        with _SCRIPT_CACHE_LOCK:
-            _SCRIPT_CACHE.clear()

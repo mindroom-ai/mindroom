@@ -16,12 +16,13 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from http import HTTPStatus
 from threading import Lock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 import nio
 
+from mindroom.agent_activity.recorder import ActivityContext, current_tool_activity_key, record_activity
 from mindroom.attachments.storage import filter_attachments_for_context, load_attachment
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.custom_tools.attachments import resolve_context_attachment_record
@@ -29,6 +30,7 @@ from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.matrix_user_reads import (
     MATRIX_USER_ID,
     REQUEST_FAILURES,
+    MatrixEncryptedError,
     MatrixRequestError,
     json_objects,
     matrix_json,
@@ -52,6 +54,7 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.owner_device_client import OwnerDeviceClient
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_membership import joined_mention_entity_names, room_membership_is_complete
 
@@ -77,14 +80,13 @@ _NOTHING_TO_SEND = "send needs message or attachment."
 _ONE_EVENT = "send takes message or attachment, not both: send the text and the file as two calls."
 _REPLY_NEEDS_TEXT = "A reply (event_id) needs message."
 _NOT_A_USER_ID = "user_id is a full Matrix ID such as @bob:example.com."
-_NOT_THE_OWNER = "user_id is whom to message or invite, never your owner."
+_NOT_THE_REQUESTER = "user_id is whom to message or invite, never the requester."
 # A homeserver answers ok for a new room whose invitation failed, so create_room invites nobody and invite, whose
 # refusal the homeserver states, does it.
 _CREATE_INVITES_NOBODY = "create_room invites nobody: make the room first, then invite each person with invite."
-_ENCRYPTED = "The room is encrypted, and nothing is sent as your owner into an encrypted room."
 _ENCRYPTION_UNKNOWN = "Nothing was sent: whether the room is encrypted could not be read"
 _ROOM_UNCONFIRMED = (
-    "The homeserver did not confirm the room. It may have been made: list your owner's rooms before making it again."
+    "The homeserver did not confirm the room. It may have been made: list the requester's rooms before making it again."
 )
 _UNCONFIRMED = "The homeserver did not confirm the message. It may have been sent: read the room before sending again."
 # The send failures that prove nothing was sent: each is known before the event is requested, or, for one too large,
@@ -182,16 +184,42 @@ async def write_as_person(
     failure's type alone, and raised again.
     """
     written = _Written(room_id=write.room_id)
+    status: Literal["completed", "failed"] = "failed"
+    raw_status = None
     try:
         fields = await _write(client, actor, turn, write, written)
     except REQUEST_FAILURES as error:
         _audit(actor, write, written, "error", request_failure(error))
         raise
     except BaseException as error:
+        raw_status = "interrupted"
         _audit(actor, write, written, "interrupted", type(error).__name__)
         raise
-    _audit(actor, write, written, "ok")
-    return fields
+    else:
+        status = "completed"
+        _audit(actor, write, written, "ok")
+        return fields
+    finally:
+        key = current_tool_activity_key()
+        record_activity(
+            turn.config,
+            turn.runtime_paths,
+            ActivityContext(
+                actor.agent_name,
+                actor.person_user_id,
+                written.room_id,
+                write.thread_id if write.action == "send" else None,
+                written.event_id or write.event_id,
+                (turn.transport_agent_name,) if turn.transport_agent_name else (),
+            ),
+            "matrix_user_write" if key is None else "tool",
+            key or (written.room_id or "", written.event_id or uuid4().hex),
+            status,
+            "Matrix user write",
+            tool_name="matrix_user_write",
+            canonical_tool_name="matrix_user_write",
+            raw_status=raw_status,
+        )
 
 
 def _audit(
@@ -224,7 +252,7 @@ async def _write(  # noqa: PLR0911 - one return per action
     written: _Written,
 ) -> dict[str, object]:
     if write.user_id == actor.person_user_id:
-        raise MatrixRequestError(_NOT_THE_OWNER)
+        raise MatrixRequestError(_NOT_THE_REQUESTER)
     file = None if write.attachment is None else _turn_file(turn, write.attachment)
     limited = check_rate_limit(
         lock=_RATE_LIMIT_LOCK,
@@ -258,7 +286,7 @@ async def _write(  # noqa: PLR0911 - one return per action
         return await _mark_read(client, room_id, event_id=write.event_id)
     # The only action left: invite.
     await matrix_json(client, "POST", f"/rooms/{room}/invite", {"user_id": write.user_id})
-    return {"room_id": room_id}
+    return {"room_id": room_id, "note": "This invite does not share encrypted history."}
 
 
 def _conversation_file(turn: ToolRuntimeContext, attachment_id: str) -> AttachmentRecord | None:
@@ -283,7 +311,7 @@ def _turn_file(turn: ToolRuntimeContext, attachment_id: str) -> AttachmentRecord
         record = _conversation_file(turn, attachment_id) or record
     if isinstance(record, str) and attachment_id.strip() in turn.runtime_media_attachments:
         # The resolver's text for a file held only in memory says it can be sent, as other tools can send one.
-        record = f"Attachment {attachment_id} has no stored file and cannot be sent as your owner."
+        record = f"Attachment {attachment_id} has no stored file and cannot be sent as the requester."
     if isinstance(record, str):
         raise MatrixRequestError(record)
     return record
@@ -308,15 +336,26 @@ async def _create_room(client: nio.AsyncClient, name: str) -> str:
     return room_id
 
 
-async def _require_unencrypted(client: nio.AsyncClient, room_id: str) -> None:
-    """Refuse a room that is encrypted, or whose encryption could not be read, before anything is sent into it."""
+async def _require_room_encryption(client: nio.AsyncClient, room_id: str) -> None:
+    """Refuse unknown encryption state, or encrypted rooms when there is no owner device."""
+    if isinstance(client, OwnerDeviceClient):
+        try:
+            await client.confirm_room_encryption(room_id)
+        except nio.LocalProtocolError as error:
+            msg = f"{_ENCRYPTION_UNKNOWN} ({str(error).rstrip('.')})."
+            raise MatrixRequestError(msg) from None
+        except REQUEST_FAILURES:
+            msg = f"{_ENCRYPTION_UNKNOWN}."
+            raise MatrixRequestError(msg) from None
+        return
     try:
         encrypted = await room_encrypted(client, room_id)
     except REQUEST_FAILURES as error:
         msg = f"{_ENCRYPTION_UNKNOWN} ({request_failure(error).rstrip('.')})."
         raise MatrixRequestError(msg) from None
     if encrypted:
-        raise MatrixRequestError(_ENCRYPTED)
+        msg = "The room is encrypted."
+        raise MatrixEncryptedError(msg)
 
 
 def _delivered(outcome: MatrixSendOutcome) -> str:
@@ -393,7 +432,7 @@ async def _send_into(
     room_id: str,
 ) -> dict[str, object]:
     """Send one event into ``room_id``: the file, or the text formatted as the agent's own messages are."""
-    await _require_unencrypted(client, room_id)
+    await _require_room_encryption(client, room_id)
     latest = None if write.thread_id is None else await _newest_in_thread(client, room_id, write.thread_id)
     if write.event_id is not None:
         # The homeserver takes a reply to an event the room does not hold, and no client shows what it answers.
@@ -463,7 +502,7 @@ async def _event_write(
             written.event_id = redaction["event_id"]
         # The event named may be an edit's replacement, so the result says which event is gone.
         return {"room_id": room_id, "event_id": redaction.get("event_id"), "redacted": event_id}
-    await _require_unencrypted(client, room_id)
+    await _require_room_encryption(client, room_id)
     event_id = await _target(client, room_id, str(write.event_id), actor.person_user_id, write.action)
     if write.action == "react":
         outcome = await send_message_outcome(
@@ -530,7 +569,7 @@ async def _target(
         return event_id
     sender, event_type = event.get("sender"), event.get("type")
     if sender != person:
-        msg = f"Only your owner's own events can be changed, and {event_id} was sent by {sender}."
+        msg = f"Only the requester's own events can be changed, and {event_id} was sent by {sender}."
         raise MatrixRequestError(msg)
     if "state_key" in event:
         msg = f"Only messages and reactions can be changed this way, and {event_id} is room state of type {event_type}."
@@ -597,7 +636,7 @@ async def _direct_room(client: nio.AsyncClient, person: str, them: str) -> str:
         if isinstance(room_id, str) and await _only_the_two(client, room_id, person, them):
             return room_id
     msg = (
-        f"There is no DM with {them} yet. Your owner can start one in their Matrix client, "
+        f"There is no DM with {them} yet. The requester can start one in their Matrix client, "
         "or you can make a room with create_room, invite them, and send to that room."
     )
     raise MatrixRequestError(msg)

@@ -46,24 +46,31 @@ class _ThreadSummaryBaselines:
         default_factory=lambda: defaultdict(asyncio.Lock),
         init=False,
     )
-    _provisional_titles: set[tuple[str, str]] = field(default_factory=set, init=False)
+    _provisional_titles: dict[tuple[str, str], set[frozenset[str]]] = field(default_factory=dict, init=False)
     _superseded_provisional_titles: set[tuple[str, str]] = field(default_factory=set, init=False)
     _retry_after: dict[tuple[str, str], float] = field(default_factory=dict, init=False)
     _finalized: set[tuple[str, str]] = field(default_factory=set, init=False)
 
-    def claim_provisional_title(self, room_id: str, thread_id: str) -> bool:
-        """Claim one thread's single prompt-only title attempt, so only the first responder in the process makes it."""
-        if (room_id, thread_id) in self._provisional_titles:
+    def claim_provisional_title(self, room_id: str, thread_id: str, prompt_event_ids: Collection[str]) -> bool:
+        """Claim one attempt per prompt set, leaving a larger split opening eligible if the earlier set was stale."""
+        key = (room_id, thread_id)
+        if key in self._superseded_provisional_titles:
             return False
-        self._provisional_titles.add((room_id, thread_id))
+        claimed_prompt_sets = self._provisional_titles.setdefault(key, set())
+        prompt_set = frozenset(prompt_event_ids)
+        if prompt_set in claimed_prompt_sets:
+            return False
+        claimed_prompt_sets.add(prompt_set)
         return True
 
     def supersede_provisional_title(self, room_id: str, thread_id: str) -> None:
-        """Mark one thread's reply as delivered, so a prompt-only title not yet sent is stale and must not be."""
-        self._superseded_provisional_titles.add((room_id, thread_id))
+        """Block further prompt-only titles after delivering a reply or sending a provisional title."""
+        key = (room_id, thread_id)
+        self._provisional_titles.pop(key, None)
+        self._superseded_provisional_titles.add(key)
 
     def provisional_title_superseded(self, room_id: str, thread_id: str) -> bool:
-        """Return whether a reply in one thread was delivered, which makes a prompt-only title stale."""
+        """Return whether a delivered reply or a sent provisional title rules out further prompt-only titles."""
         return (room_id, thread_id) in self._superseded_provisional_titles
 
     def lock(self, room_id: str, thread_id: str) -> asyncio.Lock:

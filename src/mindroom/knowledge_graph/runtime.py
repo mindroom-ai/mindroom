@@ -51,7 +51,7 @@ class KnowledgeGraphRuntime:
         self._loop.start()
 
     async def stop(self) -> None:
-        """Stop the worker, then close the store and its embedded database."""
+        """Stop the worker, then close the scoped databases."""
         store, loop = self._store, self._loop
         self._store, self._loop = None, None
         if loop is not None:

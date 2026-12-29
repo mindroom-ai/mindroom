@@ -33,13 +33,13 @@ from mindroom.thread_export.storage import exported_content, write_room_index, w
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.access_schema_support import membership_config
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     runtime_paths_for,
-    serve_conversation_reader,
 )
+from tests.support.delivery import serve_conversation_reader
 from tests.test_matrix_room_tool import _MOCK_TARGET, _edited, _summary_notice, _thread_event, _thread_message
 from tests.thread_export_helpers import (
     mark_thread_export_root,
@@ -351,7 +351,7 @@ async def test_export_summary_matches_the_thread_listing(
     )
     history = [_thread_message("$thread1", "Thread root", 1000), *summaries]
     serve_conversation_reader(ctx.conversation_reader, history, room_id=_SUMMARY_ROOM_ID, thread_id="$thread1")
-    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None)):
+    with tool_runtime_context(ctx), patch(_MOCK_TARGET, return_value=([_thread_event("$thread1")], None, False)):
         listing = json.loads(await MatrixRoomTools().matrix_room(action="threads", include_summaries=True))
 
     exported_history = copy.deepcopy(history)

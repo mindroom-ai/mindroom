@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -20,16 +21,25 @@ import pytest
 from mindroom.agents import create_agent
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.response import require_ordered_pause_presentation
+from mindroom.config.agent import TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_SEEN_EVENT_IDS_METADATA_KEY
+from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content
 from mindroom.history.storage import read_scope_seen_event_ids, remove_runs_answering
-from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext, ToolBeforeCallContext
+from mindroom.hooks.context import (
+    AfterAnswerContext,
+    BeforeRequestContext,
+    HookBindings,
+    RequestMessage,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+)
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
+from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.utils import (
     KnowledgeAvailabilityDetail,
     _KnowledgeResolution,
@@ -47,20 +57,16 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval, TurnSinks
-from mindroom.teams.envelope import team_response_stream
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, MATRIX_SEEN_EVENT_IDS_METADATA_KEY
+from mindroom.teams.envelope import detached_team_events, team_response_stream
 from mindroom.teams.formation import resolve_live_shared_agent_names
 from mindroom.teams.members import build_team_spec, resolve_team_members
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.spec import TeamMode
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import FailedReply
-from tests.conftest import (
-    install_model_providers,
-    make_visible_message,
-    publish_hook_plugin,
-    seed_session,
-    unstored_team_scope_context,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _completed_team_run, _team_session
 from tests.providers.anthropic_family_support import (
@@ -69,6 +75,9 @@ from tests.providers.anthropic_family_support import (
     sse_reply,
 )
 from tests.providers.golden_support import Wire
+from tests.support.plugins import publish_hook_plugin
+from tests.support.sessions import seed_session, unstored_team_scope_context
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.team_turn_helpers import (
     EVENT_ID,
     PROBE_TOOL,
@@ -94,6 +103,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.history.session_context import ScopeSessionContext
+    from mindroom.hooks.types import HookCallback
     from mindroom.teams.envelope import TeamStreamChunk
     from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers
     from mindroom.tool_system.events import StructuredStreamChunk
@@ -153,7 +163,7 @@ def _team(
         scripts={"default": leader, "general-model": general, "research-model": research},
         mode=mode,
     )
-    # A reply that pauses for approval or for the native delegation driver needs background tool jobs off.
+    # Turn off background jobs to exercise reply-owned approvals and inline delegation.
     team.config.background_tool_jobs.enabled = False
     if approval_rules:
         team.config.tool_approval = ToolApprovalConfig(rules=list(approval_rules))
@@ -319,7 +329,7 @@ async def test_the_leader_is_told_which_member_knowledge_is_unavailable_before_a
 
     with (
         patch(
-            "mindroom.teams.members.resolve_agent_knowledge_access",
+            "mindroom.teams.members.resolve_agent_knowledge_access_async",
             return_value=_KnowledgeResolution(knowledge=None, unavailable=unavailable),
         ),
         patch("mindroom.teams.members.create_agent") as build,
@@ -330,6 +340,53 @@ async def test_the_leader_is_told_which_member_knowledge_is_unavailable_before_a
     notice = format_knowledge_availability_notice(unavailable)
     assert notice is not None
     assert any(notice in str(message.content) for message in _leader(team).requests[0].messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["matrix", "openai_compat"])
+async def test_a_cold_team_member_base_starts_a_refresh_on_the_turn_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    channel: str,
+) -> None:
+    """Both team envelopes create an actual scheduler task without running an indexer in the test."""
+    team = _team(tmp_path, monkeypatch, leader=[answer("Team response")])
+    team.config.knowledge_bases["docs"] = KnowledgeBaseConfig(path=str(tmp_path / "docs"))
+    team.config.agents["general"].knowledge_bases = ["docs"]
+    scheduler = KnowledgeRefreshScheduler()
+
+    async def keep_refresh_pending(*_args: object, **_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        "mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess",
+        keep_refresh_pending,
+    )
+    try:
+        if channel == "matrix":
+            team.orchestrator.knowledge_refresh_scheduler = scheduler
+            assert (await team.respond()).endswith("Team response")
+        else:
+            team.config.teams["cold_team"] = TeamConfig(display_name="Cold Team", role="Answer", agents=["general"])
+            identity = ToolExecutionIdentity("openai_compat", "team/cold_team", None, None, None, None, "api-session")
+            async with aclosing(
+                detached_team_events(
+                    "cold_team",
+                    "Hello",
+                    "api-session",
+                    team.config,
+                    team.runtime_paths,
+                    execution_identity=identity,
+                    refresh_scheduler=scheduler,
+                ),
+            ) as events:
+                assert isinstance(await anext(events), TextDelta)
+
+        [refresh] = scheduler._tasks.values()
+        assert refresh.get_name() == "knowledge_refresh:docs"
+        assert refresh.get_loop() is asyncio.get_running_loop()
+    finally:
+        await scheduler.shutdown()
 
 
 @pytest.mark.asyncio
@@ -973,8 +1030,8 @@ async def test_a_team_turn_stores_its_own_notice_once_and_leaves_an_earlier_one_
     assert _notices(team, notice_context.response_turn_id) == [("run-1", True, "Custom team queued notice.")]
 
 
-def _resolved_members(team: TeamTurn) -> ResolvedExactTeamMembers:
-    return resolve_team_members(
+async def _resolved_members(team: TeamTurn) -> ResolvedExactTeamMembers:
+    return await resolve_team_members(
         list(team.member_names),
         team.orchestrator,
         team.identity,
@@ -999,13 +1056,14 @@ def _built_spec(team: TeamTurn, members: ResolvedExactTeamMembers, scope_context
     )
 
 
-def test_a_member_s_roster_role_is_its_authored_role_not_its_rendered_prompt(
+@pytest.mark.asyncio
+async def test_a_member_s_roster_role_is_its_authored_role_not_its_rendered_prompt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The leader reads the role the member's config authors, whatever the member's own prompt renders around it."""
     team = _team(tmp_path, monkeypatch)
-    members = _resolved_members(team)
+    members = await _resolved_members(team)
     build = members.build("general", members.model_names["general"])
     assert build.prompt.role is not None
     assert build.prompt.role != "Answers."
@@ -1087,7 +1145,8 @@ _RETAINED = (
 )
 _DELEGATION_RUNNING = (
     '- The `delegate_task_to_member` tool was still running with input {"member_id": "general", "task": "Work"}; '
-    "no output was available before interruption, so it may already have taken effect; check before repeating it."
+    "no output was available before interruption, so it may already have taken effect; "
+    "check before repeating it, and do not report it as succeeded unless verified."
 )
 
 
@@ -1160,7 +1219,8 @@ async def test_a_stop_during_a_member_s_call_records_the_call_as_still_running(
         f"{_RETAINED}\n"
         f"{_DELEGATION_RUNNING}\n"
         '- The `touch` tool was still running with input {"label": "ls", "wait": true}; '
-        "no output was available before interruption, so it may already have taken effect; check before repeating it."
+        "no output was available before interruption, so it may already have taken effect; "
+        "check before repeating it, and do not report it as succeeded unless verified."
     )
 
 
@@ -1359,7 +1419,6 @@ async def test_a_resume_shows_the_saved_document_first_then_each_change_and_coll
     team.models["default"] = ScriptedModel([answer("Done.")])
     team.models["general-model"] = ScriptedModel([answer("After approval.")])
     published: list[str] = []
-    trace: list[Any] = []
 
     async def progress(chunk: StructuredStreamChunk) -> None:
         published.append(chunk.content)
@@ -1369,7 +1428,6 @@ async def test_a_resume_shows_the_saved_document_first_then_each_change_and_coll
         approved=True,
         approvals=(_approval("call-touch", "dangerous"),),
         show_tool_calls=True,
-        tool_trace_collector=trace,
         progress=progress,
     )
 
@@ -1384,35 +1442,33 @@ async def test_a_resume_shows_the_saved_document_first_then_each_change_and_coll
     assert "**GeneralAgent**: Before approval.\n\n🔧 `touch` [1]\n\nAfter approval." in result.response_text
     assert result.response_text.endswith("Done.")
     assert result.metadata_content[AI_RUN_METADATA_KEY]["status"] == "completed"
-    assert [(entry.tool_call_id, entry.member_id, entry.type) for entry in trace] == [
+    assert [(entry.tool_call_id, entry.member_id, entry.type) for entry in result.tool_trace] == [
         ("call-touch", "general", "tool_call_completed"),
         ("call-team", None, "tool_call_completed"),
     ]
 
 
 @pytest.mark.asyncio
-async def test_a_resume_whose_reply_hides_tool_calls_collects_no_trace(
+async def test_a_resume_whose_reply_hides_tool_calls_still_returns_its_trace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probe: type[ProbeToolkit],
 ) -> None:
-    """A resumed team run whose reply hides tool calls hands its caller no tool trace."""
+    """A resumed team run returns the calls its reply hides, so only the delivery decides what is shown."""
     team, paused = await _pause_on_general(tmp_path, monkeypatch)
     team.models["default"] = ScriptedModel([answer("Done.")])
     team.models["general-model"] = ScriptedModel([answer("After approval.")])
-    trace: list[Any] = []
 
     result = await team.resume(
         paused,
         approved=True,
         approvals=(_approval("call-touch", "dangerous"),),
         show_tool_calls=False,
-        tool_trace_collector=trace,
     )
 
     assert isinstance(result, CompletedApprovalRun)
     assert probe.calls == ["dangerous"]
-    assert trace == []
+    assert [entry.tool_call_id for entry in result.tool_trace] == ["call-touch", "call-team"]
 
 
 @pytest.mark.asyncio
@@ -1565,3 +1621,57 @@ async def test_a_resume_whose_history_cannot_be_opened_builds_no_member(
         )
 
     materialize.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_team_loop_hooks_use_leader_and_member_identities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member running under the leader's room account still uses its own hook filter and context."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegation", "checker", "Inspect"), answer("Finished.")],
+        checker=[answer("Checked.")],
+    )
+    observed: list[tuple[str, str]] = []
+    member_execution_agents: list[str | None] = []
+
+    def observe(label: str, agent_name: str) -> None:
+        observed.append((label, agent_name))
+        if agent_name == "checker":
+            identity = current_execution_identity()
+            member_execution_agents.append(identity.agent_name if identity is not None else None)
+
+    def callbacks(agent: str) -> tuple[HookCallback, HookCallback]:
+        @hook("turn:before_request", name=f"rewrite-{agent}", agents=[agent])
+        async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+            observe(agent, ctx.agent_name)
+            return (*ctx.messages, RequestMessage(role="user", text=f"Only for {agent}"))
+
+        @hook("turn:after_answer", name=f"finished-{agent}", agents=[agent])
+        async def finished(ctx: AfterAnswerContext) -> None:
+            observe(ctx.answer, ctx.agent_name)
+
+        return rewrite, finished
+
+    plugins = publish_hook_plugin(
+        team.config,
+        team.runtime_paths,
+        "team-loop",
+        [*callbacks("squad"), *callbacks("checker")],
+    )
+    team.runtime = replace(team.runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
+    await team.respond()
+    assert observed == [
+        ("squad", "squad"),
+        ("checker", "checker"),
+        ("Checked.", "checker"),
+        ("squad", "squad"),
+        ("Finished.", "squad"),
+    ]
+    assert member_execution_agents == ["checker", "checker"]
+    for name in ("checker", "squad"):
+        model = team.models["default" if name == "squad" else "checker-model"]
+        assert all(r.messages[-1].content == f"Only for {name}" for r in model.requests)

@@ -65,13 +65,14 @@ def _warn_about_unconfined_primary_tools_next_to_worker_code_tools(config: Confi
     for agent_name in config.agents:
         agent = config.resolve_agent(agent_name)
         agent_tools = AgentTools(config=config, facts=agent.tools, tools=tools)
-        tool_names = agent_tools.tool_names
-        worker_tools = {name for name in tool_names if agent_tools.runs_in_worker(name, placement)}
-        worker_code_tools = sorted(name for name in worker_tools if tools.entries[name].executes_code)
+        routes = {name: agent_tools.ordinary_tool_route(name, placement) for name in agent_tools.tool_names}
+        worker_code_tools = sorted(
+            name for name, route in routes.items() if route is True and tools.entries[name].executes_code
+        )
         unconfined_primary_tools = sorted(
             name
-            for name in tool_names
-            if name not in worker_tools
+            for name, route in routes.items()
+            if route is False
             and _primary_tool_is_unconfined(
                 name,
                 tools.entries[name],

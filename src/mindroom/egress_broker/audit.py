@@ -54,7 +54,6 @@ class AuditLog:
         max_rows: int = 100_000,
     ) -> None:
         """Open or create the SQLite log at `path` (mode 0600) and prune it; pruning keeps `retention_days` and `max_rows`."""
-        self._path = path
         self._retention_days = retention_days
         self._max_rows = max_rows
         self._lock = threading.Lock()

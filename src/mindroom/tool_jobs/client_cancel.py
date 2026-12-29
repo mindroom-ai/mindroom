@@ -71,7 +71,10 @@ def _live_jobs(runtime: ToolJobRuntime, *, agent_name: str, room_id: str) -> lis
     return [
         job
         for job in runtime.retained_jobs()
-        if job.status not in TERMINAL_STATUSES and job.owner.recipient == agent_name and job.owner.room_id == room_id
+        if job.depth == 0
+        and job.status not in TERMINAL_STATUSES
+        and job.owner.recipient == agent_name
+        and job.owner.room_id == room_id
     ]
 
 
@@ -133,6 +136,7 @@ def conversation_jobs(runtime: ToolJobRuntime, *, room_id: str, thread_id: str |
             job
             for job in runtime.retained_jobs()
             if job.status not in TERMINAL_STATUSES
+            and job.depth == 0
             and not is_workflow_node_job(job)
             and job.owner.room_id == room_id
             and thread_id in {None, job.owner.resolved_thread_id}
@@ -150,7 +154,9 @@ def jobs_listing(jobs: list[BackgroundJob]) -> str:
     if not jobs:
         return "No background jobs are running here."
     lines = [
-        f"- {describe_job(job, short=True)} {_LIVE_STATUS_TEXT[job.status]}, by {job.owner.recipient}" for job in jobs
+        f"- {describe_job(job, short=True)} {_LIVE_STATUS_TEXT[job.status]}"
+        f"{' [service]' if job.is_service else ''}, by {job.owner.recipient}"
+        for job in jobs
     ]
     stop = "Stop one with `/cancel_job <id>`, or all of them with `/cancel_job all`."
     return "Background jobs running here:\n" + "\n".join(lines) + "\n\n" + stop

@@ -4,7 +4,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
-from tests.conftest import unwrap_extracted_collaborator
+from tests.support.turn_deps import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
     from mindroom.bot import AgentBot

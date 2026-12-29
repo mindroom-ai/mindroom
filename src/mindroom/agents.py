@@ -39,26 +39,35 @@ from mindroom.approval.tool_approval import (
 from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import memory_backend
+from mindroom.config.worker_backend import (
+    WorkerBackendKind,
+    auxiliary_scratch_selected,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.local_subagent_shell import LocalSubagentShell
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.lifecycle import reauthorize_child, running_child_job_turn, running_child_run
 from mindroom.delegation.personas import (
     caller_toolkit_names,
     persona_allows,
     persona_tool_policy,
     require_built_persona_tools,
 )
-from mindroom.delegation.state import is_delegation_function
+from mindroom.delegation.state import child_execution_identity, is_delegation_function
+from mindroom.delegation.workers import local_sandbox_caller_root
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import REFUSED_GOAL_START_TOOL_OFFER, START_GOAL_TOOL_OFFER
 from mindroom.hooks.context import HookBindings
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.llm.provider import (
@@ -67,6 +76,7 @@ from mindroom.llm.provider import (
     RequestOverrides,
 )
 from mindroom.logging_config import get_logger
+from mindroom.mcp.registry import cached_mcp_function_names
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.preload_cap import cap_preload_text
@@ -74,6 +84,7 @@ from mindroom.prompt_templates import openai_compat_identity, render_prompt_temp
 from mindroom.providers import registry as provider_registry
 from mindroom.runtime_resolution import (
     ResolvedAgentRuntime,
+    resolve_agent_execution,
     resolve_agent_runtime,
     resolve_agent_storage,
 )
@@ -83,7 +94,13 @@ from mindroom.system_prompt import render_session_context
 from mindroom.timing import timed, timed_block
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import job_owns_execution
-from mindroom.tool_jobs.execution import JobActor, approval_can_run_as_job, assembled_job_tools, with_job_admission
+from mindroom.tool_jobs.execution import (
+    JobActor,
+    approval_can_run_as_job,
+    assembled_job_tools,
+    bind_inline_call_authority,
+    with_job_admission,
+)
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
@@ -100,8 +117,10 @@ from mindroom.tool_system.owner_tools import (
 )
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.skills import SKILL_FUNCTION_NAMES, build_skills_toolkit
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
+from mindroom.tool_system.tool_environment import current_shell_scratch
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, AdaptedToolkit, ToolGate, ToolOutcome
-from mindroom.tool_system.tool_hooks import build_tool_hook_middleware, run_sync_tool_entrypoint
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkit_connections import run_connection
 from mindroom.tool_system.toolkits import (
     adapt_toolkit,
@@ -109,18 +128,18 @@ from mindroom.tool_system.toolkits import (
 )
 from mindroom.tool_system.worker_routing import (
     agent_workspace_root_path,
+    execution_channel,
     resolve_agent_owned_path,
 )
 from mindroom.tools.filesystem import with_view_file_hint
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind, worker_mounts_agent_workspace
-from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
-from mindroom.workers.named import named_workers_refusal
+from mindroom.workers.backend_kinds import worker_mounts_agent_workspace
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, ensure_workspace_template
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from contextlib import AbstractContextManager
 
+    from mindroom.agent_loop.build import InlineToolApproval
     from mindroom.agent_modes import AgentMode
     from mindroom.config.agent import AgentConfig
     from mindroom.config.main import Config
@@ -138,7 +157,12 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.skills import RefusedWorkspaceSkill, SkillsToolkit
     from mindroom.tool_system.tool_function import ToolFunction
-    from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity, WorkerScope
+    from mindroom.tool_system.worker_routing import (
+        ExecutionChannel,
+        ResolvedWorkerTarget,
+        ToolExecutionIdentity,
+        WorkerScope,
+    )
     from mindroom.turn_model import TurnModel
     from mindroom.workers.models import WorkerSandboxConfig
 
@@ -157,14 +181,18 @@ _NO_OUTPUT_REDIRECT_TOOLKITS = frozenset(
         "dynamic_tools",
         "egress_credentials",
         "oauth_connections",
+        "personal_status",
+        "polls",
         "python_sandbox",
         "react",
+        "reminders",
         "report_publishing",
         "shared_directories",
         "skill_manage",
         "sleep",
         "stop_reply",
         "temporary_secrets",
+        "thread_links",
         "thread_model",
         "thread_move",
         "thread_resolution",
@@ -225,8 +253,10 @@ class _AgentToolAssembly:
     worker_routed_tool_names: tuple[str, ...]
     cli_deferred: tuple[DeferredAgentToolkit, ...]
     cli_shell: bool
+    private_shell_scratch: bool
     named_workers: bool
     prompt_tools: _PromptToolCapabilities
+    skills: SkillsToolkit | None
     # The tool-call policy the loop runs around every call, the hook bridge; a browser's computer announcement is
     # its functions' own.
     tool_middleware: tuple[ToolMiddleware, ...]
@@ -896,19 +926,16 @@ def _apply_tool_approval_capability(
     tools: ToolRegistry,
     registered_tool_name: str,
     resumable: bool,
+    inline_approval: bool = False,
     approvals_as_jobs: bool,
     agent_name: str | None = None,
 ) -> AdaptedToolkit:
     """Apply the approval rules to the functions of ``adapted``, the toolkit ``toolkit`` was adapted to.
 
-    A caller that cannot resume a paused run (``resumable`` False) hides functions whose own rules or native
-    confirmation may ask, as well as alias-gated functions unless their approval alias explicitly opts into
-    non-resumable passthrough (wrapping those so only calls triggering approval rules are refused). Otherwise each
-    function an approval rule gates pauses the run for its approval, or, with ``approvals_as_jobs``, asks for it as
-    the first phase of its call's job when the call can become one. Without ``approvals_as_jobs`` the delegation
-    functions pause for their native driver, which owns the policy gate and the exact child wait; with it they are
-    ordinary calls whose subagents run as jobs. ``tools`` is the registry the toolkit was built from, whose approval
-    aliases let another function's rules gate its functions too.
+    Without approval support, hide functions that can ask for confirmation, including through an approval alias.
+    An alias that opts into non-resumable passthrough stays available but refuses calls that need approval.
+    When approvals are supported, a policy gate asks on the calling turn unless ``approvals_as_jobs`` lets the call
+    ask as its job's first phase. A subagent call's own approval stays with the calling turn.
     """
 
     def offered_non_resumable(function: ToolFunction, *, own_may_gate: bool, may_gate: bool) -> ToolFunction | None:
@@ -933,16 +960,14 @@ def _apply_tool_approval_capability(
             agent_name=agent_name,
         )
         may_gate = any(tool_may_require_approval(config, name, agent_name=agent_name) for name in policy_names)
-        if not resumable:
+        if not resumable and not inline_approval:
             return offered_non_resumable(function, own_may_gate=own_may_gate, may_gate=may_gate)
         delegation = is_delegation_function(function)
-        if delegation and not approvals_as_jobs:
-            return replace(function, gate=ToolGate.DELEGATION)
         # A function that asks for its own confirmation keeps it; a rule may gate any other.
         if function.gate is ToolGate.CONFIRM or not may_gate:
             return function
         # A subagent call pauses the reply for its own approval, so its job only ever waits for its child's.
-        if approvals_as_jobs and not delegation and approval_can_run_as_job(function, toolkit):
+        if resumable and approvals_as_jobs and not delegation and approval_can_run_as_job(function, toolkit):
             return replace(function, gate=ToolGate.JOB)
         return replace(function, gate=ToolGate.POLICY)
 
@@ -975,48 +1000,36 @@ def _render_agent_identity_context(
     *,
     model_provider: str,
     model_id: str,
-    outside_matrix: bool,
-    headless: bool,
+    channel: ExecutionChannel,
 ) -> str:
-    """Render the agent's identity: in Matrix, in the OpenAI-compatible API, or, with ``headless``, in a headless run."""
-    display_name = agent_config.display_name
-    if outside_matrix:
-        # A headless run answers one prompt, so it has no prior turns for this guidance to describe.
-        openai_compat_history_guidance = "" if headless else config.get_prompt("OPENAI_COMPAT_HISTORY_GUIDANCE")
+    """Render the agent's channel-specific identity."""
+    matrix_prompt = "AGENT_IDENTITY_CONTEXT_TEMPLATE"
+    # Headless can resume sessions but never uses the /v1 fallback history format.
+    fields = {
+        "display_name": agent_config.display_name,
+        "model_provider": model_provider,
+        "model_id": model_id,
+        "openai_compat_history_guidance": (
+            config.get_prompt("OPENAI_COMPAT_HISTORY_GUIDANCE") if channel == "openai_compat" else ""
+        ),
+    }
+    if channel in ("openai_compat", "headless"):
+        headless = channel == "headless"
         prompt_name = (
             "HEADLESS_AGENT_IDENTITY_CONTEXT_TEMPLATE" if headless else "OPENAI_COMPAT_AGENT_IDENTITY_CONTEXT_TEMPLATE"
         )
+        matrix_id = "not available in a headless run" if headless else "not available in OpenAI-compatible API"
         return openai_compat_identity(
             config.prompts,
-            openai_identity=config.render_prompt(
-                prompt_name,
-                agent_name=agent_name,
-                display_name=display_name,
-                model_provider=model_provider,
-                model_id=model_id,
-                openai_compat_history_guidance=openai_compat_history_guidance,
-            ),
-            matrix_identity=config.render_prompt(
-                "AGENT_IDENTITY_CONTEXT_TEMPLATE",
-                display_name=display_name,
-                matrix_id="not available in a headless run" if headless else "not available in OpenAI-compatible API",
-                model_provider=model_provider,
-                model_id=model_id,
-                openai_compat_history_guidance=openai_compat_history_guidance,
-            ),
+            openai_identity=config.render_prompt(prompt_name, agent_name=agent_name, **fields),
+            matrix_identity=config.render_prompt(matrix_prompt, matrix_id=matrix_id, **fields),
             openai_prompt_name=prompt_name,
-            matrix_prompt_name="AGENT_IDENTITY_CONTEXT_TEMPLATE",
+            matrix_prompt_name=matrix_prompt,
         )
 
-    identity = config.render_prompt(
-        "AGENT_IDENTITY_CONTEXT_TEMPLATE",
-        display_name=display_name,
-        matrix_id=entity_identity_registry(config, runtime_paths).current_id(agent_name).full_id,
-        model_provider=model_provider,
-        model_id=model_id,
-        openai_compat_history_guidance="",
-    )
-    if "AGENT_IDENTITY_CONTEXT_TEMPLATE" in config.prompts:
+    matrix_id = entity_identity_registry(config, runtime_paths).current_id(agent_name).full_id
+    identity = config.render_prompt(matrix_prompt, matrix_id=matrix_id, **fields)
+    if matrix_prompt in config.prompts:
         return identity
     automation_lines = _matrix_automation_lines(config, agent_name)
     if not automation_lines:
@@ -1261,6 +1274,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     delegation_depth: int,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     supports_native_tool_approval: bool,
+    inline_approval: bool,
     wire_deferred_tools: bool,
     portable_deferred_tools: bool,
     eager_deferred_tools: bool,
@@ -1272,7 +1286,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     output_file_policy: ToolOutputFilePolicy | None,
     plugins: ConfigPlugins,
     knowledge: AgentKnowledge | None,
-    skills: SkillsToolkit | None,
+    load_skills: Callable[[bool], SkillsToolkit | None] | None = None,
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
     owns_run_tools: bool = True,
@@ -1289,19 +1303,19 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     """
     config = agent_tools.config
     agent_name = agent_tools.agent_name
-    # Only a top-level agent's own calls can become jobs: a nested subagent's run inside its parent's job, a minimal
-    # agent's return to the CLI command that made them, and a voice call's finish inside the call's turn.
     sandboxed = worker_sandbox is not None
-    calls_as_jobs = (
-        background_tool_jobs_enabled(config, runtime_paths)
-        and delegation_depth == 0
-        and not minimal_mode
-        and not inline_tools
-        and not sandboxed
+    # A chat agent's calls can become jobs. A managed subagent can run only delegations as jobs.
+    jobs_available = (
+        background_tool_jobs_enabled(config, runtime_paths) and not minimal_mode and not inline_tools and not sandboxed
     )
+    calls_as_jobs = jobs_available and delegation_depth == 0
+    leads_jobs = jobs_available and running_child_job_turn() is not None
     persona_tools = persona.tools if persona is not None else None
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
+    # Roomless turns use inline approval because durable reply approval and jobs need a room.
+    resumable = supports_native_tool_approval and room_tools
+    inline_approval = inline_approval or (supports_native_tool_approval and not room_tools)
     detached = get_detached_requester_context()
     headless_workflow = (
         detached is not None
@@ -1314,23 +1328,27 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         disabled_tool_names |= {name for name, tool in agent_tools.tools.entries.items() if tool.requires_native_run}
     placement = tool_placement(runtime_paths, agent_tools.tools)
     if sandboxed:
-        allowed = frozenset({"shell"}) if minimal_mode else SANDBOX_ALLOWED_TOOLKITS
         complete = agent_tools.candidates(depth=delegation_depth, room_tools=room_tools)
         resolved_tool_configs = {
             entry.name: entry
             for entry in complete
-            if entry.name in allowed
+            if (not minimal_mode or entry.name == "shell")
             and entry.name not in disabled_tool_names
-            and agent_tools.runs_in_worker(entry.name, placement)
+            and agent_tools.runs_in_sandbox(entry.name, placement)
         }
         deferred_configs: dict[str, EffectiveToolConfig] = {}
     else:
+        if scratch_workers_enabled(runtime_paths):
+            disabled_tool_names |= {
+                name for name in agent_tools.tool_names if agent_tools.ordinary_tool_route(name, placement) is None
+            }
         selected = agent_tools.candidates(
             depth=delegation_depth,
             room_tools=room_tools,
             headless_workflow=headless_workflow,
             deferred=required_tool_names if minimal_mode and not eager_deferred_tools else None,
             portable_search=portable_deferred_tools,
+            runtime_paths=runtime_paths,
         )
         resolved_tool_configs = {entry.name: entry for entry in selected if entry.name not in disabled_tool_names}
         deferred_configs = {}
@@ -1364,18 +1382,10 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
     workspace_in_worker = agent_tools.workspace_in_worker([*resolved_tool_configs, *deferred_configs], placement)
     entries: list[_ToolkitEntry] = []
-    assembly: _AgentToolAssembly | None = None
+    searchable_toolkits: tuple[DeferredToolkit, ...] = ()
+    search_has_code_mode = False
 
-    def searched_toolkits() -> tuple[DeferredToolkit, ...]:
-        # Tool search is one of the toolkits the assembly below is made of, and its names take part in the steps
-        # across toolkits, yet it searches what that assembly offers, so it reads the assembly when it runs.
-        assert assembly is not None
-        return assembly.deferred_toolkits
-
-    def code_mode_offered(offered: Sequence[_ToolkitEntry] | None = None) -> bool:
-        if offered is None:
-            assert assembly is not None
-            offered = assembly.entries
+    def code_mode_offered(offered: Sequence[_ToolkitEntry]) -> bool:
         return any(
             function.name == function.registered_toolkit == "code_mode"
             for entry in offered
@@ -1390,8 +1400,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         tool_name = tool_entry.name
         authored_name = tool_entry.authored_name or tool_name
         toolkit_calls_as_jobs = (
-            calls_as_jobs
-            and not (headless_workflow and tool_name == "workflow")
+            (calls_as_jobs or (tool_name == "delegate" and leads_jobs))
+            and not headless_workflow
             and not toolkit_is_background_excluded(tool_name, config, runtime_paths)
         )
         with _agent_create_timing("toolkit_build.one", tool_name=tool_name):
@@ -1407,8 +1417,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 delegation_depth=delegation_depth,
                 refresh_scheduler=refresh_scheduler,
                 persona=persona,
-                deferred_toolkits=None if sandboxed else searched_toolkits,
-                code_mode_offered=code_mode_offered,
+                deferred_toolkits=None if sandboxed else lambda: searchable_toolkits,
+                code_mode_offered=lambda: search_has_code_mode,
                 calls_as_jobs=toolkit_calls_as_jobs,
                 worker_sandbox=worker_sandbox,
                 delegation_executor=delegation_executor,
@@ -1437,7 +1447,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             config,
             tools=agent_tools.tools,
             registered_tool_name=tool_name,
-            resumable=supports_native_tool_approval,
+            resumable=resumable,
+            inline_approval=inline_approval,
             approvals_as_jobs=toolkit_calls_as_jobs,
             agent_name=agent_name,
         )
@@ -1513,8 +1524,26 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
             return None
 
+    implicit_shell_deferral: ToolDeferral | None = None
     for tool_name, tool_entry in resolved_tool_configs.items():
         if (entry := try_build_entry(tool_entry)) is not None:
+            if (
+                wire_deferred_tools
+                and not minimal_mode
+                and tool_name == "shell"
+                and not tool_entry.initial
+                and entry.adapted.model_visible
+                and entry.deferral is None
+            ):
+                worker = _keep_functions(entry.adapted, lambda fn: fn.name == "run_worker_command")
+                if worker.functions:
+                    ordinary = _keep_functions(entry.adapted, lambda fn: fn.name != "run_worker_command")
+                    if ordinary.functions:
+                        entries.append(replace(entry, adapted=ordinary))
+                        # Both entries share the same toolkit connection and registered identity.
+                        worker = replace(worker, connect=None, instructions=None)
+                    implicit_shell_deferral, worker = defer_entry(entry.adapted.name, worker)
+                    entry = replace(entry, adapted=worker, deferral=implicit_shell_deferral)
             entries.append(entry)
             if auto_injected_skill_manage and tool_name == "skill_manage":
                 auto_skill_manage_toolkit = entry.toolkit
@@ -1528,13 +1557,20 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     )
     if built_dynamic_tools is not None:
         entries.append(built_dynamic_tools)
-    # A build narrowed to an explicit tool list offers no job controls, which that list never names.
+    manages_children = (
+        leads_jobs
+        and not toolkit_is_background_excluded("delegate", config, runtime_paths)
+        and any(is_delegation_function(function) for entry in entries for function in entry.adapted.functions)
+    )
     controls = JobTools.build(
         {function.name for entry in entries for function in entry.adapted.functions},
         runtime_paths,
         execution_identity,
         depth=delegation_depth,
-        enabled=not sandboxed and narrowed_tools is None and background_tool_jobs_enabled(config, runtime_paths),
+        enabled=not sandboxed
+        and (manages_children if delegation_depth else narrowed_tools is None)
+        and background_tool_jobs_enabled(config, runtime_paths)
+        and (not headless_workflow or (calls_as_jobs and tool_function_filter is None)),
         output_file_policy=output_file_policy,
     )
     if controls is not None:
@@ -1557,12 +1593,32 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             config,
             tools=agent_tools.tools,
             registered_tool_name=peer_tools.name,
-            resumable=supports_native_tool_approval,
+            resumable=resumable,
+            inline_approval=inline_approval,
             approvals_as_jobs=False,
             agent_name=agent_name,
         )
         if peer_adapted.functions:
             entries.append(_ToolkitEntry(adapted=peer_adapted, toolkit=peer_tools))
+    # Wire-deferred tools are built in entries; minimal mode must bind its CLI-deferred shell before it can run.
+    discoverable = _discoverable_functions(entries, portable_deferred_tools=portable_deferred_tools)
+    # A writable terminal already resolved a worker shell, independently of whether the shell itself is offered.
+    if any(
+        function.registered_toolkit == "terminal" and function.name == "terminal_write" for function in discoverable
+    ):
+        skills_in_worker = True
+    elif "shell" in deferred_configs or any(function.registered_toolkit == "shell" for function in discoverable):
+        skills_in_worker = agent_tools.runs_in_worker("shell", placement)
+    else:
+        # Include built workspace tools without top-level schemas: Code Mode can call them too.
+        workspace_tools = {
+            name
+            for entry in entries
+            for function in entry.adapted.functions
+            if (name := function.registered_toolkit) is not None and name != "shell"
+        }
+        skills_in_worker = agent_tools.workspace_in_worker(workspace_tools | deferred_configs.keys(), placement)
+    skills = load_skills(skills_in_worker) if load_skills is not None else None
     built = [
         *entries,
         *_generated_entries(
@@ -1577,6 +1633,10 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     # A delegated run can still look up its own scoped history, never its parent's owner-option tools.
     if owns_run_tools and (built or deferred_configs):
         owner_tool_offers = (*owner_tool_offers, tool_output_offer())
+    else:
+        owner_tool_offers = tuple(
+            offer for offer in owner_tool_offers if offer not in (START_GOAL_TOOL_OFFER, REFUSED_GOAL_START_TOOL_OFFER)
+        )
     if tool_function_filter is not None:
         owner_tool_offers = tuple(
             replace(offer, toolkit=_keep_functions(offer.toolkit, tool_function_filter)) for offer in owner_tool_offers
@@ -1649,6 +1709,12 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             )
             for entry in offered
         )
+        if portable_deferred_tools and not can_use_portable_search and implicit_shell_deferral is not None:
+            # The ordinary shell was eager, so keep its worker command reachable if search is disabled or filtered.
+            offered = tuple(
+                replace(entry, deferral=None) if entry.deferral is implicit_shell_deferral else entry
+                for entry in offered
+            )
         if not portable_deferred_tools or can_use_portable_search:
             deferred_offered: list[_ToolkitEntry] = []
             for entry in offered:
@@ -1695,7 +1761,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         and (name := entry.adapted.functions[0].registered_toolkit) is not None
     )
     configured_routes = {
-        name: agent_tools.runs_in_worker(name, placement)
+        name: sandboxed or agent_tools.runs_in_worker(name, placement)
         for name in (*configured_names, *(name for name in deferred_configs if not config.is_tool_preset(name)))
     }
     # Keep surviving parent and peer tools local, after configured and CLI-lazy tools.
@@ -1729,10 +1795,15 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 )
             return adapted
 
-        metadata = agent_tools.tools.get(deferred_entry.name)
-        cli_deferred.append(
-            DeferredAgentToolkit(deferred_entry.name, metadata.description if metadata else "", materialize),
-        )
+        name = deferred_entry.name
+        metadata = agent_tools.tools.get(name)
+        declared = metadata.function_names or None if metadata and name not in {"apify", "composio"} else None
+        if metadata is not None and metadata.mcp_server_id is not None:
+            declared = cached_mcp_function_names(metadata, worker_target=agent_runtime.execution.worker_target)
+        if config.is_tool_preset(name):
+            declared = ()
+        names = None if declared is None else frozenset(declared)
+        cli_deferred.append(DeferredAgentToolkit(name, metadata.description if metadata else "", materialize, names))
     prompt_tools = (
         _PromptToolCapabilities()
         if sandboxed
@@ -1749,32 +1820,55 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             cli_shell=cli_shell,
         )
     )
+    private_shell_scratch = False
+    if not sandboxed and "shell" in local_tool_names and current_shell_scratch() is not None:
+        private_shell_scratch = any(
+            getattr(entry.toolkit, "uses_private_scratch", False)
+            for entry in offered
+            if any(fn.registered_toolkit == "shell" for fn in entry.adapted.functions)
+        )
+        if (lazy_shell := deferred_configs.get("shell")) is not None:
+            private_shell_scratch = agent_tools.deferred_shell_uses_private_scratch(
+                lazy_shell,
+                runtime_paths,
+                agent_runtime.execution.worker_target,
+            )
     assembly = _AgentToolAssembly(
         entries=offered,
         instructions=toolkit_instructions(entry.adapted for entry in offered),
         cli_deferred=tuple(cli_deferred),
         cli_shell=cli_shell,
+        private_shell_scratch=private_shell_scratch,
         named_workers=False
         if sandboxed
         else (
             any(
-                function.registered_toolkit == "shell" and "worker" in function.parameters.get("properties", {})
+                (function.registered_toolkit, function.name) == ("shell", "run_worker_command")
                 for entry in offered
                 for function in entry.adapted.functions
             )
             or (
                 # A deferred shell is not built yet; use the same routing and policy checks as its schema.
-                "shell" in deferred_configs
-                and agent_tools.runs_in_worker("shell", placement)
-                and (target := agent_runtime.execution.worker_target) is not None
-                and named_workers_refusal(target.routing_agent_name, config, runtime_paths) is None
+                (deferred_shell := deferred_configs.get("shell")) is not None
+                and (narrowed_tools is None or persona_allows(narrowed_tools, "shell", "run_worker_command"))
+                and agent_tools.offers_named_worker_command(
+                    deferred_shell,
+                    runtime_paths,
+                    agent_runtime.execution.worker_target,
+                )
             )
         ),
         prompt_tools=prompt_tools,
+        skills=skills,
         local_tool_names=local_tool_names,
         worker_routed_tool_names=worker_routed_tool_names,
         tool_middleware=(hook_middleware,),
     )
+    # Discovery must not own the assembly: it contains both the eager search toolkit and the lazy factories.
+    # The deferred projection cannot include the search toolkit itself, which is always eager.
+    if built_dynamic_tools is not None:
+        searchable_toolkits = assembly.deferred_toolkits
+        search_has_code_mode = code_mode_offered(offered)
     return assembly
 
 
@@ -1784,14 +1878,21 @@ def _subagent_context(
     depth: int,
     toolkit_names: Sequence[str],
     *,
+    channel: ExecutionChannel,
     minimal: bool = False,
+    peer_messages: bool = False,
+    private_shell_scratch: bool = False,
 ) -> str:
     """Describe the immediate caller and the private channel this particular child can use."""
     if depth == 0:
         return ""
     obs = running_child_run()
     caller = f"`{obs.child.caller_agent_name}`" if obs is not None else "your calling agent"
-    guidance = "Return your result in your final answer, not in the inherited Matrix conversation."
+    guidance = (
+        "Return your result in your final answer, not in the inherited Matrix conversation."
+        if channel == "matrix"
+        else "Return your result in your final answer."
+    )
     if "subagent" in toolkit_names:
         guidance += (
             ' Use `mindroom-agent tools call subagent.notify_parent \'{"message":"...","kind":"update"}\'` '
@@ -1799,12 +1900,19 @@ def _subagent_context(
             if minimal
             else ' Use `notify_parent` for updates or blockers and pass IDs from `attachment(action="register")` to hand off files.'
         )
+        if minimal and peer_messages:
+            guidance += " Use `subagent.list_peers` and `subagent.send_peer_message` to reach other running subagents."
     elif "workflow_peers" in toolkit_names:
         guidance += (
             " Use `mindroom-agent tools call workflow_peers.send_peer_message` to message the script or peers."
             if minimal
             else ' Use `workflow_peers.send_peer_message(to="script", ...)` to message the script.'
         )
+    if private_shell_scratch and (scratch := current_shell_scratch()) is not None:
+        retention = (
+            "pruned with the workflow run" if obs and obs.child.workflow_run_id else "retained with the child session"
+        )
+        guidance += f"\nUnsandboxed shell uses private scratch `TMPDIR` `{scratch}`; it survives continuations and is {retention}."
     return config.render_prompt(
         "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
         display_name=config.agents[agent_name].display_name,
@@ -1822,8 +1930,7 @@ def _build_agent_role_context(
     agent_runtime: ResolvedAgentRuntime,
     *,
     model_name: str,
-    outside_matrix: bool,
-    headless: bool,
+    channel: ExecutionChannel,
     local_tool_names: tuple[str, ...],
     worker_routed_tool_names: tuple[str, ...],
     unreachable_toolkits: Sequence[str],
@@ -1886,8 +1993,7 @@ def _build_agent_role_context(
             runtime_paths,
             model_provider=model_provider,
             model_id=model_id,
-            outside_matrix=outside_matrix,
-            headless=headless,
+            channel=channel,
         )
 
     context_documents: list[_PreloadChunk] = []
@@ -2124,7 +2230,6 @@ def _create_sandbox_agent(
     model: TurnModel,
     provider: ModelProvider | None,
     plugins: ConfigPlugins,
-    outside_matrix: bool,
     tool_function_filter: Callable[[ToolFunction], bool] | None,
     delegation_depth: int,
     supports_native_tool_approval: bool,
@@ -2137,20 +2242,92 @@ def _create_sandbox_agent(
     require_persona_tool_routes: bool = True,
 ) -> AgentBuild:
     """Build a sandboxed subagent strictly by allowlist (no workspace scaffold, memory, skills, knowledge, or ambient prompt)."""
-    with _agent_create_timing("resolve_runtime"):
-        storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
-        agent_runtime = ResolvedAgentRuntime(
-            execution=storage.execution,
-            state_root=storage.state_root,
-            session_state_root=storage.session_state_root,
-            workspace=storage.workspace(config, runtime_paths, create=False),
-        )
     agent_config = config.get_agent(agent_name)
     if provider is None:
         provider = _build_agent_model_provider(config, runtime_paths, model.model_name, execution_identity)
     persona_prompt = persona.system_prompt if persona is not None else None
-    narrowed_tools = persona.tools if persona is not None else tool_names
     agent = config.resolve_agent(agent_name)
+    channel = execution_channel(execution_identity)
+    request_template = ModelRequest(
+        messages=(),
+        overrides=RequestOverrides(wait_for_connectivity=channel == "matrix"),
+    )
+    if worker_sandbox.network is not None:
+        obs = running_child_run()
+        if obs is None or obs.child.child_agent_name != agent_name or obs.child.worker_sandbox != worker_sandbox:
+            msg = "A local directory sandbox requires a matching running subagent."
+            raise ValueError(msg)
+        child = obs.child
+        target_identity = child_execution_identity(child)
+        caller_identity = replace(target_identity, agent_name=child.caller_agent_name)
+
+        def authorize_launch() -> tuple[Path, ResolvedWorkerTarget] | None:
+            if running_child_run() is not obs:
+                return None
+            authorized = reauthorize_child(
+                child,
+                child.task,
+                config=config,
+                runtime_paths=runtime_paths,
+                execution_identity=caller_identity,
+                purpose="live_shell",
+            )
+            if isinstance(authorized, str):
+                return None
+            return (
+                local_sandbox_caller_root(child.caller_agent_name, authorized, runtime_paths, caller_identity),
+                resolve_agent_execution(
+                    agent_name,
+                    authorized,
+                    runtime_paths,
+                    execution_identity=target_identity,
+                ).worker_target,
+            )
+
+        toolkit = LocalSubagentShell(runtime_paths, worker_sandbox, authorize_launch)
+        internet = "Public internet via the HTTP/HTTPS proxy." if worker_sandbox.network else "Internet is disabled."
+        confinement = (
+            f"{worker_sandbox.workspace_description()} Shell only; other host projects are not visible. "
+            f"Git is read-only: leave changes uncommitted. HOME is temporary per command. {internet}"
+        )
+        prompt = (
+            PromptSpec(
+                role=join_sections(
+                    (
+                        _subagent_context(config, agent_name, delegation_depth, (), channel=channel),
+                        agent_config.role,
+                        confinement,
+                        "Sandbox limits override any assumptions in your role or instructions about other tools, "
+                        "workspace context, skills, or memory.",
+                    ),
+                ),
+                instructions=tuple(agent_config.instructions),
+            )
+            if child.caller_agent_name != agent_name
+            else PromptSpec(persona=persona_prompt, role=confinement, instructions=())
+        )
+        return AgentBuild(
+            spec=AgentSpec(
+                id=agent_name,
+                name=agent_config.display_name,
+                model=provider,
+                system_messages=(),
+                toolkits=(adapt_toolkit(toolkit, key="shell"),),
+                max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
+                max_model_calls_per_turn=agent.max_model_calls_per_turn,
+            ),
+            model_name=model.model_name,
+            prompt=prompt,
+            request_template=request_template,
+            history_settings=agent.history_settings,
+            surface=AgentSurface(mode="standard", worker_sandbox=worker_sandbox),
+            tool_policy=(),
+            tool_jobs=None,
+        )
+    with _agent_create_timing("resolve_runtime"):
+        storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=execution_identity)
+        agent_runtime = storage.with_workspace(storage.workspace(config, runtime_paths, create=False))
+    narrowed_tools = persona.tools if persona is not None else tool_names
     agent_tools = AgentTools(config=config, facts=agent.tools, tools=plugins.tools)
     tool_function_filter, disabled_tool_names = persona_tool_policy(
         narrowed_tools,
@@ -2167,6 +2344,7 @@ def _create_sandbox_agent(
         delegation_depth=delegation_depth,
         refresh_scheduler=None,
         supports_native_tool_approval=supports_native_tool_approval,
+        inline_approval=False,
         wire_deferred_tools=False,
         portable_deferred_tools=False,
         eager_deferred_tools=True,
@@ -2178,7 +2356,6 @@ def _create_sandbox_agent(
         output_file_policy=None,
         plugins=plugins,
         knowledge=None,
-        skills=None,
         worker_sandbox=worker_sandbox,
         owns_run_tools=owns_run_tools,
         owner_tool_offers=owner_tool_offers,
@@ -2193,7 +2370,7 @@ def _create_sandbox_agent(
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
         max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
-    subagent_context = _subagent_context(config, agent_name, delegation_depth, ())
+    subagent_context = _subagent_context(config, agent_name, delegation_depth, (), channel=channel)
     prompt = PromptSpec(
         persona=persona_prompt,
         role=_render_sandbox_system_role(
@@ -2206,29 +2383,13 @@ def _create_sandbox_agent(
             has_persona=persona_prompt is not None,
         ),
         instructions=(subagent_context,) if subagent_context else (),
-        markdown=False,
         tool_instructions=tool_assembly.instructions,
         turn_context=render_session_context(config, agent.timezone),
-        skills_block=None,
-        knowledge_block=None,
     )
     surface = AgentSurface(
         mode=agent_mode,
-        cli_shell=False,
-        deferred=(),
-        context_documents=(),
-        context_files=(),
-        knowledge_sources=(),
         identity=persona_prompt,
         subagent_context=subagent_context,
-        toolkit_names=(),
-        memory_root=None,
-        runtime_context="",
-        named_workers=False,
-        minimal_instructions=(),
-        interactive_prompt="",
-        skills=(),
-        output_file_policy=None,
         worker_sandbox=worker_sandbox,
     )
     logger.info(
@@ -2239,31 +2400,21 @@ def _create_sandbox_agent(
         tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
     # Sandboxed children omit JobTools, so their calls stay inline while retaining per-call authorization checks.
+    tools = assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name), sandboxed=True)
     tool_jobs = (
-        JobActor(
-            name=agent_name,
-            team=False,
-            depth=delegation_depth,
-            tools=assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name)),
-            inline_only=True,
-        )
+        JobActor(name=agent_name, team=False, depth=delegation_depth, tools=tools, inline_only=True)
         if background_tool_jobs_enabled(config, runtime_paths)
         else None
     )
+    # Detached calls never enter job admission, even on an instance with jobs enabled.
+    middleware = (bind_inline_call_authority(tools), *tool_assembly.tool_middleware)
     return AgentBuild(
         model_name=model.model_name,
         spec=spec,
         prompt=prompt,
-        request_template=ModelRequest(
-            messages=(),
-            deferred_tools=DeferredTools(names=frozenset(), portable=False),
-            overrides=RequestOverrides(
-                wait_for_connectivity=not outside_matrix
-                and (execution_identity is None or execution_identity.channel == "matrix"),
-            ),
-        ),
+        request_template=request_template,
         history_settings=agent.history_settings,
-        tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware),
+        tool_policy=bind_live_tools(spec.model_functions, middleware),
         tool_jobs=tool_jobs,
         surface=surface,
         tool_hook_registry=plugins.hooks,
@@ -2367,11 +2518,11 @@ def create_agent(
     model: TurnModel,
     plugins: ConfigPlugins,
     include_interactive_questions: bool = True,
-    outside_matrix: bool = False,
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
     delegation_depth: int = 0,
     refresh_scheduler: KnowledgeRefreshScheduler | None = None,
     supports_native_tool_approval: bool = False,
+    inline_tool_approval: InlineToolApproval | None = None,
     eager_deferred_tools: bool = False,
     required_tool_names: tuple[str, ...] = (),
     agent_mode: AgentMode = "standard",
@@ -2405,8 +2556,6 @@ def create_agent(
         include_interactive_questions: Whether to include the interactive
             question authoring prompt. Set to False for channels that do not
             support Matrix reaction-based question flows.
-        outside_matrix: Whether the turn answers outside Matrix, through the OpenAI-compatible
-            API or a headless run, so the identity names no Matrix ID.
         tool_function_filter: Optional policy applied to each fully resolved
             function after normal toolkit construction.
         delegation_depth: Current delegation nesting depth. Used to prevent
@@ -2434,6 +2583,7 @@ def create_agent(
             allowlisted prompt and strips ambient context, memory, skills, and knowledge.
         owns_run_tools: Offer built-in lookup beside other tools. Team members own only their run-local folds;
             voice calls and helper runs without recall pass False.
+        inline_tool_approval: A foreground headless batch resolver, with no durable resume authority.
         owner_tool_offers: Additional native or nested tools for this invocation, never inherited by children.
 
     Returns:
@@ -2452,7 +2602,6 @@ def create_agent(
             model=model,
             provider=provider,
             plugins=plugins,
-            outside_matrix=outside_matrix,
             tool_function_filter=tool_function_filter,
             delegation_depth=delegation_depth,
             supports_native_tool_approval=supports_native_tool_approval,
@@ -2464,6 +2613,10 @@ def create_agent(
             owner_tool_offers=owner_tool_offers,
             require_persona_tool_routes=require_persona_tool_routes,
         )
+    channel = execution_channel(execution_identity)
+    if channel != "headless" or agent_mode != "standard":
+        inline_tool_approval = None
+    outside_matrix = channel in ("openai_compat", "headless")
     with _agent_create_timing("resolve_runtime"):
         agent_runtime = resolve_agent_runtime(
             agent_name,
@@ -2471,6 +2624,7 @@ def create_agent(
             runtime_paths,
             execution_identity=execution_identity,
             create=True,
+            for_tools=True,
         )
 
     agent_config = config.get_agent(agent_name)
@@ -2508,17 +2662,20 @@ def create_agent(
     # Approval rules hide generated functions, so skill guidance and the catalog are omitted when approval hides `skill`.
     skill_hidden = any(tool_may_require_approval(config, name, agent_name=agent_name) for name in SKILL_FUNCTION_NAMES)
     refused_skills: list[RefusedWorkspaceSkill] = []
-    skills = _load_agent_skills(
-        agent_name,
-        config,
-        runtime_paths,
-        workspace_root=workspace.root,
-        plugin_skill_roots=plugins.skill_roots,
-        output_file_policy=output_file_policy,
-        only=kept_skills,
-        refused=refused_skills,
-    )
-    prompt_skills = None if skill_hidden else skills
+
+    def load_skills(worker_isolated: bool) -> SkillsToolkit | None:
+        return _load_agent_skills(
+            agent_name,
+            config,
+            workspace_root=workspace.root,
+            plugin_skill_roots=plugins.skill_roots,
+            output_file_policy=output_file_policy,
+            worker_isolated=worker_isolated,
+            worker_mounts_workspace=worker_isolated and worker_mounts_agent_workspace(runtime_paths),
+            only=kept_skills,
+            refused=refused_skills,
+        )
+
     # The graph is one more source of the knowledge search, which agents call far more than knowledge_graph.
     # A persona that names its knowledge bases searches only those, as it skips file memory.
     if agent.knowledge_graph and kept_knowledge is None:
@@ -2531,8 +2688,6 @@ def create_agent(
         and not tool_may_require_approval(config, KNOWLEDGE_SEARCH_TOOL_NAME, agent_name=agent_name)
         else None
     )
-    # Minimal mode presents skill contents as context documents instead of through skill functions.
-    offered_skills = skills if agent_mode == "minimal" else prompt_skills
     tool_assembly = _assemble_agent_toolkits(
         agent_tools,
         runtime_paths,
@@ -2543,6 +2698,7 @@ def create_agent(
         delegation_depth=delegation_depth,
         refresh_scheduler=refresh_scheduler,
         supports_native_tool_approval=supports_native_tool_approval,
+        inline_approval=inline_tool_approval is not None,
         wire_deferred_tools=native_deferred_tools or portable_deferred_tools,
         portable_deferred_tools=portable_deferred_tools,
         eager_deferred_tools=eager_deferred_tools,
@@ -2554,7 +2710,7 @@ def create_agent(
         output_file_policy=output_file_policy,
         plugins=plugins,
         knowledge=enabled_knowledge,
-        skills=offered_skills,
+        load_skills=None if skill_hidden else load_skills,
         delegation_executor=delegation_executor,
         owns_run_tools=owns_run_tools,
         owner_tool_offers=owner_tool_offers,
@@ -2569,6 +2725,7 @@ def create_agent(
             worker_target=agent_runtime.execution.worker_target,
         ),
     )
+    prompt_skills = tool_assembly.skills
     deferred_names = tool_assembly.deferred_wire_tool_names
     deferred_tools = DeferredTools(names=deferred_names, portable=portable_deferred_tools and bool(deferred_names))
     logger.info(
@@ -2608,6 +2765,7 @@ def create_agent(
         model=provider,
         system_messages=(),
         toolkits=tool_assembly.toolkits,
+        thread_worker_key=agent_runtime.execution.worker_target.thread_worker_key,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
         max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
@@ -2625,8 +2783,7 @@ def create_agent(
         runtime_paths,
         agent_runtime,
         model_name=model.model_name,
-        outside_matrix=outside_matrix,
-        headless=execution_identity is not None and execution_identity.channel == "headless",
+        channel=channel,
         local_tool_names=tool_assembly.local_tool_names,
         tools=plugins.tools,
         worker_routed_tool_names=tool_assembly.worker_routed_tool_names,
@@ -2635,7 +2792,14 @@ def create_agent(
         and not (tool_assembly.local_tool_names or tool_assembly.worker_routed_tool_names),
         file_access=agent.file_access,
         include_identity=persona is None,
-        subagent_context=_subagent_context(config, agent_name, delegation_depth, tool_assembly.local_tool_names),
+        subagent_context=_subagent_context(
+            config,
+            agent_name,
+            delegation_depth,
+            tool_assembly.local_tool_names,
+            channel=channel,
+            private_shell_scratch=tool_assembly.private_shell_scratch,
+        ),
     )
     prompt = PromptSpec(
         persona=persona_prompt,
@@ -2649,7 +2813,7 @@ def create_agent(
         ),
         tool_instructions=tool_assembly.instructions,
         turn_context=render_session_context(config, agent.timezone),
-        skills_block=None if offered_skills is None else offered_skills.prompt_block(),
+        skills_block=None if prompt_skills is None else prompt_skills.prompt_block(),
         knowledge_block=None if enabled_knowledge is None else enabled_knowledge.prompt_block(),
     )
 
@@ -2684,7 +2848,10 @@ def create_agent(
                 agent_name,
                 delegation_depth,
                 tool_assembly.local_tool_names,
+                channel=channel,
                 minimal=True,
+                peer_messages="send_peer_message" in spec.functions,
+                private_shell_scratch=tool_assembly.private_shell_scratch,
             ),
             toolkit_names=tuple(dict.fromkeys(roster)),
             memory_root=(
@@ -2693,13 +2860,19 @@ def create_agent(
                 else None
             ),
             runtime_context=_get_mind_runtime_context(agent_name, config, runtime_paths),
-            # Minimal Bash has no `worker` argument, so its prompt names the CLI command where the shell offers one.
-            named_workers=tool_assembly.named_workers,
+            # Minimal Bash stays ordinary; its prompt names the explicit worker CLI when available.
+            named_worker_mode=(
+                "scratch"
+                if scratch_workers_enabled(runtime_paths) or auxiliary_scratch_selected(runtime_paths)
+                else "workspace"
+            )
+            if tool_assembly.named_workers
+            else None,
             minimal_instructions=tuple(agent_config.minimal_instructions) if persona is None else (),
             interactive_prompt=config.get_prompt("INTERACTIVE_QUESTION_PROMPT")
             if include_interactive_questions
             else "",
-            skills=() if offered_skills is None else offered_skills.skills,
+            skill_toolkit=prompt_skills,
         )
 
     logger.info(
@@ -2708,15 +2881,28 @@ def create_agent(
         display_name=agent_config.display_name,
         tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
-    # The agent's calls can run as jobs whenever the instance runs them, granted as the agent is now.
+    # Explicit worker calls still need exact authority for workspace transfers when jobs are disabled.
+    jobs_enabled = background_tool_jobs_enabled(config, runtime_paths)
     tool_jobs = (
         JobActor(
             name=agent_name,
             team=False,
             depth=delegation_depth,
             tools=assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name)),
+            inline_only=not jobs_enabled
+            or (delegation_depth > 0 and "job" not in spec.functions)
+            or (
+                execution_identity is not None
+                and execution_identity.channel == "headless"
+                and (
+                    inline_tools
+                    or agent_mode == "minimal"
+                    or narrowed_tools is not None
+                    or tool_function_filter is not None
+                )
+            ),
         )
-        if background_tool_jobs_enabled(config, runtime_paths)
+        if jobs_enabled or tool_assembly.named_workers
         else None
     )
     # A minimal CLI scheduler may not be materialized yet. Neither CLI route adds scheduling targets.
@@ -2732,20 +2918,25 @@ def create_agent(
         request_template=ModelRequest(
             messages=(),
             deferred_tools=deferred_tools,
-            overrides=RequestOverrides(
-                wait_for_connectivity=not outside_matrix
-                and (execution_identity is None or execution_identity.channel == "matrix"),
-            ),
+            overrides=RequestOverrides(wait_for_connectivity=channel == "matrix"),
         ),
         history_settings=agent.history_settings,
         tool_policy=bind_live_tools(
             spec.model_functions,
             tool_assembly.tool_middleware,
             has_reader=cli_scheduler,
+            target_authority=bind_inline_call_authority({"run_worker_command": worker_tool})
+            if (
+                tool_jobs is not None
+                and (worker_tool := tool_jobs.tools.get("run_worker_command")) is not None
+                and worker_tool.function.registered_toolkit == "shell"
+            )
+            else None,
         ),
         tool_jobs=tool_jobs,
         surface=surface,
         tool_hook_registry=plugins.hooks,
+        inline_tool_approval=inline_tool_approval,
     )
 
 

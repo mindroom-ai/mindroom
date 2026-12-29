@@ -16,7 +16,7 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.tool_system import media_attachments
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
-from tests.conftest import patch_send_file_outcome
+from tests.support.delivery import patch_send_file_outcome
 from tests.test_attachments_tool import _tool_context
 from tests.test_media_delivery import image_bytes
 

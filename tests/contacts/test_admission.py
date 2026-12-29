@@ -38,9 +38,9 @@ from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import TurnPolicy, TurnPolicyDeps
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, test_runtime_paths
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:
@@ -538,6 +538,7 @@ async def test_a_contact_turn_is_superseded_only_by_its_own_speaker(tmp_path: Pa
             is_handled=AsyncMock(return_value=frozenset()),
             # No message is for another participant, so only the speaker keeps the senders apart.
             for_another_participant=AsyncMock(return_value=False),
+            has_command_claim=AsyncMock(return_value=False),
             logger=get_logger(__name__),
         )
 

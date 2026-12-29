@@ -5,7 +5,11 @@ from __future__ import annotations
 import inspect
 import re
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -17,15 +21,18 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.logging_config import use_library_logging
-from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix.state import has_real_matrix_accounts
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.placement import tool_placement
+from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     HeadlessPluginOwnershipError,
     load_headless_plugins,
     mask_runtime_unavailable_tools,
     raise_if_required_plugin_skipped,
+    validate_memory_plugins,
     with_toolkit_grants,
 )
 from mindroom.tool_system.registry import ToolMetadataValidationError
@@ -33,7 +40,8 @@ from mindroom.tool_system.toolkits import toolkit_worker_stand_ins
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
+    from contextlib import AbstractContextManager
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -43,7 +51,29 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
-__all__ = ["HeadlessConfigError", "load_and_check_plugins", "validate_config", "validated_config"]
+__all__ = [
+    "HeadlessConfigError",
+    "ValidatedConfig",
+    "build_ad_hoc_agent_config",
+    "headless_storage",
+    "isolate_session_storage",
+    "load_and_check_plugins",
+    "reachable_agents",
+    "validate_config",
+    "validated_config",
+]
+
+_ISOLATE_SESSION_STORAGE = ContextVar("headless_isolate_session_storage", default=False)
+
+
+@contextmanager
+def isolate_session_storage() -> Iterator[None]:
+    """Keep CLI session databases in their private store, not an ambient dedicated volume."""
+    token = _ISOLATE_SESSION_STORAGE.set(True)
+    try:
+        yield
+    finally:
+        _ISOLATE_SESSION_STORAGE.reset(token)
 
 
 class HeadlessConfigError(ValueError):
@@ -58,6 +88,42 @@ class HeadlessConfigError(ValueError):
         return type(self), (self.problems,)
 
 
+def build_ad_hoc_agent_config(
+    model: str | Mapping[str, Any],
+    provider: str,
+    instructions: str | Sequence[str],
+    tools: Sequence[str],
+    *,
+    requester_id: str | None,
+) -> dict[str, Any]:
+    """Build the ordinary, roomless config for a standalone SDK agent."""
+    return {
+        "administrators": ["@local:headless" if requester_id is None else requester_id],
+        "models": {"default": {"provider": provider, "id": model} if isinstance(model, str) else dict(model)},
+        "memory": {"backend": "none"},
+        "agents": {
+            "agent": {
+                "display_name": "Agent",
+                "model": "default",
+                "instructions": [instructions] if isinstance(instructions, str) else list(instructions),
+                "tools": list(tools),
+                "include_default_tools": False,
+            },
+        },
+    }
+
+
+def headless_storage(storage: str | Path | None) -> AbstractContextManager[str | Path]:
+    """Scope an SDK-owned temporary storage root, or borrow the caller's path."""
+    return TemporaryDirectory(prefix="mindroom-headless-") if storage is None else nullcontext(storage)
+
+
+def reachable_agents(config: Config, agent: str) -> frozenset[str]:
+    """Return the lead or configured roster, including all their transitive delegatees."""
+    roots = config.teams[agent].agents if agent in config.teams else (agent,)
+    return frozenset(name for root in roots for name in config.get_agent_delegation_closure(root))
+
+
 def _agent_problems(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -69,7 +135,13 @@ def _agent_problems(
     placement = tool_placement(runtime_paths, tools)
     allow_shell = config.defaults.allow_shell_without_worker
     problems = []
-    for name in sorted(config.get_agent_delegation_closure(agent)):
+    # The closure can include absent delegatees when personal agents are unexpanded.
+    for name in sorted(reachable_agents(config, agent) & config.agents.keys()):
+        problems.extend(
+            f"agent {name!r}: delegates to unknown agent {target!r}"
+            for target in config.agents[name].delegate_to
+            if target not in config.agents
+        )
         if agent_knowledge_base_ids(config, name):
             problems.append(f"agent {name!r}: knowledge bases need a running MindRoom to index them")
         if memory_backend(config, name) == "file" and memory_search(config, name).mode == "semantic":
@@ -99,6 +171,28 @@ def _agent_problems(
     return problems
 
 
+def _target_problems(
+    config: Config,
+    paths: RuntimePaths,
+    name: str,
+    tools: ToolRegistry,
+    *,
+    team: bool,
+) -> list[str]:
+    if team:
+        if name not in config.teams:
+            return [f"no team named {name!r} is configured"]
+        try:
+            config.assert_team_agents_supported(config.teams[name].agents, team_name=name)
+        except ValueError as exc:
+            return [str(exc)]
+    elif name in config.teams:
+        return [f"{name!r} is a team; run_turn serves agents only"]
+    elif name not in config.agents:
+        return [f"no agent named {name!r} is configured"]
+    return _agent_problems(config, paths, name, tools=tools)
+
+
 def _problems(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -107,23 +201,15 @@ def _problems(
     workdir: Path | None,
     *,
     tools: ToolRegistry,
+    team: bool,
 ) -> list[str]:
-    problems = []
-    if agent in config.teams:
-        problems.append(f"{agent!r} is a team; headless runs serve agents only")
-    elif agent not in config.agents:
-        problems.append(f"no agent named {agent!r} is configured")
-    else:
-        problems.extend(_agent_problems(config, runtime_paths, agent, tools=tools))
+    problems = _target_problems(config, runtime_paths, agent, tools, team=team)
     problems.extend(_local_toolkit_problems(config, runtime_paths, tools))
     if requester_id is None:
         problems.append("administrators is empty; add the requester to it")
     elif requester_id not in config.administrators:
         problems.append(f"requester {requester_id!r} is not in administrators")
-    if any(
-        account.password or account.access_token
-        for account in matrix_state_for_runtime(runtime_paths).accounts.values()
-    ):
+    if has_real_matrix_accounts(runtime_paths):
         problems.append(
             f"storage {runtime_paths.storage_root} holds a MindRoom instance's Matrix accounts; "
             "give headless runs a storage of their own",
@@ -247,31 +333,41 @@ def load_and_check_plugins(
 ) -> ConfigPlugins:
     try:
         plugins = load_headless_plugins(config, paths)
+        # An additive generation can contain providers outside this invocation's configured roots.
+        validate_memory_plugins(config, plugins.memory_factories())
         if local.toolkits or local.hooks:
             plugins = replace(plugins, local_toolkits=local.toolkits, local_hooks=local.hooks)
         tools = plugins.tools
     except (HeadlessPluginOwnershipError, ToolMetadataValidationError) as exc:
         raise HeadlessConfigError([str(exc)]) from exc
+    except PluginValidationError as exc:
+        raise HeadlessConfigError([f"Plugin validation failed: {exc}"]) from exc
     if problems := _agent_problems(config, paths, identity.agent_name, tools=tools):
         raise HeadlessConfigError(problems)
     _check_mode(config, paths, identity, tools, minimal=minimal, workflow=workflow)
     return plugins
 
 
+type ValidatedConfig = tuple[Config, RuntimePaths, Path | None, ToolExecutionIdentity, _LocalExtensions]
+
+
 def validated_config(
     config: Mapping[str, Any],
     *,
     agent: str,
-    storage: Path,
-    config_dir: Path | None,
+    storage: str | Path,
+    config_dir: str | Path | None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]],
     hooks: Sequence[HookCallback],
-    workdir: Path | None,
+    workdir: str | Path | None,
     requester_id: str | None,
     minimal: bool,
     workflow: bool = False,
     session_id: str | None = None,
-) -> tuple[Config, RuntimePaths, Path | None, ToolExecutionIdentity, _LocalExtensions]:
+    team: bool = False,
+    temporary_storage: bool = False,
+    config_path: str | Path | None = None,
+) -> ValidatedConfig:
     """Return the validated config, paths, and turn identity, or raise ``HeadlessConfigError``.
 
     The path tools open their base directory without following a link, so the workdir is the directory itself.
@@ -280,19 +376,44 @@ def validated_config(
         raise HeadlessConfigError(["workflow=True cannot be combined with minimal=True; select minimal on agent nodes"])
     # The calling program owns the process's output, so MindRoom logs through its logging setup instead of stdout.
     use_library_logging()
-    storage = storage.expanduser().resolve()
+    storage_path = Path(storage).expanduser()
+    storage = storage_path if storage_path.is_symlink() and not storage_path.exists() else storage_path.resolve()
+    config_dir = None if config_dir is None else Path(config_dir).expanduser().resolve()
+    workdir = None if workdir is None else Path(workdir).expanduser().resolve()
     runtime_paths = resolve_runtime_paths(
-        config_path=(storage if config_dir is None else config_dir) / "config.yaml",
+        config_path=Path(config_path) if config_path is not None else (config_dir or storage) / "config.yaml",
         config_dir=config_dir,
         storage_path=storage,
     )
+    if temporary_storage or _ISOLATE_SESSION_STORAGE.get():
+        # Use the private root's default storage layout, without redirecting sessions to another volume.
+        def without_session_storage(values: Mapping[str, str]) -> dict[str, str]:
+            return {name: value for name, value in values.items() if name != SESSION_STORAGE_PATH_ENV}
+
+        runtime_paths = replace(
+            runtime_paths,
+            process_env=without_session_storage(runtime_paths.process_env),
+            env_file_values=without_session_storage(runtime_paths.env_file_values),
+        )
+    flat_team_grants = team and bool(toolkits) and not isinstance(toolkits, Mapping)
     local = _local_extensions(agent, toolkits, hooks)
+
+    def scoped_extensions(candidate: Config) -> _LocalExtensions:
+        if not flat_team_grants or agent not in candidate.teams:
+            return local
+        return replace(local, toolkits=dict.fromkeys(candidate.teams[agent].agents, local.toolkits[agent]))
+
+    def overlay(candidate: Config, registry: ToolRegistry) -> ToolRegistry:
+        return scoped_extensions(candidate)._overlay(candidate, registry)
+
     validated, tools, skipped = validate_config_with_runtime_tools(
         dict(config),
         runtime_paths,
         tolerate_plugin_load_errors=True,
-        tool_registry_overlay=local._overlay if any(local.toolkits.values()) else None,
+        read_personal_agent_roster=False,
+        tool_registry_overlay=overlay if any(local.toolkits.values()) else None,
     )
+    local = scoped_extensions(validated)
     raise_if_required_plugin_skipped(validated, skipped)
     if problems := [
         f"In-process toolkit grant names unknown agent or team {name!r}"
@@ -301,9 +422,8 @@ def validated_config(
     ]:
         raise HeadlessConfigError(problems)
     tools = mask_runtime_unavailable_tools(tools, runtime_paths)
-    workdir = workdir.expanduser().resolve() if workdir is not None else None
     requester = requester_id if requester_id is not None else next(iter(validated.administrators), None)
-    if problems := _problems(validated, runtime_paths, agent, requester, workdir, tools=tools):
+    if problems := _problems(validated, runtime_paths, agent, requester, workdir, tools=tools, team=team):
         raise HeadlessConfigError(problems)
     assert requester is not None, "a missing requester is one of the problems"
     identity = build_tool_execution_identity(
@@ -324,25 +444,30 @@ def validate_config(
     config: Mapping[str, Any],
     *,
     agent: str,
-    storage: Path,
-    config_dir: Path | None = None,
+    storage: str | Path | None = None,
+    config_dir: str | Path | None = None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
     hooks: Sequence[HookCallback] = (),
-    workdir: Path | None = None,
+    workdir: str | Path | None = None,
     requester_id: str | None = None,
     minimal: bool = False,
     workflow: bool = False,
 ) -> Config:
-    """Validate a turn or (with ``workflow=True``) workflow config without starting any services."""
-    return validated_config(
-        config,
-        agent=agent,
-        storage=storage,
-        config_dir=config_dir,
-        toolkits=toolkits,
-        hooks=hooks,
-        workdir=workdir,
-        requester_id=requester_id,
-        minimal=minimal,
-        workflow=workflow,
-    )[0]
+    """Validate a turn or (with ``workflow=True``) workflow config without starting any services.
+
+    The returned config keeps its database settings even when validation uses a temporary directory.
+    """
+    with headless_storage(storage) as root:
+        return validated_config(
+            config,
+            agent=agent,
+            storage=root,
+            config_dir=config_dir,
+            toolkits=toolkits,
+            hooks=hooks,
+            workdir=workdir,
+            requester_id=requester_id,
+            minimal=minimal,
+            workflow=workflow,
+            temporary_storage=storage is None,
+        )[0]

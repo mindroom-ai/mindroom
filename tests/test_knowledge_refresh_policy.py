@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from structlog.testing import capture_logs
 
 import mindroom.knowledge.refresh_runner as refresh_runner_module
 import mindroom.knowledge.refresh_scheduler as refresh_scheduler_module
@@ -20,12 +22,15 @@ from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemorySearchConfig
 from mindroom.config.models import ModelConfig
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.knowledge import utils as knowledge_utils
 from mindroom.knowledge.availability import KnowledgeAvailability
-from mindroom.knowledge.file_memory_knowledge import resolve_file_memory_knowledge
-from mindroom.knowledge.index_metadata import Publication, RefreshStatus
+from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge, resolve_file_memory_knowledge
+from mindroom.knowledge.index_metadata import Publication, RefreshStatus, save_publication
+from mindroom.knowledge.indexing_config import storage_key_for_base
 from mindroom.knowledge.refresh_policy import (
+    agent_knowledge_refresh_allowed,
     ready_index_effective_availability,
     refresh_cooldown_key,
     refresh_trigger,
@@ -34,18 +39,20 @@ from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.registry import (
     PublishedIndexResolution,
+    configured_knowledge_instances,
     index_availability,
+    published_index_storage_path,
     refresh_target_for_published_index_key,
     resolve_published_index_key,
 )
+from mindroom.knowledge.watch import KnowledgeSourceWatcher
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.runtime_resolution import resolve_knowledge_binding
-from mindroom.tool_system.worker_routing import build_tool_execution_identity
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from mindroom.runtime_resolution import resolve_agent_storage, resolve_knowledge_binding
+from mindroom.tool_system.worker_routing import build_requester_execution_identity, build_tool_execution_identity
 from tests.knowledge_test_support import patch_vector_store, run_refresh_child_in_process  # noqa: F401
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from typing import Literal
 
     from mindroom.config.ai_policy import AIPurpose
@@ -358,11 +365,140 @@ async def test_cold_requester_private_knowledge_does_not_schedule_a_cloud_refres
     resolution = (
         await knowledge_utils.resolve_agent_knowledge_access_async("helper", config, paths, scheduler, identity)
         if use_async
-        else knowledge_utils.resolve_agent_knowledge_access("helper", config, paths, scheduler, identity)
+        else knowledge_utils._resolve_agent_knowledge_access("helper", config, paths, scheduler, identity)
     )
 
     assert resolution.unavailable[base_id].availability is KnowledgeAvailability.INITIALIZING
     schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["private", "file-memory"])
+@pytest.mark.parametrize("allow_cloud", [False, True], ids=["deny-cloud", "allow-cloud"])
+async def test_startup_chroma_refreshes_respect_agent_destination_policy(
+    tmp_path: Path,
+    kind: str,
+    allow_cloud: bool,
+) -> None:
+    """A detected old private or file-memory index cannot bypass the agent's routes on startup."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {
+                    "agent_a": {
+                        "display_name": "Agent A",
+                        "allow_ai_tags": ["local", "cloud"] if allow_cloud else ["local"],
+                        "private": {"per": "user", "knowledge": {"path": "docs"}},
+                    },
+                },
+                "memory": {
+                    "backend": "file",
+                    "search": {"mode": "semantic"},
+                    "embedder": {"provider": "openai", "tags": ["cloud"]},
+                },
+            },
+        ),
+        paths,
+    )
+    identity = build_requester_execution_identity(
+        agent_name="agent_a",
+        runtime_paths=paths,
+        requester_id="@owner:example.org",
+    )
+    base_id = config.resolve_agent("agent_a").policy.private_knowledge_base_id
+    assert base_id is not None
+    key = resolve_published_index_key(
+        base_id,
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+        create=True,
+    )
+    if kind == "private":
+        state_root = resolve_agent_storage("agent_a", config, paths, identity).state_root
+        legacy = (
+            state_root
+            / "knowledge_db"
+            / storage_key_for_base(base_id, Path(key.knowledge_path))
+            / "indexing_settings.json"
+        )
+        legacy.parent.mkdir(parents=True)
+        legacy.write_bytes(b"untrusted legacy settings")
+    else:
+        memory = resolve_agent_file_memory_knowledge("agent_a", config, paths, identity)
+        assert memory is not None
+        base_id = memory.base_id
+        key = resolve_published_index_key(
+            base_id,
+            config=memory.config,
+            runtime_paths=paths,
+            execution_identity=identity,
+        )
+        save_publication(
+            published_index_storage_path(key),
+            Publication(
+                settings=replace(key.indexing_settings, vector_store=""),
+                collection="legacy",
+                indexed_count=1,
+                source_signature="legacy",
+                published_revision=None,
+                last_published_at=_WALL_NOW.isoformat(),
+            ),
+        )
+
+    scheduler = Mock(spec=KnowledgeRefreshScheduler)
+    scheduler.is_refreshing.return_value = False
+    with capture_logs() as logs:
+        await KnowledgeSourceWatcher(scheduler, paths).schedule_chroma_migrations(config)
+
+    warnings = [
+        log for log in logs if log["event"] == "Legacy Chroma refresh blocked by the agent's AI destination policy"
+    ]
+    if allow_cloud:
+        assert [call.args[0] for call in scheduler.schedule_refresh.call_args_list] == [base_id]
+        assert not warnings
+    else:
+        scheduler.schedule_refresh.assert_not_called()
+        assert [(log["agent"], log["base_id"], log["log_level"]) for log in warnings] == [
+            ("agent_a", base_id, "warning"),
+        ]
+
+
+@pytest.mark.parametrize("fallback_tag", ["local", "cloud"])
+def test_agent_knowledge_refresh_policy_checks_chunk_context_fallbacks(tmp_path: Path, fallback_tag: str) -> None:
+    """A local context model is not sufficient if its fallback could send text elsewhere."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent_a": {"display_name": "Agent A", "allow_ai_tags": ["local"]}},
+            "models": {
+                "default": {"provider": "openai", "id": "test-primary", "tags": ["local"], "fallbacks": ["fallback"]},
+                "fallback": {"provider": "openai", "id": "test-fallback", "tags": [fallback_tag]},
+            },
+            "knowledge_bases": {"docs": {"path": str(tmp_path), "chunk_context_model": "default"}},
+            "memory": {"embedder": {"provider": "openai", "tags": ["local"]}},
+        },
+    )
+    assert agent_knowledge_refresh_allowed("agent_a", config, "docs") == (fallback_tag == "local")
+
+
+def test_configured_knowledge_startup_discovery_skips_a_broken_base(tmp_path: Path) -> None:
+    """One unexpected enumeration error must not suppress discovery for the other bases."""
+    broken = KnowledgeBaseConfig(path="broken")
+    healthy = KnowledgeBaseConfig(path="healthy")
+    config = Config(knowledge_bases={"broken": broken, "healthy": healthy})
+
+    def include(base: KnowledgeBaseConfig) -> bool:
+        if base == broken:
+            raise RuntimeError
+        return True
+
+    with capture_logs() as logs:
+        assert list(configured_knowledge_instances(config, test_runtime_paths(tmp_path), include=include)) == [
+            ("healthy", None),
+        ]
+    assert logs[0]["log_level"] == "warning"
+    assert logs[0]["base_id"] == "broken"
 
 
 @pytest.mark.asyncio
@@ -550,6 +686,102 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
             assert result.hint == "AI destinations or policy changed; retry after reload."
     finally:
         await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["enabled", "settings", "disabled", "route", "missing-base"])
+async def test_queued_refresh_rechecks_the_published_model_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """An eligible queued refresh uses the live selection and settings, even without an AI policy."""
+    saved = published = _config(tmp_path)
+    saved.knowledge_bases["docs"].chunk_context_model = "default"
+    saved.plugins = [PluginEntryConfig(path="example-stage", settings={"marker": "old"})]
+    if change in {"settings", "disabled"}:
+        saved.model_stage = "plugin:example-stage"
+    paths = test_runtime_paths(tmp_path)
+    scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published, max_concurrent_refreshes=1)
+    started, finish = asyncio.Event(), asyncio.Event()
+    ready = KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY)
+    received: list[Config] = []
+
+    async def refresh(_base_id: str, *, config: Config, **_kwargs: object) -> KnowledgeRefreshResult:
+        received.append(config)
+        started.set()
+        await finish.wait()
+        return ready
+
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+    try:
+        overlay = saved.with_runtime_knowledge_base_overlay("other", saved.knowledge_bases["docs"])
+        scheduler.schedule_refresh("other", config=overlay, runtime_paths=paths)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        queued = asyncio.create_task(scheduler.refresh_now("docs", config=saved, runtime_paths=paths))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        published = saved.model_copy(deep=True)
+        published.model_stage = None if change == "disabled" else "plugin:example-stage"
+        published.plugins[0].settings["marker"] = "new"
+        if change == "route":
+            published.models["default"].id = "changed-model"
+        elif change == "missing-base":
+            published.knowledge_bases = {}
+        finish.set()
+        if change == "route":
+            with pytest.raises(ValueError, match="Knowledge refresh configuration changed; retry after reload"):
+                await asyncio.wait_for(queued, timeout=5)
+        elif change == "missing-base":
+            with pytest.raises(ValueError, match="Knowledge base 'docs' is not configured"):
+                await asyncio.wait_for(queued, timeout=5)
+        else:
+            assert await asyncio.wait_for(queued, timeout=5) == ready
+        assert received == ([overlay] if change in {"route", "missing-base"} else [overlay, published])
+    finally:
+        finish.set()
+        await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["matching", "selector", "settings", "settings-type", "unstaged"])
+async def test_refresh_newly_saved_base_checks_model_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A newly saved base can refresh before publication without changing the selected stage."""
+    saved = _config(tmp_path)
+    saved.model_stage = "plugin:example-stage" if change != "unstaged" else None
+    saved.plugins = [
+        PluginEntryConfig(path="example-stage", settings={"marker": 1}),
+        PluginEntryConfig(path="other-stage"),
+    ]
+    if change == "unstaged":
+        saved.ai_policy = AIPolicyConfig(default=["cloud"])
+    published = saved.model_copy(deep=True)
+    published.knowledge_bases = {}
+    published.agents = {}
+    if change == "selector":
+        published.model_stage = "plugin:other-stage"
+    elif change == "settings-type":
+        published.plugins[0].settings["marker"] = True
+    elif change in {"settings", "unstaged"}:
+        published.plugins[0].settings["marker"] = "new"
+    scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
+    ready = KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY)
+    refresh = AsyncMock(return_value=ready)
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+    paths = test_runtime_paths(tmp_path)
+
+    if change in {"selector", "settings", "settings-type"}:
+        with pytest.raises(ValueError, match="Knowledge base 'docs' is not configured"):
+            await scheduler.refresh_now("docs", config=saved, runtime_paths=paths)
+        refresh.assert_not_called()
+    else:
+        assert await scheduler.refresh_now("docs", config=saved, runtime_paths=paths) == ready
+        refresh.assert_awaited_once()
+        assert refresh.await_args.kwargs["config"] is saved
 
 
 @pytest.mark.asyncio

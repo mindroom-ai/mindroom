@@ -106,7 +106,6 @@ async def test_model_control_preserves_timing_across_human_followup(  # noqa: PL
                     assert tool.stop_after_call is (when == "after-toolcall")
                     decision = continuation_decision_from_tools(
                         [tool.call for tool in response.tools],
-                        original_prompt="Switch",
                         continuation_count=0,
                     )
                     continued = decision.continuation

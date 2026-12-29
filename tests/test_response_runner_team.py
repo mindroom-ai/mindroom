@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -14,7 +14,6 @@ from mindroom import reply_lifecycle as rl
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY, TOOL_TRACE_CONTENT_KEY
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
@@ -27,18 +26,21 @@ from mindroom.hooks.types import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_MESSAGE_BEF
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport
 from mindroom.reply_presentation import Segment
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.run_metadata_keys import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.streaming import StreamCompletion
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
 from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry
 from mindroom.turn_record import FixedReply
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.bot_helpers import (
     AgentBotTestBase,
     _configured_team_test_config,
@@ -56,18 +58,6 @@ from tests.bot_helpers import (
     make_test_agent_bot,
     unique_room_send_responses,
 )
-from tests.conftest import (
-    TEST_PASSWORD,
-    delivered_matrix_event,
-    delivered_matrix_side_effect,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    replace_response_runner_deps,
-    request_envelope,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-)
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
 from tests.reply_span_helpers import seed_finished_reply
@@ -75,6 +65,12 @@ from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import recorded_reply_event
 from tests.room_settings_helpers import set_room_model_override
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_event, delivered_matrix_side_effect
+from tests.support.turn_deps import replace_response_runner_deps, unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin, request_envelope
+from tests.support.turn_mocks import make_visible_message, patch_response_runner_module
 from tests.team_turn_helpers import scripted_team_stream
 
 if TYPE_CHECKING:
@@ -107,7 +103,7 @@ class _RecordedPostResponseEffects(PostResponseEffectsSupport):
         membership_turn_id: str,
         queue_memory_persistence: Callable[[], None] | None = None,
         queue_skill_review: Callable[[str], Awaitable[None]] | None = None,
-        notify_response_finished: Callable[[float | None], None] | None = None,
+        notify_response_finished: Callable[[float | None, bool], None] | None = None,
         persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> PostResponseEffectsDeps:
         del room_id, membership_turn_id, queue_memory_persistence, queue_skill_review, notify_response_finished
@@ -1102,11 +1098,14 @@ class TestAgentBot(AgentBotTestBase):
         assert deliver_fixed_reply.await_args.args[1] == FixedReply("not materializable")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("no_tools", [False, True], ids=["normal", "draft-only"])
     async def test_team_generate_response_sizes_the_summary_gate_by_the_refreshed_thread(
         self,
         tmp_path: Path,
+        *,
+        no_tools: bool,
     ) -> None:
-        """A team reply hands the summary gate the size of the thread it refreshed under the lock, counting itself."""
+        """Size a normal reply's summary gate from fresh history; do not queue one for a draft-only reply."""
         thread_history = [
             _visible_message(
                 sender=f"@user{i}:localhost",
@@ -1130,6 +1129,15 @@ class TestAgentBot(AgentBotTestBase):
         effects = _record_post_response_effects(bot)
         finished = Mock()
         bot._response_runner.lifecycle_coordinator.on_response_finished = finished
+        envelope = request_envelope(
+            room_id="!test:localhost",
+            reply_to_event_id="$event",
+            thread_id="$thread",
+            prompt="Team, summarize this thread",
+            user_id="@alice:localhost",
+            agent_name=bot.agent_name,
+        )
+        envelope = replace(envelope, origin=replace(envelope.origin, restrictions=TurnRestrictions(no_tools=no_tools)))
 
         with (
             patch_response_runner_module(
@@ -1153,14 +1161,7 @@ class TestAgentBot(AgentBotTestBase):
                     # The ingress history is older than the thread the turn reads once it holds the lock.
                     thread_history=thread_history[:2],
                     user_id="@alice:localhost",
-                    response_envelope=request_envelope(
-                        room_id="!test:localhost",
-                        reply_to_event_id="$event",
-                        thread_id="$thread",
-                        prompt="Team, summarize this thread",
-                        user_id="@alice:localhost",
-                        agent_name=bot.agent_name,
-                    ),
+                    response_envelope=envelope,
                 ),
                 member_names=["general"],
                 team_mode="coordinate",
@@ -1172,7 +1173,8 @@ class TestAgentBot(AgentBotTestBase):
             MessageTarget.resolve("!test:localhost", "$thread", "$event"),
             "@alice:localhost",
         )
-        assert effects.summary_checks == [("!test:localhost", "$thread", 5)]
+        assert effects.summary_checks == ([] if no_tools else [("!test:localhost", "$thread", 5)])
+        assert effects.queued_summaries == ([] if no_tools else [("!test:localhost", "$thread", "$team-response1")])
 
     @pytest.mark.asyncio
     async def test_team_generate_response_keeps_streamed_visible_reply_when_before_response_suppresses(
@@ -1353,12 +1355,12 @@ class TestAgentBot(AgentBotTestBase):
         assert send_kwargs["adopt_existing_placeholder"] is True
 
     @pytest.mark.asyncio
-    async def test_silent_schedule_team_response_is_blocking_and_allows_no_report(
+    async def test_silent_schedule_team_response_can_stream_and_allows_no_report(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
-        """Silent scheduled team turns bypass an enabled stream and accept empty completion."""
+        """Silent scheduled team turns can stream while still accepting empty completion."""
         typing_events: list[str] = []
 
         @asynccontextmanager
@@ -1372,7 +1374,6 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = _make_matrix_client_mock()
         unique_room_send_responses(bot.client, prefix="$response")
         team_stream = scripted_team_stream("Finding")
-        send_streaming_response = AsyncMock()
 
         with (
             patch_response_runner_module(
@@ -1380,7 +1381,6 @@ class TestAgentBot(AgentBotTestBase):
                 typing_indicator=record_typing,
                 team_response_stream=team_stream,
             ),
-            patch("mindroom.delivery_gateway.send_streaming_response", new=send_streaming_response),
         ):
             await bot._response_runner.generate_team_response_helper(
                 ResponseRequest(
@@ -1405,17 +1405,17 @@ class TestAgentBot(AgentBotTestBase):
                 team_mode="coordinate",
             )
 
-        # The turn's stream is collected and delivered whole, never streamed into the room.
-        send_streaming_response.assert_not_awaited()
         team_stream.assert_called_once()
         _spec, ctx = team_stream.call_args.args
         assert ctx.allow_no_report_response is True
         assert typing_events == []
-        # One message, the final answer: no placeholder to edit or redact, and no stop button.
-        [send] = bot.client.room_send.await_args_list
-        assert send.kwargs["message_type"] == "m.room.message"
-        assert send.kwargs["content"]["body"] == "Finding"
-        bot.client.room_redact.assert_not_awaited()
+        messages = [
+            send.kwargs["content"]
+            for send in bot.client.room_send.await_args_list
+            if send.kwargs["message_type"] == "m.room.message"
+        ]
+        assert messages[0]["io.mindroom.start_collapsed"] is True
+        assert messages[-1]["m.new_content"]["body"] == "Finding"
 
     @pytest.mark.asyncio
     async def test_silent_schedule_ad_hoc_team_writes_receipt_to_each_member(
@@ -1428,6 +1428,7 @@ class TestAgentBot(AgentBotTestBase):
         runtime_paths = runtime_paths_for(config)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
 
         async def team_response_with_started_receipt_check(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
             for agent_name in ("calculator", "general"):
@@ -1442,10 +1443,6 @@ class TestAgentBot(AgentBotTestBase):
         with (
             patch_response_runner_module(
                 team_response_stream=team_response_with_started_receipt_check,
-            ),
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway.send_text",
-                new=AsyncMock(return_value="$response"),
             ),
         ):
             await bot._response_runner.generate_team_response_helper(

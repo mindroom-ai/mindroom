@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import nio
 import pytest
 
 from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key, normalize_homeserver_url
+from mindroom.desktop.browser_extension_install import inspect_browser_extension, install_browser_extension
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
     NativeCaptureConfig,
@@ -26,7 +29,7 @@ from mindroom.desktop.native_host import (
     _NativeHostDependencies,
     desktop_host_lock,
 )
-from mindroom.desktop.native_protocol import _NATIVE_ACTIONS, NativeProtocolError, NativeRequest
+from mindroom.desktop.native_protocol import _NATIVE_ACTIONS, NativeProtocolError, NativeRequest, parse_native_request
 from mindroom.desktop.session import (
     DesktopMatrixSession,
     desktop_session_path,
@@ -40,6 +43,7 @@ from tests.test_desktop_native_host import (
     _config_payload,
     _enable_primary_screen_offline,
     _mock_macos_permissions,
+    _seed_config,
     offline_session_deps,
 )
 from tests.test_desktop_shell import request as shell_request
@@ -51,6 +55,7 @@ if TYPE_CHECKING:
 _HOME = "https://example.org"
 _ALICE = "@alice:example.org"
 _BOB = "@bob:example.org"
+_LIVE_ACTIONS = frozenset({"live_desktop_open", "live_desktop_packet", "live_desktop_close"})
 
 
 def _paths(root: Path) -> RuntimePaths:
@@ -59,6 +64,12 @@ def _paths(root: Path) -> RuntimePaths:
 
 def _request(action: str, **parameters: object) -> NativeRequest:
     return NativeRequest("account-test", action, parameters)
+
+
+def _wire_request(action: str, **parameters: object) -> NativeRequest:
+    version = 2 if action in {"set_excluded_windows", "overlay_event"} else 1
+    frame = {"v": version, "request_id": str(uuid4()), "action": action, "parameters": parameters}
+    return parse_native_request(json.dumps(frame).encode())
 
 
 def _slot_paths(root: Path, key: str) -> RuntimePaths:
@@ -222,40 +233,37 @@ async def test_two_live_accounts_isolate_authority_and_keep_root_lock_until_last
         runtimes[slot_paths.storage_root.name] = runtime
         return runtime
 
+    alice, bob = desktop_account_key(_HOME, _ALICE), desktop_account_key(_HOME, _BOB)
+    for account, user in ((alice, _ALICE), (bob, _BOB)):
+        root = tmp_path / user[1:].split(":")[0]
+        root.mkdir()
+        _seed_config(
+            tmp_path,
+            _config_payload()
+            | {
+                "allowed_app_ids": ["primary-screen"],
+                "files": {"roots": [str(root)]},
+                "shell": {"enabled": True},
+                "browser": {
+                    **cast("dict[str, object]", _config_payload()["browser"]),
+                    "mode": "cdp",
+                    "cdp_url": "http://127.0.0.1:9222",
+                },
+                "controller": {"user_id": user, "device_id": "DEVICE", "ed25519": "key"},
+            },
+            account_key=account,
+        )
+        save_desktop_session(
+            desktop_session_path(_slot_paths(tmp_path, account)),
+            DesktopMatrixSession(_HOME, user, "LOCAL", "fixture-token"),
+        )
     host = _NativeDesktopHost(
         paths,
         helper_version="1",
         dependencies=_NativeHostDependencies(runtime_factory=make_runtime),
     )
-    alice, bob = desktop_account_key(_HOME, _ALICE), desktop_account_key(_HOME, _BOB)
     try:
-        for account, user in ((alice, _ALICE), (bob, _BOB)):
-            root = tmp_path / user[1:].split(":")[0]
-            root.mkdir()
-            await host.handle(
-                _request(
-                    "configure",
-                    account_key=account,
-                    expected_revision=0,
-                    config=_config_payload()
-                    | {
-                        "allowed_app_ids": ["primary-screen"],
-                        "files": {"roots": [str(root)]},
-                        "shell": {"enabled": True},
-                        "browser": {
-                            **cast("dict[str, object]", _config_payload()["browser"]),
-                            "mode": "cdp",
-                            "cdp_url": "http://127.0.0.1:9222",
-                        },
-                        "controller": {"user_id": user, "device_id": "DEVICE", "ed25519": "key"},
-                    },
-                ),
-            )
-            scoped_paths = _slot_paths(tmp_path, account)
-            save_desktop_session(
-                desktop_session_path(scoped_paths),
-                DesktopMatrixSession(_HOME, user, "LOCAL", "fixture-token"),
-            )
+        for account in (alice, bob):
             await host.handle(_request("start", account_key=account))
         await _assert_scoped_shell_approval(host, runtimes[bob], bob, alice, tmp_path / "bob")
         await host.handle(_request("grant_shell", account_key=alice, until_revoked=True))
@@ -432,11 +440,10 @@ async def test_first_account_setup_ignores_legacy_browser_settings_for_mismatche
 @pytest.mark.asyncio
 async def test_stop_already_stopped_account_returns_current_status(tmp_path: Path) -> None:
     """Stopping a known account is safe to repeat without changing its saved setup."""
-    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     key = desktop_account_key(_HOME, _ALICE)
-    configured = await host.handle(
-        _request("configure", account_key=key, expected_revision=0, config=_config_payload()),
-    )
+    _seed_config(tmp_path, account_key=key)
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    configured = await host.handle(_request("status"))
     assert _accounts(host)[key]["bridge"]["state"] == "stopped"
 
     stopped = await host.handle(_request("stop", account_key=key))
@@ -470,14 +477,15 @@ async def test_stop_all_fences_every_slot_before_draining_any(tmp_path: Path, *,
         runtimes.append(runtime)
         return runtime
 
+    accounts = [desktop_account_key(_HOME, user) for user in (_ALICE, _BOB)]
+    for account in accounts:
+        _seed_config(tmp_path, account_key=account)
     host = _NativeDesktopHost(
         _paths(tmp_path),
         helper_version="1",
         dependencies=_NativeHostDependencies(runtime_factory=make_runtime),
     )
-    accounts = [desktop_account_key(_HOME, user) for user in (_ALICE, _BOB)]
     for account in accounts:
-        await host.handle(_request("configure", account_key=account, expected_revision=0, config=_config_payload()))
         await host.handle(_request("start", account_key=account))
     stopping = asyncio.create_task(host.shutdown() if shutdown else host.handle(_request("stop", all=True)))
     try:
@@ -498,44 +506,118 @@ async def test_stop_all_fences_every_slot_before_draining_any(tmp_path: Path, *,
 
 @pytest.mark.asyncio
 async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path: Path) -> None:
-    """Only device actions and identity-discovering login can omit account_key."""
+    """Ordinary account commands require a key; device-wide actions reject it."""
     host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     key = desktop_account_key(_HOME, _ALICE)
-    device_actions = {"status", "dashboard_configuration", "request_permission", "install_browser_extension"}
+    device_actions = {
+        "status",
+        "dashboard_configuration",
+        "request_permission",
+        "inspect_browser_extension",
+        "check_direct_capture",
+        "install_browser_extension",
+    }
     assert set(host.status()) == {"device", "accounts"}
-    assert set(cast("dict[str, object]", host.status()["device"])) == {"helper", "permissions", "extension_peer"}
+    assert set(cast("dict[str, object]", host.status()["device"])) == {
+        "computer_name",
+        "hostname",
+        "platform",
+        "helper",
+        "permissions",
+        "extension_peer",
+    }
     for action in device_actions:
         with pytest.raises(NativeProtocolError) as invalid:
-            await host.handle(_request(action, account_key=key))
+            await host.handle(_wire_request(action, account_key=key))
         assert invalid.value.code == "invalid_request"
-    for action in _NATIVE_ACTIONS - device_actions - {"login"}:
+    for action in _NATIVE_ACTIONS - device_actions - _LIVE_ACTIONS - {"login", "set_excluded_windows", "overlay_event"}:
         with pytest.raises(NativeProtocolError) as missing:
-            await host.handle(_request(action))
+            await host.handle(_wire_request(action))
         assert missing.value.code == "account_key_required", action
     for invalid_key in ("a" * 63, "A" * 64, "a" * 64 + "\n", "../outside", None, 1):
         with pytest.raises(NativeProtocolError) as invalid:
-            await host.handle(_request("start", account_key=invalid_key))
+            await host.handle(_wire_request("start", account_key=invalid_key))
         assert invalid.value.code == "invalid_request"
     with pytest.raises(NativeProtocolError) as unknown:
-        await host.handle(_request("start", account_key=key))
+        await host.handle(_wire_request("start", account_key=key))
     assert unknown.value.code == "account_not_found"
     with pytest.raises(NativeProtocolError) as mismatch:
-        await host.handle(_request("login", account_key=key, homeserver=_HOME, user_id=_BOB))
+        await host.handle(_wire_request("login", account_key=key, homeserver=_HOME, user_id=_BOB))
     assert mismatch.value.code == "invalid_request"
     with pytest.raises(NativeProtocolError) as combined:
-        await host.handle(_request("stop", all=True, account_key=key))
+        await host.handle(_wire_request("stop", all=True, account_key=key))
     assert combined.value.code == "invalid_request"
     assert _accounts(host) == {}
 
 
 @pytest.mark.asyncio
-async def test_install_browser_extension_is_device_wide(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Install the bundled extension without selecting or creating an account."""
-    install = Mock()
-    monkeypatch.setattr("mindroom.desktop.browser_extension_install.install_browser_extension", install)
+async def test_overlay_windows_are_device_wide_but_only_the_prompt_owner_can_reply(tmp_path: Path) -> None:
+    """Exercise Chat's v2 frames through the parser before the host's immediate dispatch lane."""
     host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
-    assert await host.handle(_request("install_browser_extension")) == {"status": host.status()}
-    install.assert_called_once_with()
+    host._overlays.emit = lambda _: True
+    key = desktop_account_key(_HOME, _ALICE)
+    windows = {"window_ids": [7, 9], "interactive_window_ids": [7], "overlay_available": True}
+    with pytest.raises(NativeProtocolError, match="overlay"):
+        _wire_request("set_excluded_windows", account_key=key, **windows)
+    assert await host.handle(_wire_request("set_excluded_windows", **windows)) == {}
+    assert host._overlays.available
+    assert host._overlays._windows == {7, 9}
+    assert host._overlays._interactive == {7}
+
+    token = str(uuid4())
+    assert host._overlays.show(key, token, {"type": "confirm_show", "requestId": token})
+    event = {"type": "confirm_result", "requestId": token, "decision": "cancel"}
+    for params in ({}, {"account_key": "bad"}):
+        with pytest.raises(NativeProtocolError, match="overlay") as invalid:
+            _wire_request("overlay_event", event=event, **params)
+        assert invalid.value.code == "invalid_request"
+    await host.handle(_wire_request("overlay_event", event=event, account_key=desktop_account_key(_HOME, _BOB)))
+    assert host._overlays.confirming()
+    await host.handle(_wire_request("overlay_event", event=event, account_key=key))
+    assert not host._overlays.confirming()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", sorted(_LIVE_ACTIONS))
+async def test_live_routes_require_an_explicit_account(tmp_path: Path, action: str) -> None:
+    """A missing or malformed key on a v1 live request is a redacted failure, never implicit login."""
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    host._emit_live = lambda _: pytest.fail("Unexpected live frame")
+    share = str(uuid4())
+    for params in ({}, {"account_key": "bad"}):
+        with pytest.raises(NativeProtocolError) as rejected:
+            await host.handle(_wire_request(action, share_id=share, **params))
+        assert rejected.value.code == "live_unavailable"
+    assert not host._slots.accounts
+
+
+@pytest.mark.asyncio
+async def test_browser_extension_install_and_inspection_are_device_wide(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inspect and install the bundled extension without selecting or creating an account."""
+    applications_dir = tmp_path / "Applications"
+    monkeypatch.setattr(
+        "mindroom.desktop.browser_extension_install.install_browser_extension",
+        partial(install_browser_extension, home=tmp_path, applications_dir=applications_dir),
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.browser_extension_install.inspect_browser_extension",
+        partial(inspect_browser_extension, home=tmp_path, applications_dir=applications_dir),
+    )
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    before = list(tmp_path.rglob("*"))
+    missing = await host.handle(_request("inspect_browser_extension"))
+    assert missing["installation"]["installed_version"] is None
+    assert list(tmp_path.rglob("*")) == before
+    result = await host.handle(_request("install_browser_extension"))
+    installation = result["installation"]
+    assert isinstance(installation, dict)
+    assert installation["installed_version"] == installation["bundled_version"]
+    assert installation["id_matches"] is True
+    assert result["status"] == host.status()
+    assert await host.handle(_request("inspect_browser_extension")) == {"installation": installation}
     assert _accounts(host) == {}
 
 
@@ -574,7 +656,7 @@ async def test_sso_selects_the_account_before_opening_crypto_and_logs_out_reject
     assert list((bob_paths.storage_root / "desktop_bridge" / "transport").glob("*.json"))
     assert not desktop_session_path(_paths(tmp_path)).exists()
 
-    await host.handle(_request("configure", account_key=bob, expected_revision=0, config=_config_payload()))
+    _seed_config(tmp_path, account_key=bob)
     await host.handle(_request("start", account_key=bob))
     try:
         before = session_path.read_bytes()
@@ -608,13 +690,13 @@ async def test_stop_all_fences_startup_without_serializing_network_io(tmp_path: 
         constructed.append(key)
         return SlowStart() if key == alice else FakeRuntime()
 
+    for key in (alice, bob):
+        _seed_config(tmp_path, account_key=key)
     host = _NativeDesktopHost(
         _paths(tmp_path),
         helper_version="1",
         dependencies=_NativeHostDependencies(runtime_factory=make_runtime),
     )
-    for key in (alice, bob):
-        await host.handle(_request("configure", account_key=key, expected_revision=0, config=_config_payload()))
     async with asyncio.timeout(5):
         starting = asyncio.create_task(host.handle(_request("start", account_key=alice)))
         await entered.wait()
@@ -646,6 +728,7 @@ async def test_shell_approval_blocks_input_on_a_gui_only_sibling(
     login_environment: AsyncMock,  # noqa: ARG001 - portable login shell
 ) -> None:
     """A GUI-only runtime participates in the same interlock but has no shell authority."""
+    monkeypatch.setattr("mindroom.desktop.shell._AGENT_INPUT_SETTLE_SECONDS", 0.0)
     _enable_primary_screen_offline(monkeypatch)
     runtimes: dict[str, _NativeBridgeRuntime] = {}
 
@@ -655,17 +738,17 @@ async def test_shell_approval_blocks_input_on_a_gui_only_sibling(
         return runtime
 
     monkeypatch.setattr("mindroom.desktop.native_host._NativeBridgeRuntime", build_runtime)
-    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
+    for key, user in ((alice, _ALICE), (bob, _BOB)):
+        config = _config_payload() | {"files": {"roots": []}, "shell": {"enabled": key == alice}}
+        _seed_config(tmp_path, config, account_key=key)
+        save_desktop_session(
+            desktop_session_path(_slot_paths(tmp_path, key)),
+            DesktopMatrixSession(_HOME, user, "LOCAL", "fixture-token"),
+        )
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     try:
-        for key, user in ((alice, _ALICE), (bob, _BOB)):
-            config = _config_payload() | {"files": {"roots": []}, "shell": {"enabled": key == alice}}
-            await host.handle(_request("configure", account_key=key, expected_revision=0, config=config))
-            scoped_paths = _slot_paths(tmp_path, key)
-            save_desktop_session(
-                desktop_session_path(scoped_paths),
-                DesktopMatrixSession(_HOME, user, "LOCAL", "fixture-token"),
-            )
+        for key in (alice, bob):
             await host.handle(_request("start", account_key=key))
         shell = runtimes[alice]._required_bridge().shell
         gui = runtimes[bob]._required_bridge()

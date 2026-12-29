@@ -101,7 +101,7 @@ A run's frames have a reply frame's structure, so one delta format serves both: 
     Known limit: a call denied at an approval never completes, so a later call that reuses its ID is not counted in `tool_calls`.
     New usage alone sends no frame; it goes out with the run's next frame, the 10-second snapshot at the latest.
     Old clients ignore the key, and a client must show a frame without it.
-  - A snapshot's `meta` also carries `task` (at most 1,000 characters), `title` (one line of at most 80 characters, which the `run_subagent` call that started the sub-agent named and its follow-ups keep; absent when it named none) and, once the status is terminal, `result` (at most 1,000 characters, or `null` for a run that ended with none, such as one cancelled before it answered).
+  - A snapshot's `meta` also carries `task` (redacted, at most 10,000 bytes as an ASCII-escaped JSON string, with a trailing `…` or `... [truncated]` if cut), `title` (one line of at most 80 characters, which the `run_subagent` call that started the sub-agent named and its follow-ups keep; absent when it named none) and, once the status is terminal, `result` (at most 1,000 characters, or `null` for a run that ended with none, such as one cancelled before it answered).
     Deltas carry neither, so a client keeps them from the snapshot.
 - Documents: text items are concatenated as the Markdown of `md`.
   Each tool call adds the marker line a reply shows for it (`🔧 \`name\` [n] ⏳`, with the hourglass replaced by the finished form once the call completes), numbered from 1 by its entry in `tools`, in order of appearance.
@@ -117,10 +117,10 @@ A run's frames have a reply frame's structure, so one delta format serves both: 
   Known limit: the frame goes out before the turn is settled, so a turn whose settlement then finds a completed stored run still shows as interrupted, where earlier releases showed it cancelled.
   Known limit: the key rides only on the terminal frame the live feed emits, so a turn a crash cut short keeps the frames it had, as no feed outlives the process.
   A run's last frame is a snapshot of its end, and `ended_at` is set from then on.
-- Caps: the transcript's text is cut to its newest 5,000 characters once it passes 6,000, so the frames after a cut are appends again until the next cut; at most the 20 newest tool rows; `args_preview` and `result_preview` at 300 characters, with `truncated: true` on a row whose preview was cut.
+- Caps: the transcript's text is cut to its newest 5,000 characters once it passes 6,000, so the frames after a cut are appends again until the next cut; at most the 20 newest tool rows, with each name cut to 64 bytes of ASCII-escaped JSON string contents as written in its marker; `args_preview` and `result_preview` at 300 characters, with `truncated: true` on a row whose preview was cut.
   Text and previews are redacted before any cut, so a secret is masked whole.
   How many older items the caps removed is not part of the frame.
-- Size: a frame must fit the 60,000-byte limit as nio sends it (compact JSON with ASCII escapes, so a character outside ASCII takes 6 bytes; in an encrypted room the Megolm ciphertext, padding, base64, and envelope are counted as well).
+- Size: a frame must fit the 60,000-byte limit as nio sends it (compact JSON with ASCII escapes, so a non-ASCII character in the Basic Multilingual Plane takes 6 bytes and a character beyond it, such as most emoji, takes 12; in an encrypted room the Megolm ciphertext, padding, base64, and envelope are counted as well).
   A snapshot that does not fit drops running tool `progress` first, then tool previews, then cuts the oldest text from the front by the least that fits.
   After dropping any running `progress`, a snapshot that would fit with its previews without the usage in `meta` keeps both and cuts that much of the oldest text.
   Known limit: a snapshot with too little text to cut, such as one of tool rows alone, drops its previews when the usage pushes it over the limit; the tool names stay.

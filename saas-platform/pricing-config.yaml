@@ -87,8 +87,9 @@ plans:
     - On-premises deployment
     - Dedicated support
 trial:
-  enabled: true
+  enabled: false
   days: 3
+  included_ai_budget_usd: 5
   applicable_plans:
   - byok
   - hobby

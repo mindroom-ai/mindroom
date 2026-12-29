@@ -16,9 +16,10 @@ from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.voice import handler as voice_handler
-from tests.conftest import install_model_providers, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.identity_helpers import persist_actual_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from pathlib import Path

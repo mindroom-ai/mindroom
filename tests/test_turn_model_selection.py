@@ -16,8 +16,8 @@ from mindroom.turn_model import (
     resolve_inherited_model,
     resolve_team_turn_models,
 )
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.room_settings_helpers import set_room_model_override
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

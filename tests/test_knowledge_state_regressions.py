@@ -34,8 +34,8 @@ from mindroom.knowledge.registry import (
 from mindroom.knowledge.vector_store import KnowledgeCollection
 from mindroom.memory._semantic_file_search import schedule_semantic_file_memory_refresh
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.knowledge_test_support import install_knowledge_embedder
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

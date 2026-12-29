@@ -25,8 +25,10 @@ from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import _register_user
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.startup_errors import PermanentStartupError
-from tests.conftest import TEST_ACCESS_TOKEN, TEST_PASSWORD
+from tests.listener_helpers import record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN
+from tests.support.common import TEST_PASSWORD
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -425,7 +427,21 @@ def _probe_status(host: str, port: int) -> int:
     return httpx.get(f"http://{host}:{port}/api/health", trust_env=False).status_code
 
 
-def test_startup_probes_answer_on_every_localhost_address() -> None:
+@pytest.mark.parametrize(("method", "path"), [("GET", "/v1/runs/example"), ("POST", "/v1/runs"), ("PATCH", "/other")])
+def test_startup_listener_rejects_other_requests_as_not_ready(method: str, path: str) -> None:
+    """A restarting API must not say that a persisted run has disappeared."""
+    port = _unused_local_port()
+    with (
+        serve_startup_probes("127.0.0.1", port, detail="Preparing storage"),
+        httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client,
+    ):
+        ready = client.get("/api/ready")
+        response = client.request(method, path)
+        assert response.status_code == ready.status_code == 503
+        assert response.json() == ready.json()
+
+
+def test_startup_probes_answer_on_every_localhost_address(monkeypatch: pytest.MonkeyPatch) -> None:
     """Like the real API server, `localhost` probes answer on both loopbacks, and a taken IPv4 loopback fails early."""
     _require_ipv6_loopback()
     families = {info[0] for info in socket.getaddrinfo("localhost", None, type=socket.SOCK_STREAM)}
@@ -444,7 +460,8 @@ def test_startup_probes_answer_on_every_localhost_address() -> None:
             for info in socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
         ),
     )
-    (first_family, first_address), (second_family, second_address) = resolved[:2]
+    (first_family, _), (second_family, second_address) = resolved[:2]
+    created = record_probe_sockets(monkeypatch)
     # Probe connections leave TIME_WAIT entries, which SO_REUSEADDR skips just as the real API server does.
     with socket.socket(second_family) as occupied:
         occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -455,11 +472,10 @@ def test_startup_probes_answer_on_every_localhost_address() -> None:
             serve_startup_probes("localhost", port, detail=_PAIRING),
         ):
             pass
-    # The first listener is released again after the failure.
-    with socket.socket(first_family) as released:
-        released.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        released.bind(first_address)
-        released.listen()
+    [(probe_sock, bound_port)] = created
+    assert bound_port == port
+    assert probe_sock.family == first_family
+    assert probe_sock.fileno() == -1
 
 
 def test_startup_probes_skip_an_unconfigured_ipv6_loopback(monkeypatch: pytest.MonkeyPatch) -> None:

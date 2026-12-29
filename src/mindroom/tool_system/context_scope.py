@@ -25,7 +25,9 @@ __all__ = [
     "detached_requester_context",
     "get_detached_requester_context",
     "get_tool_runtime_context",
+    "require_outside_tool_call",
     "tool_runtime_context",
+    "turn_disallows_tools",
 ]
 
 _TOOL_RUNTIME_CONTEXT: ContextVar[ToolRuntimeContext | None] = ContextVar(
@@ -93,6 +95,13 @@ def get_tool_runtime_context() -> ToolRuntimeContext | None:
     return _TOOL_RUNTIME_CONTEXT.get()
 
 
+def require_outside_tool_call(api_name: str) -> None:
+    """Refuse a plugin API operation from an active tool call or tool runtime."""
+    if get_tool_runtime_context() is not None or current_tool_call() is not None:
+        msg = f"{api_name}() cannot be called from a tool call"
+        raise RuntimeError(msg)
+
+
 def get_detached_requester_context() -> DetachedRequesterContext | None:
     """Return authority established by the current detached request boundary."""
     return _DETACHED_REQUESTER_CONTEXT.get()
@@ -113,6 +122,12 @@ def current_requester_id() -> str | None:
     """
     context = _TOOL_RUNTIME_CONTEXT.get() or _DETACHED_REQUESTER_CONTEXT.get()
     return context.requester_id if context is not None else None
+
+
+def turn_disallows_tools() -> bool:
+    """Whether the active conversation or detached request forbids all tools."""
+    context = _TOOL_RUNTIME_CONTEXT.get() or _DETACHED_REQUESTER_CONTEXT.get()
+    return context is not None and context.turn_restrictions.no_tools
 
 
 @contextmanager

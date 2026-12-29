@@ -75,7 +75,7 @@ class IngestionConsumerStore(Protocol):
 class OwnedMatrixSession:
     """One authenticated client and its separately owned ingestion session."""
 
-    client: nio.AsyncClient
+    client: MindRoomAsyncClient
     session: DurableSync
     consumer: IngestionConsumer
 
@@ -183,7 +183,7 @@ def _prepare_owned_store(
     return store_path
 
 
-async def open_owned_matrix_session(
+async def open_owned_matrix_session(  # noqa: C901 - ordered store adoption, binding and cleanup
     homeserver: str,
     credentials: MatrixCredentials,
     runtime_paths: RuntimePaths,
@@ -217,17 +217,20 @@ async def open_owned_matrix_session(
     client.access_token = credentials.access_token
     session = None
     try:
-        await settled(
-            asyncio.create_task(
-                asyncio.to_thread(
-                    retire_legacy_crypto_recovery,
-                    store_path / database_name,
-                    user_id=credentials.user_id,
-                    device_id=credentials.device_id,
-                    pickle_key=client.config.pickle_key,
+        if consumer.stream_id is None:
+            # Only first adoption may retire legacy recovery. A restored pre-durable store cannot
+            # supply the stream ID of an already bound consumer and must not be retired in place.
+            await settled(
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        retire_legacy_crypto_recovery,
+                        store_path / database_name,
+                        user_id=credentials.user_id,
+                        device_id=credentials.device_id,
+                        pickle_key=client.config.pickle_key,
+                    ),
                 ),
-            ),
-        )
+            )
         session = open_durable_sync(
             client,
             consumer_id=consumer.generation,

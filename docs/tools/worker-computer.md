@@ -35,6 +35,7 @@ docker build -t mindroom:dev -f local/instances/deploy/Dockerfile.mindroom .
 ```
 
 Give the agent exactly one worker-routed browser provider, `browser` or [`browser_mcp`](#native-playwright-mcp-provider), and an effective `user_agent` worker scope, so the browser and shell share one worker per requester and agent.
+Leave `thread_workers` disabled on this agent so the browser, viewer, and local preview services use the same worker.
 Shared agents set `worker_scope: user_agent` (directly or through `defaults.worker_scope`); [private agents](../configuration/agents.md#private-instances) set `private.per: user_agent` instead, because they cannot also set `worker_scope`:
 
 ```yaml
@@ -73,8 +74,11 @@ Changing `MINDROOM_WORKER_COMPUTER_ENABLED` replaces existing workers; worker fi
 
 ### Preview a local web app
 
-The Computer browser can open a web server that the agent's shell started in the same worker.
-Bind the server to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+Start the server with managed `run_shell_command` and `service=True` in the default worker, so it shares the Computer browser's network.
+Run the server in the foreground of the managed call, without `nohup` or `&`.
+Bind it to `127.0.0.1` and open its URL, for example `http://localhost:5173`, with the browser tool.
+The job handle means MindRoom accepted the job, not that the server is ready.
+Before reporting the preview ready, verify the page loads and confirm the job is still running with `job(action="wait", job_id=..., wait_timeout=0)`.
 The user sees the app in the Computer panel without any public port or preview URL.
 
 This works with both `browser` and `browser_mcp` in a Computer, without `allow_private_networks`.
@@ -116,9 +120,8 @@ HTTP is allowed only for `localhost` and literal loopback or private IP addresse
 One invalid entry disables the whole list.
 The [Connections portal](../connections-portal.md#settings) reads its own list, `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, with these same rules but its own defaults, and Chat uses the same runtime origin for both.
 
-Chat opens a computer with a Matrix OpenID token that the runtime verifies at the configured homeserver.
-Audience binding and the rollout order are described under [Token binding](../connections-portal.md#token-binding).
-Under binding, the origin of Chat's Computers `apiUrl` must equal the origin of `MINDROOM_PUBLIC_URL`, or `http://localhost:<MINDROOM_PORT>` when it is unset.
+Opening a computer requires a homeserver that [binds Matrix OpenID tokens](../connections-portal.md#token-binding) to this deployment, such as MindRoom's Tuwunel fork with `mindroom_openid_audience` enabled.
+The origin of Chat's Computers `apiUrl` must equal the origin of `MINDROOM_PUBLIC_URL`, or `http://localhost:<MINDROOM_PORT>` when it is unset.
 
 Opening a computer requires that the requester and the agent are both joined to the room, that the agent's [access policy](../authorization.md#responder-access) lets the requester use it, and that the requester belongs to the configured Matrix server.
 A session lasts at most one hour.

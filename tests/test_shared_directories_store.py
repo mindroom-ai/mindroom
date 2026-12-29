@@ -21,7 +21,7 @@ from mindroom.shared_directories.store import (
     load_shared_directories,
     remove_shared_directory_member,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 _INVITATION = PendingInvitation(agent="bob", requester="@a:localhost", requested_at="2026-11-12T10:00:00+00:00")
 

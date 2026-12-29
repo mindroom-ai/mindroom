@@ -1,4 +1,4 @@
-"""Stop sandbox workers that mounted whole agent state roots, once at primary startup."""
+"""Retire unsafe worker mounts and baseline legacy workspace sources at primary startup."""
 
 from __future__ import annotations
 
@@ -6,16 +6,16 @@ import json
 import time
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.logging_config import get_logger
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
-from mindroom.workers.backends import docker, kubernetes
+from mindroom.workers.backends import docker
 from mindroom.workers.backends._lifecycle import mark_worker_idle
 from mindroom.workers.backends.docker_config import LABEL_STORAGE_LAYOUT, LABEL_STORAGE_LAYOUT_VALUE
 from mindroom.workers.backends.kubernetes_resources import (
     ANNOTATION_TEMPLATE_HASH,
     ANNOTATION_WORKSPACE_TEMPLATE_HASH,
     LABEL_WORKER_ID,
+    standalone_resource_manager,
     with_lifecycle_transition,
 )
 
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.workers.backends.kubernetes_resources import KubernetesResourceManager
 
-__all__ = ["retire_state_root_worker_mounts"]
+__all__ = ["retire_kubernetes_state_root_worker_mounts", "retire_state_root_worker_mounts"]
 
 logger = get_logger(__name__)
 
@@ -37,12 +37,12 @@ _POD_POLL_INTERVAL_SECONDS = 1.0
 
 
 def retire_state_root_worker_mounts(runtime_paths: RuntimePaths) -> None:
-    """Stop every worker that still mounts whole state roots before the primary serves, raising if any may run."""
+    """Reconcile legacy worker mounts before primary traffic or any workspace preparation."""
     kind = worker_backend_kind(runtime_paths)
     if kind is WorkerBackendKind.DOCKER:
         _remove_docker_workers_mounting_state_roots(runtime_paths)
     elif kind is WorkerBackendKind.KUBERNETES:
-        _stop_kubernetes_workers_mounting_state_roots(kubernetes.standalone_resource_manager(runtime_paths))
+        retire_kubernetes_state_root_worker_mounts(standalone_resource_manager(runtime_paths))
 
 
 def _warn_to_check_for_links(backend: WorkerBackendKind, workers: list[str]) -> None:
@@ -95,26 +95,29 @@ def _written_by_older_release(annotations: Mapping[str, str]) -> bool:
 #   this release records beside it, because an older release, including after a downgrade, wrote a template that
 #   mounted agents/<agent> and private_instances/<scope> writable.
 # Last legacy release: v2026.9.326; replacement: v2026.9.327 mounts only workspaces and records its template hash.
-# Handling: before the primary serves anything, scale every such running Deployment to zero as idle cleanup does and
-#   wait up to 60 seconds for the pods of all of them to exit, ignoring evicted and completed pod objects. Any failure
-#   fails startup after the other Deployments were attempted, so the primary restarts until none run. Scaled-down
-#   Deployments stay; ensure recreates any Deployment whose template this release did not write.
+# Handling: retire before a Kubernetes primary serves, or when building the auxiliary manager before leasing it.
+#   Attempt to scale all such running Deployments to zero and wait up to 60 seconds for their pods to exit,
+#   ignoring evicted and completed pods.
+#   A failure blocks Kubernetes primary startup or the auxiliary manager build, never Docker primary startup.
+#   Scaled-down Deployments stay; ensure recreates any Deployment whose template this release did not write.
 # Coverage: tests/test_kubernetes_worker_backend.py::test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots;
+#   tests/test_kubernetes_worker_backend.py::test_auxiliary_manager_retires_legacy_mounts_and_bounds_inventory;
 #   tests/test_kubernetes_worker_backend.py::test_kubernetes_pod_wait_ignores_finished_pods;
 #   tests/test_legacy_state_root_mounts.py::test_unreachable_kubernetes_api_fails_retirement;
 #   tests/test_legacy_state_root_mounts.py::test_failed_retirement_fails_startup_before_anything_serves.
-def _stop_kubernetes_workers_mounting_state_roots(resources: KubernetesResourceManager) -> None:
-    """Scale to zero every worker whose pod template this release did not write, and wait for its pods to exit."""
-    legacy = [
-        deployment
-        for deployment in resources.list_deployments(request_timeout=_REQUEST_TIMEOUT_SECONDS)
+def retire_kubernetes_state_root_worker_mounts(resources: KubernetesResourceManager) -> None:
+    """Stop unsafe workers, then baseline surviving workspace-only Deployments outside scratch mode."""
+    inventory = resources.list_legacy_mount_candidates(request_timeout=_REQUEST_TIMEOUT_SECONDS)
+    legacy = {
+        deployment.metadata.name: deployment
+        for deployment in inventory
         if _written_by_older_release(deployment.metadata.annotations or {})
-    ]
+    }
     apps_api, _core_api = resources.api_clients()
     now = time.time()
     stopped: list[str] = []
     failed: list[str] = []
-    for deployment in legacy:
+    for deployment in legacy.values():
         if not deployment.spec.replicas:
             continue
         annotations = with_lifecycle_transition(deployment.metadata.annotations or {}, mark_worker_idle, now=now)
@@ -133,7 +136,18 @@ def _stop_kubernetes_workers_mounting_state_roots(resources: KubernetesResourceM
     if failed:
         msg = f"Could not stop workers that mount whole state roots: {', '.join(failed)}"
         raise WorkerBackendError(msg)
-    _wait_for_pods_to_exit(resources, {deployment.metadata.name for deployment in legacy})
+    _wait_for_pods_to_exit(resources, set(legacy))
+    if resources.config.scratch_only:
+        return
+
+    # LEGACY_COMPAT: Running, workspace-only user Deployments without a workspace-source fingerprint.
+    # Legacy format: Deployment metadata has matching template hashes but no separate source fingerprint.
+    # Last legacy release: Through at least v2026.12.562; replacement unreleased.
+    # Handling: Baseline applied subPaths before another worker or a Files write can recreate a missing source.
+    # Coverage: tests/test_user_worker_workspace_mounts.py::test_startup_preserves_drift_when_a_shared_source_is_restored.
+    for deployment in inventory:
+        if deployment.metadata.name not in legacy:
+            resources.baseline_legacy_workspace_sources(deployment, request_timeout=_REQUEST_TIMEOUT_SECONDS)
 
 
 def _wait_for_pods_to_exit(resources: KubernetesResourceManager, worker_ids: set[str]) -> None:

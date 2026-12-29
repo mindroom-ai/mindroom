@@ -13,16 +13,18 @@ The Claude adapter (``providers/anthropic/prompt_cache.py``) and the OpenRouter 
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from mindroom.hooks.enrichment import is_transient_context
+from mindroom.llm.messages import is_transient_context
 from mindroom.providers.claude_wire_blocks import TOOL_SEARCH_TOOL_TYPE, RebuiltBlock, as_dict
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 __all__ = [
     "MAX_CACHE_MARKERS",
     "MESSAGE_RUNG_COUNT",
-    "contains_cache_marker",
+    "cache_breakpoints",
     "has_cache_marker",
     "mark_last_tool",
     "mark_message_cache_rungs",
@@ -50,13 +52,33 @@ def has_cache_marker(block: object) -> bool:
     return block_dict is not None and block_dict.get("cache_control") is not None
 
 
-def contains_cache_marker(value: object) -> bool:
-    """Check recursively for an explicitly authored ``cache_control`` field."""
-    if isinstance(value, Mapping):
-        return "cache_control" in value or any(contains_cache_marker(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(contains_cache_marker(item) for item in value)
-    return False
+def _content_breakpoints(content: object) -> Iterator[dict[str, Any]]:
+    if not isinstance(content, (list, tuple)):
+        return
+    for item in content:
+        if (block := as_dict(item)) is None:
+            continue
+        if has_cache_marker(block):
+            yield block
+        # Only follow wire-format containers; tool inputs and other structured data are opaque.
+        match block.get("type"):
+            case "tool_result" | "search_result" | "mcp_tool_result":
+                yield from _content_breakpoints(block.get("content"))
+            case "document" if (source := as_dict(block.get("source"))) is not None and source.get("type") == "content":
+                yield from _content_breakpoints(source.get("content"))
+
+
+def cache_breakpoints(*, messages: object, tools: object = None, system: object = None) -> Iterator[dict[str, Any]]:
+    """Yield marked wire tools and content blocks, not keys in tool schemas, inputs or other data."""
+    if isinstance(tools, (list, tuple)):
+        for tool in tools:
+            if (definition := as_dict(tool)) is not None and has_cache_marker(definition):
+                yield definition
+    yield from _content_breakpoints(system)
+    if isinstance(messages, (list, tuple)):
+        for item in messages:
+            if (message := as_dict(item)) is not None:
+                yield from _content_breakpoints(message.get("content"))
 
 
 def _is_markable_block(block: object) -> bool:
@@ -78,13 +100,24 @@ def _is_markable_block(block: object) -> bool:
     return True
 
 
-def mark_message_cache_rungs(messages: list[Any], cache_control: dict[str, str], rung_budget: int) -> list[Any]:
+def mark_message_cache_rungs(
+    messages: list[Any],
+    cache_control: dict[str, str],
+    rung_budget: int,
+    *,
+    anchor_turn: int | None = None,
+) -> list[Any]:
     """Return a copy of the messages with the newest cacheable block of up to ``rung_budget`` trailing messages marked.
 
-    At most one block per message is marked, scanning from the end of the request, so consecutive requests in a tool
-    loop always share the previous request's newest boundary. A block that already carries a marker occupies a rung.
-    The input structure is never mutated.
+    Normally mark at most one block per message, scanning from the end. With two rungs, put the older one at
+    the anchor turn or before it if both sides can be marked. An existing marker occupies a rung. The input is never
+    mutated.
     """
+    if anchor_turn is not None and rung_budget == MESSAGE_RUNG_COUNT:
+        before, after = messages[: anchor_turn + 1], messages[anchor_turn + 1 :]
+        newest = mark_message_cache_rungs(after, cache_control, 1)
+        if newest != after and (earlier := mark_message_cache_rungs(before, cache_control, 1)) != before:
+            return [*earlier, *newest]
     marked_messages = list(messages)
     rungs_occupied = 0
     for message_index in range(len(marked_messages) - 1, -1, -1):

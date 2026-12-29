@@ -1,4 +1,4 @@
-"""Direct delegation records outside native Matrix approval continuation."""
+"""Audit records for inline delegation."""
 
 from __future__ import annotations
 
@@ -16,23 +16,27 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai import TurnResult, run_delegated_child_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.models import ModelPricing
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import (
     child_run_context,
     observe_child_event,
     prepare_child_turn,
+    price_child,
     start_child_turn,
 )
-from mindroom.delegation.sessions import SubagentSessionError
+from mindroom.delegation.sessions import SubagentSessionError, load_subagent
 from mindroom.delegation.state import child_execution_identity
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import TextDelta
+from mindroom.llm.provider import ModelIdentity, TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.redaction import redact_sensitive_text
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolNext, execute_tool_call, run_tool_call
-from mindroom.tool_system.progress import tool_progress_reporter
+from mindroom.tool_system.progress import shown_progress, tool_progress_reporter
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import (
@@ -43,20 +47,27 @@ from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import collect, toolkit
 from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import (
+    ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
     default_delegation_executor,
     direct_failure_text,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, usage
 from tests.fakes.scripted_model import tool_call as scripted_call
+from tests.identity_helpers import entity_ids
 from tests.test_delegate_tools import _make_config
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.delegation.state import DelegationChild
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
+
+_CHILD_MODEL = MessageMeta(model=ModelProvenance("test-model", "test-provider"))
 
 
 def _identity() -> ToolExecutionIdentity:
@@ -71,7 +82,7 @@ def _identity() -> ToolExecutionIdentity:
     )
 
 
-def _tools(tmp_path: Path) -> tuple[DelegateTools, object, object]:
+def _tools(tmp_path: Path) -> tuple[DelegateTools, Config, RuntimePaths]:
     config = _make_config(
         {
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
@@ -103,6 +114,79 @@ def _only_run(tmp_path: Path) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("second_stop", [False, True], ids=["one-stop", "second-stop-during-settlement"])
+async def test_stopped_direct_child_keeps_finished_tool_and_cost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    second_stop: bool,
+) -> None:
+    """A stopped inline child keeps its finished work even if cancellation is repeated during settlement."""
+    tools, config, paths = _tools(tmp_path)
+    config.agents["child"].tools = ["calculator"]
+    config.memory.backend = "none"
+    config.models["default"].pricing = ModelPricing(input=1, output=1)
+    entity_ids(config, paths)
+    started, settling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def pause_settlement(
+        child: DelegationChild,
+        response: RunRecord,
+        config: Config,
+        paths: RuntimePaths,
+    ) -> tuple[tuple[int, int] | None, float | None]:
+        settling.set()
+        await release.wait()
+        return await price_child(child, response, config, paths)
+
+    monkeypatch.setattr("mindroom.delegation.recovery.price_child", pause_settlement)
+
+    async def wait_for_stop() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    report = scripted_call("calculate", "finished", action="add", a=2, b=3)
+    child = ScriptedModel(
+        [calls(report, metrics=usage(10_000, 0)), [Await(wait_for_stop)], answer("Continued")],
+        identity=ModelIdentity(id=config.models["default"].id, provider="OpenAI"),
+    )
+    ScriptedAgents({"child": child}).install(monkeypatch)
+    context = _delegate_runtime_context(config, paths, execution_identity=_identity())
+    with tool_runtime_context(context):
+        running = asyncio.create_task(tools.run_subagent(agent_name="child", task="Write it"))
+        try:
+            await asyncio.wait_for(started.wait(), 10)
+        finally:
+            running.cancel()
+            try:
+                await asyncio.wait_for(settling.wait(), 10)
+                if second_stop:
+                    running.cancel()
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await running
+        record = _only_run(tmp_path)
+        subagent_id = str(record["subagent_id"])
+        stopped = await load_subagent(
+            subagent_id,
+            owner=context.execution_identity,
+            config=config,
+            runtime_paths=paths,
+            depth=0,
+        )
+        assert stopped.status == "cancelled"
+        assert "Continued" in str(await tools.continue_subagent(subagent_id, "What did you finish?"))
+    history = child.requests[-1].messages
+    assert any(report in (message.tool_calls or []) for message in history)
+    assert any(
+        message.tool_call_id == "finished" and message.content == '{"operation": "addition", "result": 5.0}'
+        for message in history
+    )
+    assert stopped.cost_usd == pytest.approx(0.01)
+
+
+@pytest.mark.asyncio
 async def test_direct_delegation_does_not_infer_success_from_unretained_text(tmp_path: Path) -> None:
     """A text return without a retained terminal run must not be labeled successful."""
     tools, config, runtime_paths = _tools(tmp_path)
@@ -125,10 +209,10 @@ async def test_direct_delegation_does_not_infer_success_from_unretained_text(tmp
     assert run["error"] == "Delegated run ended without a retained terminal outcome."
     assert run["source_room_id"] == "!room:example.org"
     assert run["source_thread_id"] == "$thread"
-    text = direct_failure_text(result)
-    assert "child answer" in text
-    assert str(run["delegation_id"]) in text
-    assert str(run["record_reference"]) in text
+    delivery = json.loads(direct_failure_text(result))
+    assert "Partial text (not a final answer):\nchild answer" in delivery["result"]
+    assert str(run["delegation_id"]) in delivery["receipt"]
+    assert str(run["record_reference"]) in delivery["receipt"]
     # The caller reads the child's text, so no Matrix tool display markers belong in it.
     assert child_response.call_args.args[0].show_tool_calls is False
 
@@ -160,7 +244,7 @@ async def test_direct_delegation_records_real_tool_before_provider_error(tmp_pat
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("real-child-run", ctx.active_model_name)
+        await callback("real-child-run", ctx.active_model_name)
         model = ScriptedModel([calls(scripted_call("lookup", "actual-call", query="full query")), [Await(fail)]])
         spec = AgentSpec(id="child", name="child", model=model, system_messages=(), toolkits=(toolkit(lookup),))
         events = run_agent(
@@ -197,7 +281,7 @@ async def test_direct_delegation_records_real_tool_before_provider_error(tmp_pat
     assert tool_result["event_id"] == "run:real-child-run:tool:actual-call:result"
     assert tool_result["data"]["result"] == "found: full query"
     text = direct_failure_text(result)
-    assert "Error generating response: provider failed after tool" in text
+    assert "provider failed after tool" in text
     assert str(run["record_reference"]) in text
 
 
@@ -209,7 +293,17 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
     context = _delegate_runtime_context(config, runtime_paths, execution_identity=_identity())
     function = toolkit_offers(tools, "run_subagent")
     # Minimal mode is hidden here because no allowed subagent can run it.
-    assert set(function.parameters["properties"]) == {"agent_name", "task", "title", "model"}
+    assert set(function.parameters["properties"]) == {
+        "agent_name",
+        "task",
+        "title",
+        "model",
+        "max_cost_usd",
+        "fork_of",
+        "at_turn",
+    }
+
+    raw = '{"ok": true}'
 
     async def complete_child(
         ctx: ResponseTurnContext,
@@ -219,18 +313,19 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("direct-child-run", ctx.active_model_name)
+        await callback("direct-child-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
                     run_id="direct-child-run",
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
-                    content="child result",
+                    content=raw,
+                    messages=[Message(role="assistant", content=raw, meta=_CHILD_MODEL)],
                 ),
             ),
         )
-        return TurnResult("child result")
+        return TurnResult(raw)
 
     with (
         tool_runtime_context(context),
@@ -249,6 +344,10 @@ async def test_real_parent_tool_call_records_direct_provenance_without_schema_fi
         )
 
     assert not outcome.is_error
+    delivery = json.loads(str(outcome.content))
+    assert delivery["result"] == raw
+    assert delivery["runtime"]["status"] == "completed"
+    assert "Subagent ID: " in delivery["receipt"]
     run = _only_run(tmp_path)
     assert run["parent_run_id"] == "parent-run"
     assert run["parent_tool_call_id"] == "parent-delegate-call"
@@ -325,7 +424,7 @@ async def test_denied_tool_middleware_clears_direct_provenance(
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("later-child-run", ctx.active_model_name)
+        await callback("later-child-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -333,6 +432,7 @@ async def test_denied_tool_middleware_clears_direct_provenance(
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="later result",
+                    messages=[Message(role="assistant", content="later result", meta=_CHILD_MODEL)],
                 ),
             ),
         )
@@ -363,24 +463,29 @@ async def test_a_subagent_reports_what_it_says_and_calls_as_progress(tmp_path: P
         **_kwargs: object,
     ) -> TurnResult:
         assert sinks.on_attempt_start is not None
-        sinks.on_attempt_start("child-run", ctx.active_model_name)
-        await observe_child_event(TextDelta("Reading "))
-        await observe_child_event(TextDelta("the logs."))
+        await sinks.on_attempt_start("child-run", ctx.active_model_name)
+        first = "Reading the logs.\npassword=" + "x" * 9_000
+        second = "y" * 2_000 + "\nready"
+        await observe_child_event(TextDelta(first))
+        await observe_child_event(TextDelta(second))
         await observe_child_event(
             ToolStarted(ToolExecution(tool_call_id="call-1", tool_name="lookup", tool_args={}).call),
         )
+        await observe_child_event(TextDelta("x" * REDACTION_MAX_TEXT_INPUT_CHARS))
+        await observe_child_event(TextDelta("later"))
         return TurnResult("done")
 
     with (
         tool_runtime_context(context),
-        tool_progress_reporter(reports.append),
+        tool_progress_reporter(lambda text: reports.append(shown_progress(text))),
         patch("mindroom.ai.ai_response", side_effect=talking_child),
     ):
         await tools.run_subagent(agent_name="child", task="Inspect the logs")
 
-    assert reports[:2] == ["Reading ", "Reading the logs."]
-    assert re.fullmatch(r"Reading the logs\.\nCalling lookup \(started \d\d:\d\d:\d\d UTC\)\n", reports[2])
-    assert len(reports) == 3
+    prefix = f"Reading the logs.\npassword={REDACTED}"
+    assert reports[:2] == [prefix, prefix + "\nready"]
+    assert re.fullmatch(re.escape(prefix) + r"\nready\nCalling lookup \(started \d\d:\d\d:\d\d UTC\)\n", reports[2])
+    assert reports[3:] == [REDACTION_FAILED, REDACTION_FAILED]
 
 
 @pytest.mark.asyncio
@@ -392,7 +497,7 @@ async def test_retried_child_does_not_inherit_previous_attempt_error(tmp_path: P
     async def retry_child(ctx: ResponseTurnContext, *_args: object, sinks: TurnSinks, **_kwargs: object) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("first-run", ctx.active_model_name)
+        await callback("first-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -403,7 +508,7 @@ async def test_retried_child_does_not_inherit_previous_attempt_error(tmp_path: P
                 ),
             ),
         )
-        callback("replacement-run", ctx.active_model_name)
+        await callback("replacement-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -436,12 +541,12 @@ async def test_a_replacement_attempt_without_a_record_does_not_settle_on_the_rep
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("empty-run", ctx.active_model_name)
+        await callback("empty-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(RunRecord(run_id="empty-run", session_id=ctx.session_id, status=RunStatus.completed)),
         )
         # The retry of the empty reply fails before its run hands over a record.
-        callback("retry-run", ctx.active_model_name)
+        await callback("retry-run", ctx.active_model_name)
         return TurnResult("retry failed before its run")
 
     with tool_runtime_context(context), patch("mindroom.ai.ai_response", side_effect=replaced_child):
@@ -467,7 +572,7 @@ async def test_a_record_of_another_run_does_not_replace_the_child_s_own(tmp_path
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("child-run", ctx.active_model_name)
+        await callback("child-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -475,6 +580,7 @@ async def test_a_record_of_another_run_does_not_replace_the_child_s_own(tmp_path
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="Child completed.",
+                    messages=[Message(role="assistant", content="Child completed.", meta=_CHILD_MODEL)],
                 ),
             ),
         )
@@ -604,7 +710,7 @@ async def test_direct_delegation_preserves_completed_outcome_after_envelope_erro
     ) -> TurnResult:
         callback = sinks.on_attempt_start
         assert callback is not None
-        callback("completed-child-run", ctx.active_model_name)
+        await callback("completed-child-run", ctx.active_model_name)
         await observe_child_event(
             RunFinished(
                 RunRecord(
@@ -612,6 +718,7 @@ async def test_direct_delegation_preserves_completed_outcome_after_envelope_erro
                     session_id=ctx.session_id,
                     status=RunStatus.completed,
                     content="Child completed.",
+                    messages=[Message(role="assistant", content="Child completed.", meta=_CHILD_MODEL)],
                 ),
             ),
         )
@@ -633,58 +740,6 @@ async def test_direct_delegation_preserves_completed_outcome_after_envelope_erro
     assert run["status"] == "completed"
     assert run["output"] == "Child completed."
     assert run["error"] is None
-
-
-@pytest.mark.asyncio
-async def test_native_delegation_leaves_record_ownership_to_driver(tmp_path: Path) -> None:
-    """Starting a second record from the native execution envelope must fail this test."""
-    _toolkit, config, runtime_paths = _tools(tmp_path)
-    context = _delegate_runtime_context(config, runtime_paths, execution_identity=_identity())
-
-    with (
-        tool_runtime_context(context),
-        patch(
-            "mindroom.ai.ai_response",
-            new_callable=AsyncMock,
-            return_value=TurnResult("native child answer"),
-        ) as response,
-    ):
-        child = prepare_child_turn(
-            "leader",
-            "child",
-            "Do the work",
-            owner=_identity(),
-            config=config,
-            runtime_paths=runtime_paths,
-            depth=0,
-            budget_monitor=None,
-            model=None,
-            agent_mode="standard",
-            previous=None,
-            persona=None,
-        )
-        # The driver starts the child's record and runs the envelope inside the child's run.
-        await start_child_turn(
-            child,
-            parent_run_id=None,
-            config=config,
-            runtime_paths=runtime_paths,
-            caller_execution_identity=_identity(),
-        )
-        async with child_run_context(child, config=config, runtime_paths=runtime_paths):
-            result = await run_delegated_child_response(
-                child,
-                prompt=child.task,
-                config=config,
-                runtime_paths=runtime_paths,
-                refresh_scheduler=None,
-                supports_native_tool_approval=True,
-            )
-
-    assert result == "native child answer"
-    response.assert_awaited_once()
-    # The driver's record is the only one.
-    _only_run(tmp_path)
 
 
 @pytest.mark.asyncio

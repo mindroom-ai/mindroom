@@ -139,6 +139,23 @@ def test_the_model_is_the_one_the_room_runs_and_a_role_left_blank_is_null(tmp_pa
     assert client.profile(ALICE, client.room.ids["coder"]).json()["model"]["config"] == "sol"
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_profile_only_lists_available_worker_toolkits(tmp_path: Path, *, scratch: bool) -> None:
+    """The profile keeps the local shell but omits the filesystem when the worker route cannot run."""
+    config = _config()
+    config.agents["coder"].worker_tools = ["filesystem"]
+    env = {"MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    client = _Client(_Room(config, _paths(tmp_path, **env), ("coder",)))
+    response = client.profile(ALICE, client.room.ids["coder"])
+
+    assert response.status_code == 200
+    names = {tool["name"] for tool in response.json()["tools"]}
+    assert "shell" in names
+    assert ("filesystem" in names) is not scratch
+
+
 def test_only_a_member_who_may_use_an_agent_joined_to_the_room_reads_it(tmp_path: Path) -> None:
     """No session answers 401; a non-member, a refused member, an unknown ID and an agent not joined answer 403."""
     client = _Client(_Room(_config(), _paths(tmp_path), ("coder",)))

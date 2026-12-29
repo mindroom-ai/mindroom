@@ -14,12 +14,14 @@ import {
   SiGoogletasks,
   SiHomeassistant,
 } from "react-icons/si";
+import { CONNECTION_ISSUES } from "@/connections/types";
 import {
   apiErrorMessageFromResponse,
   withAgentExecutionScope,
 } from "@/lib/api";
 import { watchOAuthCompletion } from "@/lib/oauthCompletion";
-import {
+import type {
+  IntegrationConnectOptions,
   IntegrationProvider,
   IntegrationScope,
   IntegrationStatus,
@@ -52,6 +54,7 @@ export function oauthIntegrationProvider(
   providerId: string,
   displayName: string,
 ) {
+  const cancellationMessage = `${displayName} authorization was cancelled`;
   const url = (
     action: "connect" | "disconnect" | "status",
     scope?: IntegrationScope,
@@ -60,8 +63,12 @@ export function oauthIntegrationProvider(
   const post = async (
     action: "connect" | "disconnect",
     scope?: IntegrationScope,
+    signal?: AbortSignal,
   ) => {
-    const response = await fetch(url(action, scope), { method: "POST" });
+    const response = await fetch(url(action, scope), {
+      method: "POST",
+      signal,
+    });
     if (!response.ok) {
       throw new Error(
         await apiErrorMessageFromResponse(
@@ -73,33 +80,36 @@ export function oauthIntegrationProvider(
     return response;
   };
 
-  const openAuthWindow = (
-    authUrl: string,
+  const watchAuthWindow = (
+    authWindow: Window,
     expectedCompletionOrigin: string,
+    flowId: string | null,
+    scope?: IntegrationScope,
+    signal?: AbortSignal,
+    options?: IntegrationConnectOptions,
   ): Promise<void> => {
-    const authWindow = window.open(authUrl, "_blank", "width=500,height=700");
-    if (!authWindow) {
-      throw new Error("OAuth popup was blocked");
-    }
     return new Promise((resolve, reject) => {
       watchOAuthCompletion(authWindow, {
         provider: () => providerId,
         expectedOrigin: () => expectedCompletionOrigin,
+        flowId: () => flowId,
         pollIntervalMs: 1000,
-        cancellationMessage: `${displayName} authorization was cancelled`,
+        signal,
+        timeoutMessage: `${displayName} authorization timed out. Try connecting again.`,
+        cancellationMessage,
+        confirmConnected: options?.reauthorize
+          ? undefined
+          : async () =>
+              (await integration.loadStatus(scope)).status === "connected",
         onSettled: (error) => {
-          if (error) {
-            reject(error);
-            return;
-          }
-          if (!authWindow.closed) authWindow.close();
-          resolve();
+          if (error) reject(error);
+          else resolve();
         },
       });
     });
   };
 
-  return {
+  const integration = {
     async loadStatus(scope?: IntegrationScope) {
       const fallback = `Failed to load ${displayName} OAuth status.`;
       try {
@@ -111,20 +121,33 @@ export function oauthIntegrationProvider(
         }
         const data = await response.json();
         const hasClientConfig = data.has_client_config === true;
+        const canProvisionClient = data.can_provision_client === true;
         const resetRequired = data.reset_required === true;
+        const issue = !resetRequired
+          ? CONNECTION_ISSUES.find((candidate) => candidate === data.issue)
+          : undefined;
         const status: IntegrationStatus = {
           status:
-            data.connected === true
+            data.connected === true && !issue
               ? "connected"
-              : !resetRequired && hasClientConfig
+              : !resetRequired &&
+                  issue !== "temporarily_unavailable" &&
+                  (hasClientConfig || canProvisionClient)
                 ? "available"
                 : "not_connected",
           oauth_client_configured: hasClientConfig,
+          oauth_client_secret_required:
+            data.client_config_secret_required !== false,
+          oauth_can_provision_client: canProvisionClient,
           oauth_custom_client_configured:
             data.has_custom_client_config === true,
           oauth_client_config_service:
             typeof data.client_config_service === "string"
               ? data.client_config_service
+              : undefined,
+          oauth_tool_config_service:
+            typeof data.tool_config_service === "string"
+              ? data.tool_config_service
               : undefined,
           oauth_client_redirect_uri_supported:
             data.client_config_redirect_uri_supported === true,
@@ -135,10 +158,23 @@ export function oauthIntegrationProvider(
           oauth_service_account_configured:
             data.has_service_account_config === true,
           oauth_reset_required: resetRequired,
+          oauth_issue: issue,
+          oauth_has_saved_grant: data.has_saved_grant === true,
         };
         if (resetRequired) {
           status.helper_text =
             "Stored OAuth credentials cannot be read. Reset the OAuth connection to remove them.";
+        } else if (issue) {
+          const temporary = issue === "temporarily_unavailable";
+          const detail: string =
+            typeof data.issue_detail === "string" &&
+            data.issue_detail.trim().length > 0
+              ? data.issue_detail
+              : temporary
+                ? fallback
+                : `Reconnect ${displayName} to restore access.`;
+          status.helper_text = detail;
+          if (temporary) status.status_error = detail;
         }
         return status;
       } catch (error) {
@@ -147,21 +183,57 @@ export function oauthIntegrationProvider(
       }
     },
 
-    async connect(scope?: IntegrationScope) {
-      const data = await (await post("connect", scope)).json();
-      if (typeof data.auth_url !== "string" || data.auth_url.length === 0) {
-        throw new Error(`Failed to connect ${displayName}`);
-      }
-      await openAuthWindow(
-        data.auth_url,
-        oauthCompletionOrigin(data.completion_origin),
+    async connect(
+      scope?: IntegrationScope,
+      signal?: AbortSignal,
+      options?: IntegrationConnectOptions,
+    ) {
+      if (signal?.aborted) throw new Error(cancellationMessage);
+      // Reserve the popup while the click still has user activation; setup may contact the provider.
+      const authWindow = window.open(
+        "about:blank",
+        "_blank",
+        "width=500,height=700",
       );
+      if (!authWindow) throw new Error("OAuth popup was blocked");
+      const closePendingPopup = () => {
+        if (!authWindow.closed) authWindow.close();
+      };
+      signal?.addEventListener("abort", closePendingPopup, { once: true });
+      try {
+        const data = await (await post("connect", scope, signal)).json();
+        if (signal?.aborted || authWindow.closed)
+          throw new Error(cancellationMessage);
+        if (typeof data.auth_url !== "string" || !data.auth_url) {
+          throw new Error(`Failed to connect ${displayName}`);
+        }
+        const authUrl = new URL(data.auth_url, window.location.href);
+        if (authUrl.protocol !== "https:" && authUrl.protocol !== "http:") {
+          throw new Error(`Failed to connect ${displayName}`);
+        }
+        authWindow.location.href = authUrl.href;
+        return watchAuthWindow(
+          authWindow,
+          oauthCompletionOrigin(data.completion_origin),
+          typeof data.flow_id === "string" ? data.flow_id : null,
+          scope,
+          signal,
+          options,
+        );
+      } catch (error) {
+        closePendingPopup();
+        if (signal?.aborted) throw new Error(cancellationMessage);
+        throw error;
+      } finally {
+        signal?.removeEventListener("abort", closePendingPopup);
+      }
     },
 
     async disconnect(scope?: IntegrationScope) {
       await post("disconnect", scope);
     },
   } satisfies IntegrationProvider;
+  return integration;
 }
 
 /** A provider card whose OAuth provider shares its ID. */

@@ -486,8 +486,10 @@ source = { editable = "." }
 dependencies = [
     { name = "apscheduler" },
     { name = "cachetools" },
+    { name = "cryptography" },
     { name = "email-validator" },
     { name = "fastapi" },
+    { name = "limits" },
     { name = "prometheus-client" },
     { name = "prometheus-fastapi-instrumentator" },
     { name = "pydantic" },
@@ -513,8 +515,10 @@ dev = [
 requires-dist = [
     { name = "apscheduler", specifier = ">=3.10" },
     { name = "cachetools", specifier = ">=6.2" },
+    { name = "cryptography", specifier = ">=48.0.0" },
     { name = "email-validator", specifier = ">=2" },
     { name = "fastapi", specifier = ">=0.104.1" },
+    { name = "limits", specifier = ">=5.5.0" },
     { name = "prometheus-client", specifier = ">=0.22.1" },
     { name = "prometheus-fastapi-instrumentator", specifier = ">=7.1" },
     { name = "pydantic", specifier = ">=2.13.3" },

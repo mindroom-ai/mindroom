@@ -13,11 +13,17 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
-__all__ = ["watch_paths"]
+__all__ = [
+    "WATCH_SCAN_INTERVAL_SECONDS",
+    "WATCH_TREE_DEBOUNCE_SECONDS",
+    "tree_changed_paths",
+    "tree_snapshot",
+    "watch_paths",
+]
 
 logger = get_logger(__name__)
-_WATCH_SCAN_INTERVAL_SECONDS = 1.0
-_WATCH_TREE_DEBOUNCE_SECONDS = 1.0
+WATCH_SCAN_INTERVAL_SECONDS = 1.0
+WATCH_TREE_DEBOUNCE_SECONDS = 1.0
 _IGNORED_TREE_PARTS = {"__pycache__", ".ruff_cache", ".mypy_cache", ".pytest_cache", ".git"}
 _IGNORED_TREE_SUFFIXES = (".pyc", ".pyo", ".swp", ".swo", "~", ".tmp")
 
@@ -83,7 +89,7 @@ async def watch_paths(
     dirty = False
 
     while stop_event is None or not stop_event.is_set():
-        await asyncio.sleep(_WATCH_SCAN_INTERVAL_SECONDS)
+        await asyncio.sleep(WATCH_SCAN_INTERVAL_SECONDS)
 
         try:
             current_snapshot = await asyncio.to_thread(_paths_mtime_snapshot, paths_provider())
@@ -101,7 +107,7 @@ async def watch_paths(
             logger.exception("Exception during file watcher callback - continuing to watch")
 
 
-def _tree_snapshot(root_path: Path) -> dict[Path, int]:
+def tree_snapshot(root_path: Path) -> dict[Path, int]:
     """Return the current mtime snapshot of one directory tree's files, never entering an ignored directory."""
     snapshot: dict[Path, int] = {}
     for directory, subdirectories, names in os.walk(root_path):
@@ -119,7 +125,7 @@ def _tree_snapshot(root_path: Path) -> dict[Path, int]:
     return snapshot
 
 
-def _tree_changed_paths(previous: dict[Path, int], current: dict[Path, int]) -> set[Path]:
+def tree_changed_paths(previous: dict[Path, int], current: dict[Path, int]) -> set[Path]:
     """Return the set of paths added, removed, or modified since the last scan."""
     changed_paths = set(previous) ^ set(current)
     for path in set(previous) & set(current):

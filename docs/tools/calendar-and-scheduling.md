@@ -29,7 +29,7 @@ If an agent calls either tool before the account is connected, the tool returns 
 `google_calendar` exposes two risk-scoped functions:
 
 - `google_calendar_read(action, ...)`: `list_events`, `get_event`, `fetch_all_events`, `search_events`, `get_event_attendees`, `list_calendars`, `check_availability`, and `find_available_slots`.
-- `google_calendar_write(action, ...)`: `create_event`, `update_event`, `delete_event`, `quick_add_event`, `move_event`, and `respond_to_event`.
+- `google_calendar_write(action, ...)`: `create_event`, `update_event`, `add_attendees`, `delete_event`, `quick_add_event`, `move_event`, and `respond_to_event`.
 
 `google_calendar_read(action="find_available_slots", ...)` finds weekday openings around the user's timed events, within working hours inferred from their Google Calendar locale rather than their custom working-hours setting; all-day events do not block slots.
 It reads dates and working hours in the calendar's own timezone and returns ISO timestamps with that timezone's offset, falling back to UTC only when the calendar's timezone cannot be loaded; the result's `timezone` field names the one used.
@@ -66,6 +66,10 @@ google_calendar_write(
 
 `google_calendar_write(action="create_event", ...)` reads times without an offset in its `timezone` argument, which defaults to UTC rather than MindRoom's configured `timezone`, so pass the user's IANA timezone or include an offset.
 `google_calendar_write(action="create_event", ...)` emails invitations to attendees only when called with `notify_attendees=True`; by default guests are added without an email.
+
+Use `google_calendar_write(action="add_attendees", event_id="...", attendees=["guest@example.com"], send_updates="all")` to add guests without replacing the guest list or changing existing RSVPs.
+Choose `send_updates="all"` to notify all guests, `"externalOnly"` to notify only guests who don't use Google Calendar, or `"none"` (the default) to send no email. Do not pass `notify_attendees` with this action.
+An instance ID targets just that occurrence. A series master ID targets the series unless you also pass `occurrence_start` with the occurrence's original `YYYY-MM-DD` date for an all-day event or ISO datetime (preferably with an offset) for a timed event.
 
 If the Google Calendar connection lacks any required Calendar permission, the tool stays unavailable until the user reconnects and grants it.
 

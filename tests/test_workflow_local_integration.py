@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
-from contextlib import closing
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -22,24 +21,33 @@ from mindroom.api.script_gateway import router as script_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
+from mindroom.script_runs.launch_contract import FRESH_ATTEMPT_FILE_NAME, WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState
 from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, RUNTIME_RESTARTED
+from mindroom.script_runs.supervised import launch_supervised_script
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.workflow_runs import nodes
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, bound_worker_launch_config
+from mindroom.workflow_runs.store import SupersededAttemptError
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_inputs import bound_worker_launch_config
 from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import WorkflowStack, set_run, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from fastapi import FastAPI
 
+    from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.script_runs.models import ScriptRunRecord
+    from mindroom.script_runs.supervised import ScriptSnapshot
     from mindroom.tool_jobs.runtime import BackgroundJob
 
 pytestmark = pytest.mark.skipif(
@@ -81,6 +89,7 @@ def main(args):
 class LocalWorkflowStack(WorkflowStack):
     """The engine harness with the real script manager: an attempt is a real child process of this test."""
 
+    # Publish only URLs from a still-bound listener, never from a port probe.
     gateway_url = ""
     served: FastAPI | None = None
     """The app the listener serves; a restarted primary answers on the same port with its own engine."""
@@ -96,7 +105,7 @@ class LocalWorkflowStack(WorkflowStack):
             cancellation_grace_seconds=0.2,
             cancellation_poll_interval_seconds=0.02,
         )
-        self.engine = WorkflowEngine(self.store, self.scripts, self.broker)
+        self.engine = WorkflowEngine(self.store, self.scripts, self.broker, runtime_paths=self.context.runtime_paths)
         self.engine.owner_access = self._owner_access
         self.engine.owner_limits = self._owner_limits
         self.context.orchestrator.workflow_engine = self.engine  # type: ignore[union-attr]
@@ -106,21 +115,42 @@ class LocalWorkflowStack(WorkflowStack):
 
 @pytest_asyncio.fixture
 async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
-    """A local stack whose gateway listens on a real port, as the child process needs."""
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = int(probe.getsockname()[1])
+    """Serve the local worker on a real port and SQLite."""
+    async with _serve_stack(tmp_path) as stack:
+        yield stack
+
+
+@pytest_asyncio.fixture
+async def parity_stack(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[LocalWorkflowStack]:
+    """Serve the local worker through the exact same gateway on both databases."""
+    async with _serve_stack(tmp_path, workflow_database, extra_tools=getattr(request, "param", ())) as stack:
+        yield stack
+
+
+@asynccontextmanager
+async def _serve_stack(
+    tmp_path: Path,
+    database: ResolvedStoreDatabase | None = None,
+    *,
+    extra_tools: tuple[str, ...] = (),
+    job_journal: Callable[[], EventJournalStore] | None = None,
+) -> AsyncIterator[LocalWorkflowStack]:
     with (
         workflow_stack(
             tmp_path,
             stack_type=LocalWorkflowStack,
-            extra_tools=("workflow",),
+            database=database,
+            job_journal=job_journal,
+            extra_tools=("workflow", *extra_tools),
             process_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "local"},
         ) as stack,
         bound_worker_launch_config(stack.context.config),
     ):
         assert isinstance(stack, LocalWorkflowStack)
-        stack.gateway_url = stack.scripts.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
         stack.served = stack.app()
         stack.served.include_router(script_router)
         bind_script_tool_broker(stack.served, stack.broker)
@@ -130,15 +160,33 @@ async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
             stack.served,
             name="workflow_test_gateway",
             host="127.0.0.1",
-            port=port,
+            port=0,
             log_level="WARNING",
             ws="none",
             access_log=False,
-        ):
-            yield stack
-            for run in stack.store.list_runs(include_finished=False):
-                await stack.engine.cancel(run.run_id, reason="The test ended.")
-            await stack.close()
+        ) as port:
+            stack.gateway_url = stack.scripts.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
+            try:
+                yield stack
+            finally:
+                try:
+                    for run in stack.store.list_runs(include_finished=False):
+                        await stack.engine.cancel(run.run_id, reason="The test ended.")
+                finally:
+                    await stack.close()
+
+
+@pytest.fixture
+def fresh_markers(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Observe launch snapshots before their processes can exit and have them cleaned up."""
+    markers: list[bool] = []
+
+    async def record(*args: object, snapshot: ScriptSnapshot, **kwargs: object) -> str | None:
+        markers.append(snapshot.source.with_name(FRESH_ATTEMPT_FILE_NAME).is_file())
+        return await launch_supervised_script(*args, snapshot=snapshot, **kwargs)
+
+    monkeypatch.setattr(manager_module, "launch_supervised_script", record)
+    return markers
 
 
 @pytest.mark.asyncio
@@ -259,6 +307,7 @@ else:
 @pytest.mark.asyncio
 async def test_real_script_fans_out_in_parallel_and_a_resume_runs_only_what_it_names_and_what_follows(
     local_stack: LocalWorkflowStack,
+    fresh_markers: list[bool],
 ) -> None:
     """A real `foreach` and `parallel`: every item's call is saved in its own lane, and the named one alone runs again."""
     lines = ["a", "bad", "b", "c"]
@@ -298,6 +347,7 @@ async def test_real_script_fans_out_in_parallel_and_a_resume_runs_only_what_it_n
     assert sorted(local_stack.counting_tool.lines) == ["a", "b", "c", "x", "x", "y", "y"]
     _, nodes = local_stack.status(run.run_id)
     assert sorted(node.generation for node in nodes if node.kind == "tool") == [1, 1, 1, 2, 2, 2]
+    assert fresh_markers == [True, False, False]  # Manual resume clears the script run ID, not the attempt number.
 
 
 @pytest.mark.asyncio
@@ -329,6 +379,10 @@ async def _start_job(stack: LocalWorkflowStack, source: str, **arguments: object
     return handle
 
 
+async def _amend(stack: LocalWorkflowStack, run_id: str, *, source: str, reason: str) -> dict[str, str]:
+    return json.loads(await stack.call("workflow_write", action="amend", run_id=run_id, source=source, reason=reason))
+
+
 async def _ended_job(stack: LocalWorkflowStack, job_id: str) -> BackgroundJob:
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         return (await stack.jobs.wait(job_id, owner=stack.context.execution_identity, depth=0)).job
@@ -339,6 +393,8 @@ async def _kill_at(
     tmp_path: Path,
     barrier: str,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    source: str = _WRITE_ONCE,
 ) -> tuple[dict[str, str], str]:
     """Run the one-write script, kill the primary while the write stands at *barrier*, and start a new primary.
 
@@ -350,7 +406,7 @@ async def _kill_at(
     if barrier == "before_settle":
         (faults / "before_receipt.release").touch()
     monkeypatch.setenv("MINDROOM_WORKFLOW_FAULT_DIR", str(faults))
-    handle = await _start_job(stack, _WRITE_ONCE)
+    handle = await _start_job(stack, source)
     # The barrier's own mark, never the counter file: the write is certain to have happened when it shows.
     await stack.until((faults / f"{barrier}.reached").exists)
     first = stack.attempt.run_id
@@ -364,6 +420,7 @@ async def test_real_run_killed_after_the_receipt_resumes_writes_once_and_reports
     local_stack: LocalWorkflowStack,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fresh_markers: list[bool],
 ) -> None:
     """The acceptance test with a real script process, receipt saved: one write, the node reused, one report."""
     handle, first = await _kill_at(local_stack, tmp_path, "before_settle", monkeypatch)
@@ -383,6 +440,7 @@ async def test_real_run_killed_after_the_receipt_resumes_writes_once_and_reports
     [follow_up] = await local_stack.follow_ups()
     assert (job.job_id, await local_stack.follow_ups()) == (handle["job_id"], [follow_up])
     assert len(local_stack.script_store.list_runs()) == 2
+    assert fresh_markers == [True, False]
 
 
 @pytest.mark.asyncio
@@ -488,3 +546,120 @@ async def test_attempt_that_hits_its_process_limit_is_resumed_while_working_time
     assert local_stack.counting_tool.lines == ["a"]
     assert run.runtime_seconds_left is not None
     assert 0 < run.runtime_seconds_left <= 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["original", "accepted", "error"])
+async def test_report_during_orderly_drain_survives_restart(  # noqa: PLR0915 - ordered worker, drain and restart checkpoints
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    """Drain before the worker's report, and do not start a new attempt or offer another edit."""
+    reached, release, finishing, drain = (asyncio.Event() for _ in range(4))
+    reported: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    finish = nodes.finish
+
+    local_stack.counting_tool.before_effect = reached.set
+    local_stack.counting_tool.after_effect = release.wait
+
+    async def held_finish(
+        engine: WorkflowEngine,
+        attempt: ScriptRunRecord,
+        *,
+        result: object,
+        error: str | None,
+        continuation: str | None = None,
+        skipped_group: str | None = None,
+    ) -> None:
+        finishing.set()
+        await drain.wait()
+        try:
+            await finish(
+                engine,
+                attempt,
+                result=result,
+                error=error,
+                continuation=continuation,
+                skipped_group=skipped_group,
+            )
+        except Exception as exc:
+            if not reported.done():
+                reported.set_exception(exc)
+            raise
+        if not reported.done():
+            reported.set_result(None)
+
+    monkeypatch.setattr(nodes, "finish", held_finish)
+    tail = {
+        "original": 'return "original"',
+        "accepted": 'tool("counter", "append", line="old review")\n    return "original"',
+        "error": 'raise ValueError("worker failure")',
+    }[variant]
+    source = f"""\
+from mindroom.workflow import tool
+
+def main(args):
+    tool("counter", "append", line="test", cached=False)
+    {tail}
+"""
+    handle = await _start_job(local_stack, source)
+    run_id = handle["run_id"]
+    try:
+        await local_stack.until(reached.is_set)
+        if variant == "accepted":
+            source = source.replace('line="old review"', 'line="review", cached=False').replace(
+                '"original"',
+                '"amended"',
+            )
+            await local_stack.call(
+                "workflow_write",
+                action="amend",
+                run_id=run_id,
+                source=source,
+                reason="Insert Review",
+            )
+        release.set()
+        await local_stack.until(finishing.is_set)
+        before = local_stack.store.get_run(run_id)
+        assert (before.revision is not None) == (variant == "accepted")
+        queued = json.loads(
+            await local_stack.call(
+                "workflow_write",
+                action="amend",
+                run_id=run_id,
+                source=source + "\n# Next edit.\n",
+                reason="Next edit",
+            ),
+        )
+        local_stack.engine.begin_shutdown()
+        if variant == "accepted":
+            with pytest.raises(SupersededAttemptError):
+                await finish(
+                    local_stack.engine,
+                    local_stack.attempt,
+                    result="stale",
+                    error=None,
+                    continuation=WORKFLOW_INITIAL_CONTINUATION,
+                )
+        drain.set()
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await reported
+    finally:
+        release.set()
+        drain.set()
+    assert local_stack.store.get_run(run_id).finished_at is not None
+    await local_stack.restart()
+    await local_stack.next_primary()
+    done = local_stack.store.get_run(run_id)
+    assert (done.attempt, done.script_run_id, done.job_id, done.revision) == (
+        1,
+        before.script_run_id,
+        handle["job_id"],
+        before.revision,
+    )
+    assert local_stack.counting_tool.lines == (["test", "review"] if variant == "accepted" else ["test"])
+    assert done.state is (WorkflowRunState.FAILED if variant == "error" else WorkflowRunState.COMPLETED)
+    assert done.result == ("amended" if variant == "accepted" else None if variant == "error" else "original")
+    latest, *_ = local_stack.store.amendments(run_id)
+    assert (latest.id, latest.status) == (queued["id"], "overtaken")

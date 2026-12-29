@@ -36,7 +36,8 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.skills import SKILL_FUNCTION_NAMES
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, build_tool_execution_identity
-from tests.conftest import bind_runtime_paths, publish_test_plugins, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.plugins import publish_test_plugins
 from tests.tool_approval_helpers import judge_test_tool_function_as_shell
 from tests.turn_model_helpers import turn_model
 
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.tool_system.tool_function import ToolFunction
 
-_CLAUDE = {"provider": "anthropic", "id": "claude-sonnet-5-5", "extra_kwargs": {"api_key": "test-key"}}
+_CLAUDE = {"provider": "anthropic", "id": "claude-sonnet-5-6", "extra_kwargs": {"api_key": "test-key"}}
 _CALCULATOR_FUNCTIONS = {"calculate"}
 
 
@@ -147,7 +148,7 @@ def test_create_agent_builds_the_spec_prompt_and_owners(tmp_path: Path) -> None:
     assert (build.spec.id, build.spec.name, build.spec.model.identity.id) == (
         "assistant",
         "Assistant",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
     )
     assert build.spec.system_messages == ()
     assert [toolkit.name for toolkit in build.spec.toolkits] == [

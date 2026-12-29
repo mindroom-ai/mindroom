@@ -8,6 +8,7 @@ import httpx
 from pydantic import TypeAdapter
 
 from mindroom.cli.api import resolve_api_target
+from mindroom.http_error_detail import error_detail_from_response
 from mindroom.thread_export.models import ThreadExportStats
 
 if TYPE_CHECKING:
@@ -53,8 +54,10 @@ async def request_thread_export(
     except httpx.HTTPError as exc:
         msg = f"Cannot reach MindRoom at {target.base_url}; start MindRoom with its API enabled, or set --url / MINDROOM_URL"
         raise RuntimeError(msg) from exc
-    if response.is_error:
-        msg = f"Thread export request failed ({response.status_code}): {response.text}"
+    if not response.is_success:
+        reason = httpx.codes.get_reason_phrase(response.status_code) or "no detail"
+        detail = error_detail_from_response(response, fallback=reason) if response.is_error else reason
+        msg = f"Thread export request failed ({response.status_code}): {detail}"
         raise RuntimeError(msg)
     try:
         return TypeAdapter(ThreadExportStats).validate_json(response.content)

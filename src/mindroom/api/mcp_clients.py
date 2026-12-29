@@ -9,8 +9,8 @@ from fastapi import HTTPException
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from mindroom.api.auth import require_connections_user, require_same_origin
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS
+from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.api.mcp_identity import resolve_gateway_connections_owner
 from mindroom.mcp_gateway.server import read_gateway_body
 
@@ -53,7 +53,11 @@ async def _list_clients(request: Request, runtime: _ClientRuntime, owner: Gatewa
 
 
 async def _revoke_clients(request: Request, runtime: _ClientRuntime, owner: GatewayOwner) -> JSONResponse:
-    require_same_origin(request, runtime.origin, detail="Client changes require a same-origin request")
+    require_connections_api_mutation(
+        request,
+        origin=runtime.origin,
+        detail="Client changes require a same-origin request",
+    )
     if request.query_params:
         raise HTTPException(400, "Client target overrides are not accepted")
     if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
@@ -80,7 +84,7 @@ async def _revoke_clients(request: Request, runtime: _ClientRuntime, owner: Gate
 
 
 async def _handle_clients(request: Request, runtime_for_request: Callable[[Request], _ClientRuntime]) -> JSONResponse:
-    user = await require_connections_user(request)
+    user = await require_connections_api_user(request)
     try:
         runtime = runtime_for_request(request)
     except HTTPException as exc:

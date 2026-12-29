@@ -6,15 +6,16 @@ import asyncio
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.claude_code.prompt import plan_continuation, rebuild_input
-from mindroom.providers.claude_code.session import SESSIONS
+from mindroom.providers.claude_code.session import SESSIONS, require_profile
 from mindroom.providers.claude_code.turn import ResultsOutrun, read_step
 from mindroom.providers.extra_kwargs import settings_params
-from mindroom.providers.tool_policy import disables_tools
+from mindroom.providers.tool_policy import disables_tools, is_one_off
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import plain_request_parts, route_request_tokens
 
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import Capabilities, ModelRequest, StreamEvent, TokenCounter
     from mindroom.providers.claude_code.session import LiveSession
-    from mindroom.providers.claude_code.settings import ClaudeCodeSettings
+    from mindroom.providers.claude_code.settings import ClaudeCodeSettings, ClaudeCodeTarget
     from mindroom.token_counting.requests import RequestParts
 
 __all__ = ["ClaudeCodeProvider"]
@@ -35,15 +36,15 @@ __all__ = ["ClaudeCodeProvider"]
 class ClaudeCodeProvider:
     """A Claude model that the user's signed-in Claude Code answers for.
 
-    ``cli_path`` is the configured executable or the one found on PATH, or None when there is neither. ``scope`` names
-    the conversation whose requests may continue one another's idle Claude Code process, or is None outside one.
+    ``scope`` names the conversation whose requests may continue one another's idle Claude Code process, or is None
+    outside one.
     """
 
     identity: ModelIdentity
     capabilities: Capabilities
     settings: ClaudeCodeSettings
     storage_root: Path
-    cli_path: str | None
+    target: ClaudeCodeTarget
     scope: str | None
     # Claude Code keeps no history MindRoom relies on.
     native_history_route: ClassVar[None] = None
@@ -64,7 +65,7 @@ class ClaudeCodeProvider:
         if messages or not start:
             system, blocks = rebuild_input(messages, self.identity.provider)
             parts.text(system)
-            # Media already count by allowance, before the renderer sees the messages.
+            # Media are sized separately, before the renderer sees the messages.
             for block in blocks:
                 parts.text(block["text"])
         if not start and not disables_tools(request.tool_choice):
@@ -93,12 +94,12 @@ class ClaudeCodeProvider:
     @property
     def _launch_options(self) -> dict[str, Any]:
         """What every Claude Code process of this model starts with."""
-        return {"model": self.identity.id, "cli_path": self.cli_path, "effort": self.settings.effort}
+        return {"model": self.identity.id, "effort": self.settings.effort}
 
     @property
     def _conversation(self) -> str:
         """Identify whose processes a request may continue or close: no request touches a process of another."""
-        return stable_serialize([self.scope, str(self.storage_root), self.cli_path])
+        return stable_serialize([self.scope, str(self.storage_root), self.target.scope_key])
 
     async def _continue(self, request: ModelRequest, tail: list[Message], session: LiveSession) -> bool:
         """Continue with the messages from the last answer on, if they match the parked process."""
@@ -108,6 +109,8 @@ class ClaudeCodeProvider:
             plan = await asyncio.to_thread(plan_continuation, session.answer, tail, self.identity.provider)
             if plan is None:
                 return False
+            if self.target.explicit:
+                await asyncio.to_thread(require_profile, self.target, self.identity.provider)
             results, blocks = plan
             await request.on_send({"model": self.identity.id, "mode": "continue", "results": results, "input": blocks})
             # The process may have gone on meanwhile: nothing comes between this look and what continues it.
@@ -117,8 +120,8 @@ class ClaudeCodeProvider:
                 session.bridge.resolve(results)
             else:
                 await session.send(blocks)
-        except BaseException:
-            SESSIONS.retire(session)
+        except BaseException as error:
+            SESSIONS.retire(session, error=error)
             raise
         return True
 
@@ -129,38 +132,36 @@ class ClaudeCodeProvider:
         messages = request.messages
         try:
             system, blocks = await asyncio.to_thread(rebuild_input, messages, self.identity.provider)
-            if not no_tools:
-                # A decision request, unlike an ordinary turn, must not retire the conversation's processes.
+            if not is_one_off(request):
                 held = {call["id"] for message in messages for call in message.tool_calls or ()}
-                stale = SESSIONS.superseded(self._conversation, held)
-                if session is None and stale:
-                    session = stale.pop(0)
-                for other in stale:
-                    SESSIONS.retire(other)
+                session = SESSIONS.supersede(self._conversation, held, session)
             thinking = {"type": "adaptive", "display": "summarized"}
             session = await SESSIONS.start(
                 provider=self.identity.provider,
                 storage_root=self.storage_root,
+                target=self.target,
                 system=system,
                 tools=tools,
                 replaces=session,
+                check_dispatch=request.check_dispatch,
                 thinking=None if request.overrides.omit_thinking_setting else thinking,
                 **self._launch_options,
             )
             sent = {"mode": "rebuild", "system": system, "tools": [tool.name for tool in tools], "input": blocks}
             await request.on_send({"model": self.identity.id, **sent})
             await session.send(blocks)
-        except BaseException:
+        except BaseException as error:
             if session is not None:
-                SESSIONS.retire(session)
+                SESSIONS.retire(session, error=error)
             raise
         return session
 
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901 - keep session ownership in one scope
         """Answer ``request`` with the process that waits for it, or with a new one given the whole conversation."""
         timer = TurnTimer()
         # The live process already read any notice in its prefix; hashing the history belongs off the event loop.
         prefixes = await asyncio.to_thread(request_prefixes, self, request, count_queued_notices=True)
+        keep_idle = bool(self.scope) and not is_one_off(request)
         # A process rests under the identity of the request it answered, which precedes its answer in the next one.
         answered = max((i for i, message in enumerate(request.messages) if message.role == "assistant"), default=None)
         tail = [] if answered is None else list(request.messages[answered:])
@@ -173,15 +174,15 @@ class ClaudeCodeProvider:
             if session is None or not await self._continue(request, continued, session):
                 session = await self._rebuild(request, session)
             rests = False
+            failure: ProviderError | GeneratorExit | None = None
             try:
                 async for event in read_step(session, self.identity, timer):
                     answer = session.answer
-                    # A process parked on tool calls waits for their results. An idle one waits for the next message
-                    # of its conversation, which a request that could call no tool, such as a summary, never gets.
+                    # A process parked on tool calls waits for their results. A one-off request does not go idle.
                     if (
                         isinstance(event, TurnCompleted)
                         and answer is not None
-                        and (answer.calls or (self.scope and not disables_tools(request.tool_choice)))
+                        and (answer.calls or keep_idle)
                         and prefixes[-1] is not None
                     ):
                         # It rests before the turn is handed over, since the caller may stop reading there.
@@ -194,11 +195,17 @@ class ClaudeCodeProvider:
                     raise
                 # The process that starts over closes this one when it takes its slot, and no sooner.
                 rests = True
+            except (GeneratorExit, ProviderError) as error:
+                failure = error
+                raise
             else:
                 return
             finally:
                 if not rests:
-                    SESSIONS.retire(session)
+                    retirement = SESSIONS.retire(session, error=failure)
+                    if isinstance(failure, GeneratorExit):
+                        # A guard retry can start as soon as aclose() returns.
+                        await retirement
 
     async def preflight(self) -> None:
         """Start Claude Code as a request would, send it nothing, and close it, raising what a request would."""
@@ -206,6 +213,7 @@ class ClaudeCodeProvider:
             await SESSIONS.start(
                 provider=self.identity.provider,
                 storage_root=self.storage_root,
+                target=self.target,
                 **self._launch_options,
             ),
         )

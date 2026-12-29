@@ -86,7 +86,10 @@ alert if  median(metric) over 10 minutes > 20
 ```
 
 When it fires, look for [`event_loop_stall_detected`](#event_loop_stall_detected) records, which carry the blocking stack of long stalls.
-Every stall above `MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS` (default `0.25`, `0` or a negative value disables) also logs one `event_loop_stall_stack` record with the blocking stack and the stall's `lag_ms` once it ends, at most once every 10 seconds.
+When the watcher observes lag above `MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS` (default `0.25`, `0` or a negative value disables), it can sample the blocking stack once per delayed heartbeat and log it as `event_loop_stall_stack` on recovery.
+A 10-second cooldown limits subsecond noise, but a heartbeat at least one second late can bypass it if the configured stack threshold is also exceeded.
+`lag_ms` is the total delay and `stack_lag_ms` is the delay when sampled.
+`suppressed_count` counts observed stalls since the previous capture that recovered without a stack because of the cooldown.
 Compare the frequency of `event_loop_gc_collection` records, which report garbage collections slower than 50 ms.
 Repeated `large_streaming_edit_preview_prepared` records with a growing `original_size_bytes` in one room point at one long streaming response.
 Setting `MINDROOM_EVENT_LOOP_STALL_THRESHOLD_SECONDS` to `0` or a negative value disables stall detection and this summary.
@@ -203,7 +206,7 @@ notify    at most once per hour
 Check whether the run was a runaway loop, such as the same tool call repeated or calls to unknown tools, or legitimate long work.
 Each call to a tool the run does not offer logs a `tool_not_offered` warning, and each call whose arguments cannot be decoded logs an `invalid_tool_arguments` warning with `reason` `decode` or `not_object`; both carry `entity` and `tool_name`, never the arguments.
 For legitimate long work, raise that entity's `max_tool_calls_per_turn`.
-Skill reviews also log this record under the reviewed agent's name, with a fixed `budget` of 16 that `max_tool_calls_per_turn` does not change.
+Skill reviews also log this record under the reviewed agent's name, with a `budget` from `skill_learning.max_tool_calls` rather than `max_tool_calls_per_turn`.
 
 ### `model_call_limit_reached`
 
@@ -265,7 +268,7 @@ A call to a ready worker logs nothing, and calls that wait for the same start sh
 |-------|---------|
 | `worker` | The worker's log ID, the hash other worker logs name it by and the end of its state directory name |
 | `backend` | `kubernetes` or `docker` |
-| `kind` | `script` for the worker of one [background script](https://docs.mindroom.chat/tools/background-scripts/) run, `subagent` for the [dedicated worker](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) of one subagent, `named` for a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), otherwise `tool` |
+| `kind` | `script` for the worker of one [background script](https://docs.mindroom.chat/tools/background-scripts/) run, `subagent` for the [dedicated worker](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) of one subagent, `named` for a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), `thread` for a [thread worker](https://docs.mindroom.chat/deployment/sandbox-proxy/#thread-workers), otherwise `tool` |
 | `scope` | The worker's [scope](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-scopes): `shared`, `user`, `user_agent`, or `unscoped` for an agent without `worker_scope` |
 | `agent_name` | Agent the worker serves, as its worker key spells it, or `null` for a `user` worker, which serves every agent on that scope |
 | `outcome` | `ready`, `timeout` for a worker that did not become ready within the backend's ready timeout, or `error` |
@@ -347,20 +350,21 @@ Each `refresh_rejected` record is one connection that must be connected again, w
 
 ### `provider_request_retried`
 
-Logged each time MindRoom sends a model request again: after a transient provider failure, such as a rate limit, an overload, a server error, or a dropped connection, or after a [stalled stream](https://docs.mindroom.chat/configuration/models/#stalled-streams).
-Each retry delays the reply, and a reply whose request fails every retry logs [`agent_error`](#agent_error).
+Logged each time MindRoom sends a model request again: after a transient provider failure, such as a rate limit, an overload, a server error, or a dropped connection, or after a stream stalls or repeats.
+A reply whose request fails every retry logs [`agent_error`](#agent_error).
 
 | Field | Meaning |
 |-------|---------|
 | `model_id` | Model ID the request was sent to |
-| `reason` | `transient_error` for a failure the provider or the network reported, `stream_stalled` for a stream that went silent past its idle limit |
+| `reason` | `transient_error` for a failure the provider or the network reported, `stream_stalled` for a [stream that went silent past its idle limit](https://docs.mindroom.chat/configuration/models/#stalled-streams), or `stream_degenerate` for a stream that repeated the same output |
 | `error_type` | `RateLimited` for a throttled request, otherwise `ProviderUnavailable` |
 | `status_code` | HTTP status of the failure, `504` for a stalled stream, or `null` when there is none, as for a dropped connection |
 | `error` | The failure's message, redacted and truncated |
-| `attempt` | Number of this retry for its `reason`, starting at `1` |
-| `max_retries` | Retries allowed for its `reason` |
-| `delay_seconds` | Seconds waited before this retry: the provider's `Retry-After` or Azure's `retry-after-ms` when it asked for at most a minute, otherwise a backoff that doubles with each retry |
+| `attempt` | Number of this retry within its retry budget, starting at `1` |
+| `max_retries` | Retries allowed within that budget |
+| `delay_seconds` | Seconds waited before this retry: `0` for a stalled or repeating stream; for transient errors, the provider's `Retry-After` or Azure's `retry-after-ms` when it asked for at most a minute, otherwise a backoff that doubles with each retry |
 
+`stream_stalled` and `stream_degenerate` share one immediate retry per request.
 Count it grouped by `model_id` and alert when one model is retried far more often than usual.
 `error_type`, `status_code`, and `error` tell throttling apart from an outage or an unresponsive endpoint.
 
@@ -380,7 +384,7 @@ Logged each time an agent's or team's reply fails and the user gets an error mes
 These `error_type` values are stable; any other value is the class name of an unexpected error and can change:
 
 - `RateLimited`: the provider throttled the request, after any retries that were safe.
-- `ProviderUnavailable`: the provider or the network failed, or the stream stalled, after any retries that were safe.
+- `ProviderUnavailable`: the provider or the network failed, or the stream stalled or repeated, after any retries that were safe.
 - `AuthenticationFailed`: the provider rejected the credentials, or none are set up.
 - `ContextWindowExceeded`: the conversation no longer fits the model's context window, or one request is larger than the account's tokens-per-minute limit.
 - `InvalidRequest`: the provider rejected the request, such as a malformed or oversized body or an unknown model.
@@ -392,6 +396,7 @@ These `error_code` values are stable:
 
 - `quota_exhausted`: the provider refused the request over the account's billing, such as no credit left, a spend or usage limit reached, an expired plan, or any HTTP `402` (`error_type` `ProviderError`). MindRoom does not retry it. OpenRouter also sends a `402` while it settles earlier requests against a low balance, which a wait can let through.
 - `missing_api_key`: the model route has no credential set up (`error_type` `AuthenticationFailed`).
+- `stream_degenerate`: the model repeatedly generated the same output (`error_type` `ProviderUnavailable`); this is not a connectivity failure.
 
 An `AuthenticationFailed` with `error_code` `null` is any other credential failure: a key the provider rejected, such as a revoked key, a key whose environment variable is unset, or a missing or expired CLI login.
 Alert on `quota_exhausted` and on `AuthenticationFailed`: they usually last until someone changes the account, the key, or the login.

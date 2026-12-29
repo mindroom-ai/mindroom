@@ -13,15 +13,17 @@ from mindroom.automations.steps import Ask, AutomationContext, Done
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.contacts.store import update_contacts
 from mindroom.history.session_runs import matrix_turns
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import seed_session, test_runtime_paths
 from tests.contacts.test_store import _record as _contact_record
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import seed_session
 from tests.test_generated_agents import CO_OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:
@@ -120,7 +122,15 @@ def _leads(
     since: int = 0,
     limit: int = 10,
 ) -> tuple[list[_Lead], bool, int]:
-    return _collect_leads(_context(config, paths, tmp_path), since=since, read_through={}, log_end=None, limit=limit)
+    storage = create_session_storage("mind", config, paths, execution_identity=None)
+    return _collect_leads(
+        _context(config, paths, tmp_path),
+        storage,
+        since=since,
+        read_through={},
+        log_end=None,
+        limit=limit,
+    )
 
 
 def _finish(ask: Ask | None, config: Config) -> None:
@@ -248,8 +258,9 @@ def test_tool_calls_in_a_contact_room_are_not_leads(tmp_path: Path) -> None:
     _seed(config, paths, "!contact:x:$talk", [contact_call], created_at=100, agent="mind_bob")
     _seed(config, paths, "!room:x:$t1", [_tool("get_repository", repo="acme/atlas")], created_at=200, agent="mind_bob")
     context = _context(config, paths, tmp_path, agent="mind_bob")
+    storage = create_session_storage("mind_bob", config, paths, execution_identity=None)
 
-    leads, _, _ = _collect_leads(context, since=0, read_through={}, log_end=None, limit=10)
+    leads, _, _ = _collect_leads(context, storage, since=0, read_through={}, log_end=None, limit=10)
 
     assert [lead.arguments for lead in leads] == ['{"repo": "acme/atlas"}']
 

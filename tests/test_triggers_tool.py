@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -39,12 +40,16 @@ from mindroom.custom_tools.triggers import TriggersTools, _is_room_scoped
 from mindroom.event_journal.models import ConversationCursor
 from mindroom.event_sources import EventSource, EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget
+from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRCheckpoint,
+    GitHubPRSourceSpec,
     ReactiveTriggerRecord,
     RoomCursor,
     RoomMessageSourceSpec,
@@ -63,17 +68,19 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tools.triggers import triggers_tools
 from mindroom.tools.triggers import triggers_tools as module_triggers_tools
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    loop_runs_while_blocked,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    make_thread_reply_lookup,
-)
 from tests.matrix_state_helpers import save_matrix_state
+from tests.polls.conftest import admit_live, wire_event
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.common import loop_runs_while_blocked
+from tests.support.delivery import make_thread_reply_lookup
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
+
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.matrix.conversation_hydration import ConversationHydrator
+    from mindroom.reactive_triggers.models import DisabledReason
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
@@ -301,6 +308,7 @@ async def test_watch_room_creates_rule_with_origin_default_cursor_and_notify(tmp
         "thread_key_from_event": False,
         "reopen_on_fire": False,
         "silent": False,
+        "draft_only": False,
         "prompt": "Alert me on urgent deploys.",
     }
     assert trigger["triage"] == {
@@ -344,6 +352,35 @@ async def test_watch_room_cross_room_target_defaults_to_room_timeline(tmp_path: 
     assert payload["trigger"]["target"]["agent"] == "other"
     assert payload["trigger"]["target"]["room_id"] == "!other-room:example.org"
     assert payload["trigger"]["target"]["thread_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_watch_room_rejects_target_removed_on_reload(tmp_path: Path) -> None:
+    """A live turn cannot create a trigger targeting a room removed from its agent's config."""
+    _record_rooms(tmp_path)
+    client = _room_state_client(
+        room_members={
+            "!lobby:example.org": ["@owner:example.org"],
+            "!other-room:example.org": ["@owner:example.org"],
+        },
+    )
+    config = _config()
+    config.agents["watcher"].rooms.append("other-room")
+    current = config.model_copy(deep=True)
+    current.agents["watcher"].rooms.remove("other-room")
+    context = _context(tmp_path, client=client, config=config)
+
+    with tool_runtime_context(replace(context, config_provider=lambda: current)):
+        payload = _payload(
+            await TriggersTools().triggers_write(
+                action="watch_room",
+                prompt="Forward alert to other room.",
+                target_room_id="other-room",
+            ),
+        )
+
+    assert payload["status"] == "error", payload
+    assert "must already be configured for target entity 'watcher'" in payload["message"]
 
 
 @pytest.mark.asyncio
@@ -550,6 +587,86 @@ async def test_trigger_tool_sqlite_work_does_not_block_loop(tmp_path: Path, monk
         assert result["status"] == "ok", result
     assert updated["trigger"]["description"] == "Edited"
     assert history["firings"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["manual", "once_consumed", "pr_closed", pytest.param(None, id="expired")])
+async def test_watch_thread_quota_counts_only_active_triggers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: DisabledReason | None,
+) -> None:
+    """Inactive watches leave room for a new watch but cannot be re-enabled over quota."""
+    _record_rooms(tmp_path)
+    monkeypatch.setattr("mindroom.reactive_triggers.management.get_thread_tags", AsyncMock(return_value=None))
+    tool = TriggersTools()
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    room = "!lobby:example.org"
+    store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="old-watch",
+            owner_user_id="@owner:example.org",
+            source=RoomMessageSourceSpec(room_id=room),
+            target=TriggerTargetSpec(room_id=room, agent="watcher", prompt="Watch"),
+            enabled=reason is None,
+            disabled_reason=reason,
+            expires_at=time.time() - 1 if reason is None else None,
+            created_at=1000.0,
+            updated_at=1000.0,
+        ),
+    )
+    with tool_runtime_context(_context(tmp_path, config=_config(max_reactive_triggers_per_owner=1))):
+        created = _payload(await tool.triggers_write(action="watch_thread", prompt="Watch"))
+        assert created["status"] == "ok", created
+        if reason is not None:
+            res = _payload(await tool.triggers_write(action="set_enabled", trigger_id="old-watch", enabled=True))
+            assert res["status"] == "error"
+            assert res["message"] == "Owner @owner:example.org reached reactive trigger limit (1)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "expected"), [("once_consumed", "manual"), ("pr_closed", "pr_closed")])
+async def test_update_can_stage_a_consumed_watch_without_retiring_it(
+    tmp_path: Path,
+    reason: DisabledReason,
+    expected: DisabledReason,
+) -> None:
+    """Edits preserve retirement; explicitly disabling a consumed one-shot instead stages it for reuse."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    room = "!lobby:example.org"
+    room_source = RoomMessageSourceSpec(room_id=room)
+    source = GitHubPRSourceSpec(repo="org/repo", number=1) if reason == "pr_closed" else room_source
+    store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="retired-watch",
+            owner_user_id="@owner:example.org",
+            source=source,
+            target=TriggerTargetSpec(room_id=room, agent="watcher", prompt="Watch"),
+            enabled=False,
+            disabled_reason=reason,
+            once=reason == "once_consumed",
+            created_at=1000.0,
+            updated_at=1000.0,
+        ),
+    )
+    with tool_runtime_context(_context(tmp_path)):
+        edited = _payload(await tool.triggers_write(action="update", trigger_id="retired-watch", description="Edited"))
+        assert edited["status"] == "ok", edited
+        assert edited["trigger"]["disabled_reason"] == reason
+
+        staged = _payload(
+            await tool.triggers_write(action="update", trigger_id="retired-watch", once=False, enabled=False),
+        )
+        assert staged["status"] == "ok", staged
+        assert staged["trigger"]["disabled_reason"] == expected
+        assert staged["trigger"]["once"] is False
+
+    saved = store.get_trigger("retired-watch")
+    assert saved is not None
+    store.prune_old_firings(now=saved.updated_at + 31 * 86400)
+    assert store.get_trigger("retired-watch") == (saved if expected == "manual" else None)
 
 
 @pytest.mark.asyncio
@@ -1074,6 +1191,37 @@ async def test_watch_room_initial_cursor_clamps_older_journal_head_and_logs_read
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", POLL_START_EVENT_TYPES)
+async def test_watch_room_initial_cursor_ignores_future_poll_start(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    event_type: str,
+) -> None:
+    """A poll's skewed timestamp must not make a watch skip later eligible text."""
+    _record_rooms(tmp_path)
+    room_id = "!lobby:example.org"
+    store = journal_store.principal("watcher")
+    reader = ConversationReader(store=store, hydrator=cast("ConversationHydrator", MagicMock()))
+    text_ts = int(time.time() * 1000) + 30_000
+    poll_ts = text_ts + 30_000
+    poll = PollStart("Lunch?", (PollAnswer("a", "Pizza"), PollAnswer("b", "Soup")), event_type=event_type)
+    await admit_live(
+        store,
+        wire_event("$text", {"msgtype": "m.text", "body": "Hello"}, event_type="m.room.message", ts=text_ts),
+        wire_event("$poll", build_poll_start_content(poll), event_type=event_type, ts=poll_ts),
+        room_id=room_id,
+    )
+    assert await reader.latest_room_cursor(room_id) == ConversationCursor(poll_ts, "$poll")
+
+    with tool_runtime_context(_context(tmp_path, conversation_reader=reader)):
+        result = _payload(await TriggersTools().triggers_write(action="watch_room", prompt="Watch", trigger_id="watch"))
+
+    assert result["status"] == "ok", result
+    cursor = ReactiveTriggerStore(_runtime_paths(tmp_path)).get_room_cursor("watch")
+    assert cursor == RoomCursor(created_ts=text_ts, logical_event_id="$text")
+
+
+@pytest.mark.asyncio
 async def test_list_triggers_includes_equivalent_requester_aliases(tmp_path: Path) -> None:
     """Non-admin list_triggers returns triggers owned by any equivalent alias of the requester."""
     _record_rooms(tmp_path)
@@ -1357,7 +1505,7 @@ async def test_expired_watch_requires_extending_expiry_to_reenable(
 
 @pytest.mark.asyncio
 async def test_renewing_expired_room_watch_advances_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Renewing a naturally expired room watch skips messages sent while it was inactive."""
+    """Only a successful renewal of an expired room watch advances its cursor."""
     _record_rooms(tmp_path)
     tool = TriggersTools()
     store = ReactiveTriggerStore(_runtime_paths(tmp_path))
@@ -1365,14 +1513,23 @@ async def test_renewing_expired_room_watch_advances_cursor(tmp_path: Path, monke
     now = time.time()
     monkeypatch.setattr("mindroom.custom_tools.triggers.time", SimpleNamespace(time=lambda: now))
 
-    with tool_runtime_context(_context(tmp_path)):
+    with tool_runtime_context(_context(tmp_path, config=_config(max_reactive_triggers_per_owner=1))):
         created = _payload(
             await tool.triggers_write(action="watch_room", trigger_id=trigger_id, prompt="Watch", expires_in_hours=1),
         )
         assert created["status"] == "ok", created
-        assert store.get_room_cursor(trigger_id) == RoomCursor(created_ts=int(now * 1000), logical_event_id="")
+        initial = RoomCursor(created_ts=int(now * 1000), logical_event_id="")
+        assert store.get_room_cursor(trigger_id) == initial
         now = created["trigger"]["expires_at"] + 60
 
+        blocker = _payload(await tool.triggers_write(action="watch_room", trigger_id="blocker", prompt="Watch"))
+        assert blocker["status"] == "ok", blocker
+        rejected = _payload(await tool.triggers_write(action="update", trigger_id=trigger_id, expires_in_hours=24))
+        assert rejected["status"] == "error"
+        assert "reactive trigger limit" in rejected["message"]
+        assert store.get_room_cursor(trigger_id) == initial
+
+        assert store.delete_trigger("blocker")
         renewed = _payload(await tool.triggers_write(action="update", trigger_id=trigger_id, expires_in_hours=24))
 
     assert renewed["status"] == "ok", renewed
@@ -1385,7 +1542,7 @@ async def test_renewing_expired_thread_watch_refreshes_checkpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Renewing a naturally expired thread watch starts from the current tag state without firing."""
+    """Only a successful renewal starts an expired thread watch from the current tag state, without firing."""
     _record_rooms(tmp_path)
     tool = TriggersTools()
     store = ReactiveTriggerStore(_runtime_paths(tmp_path))
@@ -1395,7 +1552,7 @@ async def test_renewing_expired_thread_watch_refreshes_checkpoint(
     get_tags = AsyncMock(return_value=None)
     monkeypatch.setattr("mindroom.reactive_triggers.management.get_thread_tags", get_tags)
 
-    with tool_runtime_context(_context(tmp_path)):
+    with tool_runtime_context(_context(tmp_path, config=_config(max_reactive_triggers_per_owner=1))):
         created = _payload(
             await tool.triggers_write(action="watch_thread", trigger_id=trigger_id, prompt="Watch", expires_in_hours=1),
         )
@@ -1411,6 +1568,15 @@ async def test_renewing_expired_thread_watch_refreshes_checkpoint(
             tags={"resolved": ThreadTagRecord(set_by="@owner:example.org", set_at=datetime.fromtimestamp(now, UTC))},
         )
 
+        blocker = _payload(await tool.triggers_write(action="watch_room", trigger_id="blocker", prompt="Watch"))
+        assert blocker["status"] == "ok", blocker
+        rejected = _payload(await tool.triggers_write(action="update", trigger_id=trigger_id, expires_in_hours=24))
+        assert rejected["status"] == "error"
+        assert "reactive trigger limit" in rejected["message"]
+        assert store.get_thread_checkpoint(trigger_id) == initial
+
+        assert store.delete_trigger("blocker")
+        get_tags.reset_mock()
         renewed = _payload(await tool.triggers_write(action="update", trigger_id=trigger_id, expires_in_hours=24))
 
     assert renewed["status"] == "ok", renewed
@@ -1461,7 +1627,8 @@ async def test_unified_triggers_schema_size_and_required_arg_validation(tmp_path
     )
     assert len(by_name["triggers_read"].parameters["properties"]) == 8
     write = by_name["triggers_write"]
-    assert len(write.parameters["properties"]) == 43
+    assert len(write.parameters["properties"]) == 44
+    assert write.parameters["properties"]["draft_only"]["type"] == "boolean"
     assert write.parameters["properties"]["silent"] == {"type": "boolean"}
     assert write.parameters["properties"]["triage_judgment"] == {"type": "string"}
     assert write.parameters["properties"]["heartbeat_interval_seconds"] == {"type": "integer"}
@@ -3614,7 +3781,13 @@ async def test_shared_room_can_watch_pr_for_current_agent(tmp_path: Path) -> Non
         ),
     ):
         created = _payload(
-            await TriggersTools().triggers_write(action="watch_pr", repo="acme/demo", number=42, silent=True),
+            await TriggersTools().triggers_write(
+                action="watch_pr",
+                repo="acme/demo",
+                number=42,
+                silent=True,
+                draft_only=False,
+            ),
         )
     assert created["status"] == "ok", created
     assert "silent" not in created["trigger"]
@@ -3624,3 +3797,41 @@ async def test_shared_room_can_watch_pr_for_current_agent(tmp_path: Path) -> Non
         "!lobby:example.org",
         "watcher",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "create_args",
+    [{"action": "create", "public_key": _PUBLIC_KEY}, {"action": "watch_room", "prompt": "Check."}],
+    ids=["direct", "reactive"],
+)
+async def test_draft_only_target_create_and_update(tmp_path: Path, create_args: dict[str, Any]) -> None:
+    """Both authoring paths default reopen, reject contradictory settings, and report the saved mode."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    with tool_runtime_context(_context(tmp_path)):
+        create = create_args | {"trigger_id": "tr_draft"}
+        update = {"action": "update", "trigger_id": "tr_draft"}
+        for conflict in ({"reopen_on_fire": False}, {"silent": True}):
+            rejected = _payload(await tool.triggers_write(**create, draft_only=True, **conflict))
+            assert rejected["status"] == "error"
+            assert "Draft-only triggers require" in rejected["message"]
+
+        created = _payload(await tool.triggers_write(**create, draft_only=True))
+        assert created["status"] == "ok", created
+        assert created["trigger"]["target"]["draft_only"] is True
+        assert created["trigger"]["target"]["reopen_on_fire"] is True
+
+        for conflict in ({"reopen_on_fire": False}, {"silent": True}):
+            rejected = _payload(await tool.triggers_write(**update, **conflict))
+            assert rejected["status"] == "error"
+            assert "Draft-only triggers require" in rejected["message"]
+
+        disabled = _payload(await tool.triggers_write(**update, draft_only=False, reopen_on_fire=False))
+        assert disabled["trigger"]["target"]["draft_only"] is False
+        assert disabled["trigger"]["target"]["reopen_on_fire"] is False
+        tightened = _payload(await tool.triggers_write(**update, draft_only=True))
+        assert tightened["trigger"]["target"]["draft_only"] is True
+        assert tightened["trigger"]["target"]["reopen_on_fire"] is True
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert listed["triggers"][0]["target"]["draft_only"] is True

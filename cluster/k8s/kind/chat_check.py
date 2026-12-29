@@ -6,7 +6,7 @@ import contextlib
 import json
 import re
 import secrets
-import select
+import selectors
 import subprocess
 import sys
 import time
@@ -17,6 +17,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from typing import IO
 
 NAMESPACE, SERVICE, ROOM, AGENT = "mindroom", "svc/matrix-mindroom-tuwunel", "lobby", "helper"
 PROMPT, TIMEOUT = "Reply with the single word: pong", 180.0
@@ -69,6 +70,13 @@ def _req(method: str, url: str, token: str = "", body: dict[str, Any] | None = N
     return json.loads(raw or "{}")
 
 
+def _wait_until_readable(stream: IO[str], *, timeout: float) -> bool:
+    """Wait for pipe readability without select()'s descriptor limit."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
+
+
 @contextlib.contextmanager
 def port_forward() -> Iterator[str]:
     """Port-forward Tuwunel on an ephemeral loopback port and yield its base URL."""
@@ -76,7 +84,7 @@ def port_forward() -> Iterator[str]:
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     stdout = proc.stdout
     try:
-        line = stdout.readline() if stdout and select.select([stdout], [], [], 30.0)[0] else ""
+        line = stdout.readline() if stdout and _wait_until_readable(stdout, timeout=30.0) else ""
         match = re.search(r"Forwarding from 127\.0\.0\.1:(\d+)", line)
         if not match:
             with contextlib.suppress(subprocess.TimeoutExpired):

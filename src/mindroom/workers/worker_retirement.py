@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 __all__ = [
     "open_worker_state_root",
     "read_worker_identity",
+    "read_worker_identity_record",
     "remove_directory_tree_at",
     "require_worker_identity",
     "worker_state_directories",
@@ -118,7 +119,15 @@ def read_worker_identity(
     identity_field_path: tuple[str, ...],
 ) -> object:
     """Read one bounded identity field below an open worker tree without following symlinks."""
-    if not identity_path or not identity_field_path:
+    if not identity_field_path:
+        msg = "Worker identity metadata path is missing."
+        raise ValueError(msg)
+    return _identity_value(read_worker_identity_record(worker_fd, identity_path=identity_path), identity_field_path)
+
+
+def read_worker_identity_record(worker_fd: int, *, identity_path: tuple[str, ...]) -> dict[str, object]:
+    """Read one bounded JSON identity record below an open worker tree without following symlinks."""
+    if not identity_path:
         msg = "Worker identity metadata path is missing."
         raise ValueError(msg)
     descriptors: list[int] = []
@@ -136,7 +145,7 @@ def read_worker_identity(
         except FileNotFoundError as exc:
             msg = "Worker identity metadata is missing."
             raise _MissingWorkerIdentityError(msg) from exc
-        return _identity_value(payload, identity_field_path)
+        return payload
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)

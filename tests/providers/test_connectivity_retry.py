@@ -23,6 +23,7 @@ from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.llm.errors import (
     CONNECTION_ERROR,
     QUOTA_EXHAUSTED,
+    STREAM_DEGENERATE,
     STREAM_STALLED,
     TLS_CERTIFICATE_ERROR,
     TRANSPORT_TIMEOUT,
@@ -38,6 +39,7 @@ from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
     ModelRequest,
+    ModelSelected,
     ReasoningDelta,
     RequestOverrides,
     StreamProgress,
@@ -59,10 +61,10 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import TurnModel
-from tests.conftest import bind_runtime_paths
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import drain
+from tests.runtime_fixture_helpers import bind_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -294,6 +296,7 @@ async def test_homeserver_probe_coalesces_ssl_verify_and_classifies_responses(
     [
         AuthenticationFailed("bad key", provider="openai", status_code=401),
         ProviderUnavailable("quota", provider="openai", code=QUOTA_EXHAUSTED),
+        ProviderUnavailable("model repeating", provider="openai", code=STREAM_DEGENERATE),
         RateLimited("slow down", provider="openai", status_code=429),
         ContextWindowExceeded("too big", provider="openai", status_code=400),
         ProviderUnavailable("503 overloaded", provider="openai", status_code=503, code=None),
@@ -372,6 +375,16 @@ async def test_committed_attempt_never_retries(
     with pytest.raises(ProviderUnavailable):
         await drain(WrappedProvider(inner, _stage(runtime_paths)), _req())
     assert len(inner.requests) == 1
+
+
+def test_selecting_a_fallback_clears_the_previous_attempt_commitment() -> None:
+    attempt = connectivity_stage._AttemptState(model_id="primary", provider="openai")
+    attempt.observe(ReasoningDelta("Abandoned thought"))
+    assert attempt.committed
+
+    attempt.observe(ModelSelected(ModelIdentity(id="fallback", provider="anthropic"), "backup", Capabilities()))
+
+    assert not attempt.committed
 
 
 @pytest.mark.asyncio
@@ -579,17 +592,15 @@ async def test_opt_in_and_opt_out_builders(tmp_path: Path, monkeypatch: pytest.M
         knowledge=None,
         model=model,
         plugins=plugins,
-        outside_matrix=False,
     )
     headless_build = create_agent(
         "helper",
         config,
         runtime_paths,
-        None,
+        ToolExecutionIdentity("headless", "helper", "@user:example.org", None, None, None, "headless-1"),
         knowledge=None,
         model=model,
         plugins=plugins,
-        outside_matrix=True,
     )
     mcp_build = create_agent(
         "helper",
@@ -599,7 +610,6 @@ async def test_opt_in_and_opt_out_builders(tmp_path: Path, monkeypatch: pytest.M
         knowledge=None,
         model=model,
         plugins=plugins,
-        outside_matrix=False,
     )
     assert matrix_build.request_template.overrides.wait_for_connectivity is True
     assert headless_build.request_template.overrides.wait_for_connectivity is False

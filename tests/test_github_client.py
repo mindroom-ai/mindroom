@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from email.utils import format_datetime
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING
 import httpx
 import pytest
 
+from mindroom import github_client
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
@@ -233,6 +235,36 @@ async def test_github_get_json_200_304_and_link_next_page() -> None:
         res_bad_page = await github_get_json("/repos/o/r/bad-page", token=None, client=client)
         assert res_bad_page.next_page is None
         assert res_bad_page.last_page is None
+
+
+@pytest.mark.asyncio
+async def test_conditional_get_reuses_the_connection_after_304(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two unchanged polls on a keep-alive peer should need only one TCP connection."""
+    connections = 0
+
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        try:
+            while await reader.readuntil(b"\r\n\r\n"):
+                writer.write(b"HTTP/1.1 304 Not Modified\r\n\r\n")
+                await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    listener = await asyncio.start_server(respond, "127.0.0.1", 0)
+    async with listener, httpx.AsyncClient(trust_env=False) as client:
+        port = listener.sockets[0].getsockname()[1]
+        monkeypatch.setattr(github_client, "GITHUB_API_BASE", f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(github_client, "_GITHUB_ORIGIN", ("http", "127.0.0.1", port, b""))
+        for _ in range(2):
+            result = await github_get_json("/repos/o/r/pulls/42", token=None, etag='"unchanged"', client=client)
+            assert (result.status_code, result.etag, result.data) == (304, '"unchanged"', None)
+
+    assert connections == 1
 
 
 @pytest.mark.asyncio

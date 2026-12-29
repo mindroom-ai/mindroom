@@ -37,16 +37,15 @@ from tests.access_schema_support import with_current_room_member_access, with_re
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.fakes.scripted_model import ScriptedModel, ScriptStep, calls, tool_call, usage
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    install_model_providers,
     make_conversation_reader_mock,
     make_relation_lookup,
-    make_turn_context,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import ScriptedModel, ScriptStep, calls, tool_call, usage
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.turn_model_helpers import team_member_models
 
 if TYPE_CHECKING:
@@ -356,23 +355,23 @@ class TeamTurn:
         self,
         paused: PausedAttempt,
         *,
-        approved: bool,
+        approved: bool | Mapping[str, bool],
         approvals: Sequence[ApprovalCall],
         session_id: str = SESSION_ID,
         **kwargs: Any,  # noqa: ANN401
     ) -> CompletedApprovalRun | PausedAttempt:
-        """Resume ``paused`` with every saved approval call approved or denied, as an approval from ``session_id`` does.
+        """Resume ``paused`` with a decision for each saved approval call, as an approval from ``session_id`` does.
 
         The leader and the members run on the models the pause pinned, as the runner resumes them, in the team's scope
         unless ``history_scope`` names the scope the approval retained, or None for an approval that retained none.
         """
         call_ids = [call.tool_call_id for call in approvals]
         reasons = dict.fromkeys(call_ids, "Declined by requester")
-        decided = decided_calls(approvals, dict.fromkeys(call_ids, approved), reasons)
+        decisions = dict.fromkeys(call_ids, approved) if isinstance(approved, bool) else approved
+        decided = decided_calls(approvals, decisions, reasons)
         kwargs.setdefault("model_name", paused.runtime_model_name or "default")
         kwargs.setdefault("member_model_names", dict(paused.team_member_model_names) or None)
         kwargs.setdefault("show_tool_calls", False)
-        kwargs.setdefault("tool_trace_collector", [])
         kwargs.setdefault("progress", None)
         kwargs.setdefault("history_scope", self.scope)
         kwargs.setdefault("system_enrichment_items", ())

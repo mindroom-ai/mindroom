@@ -3,15 +3,28 @@
 from __future__ import annotations
 
 import itertools
+import math
 import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.desktop import macos_skylight
-from mindroom.desktop.os_safety import tag_macos_synthetic_event
+from mindroom.desktop.displays import macos_display_bounds
+from mindroom.desktop.macos_event_source import create_synthetic_event_source
+from mindroom.desktop.macos_keycodes import resolve_macos_keycode
+from mindroom.desktop.macos_symbolic_hotkeys import resolve_symbolic_hotkey
+from mindroom.desktop.os_safety import (
+    DesktopGUIError,
+    before_input_delivery,
+    record_input_delivery,
+    tag_macos_synthetic_event,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Iterator, Sequence
 
     from mindroom.desktop.accessibility import DesktopRect
 
@@ -26,34 +39,10 @@ _ALT_DEVICE_MASK = 0x00000020
 _CTRL_DEVICE_MASK = 0x00000001
 _SHIFT_DEVICE_MASK = 0x00000002
 _MODIFIER_KEYCODES = {"cmd": 55, "command": 55, "shift": 56, "alt": 58, "option": 58, "ctrl": 59, "control": 59}
-
-_MACOS_KEYCODES: dict[str, int] = {
-    "a": 0,
-    "s": 1,
-    "f": 3,
-    "z": 6,
-    "x": 7,
-    "c": 8,
-    "v": 9,
-    "return": 36,
-    "enter": 36,
-    "l": 37,
-    "k": 40,
-    "tab": 48,
-    "space": 49,
-    "backspace": 51,
-    "escape": 53,
-    "esc": 53,
-    "home": 115,
-    "pageup": 116,
-    "delete": 117,
-    "end": 119,
-    "pagedown": 121,
-    "left": 123,
-    "right": 124,
-    "down": 125,
-    "up": 126,
-}
+_DRAG_HZ = 60
+type _Point = tuple[int, int]
+type _PointerGuard = Callable[[_Point], None]
+type _ScrollUnit = Literal["line", "pixel"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,10 +68,55 @@ def _button_spec(api: Any, button: str) -> tuple[int, int, int, int]:  # noqa: A
 
 
 def _create_mouse_event(api: Any, kind: int, point: tuple[int, int], button: int) -> object:  # noqa: ANN401
-    event = api.CGEventCreateMouseEvent(None, kind, point, button)
+    source = create_synthetic_event_source(api)
+    event = api.CGEventCreateMouseEvent(source, kind, point, button)
     if event is None:
         msg = "macOS could not create a pointer event; the action outcome may be unknown."
         raise RuntimeError(msg)
+    return event
+
+
+def _split_scroll_delta(total: int) -> list[int]:
+    if abs(total) < 40:
+        return [total]
+    amount, remainder = divmod(abs(total), 4)
+    sign = 1 if total > 0 else -1
+    return [sign * (amount + (i < remainder)) for i in range(4)]
+
+
+def _scroll_deltas(clicks: int, unit: _ScrollUnit) -> Iterator[int]:
+    if unit == "line":
+        yield clicks
+        return
+    for index, amount in enumerate(_split_scroll_delta(clicks)):
+        if index:
+            time.sleep(0.008)
+        yield amount
+
+
+def _create_scroll_event(
+    api: Any,  # noqa: ANN401
+    point: _Point,
+    *,
+    clicks: int,
+    horizontal: bool,
+    unit: _ScrollUnit,
+) -> object:
+    # Callers pass +clicks for up/right and -clicks for down/left.
+    # Quartz uses +up/-down on wheel1 and +left/-right on wheel2.
+    source = create_synthetic_event_source(api)
+    dy, dx = (0, -clicks) if horizontal else (clicks, 0)
+    units = getattr(api, "kCGScrollEventUnitPixel", 0) if unit == "pixel" else api.kCGScrollEventUnitLine
+    create_fixed = getattr(api, "CGEventCreateScrollWheelEvent2", None) if unit == "pixel" else None
+    if callable(create_fixed):
+        event = create_fixed(source, units, 2, dy, dx, 0)
+    else:
+        event = api.CGEventCreateScrollWheelEvent(source, units, 2, dy, dx)
+    if event is None:
+        msg = "macOS could not create a scroll event."
+        raise RuntimeError(msg)
+    # A wheel event can inherit the pre-move cursor position because kCGEventMouseMoved is asynchronous.
+    api.CGEventSetLocation(event, point)
     return event
 
 
@@ -105,12 +139,26 @@ def _modifier_flags(api: Any, modifiers: Sequence[str]) -> int:  # noqa: ANN401
     return flags
 
 
-def _mouse(kind: int, point: tuple[int, int], button: int, *, count: int = 1, flags: int = 0) -> None:
+def _mouse(
+    kind: int,
+    point: tuple[int, int],
+    button: int,
+    *,
+    count: int = 1,
+    flags: int = 0,
+    hit_test: _PointerGuard | None = None,
+    release: bool = False,
+) -> None:
     api = _quartz()
     event = _create_mouse_event(api, kind, point, button)
     api.CGEventSetIntegerValueField(event, api.kCGMouseEventClickState, count)
     if flags:
         api.CGEventSetFlags(event, flags)
+    if not release:
+        downs = {api.kCGEventLeftMouseDown, api.kCGEventRightMouseDown, api.kCGEventOtherMouseDown}
+        # Check live panels after event construction, before the delivery guard counts an effect.
+        _run_check(hit_test, point)
+        before_input_delivery(pointer_down=kind in downs)
     api.CGEventPost(api.kCGHIDEventTap, event)
 
 
@@ -157,6 +205,7 @@ def _post_pid_mouse(
     click_state: int = 1,
     button_number: int = 0,
     subtype: int = 3,
+    release: bool = False,
     preserve_raw: bool = False,
     flags: int = 0,
 ) -> None:
@@ -168,12 +217,26 @@ def _post_pid_mouse(
     loc_x, loc_y = _window_location(point, target.window_rect, preserve_raw=preserve_raw)
     macos_skylight.set_window_location(event, loc_x, loc_y)
     api.CGEventSetFlags(event, flags)
+    if not release:
+        before_input_delivery()
     _deliver_pid_event(api, target.pid, event, attach_auth_message=False)
 
 
-def _activate_window(pid: int, window_id: int | None) -> None:
+def _activate_window(
+    pid: int,
+    window_id: int | None,
+    *,
+    before_focus: Callable[[], None] | None = None,
+    on_focus: Callable[[], None] | None = None,
+) -> None:
     if window_id is not None:
-        macos_skylight.activate_without_raise(pid, window_id)
+        if before_focus is not None:
+            before_focus()
+        before_input_delivery(posting=False)
+        if macos_skylight.activate_without_raise(pid, window_id):
+            record_input_delivery()
+            if on_focus is not None:
+                on_focus()
         time.sleep(0.05)
 
 
@@ -191,12 +254,93 @@ def _settle_pointer(target: _PidTarget, point: tuple[int, int], on_post: Callabl
 
 def _post_left_primer(target: _PidTarget) -> None:
     api = _quartz()
+    _post_pid_mouse(target, api.kCGEventLeftMouseDown, (-1, -1), api.kCGMouseButtonLeft, phase=1, preserve_raw=True)
     try:
-        _post_pid_mouse(target, api.kCGEventLeftMouseDown, (-1, -1), api.kCGMouseButtonLeft, phase=1, preserve_raw=True)
         time.sleep(0.001)
     finally:
-        _post_pid_mouse(target, api.kCGEventLeftMouseUp, (-1, -1), api.kCGMouseButtonLeft, phase=2, preserve_raw=True)
+        _post_pid_mouse(
+            target,
+            api.kCGEventLeftMouseUp,
+            (-1, -1),
+            api.kCGMouseButtonLeft,
+            phase=2,
+            preserve_raw=True,
+            release=True,
+        )
     time.sleep(0.1)
+
+
+def screen_size() -> tuple[int, int]:
+    """Return the primary display dimensions in Quartz logical points, not backing pixels."""
+    bounds = macos_display_bounds(_quartz().CGMainDisplayID())
+    return bounds.width, bounds.height
+
+
+def cursor_position() -> tuple[int, int]:
+    """Return the cursor's global logical position."""
+    api = _quartz()
+    event = api.CGEventCreate(None)
+    if event is None:
+        msg = "macOS could not read the cursor position."
+        raise DesktopGUIError(msg)
+    point = api.CGEventGetLocation(event)
+    return int(point.x), int(point.y)
+
+
+def _key_chord_events(
+    api: Any,  # noqa: ANN401
+    keycode: int,
+    modifiers: Sequence[str],
+    unicode_chunk: str | None = None,
+) -> list[tuple[object, object]]:
+    source = create_synthetic_event_source(api)
+
+    def make_event(code: int, down: bool, flags: int, *, modifier: bool = False) -> object:
+        event = api.CGEventCreateKeyboardEvent(source, code, down)
+        if event is None:
+            msg = "macOS could not create a keyboard event."
+            raise RuntimeError(msg)
+        if modifier:
+            api.CGEventSetType(event, api.kCGEventFlagsChanged)
+        elif unicode_chunk is not None:
+            api.CGEventKeyboardSetUnicodeString(event, len(unicode_chunk.encode("utf-16-le")) // 2, unicode_chunk)
+        api.CGEventSetFlags(event, flags)
+        tag_macos_synthetic_event(api, event)
+        return event
+
+    # The key-up occurs with all modifiers held; each flags-changed release clears only its own modifier.
+    pairs = []
+    flags = 0
+    for modifier in modifiers:
+        code = _MODIFIER_KEYCODES[modifier]
+        next_flags = flags | _modifier_flags(api, (modifier,))
+        pairs.append((make_event(code, True, next_flags, modifier=True), make_event(code, False, flags, modifier=True)))
+        flags = next_flags
+    pairs.append((make_event(keycode, True, flags), make_event(keycode, False, flags)))
+    return pairs
+
+
+def _deliver_key_chord(
+    pairs: list[tuple[object, object]],
+    post: Callable[[object], None],
+    *,
+    before_deliver: Callable[[], None] | None,
+    delay: float = 0,
+) -> None:
+    def release(event: object, *, last: bool) -> None:
+        post(event)
+        if delay and not last:
+            time.sleep(delay)
+
+    with ExitStack() as releases:
+        if before_deliver is not None:
+            before_deliver()
+        for index, (down, up) in enumerate(pairs):
+            before_input_delivery()
+            post(down)
+            releases.callback(release, up, last=index == 0)
+            if delay:
+                time.sleep(delay)
 
 
 def _post_pid_key(
@@ -207,48 +351,55 @@ def _post_pid_key(
     modifiers: Sequence[str] = (),
     focus_window: bool = False,
     unicode_chunk: str | None = None,
+    before_focus: Callable[[], None] | None = None,
+    on_focus: Callable[[], None] | None = None,
     before_deliver: Callable[[], None] | None = None,
 ) -> None:
     api = _quartz()
-    flags = 0
-    pressed: list[tuple[int, int, int]] = []
-    for modifier in modifiers:
-        new_flags = flags | _modifier_flags(api, (modifier,))
-        pressed.append((_MODIFIER_KEYCODES[modifier], new_flags, flags))
-        flags = new_flags
-
-    # Build the whole chord before posting it. The key-up still occurs with all
-    # modifiers held; flags-changed events represent the actual modifier releases.
-    sequence = [
-        *((code, True, down_flags, True) for code, down_flags, _ in pressed),
-        (keycode, True, flags, False),
-        (keycode, False, flags, False),
-        *((code, False, up_flags, True) for code, _, up_flags in reversed(pressed)),
-    ]
-    events: list[object] = []
-    for code, down, event_flags, is_modifier in sequence:
-        event = api.CGEventCreateKeyboardEvent(None, code, down)
-        if event is None:
-            msg = "macOS could not create a keyboard event."
-            raise RuntimeError(msg)
-        if is_modifier:
-            api.CGEventSetType(event, api.kCGEventFlagsChanged)
-        elif unicode_chunk is not None:
-            utf16_length = len(unicode_chunk.encode("utf-16-le")) // 2
-            api.CGEventKeyboardSetUnicodeString(event, utf16_length, unicode_chunk)
-        api.CGEventSetFlags(event, event_flags)
-        tag_macos_synthetic_event(api, event)
-        if window_id is not None:
-            _stamp_window_fields(api, event, pid, window_id)
-        events.append(event)
+    pairs = _key_chord_events(api, keycode, modifiers, unicode_chunk)
+    if window_id is not None:
+        for down, up in pairs:
+            _stamp_window_fields(api, down, pid, window_id)
+            _stamp_window_fields(api, up, pid, window_id)
     if focus_window:
-        _activate_window(pid, window_id)
-    if before_deliver is not None:
-        before_deliver()
-    _deliver_pid_event(api, pid, events[0], attach_auth_message=True)
-    for event in events[1:]:
-        time.sleep(0.008)
-        _deliver_pid_event(api, pid, event, attach_auth_message=True)
+        _activate_window(pid, window_id, before_focus=before_focus, on_focus=on_focus)
+    _deliver_key_chord(
+        pairs,
+        partial(_deliver_pid_event, api, pid, attach_auth_message=True),
+        before_deliver=before_deliver,
+        delay=0.008,
+    )
+
+
+def _resolve_key_chord(keys: Sequence[str], *, background: bool = False) -> tuple[int, Sequence[str]]:
+    modifiers = keys[:-1]
+    keycode = resolve_macos_keycode(keys[-1], command="command" in modifiers or "cmd" in modifiers) if keys else None
+    if keycode is None:
+        route = "background " if background else ""
+        msg = f"Unsupported macOS {route}key chord: {list(keys)!r}."
+        raise ValueError(msg)
+    return keycode, modifiers
+
+
+def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
+    """Post one normalized chord to the foreground HID tap, pairing every delivered down with an up."""
+    keycode, modifiers = _resolve_key_chord(keys)
+    _post_hid_key(keycode, modifiers, before_deliver)
+
+
+def trigger_symbolic_hotkey(name: str, *, before_deliver: Callable[[], None]) -> None:
+    """Post an enabled system shortcut only through the guarded foreground chord path."""
+    chord = resolve_symbolic_hotkey(name)
+    if chord is None:
+        msg = "Symbolic hotkeys require macOS."
+        raise DesktopGUIError(msg)
+    _post_hid_key(chord.keycode, chord.modifiers, before_deliver)
+
+
+def _post_hid_key(keycode: int, modifiers: Sequence[str], before_deliver: Callable[[], None] | None) -> None:
+    api = _quartz()
+    pairs = _key_chord_events(api, keycode, modifiers)
+    _deliver_key_chord(pairs, partial(api.CGEventPost, api.kCGHIDEventTap), before_deliver=before_deliver)
 
 
 def chunk_utf16(text: str) -> list[str]:
@@ -266,11 +417,11 @@ def chunk_utf16(text: str) -> list[str]:
     return chunks
 
 
-def move(x: int, y: int, *, check: Callable[[tuple[int, int]], None] | None = None) -> None:
+def move(x: int, y: int, *, check: _PointerGuard | None = None, hit_test: _PointerGuard | None = None) -> None:
     """Move to a global logical point without primary-screen clamping."""
     api = _quartz()
     _run_check(check, (x, y))
-    _mouse(api.kCGEventMouseMoved, (x, y), api.kCGMouseButtonLeft)
+    _mouse(api.kCGEventMouseMoved, (x, y), api.kCGMouseButtonLeft, hit_test=hit_test)
 
 
 def click(
@@ -280,7 +431,8 @@ def click(
     button: str,
     count: int,
     modifiers: Sequence[str] = (),
-    check: Callable[[tuple[int, int]], None] | None = None,
+    check: _PointerGuard | None = None,
+    hit_test: _PointerGuard | None = None,
 ) -> None:
     """Post matching down/up pairs with explicit click counts and optional modifiers on the global HID tap."""
     api = _quartz()
@@ -288,13 +440,79 @@ def click(
     flags = _modifier_flags(api, modifiers) if modifiers else 0
     for click_count in range(1, count + 1):
         _run_check(check, (x, y))
+        _mouse(down, (x, y), mouse_button, count=click_count, flags=flags, hit_test=hit_test)
         try:
-            _mouse(down, (x, y), mouse_button, count=click_count, flags=flags)
             _run_check(check, (x, y))
         finally:
-            _mouse(up, (x, y), mouse_button, count=click_count, flags=flags)
+            _mouse(up, (x, y), mouse_button, count=click_count, flags=flags, release=True)
         if click_count < count:
             time.sleep(0.1)
+
+
+def _interpolate_drag_path(points: Sequence[_Point], *, duration: float) -> list[tuple[_Point, float]]:
+    """Allocate samples by arc length, reserving one per corner even on the shortest drag."""
+    segments = [(a, b, math.dist(a, b)) for a, b in itertools.pairwise(points) if a != b]
+    if not segments:
+        return [(points[-1], duration)]
+    total = sum(length for _, _, length in segments)
+    steps = max(len(segments), 10, min(120, round(duration * _DRAG_HZ)))
+    path: list[tuple[_Point, float]] = []
+    used = 0
+    distance = leading_delay = 0.0
+    for index, (start, end, length) in enumerate(segments):
+        distance += length
+        reserved = len(segments) - index - 1
+        count = max(1, min(round(steps * distance / total), steps - reserved) - used)
+        used += count
+        delay = duration * length / total / count
+        for step in range(1, count + 1):
+            t = step / count
+            if len(segments) == 1:
+                t = t * t * (3 - 2 * t)
+            point = (round(start[0] + (end[0] - start[0]) * t), round(start[1] + (end[1] - start[1]) * t))
+            if point == start:
+                leading_delay += delay
+            elif path and point == path[-1][0]:
+                path[-1] = (point, path[-1][1] + delay)
+            else:
+                path.append((point, delay + leading_delay))
+                leading_delay = 0.0
+    return path
+
+
+class _DragPost(Protocol):
+    def __call__(self, kind: int, point: _Point, button: int, /, *, release: bool = False) -> None: ...
+
+
+def _post_drag(
+    points: Sequence[_Point],
+    duration: float,
+    check: Callable[[_Point], None] | None,
+    post: _DragPost,
+) -> None:
+    api = _quartz()
+    path = _interpolate_drag_path(points, duration=duration)
+    point = points[0]
+    _run_check(check, point)
+    post(api.kCGEventLeftMouseDown, point, api.kCGMouseButtonLeft)
+    try:
+        due = time.monotonic()
+        for next_point, delay in path:
+            # Account for time spent validating and posting. Merged samples must remain interruptible.
+            due += delay
+            remaining = min(delay, due - time.monotonic())
+            while remaining > 1 / _DRAG_HZ:
+                time.sleep(1 / _DRAG_HZ)
+                _run_check(check, point)
+                remaining = min(remaining - 1 / _DRAG_HZ, due - time.monotonic())
+            if remaining > 0:
+                time.sleep(remaining)
+            _run_check(check, next_point)
+            post(api.kCGEventLeftMouseDragged, next_point, api.kCGMouseButtonLeft)
+            point = next_point
+        _run_check(check, point)
+    finally:
+        post(api.kCGEventLeftMouseUp, point, api.kCGMouseButtonLeft, release=True)
 
 
 def drag(
@@ -302,30 +520,16 @@ def drag(
     end: tuple[int, int],
     *,
     duration: float,
-    check: Callable[[tuple[int, int]], None] | None = None,
+    waypoints: Sequence[_Point] = (),
+    check: _PointerGuard | None = None,
+    hit_test: _PointerGuard | None = None,
     before_press: Callable[[], object] | None = None,
 ) -> None:
     """Keep the left button paired through bounded global-HID motion and interruption."""
-    api = _quartz()
-    move(*start, check=check)
+    move(*start, check=check, hit_test=hit_test)
     if before_press is not None:
         before_press()
-    point = start
-    _run_check(check, start)
-    try:
-        _mouse(api.kCGEventLeftMouseDown, start, api.kCGMouseButtonLeft)
-        for step in range(1, 21):
-            target = (
-                round(start[0] + (end[0] - start[0]) * step / 20),
-                round(start[1] + (end[1] - start[1]) * step / 20),
-            )
-            _run_check(check, target)
-            point = target
-            _mouse(api.kCGEventLeftMouseDragged, point, api.kCGMouseButtonLeft)
-            time.sleep(duration / 20)
-        _run_check(check, point)
-    finally:
-        _mouse(api.kCGEventLeftMouseUp, point, api.kCGMouseButtonLeft)
+    _post_drag((start, *waypoints, end), duration, check, partial(_mouse, hit_test=hit_test))
 
 
 def scroll(
@@ -334,23 +538,19 @@ def scroll(
     *,
     clicks: int,
     horizontal: bool,
-    check: Callable[[tuple[int, int]], None] | None = None,
+    unit: _ScrollUnit = "line",
+    check: _PointerGuard | None = None,
+    hit_test: _PointerGuard | None = None,
 ) -> None:
-    """Post a line-based wheel event on the global HID tap."""
+    """Post a line event or a bounded pixel scroll on the global HID tap."""
     api = _quartz()
-    move(x, y, check=check)
-    _run_check(check, (x, y))
-    event = api.CGEventCreateScrollWheelEvent(
-        None,
-        api.kCGScrollEventUnitLine,
-        2,
-        0 if horizontal else clicks,
-        clicks if horizontal else 0,
-    )
-    if event is None:
-        msg = "macOS could not create a scroll event."
-        raise RuntimeError(msg)
-    api.CGEventPost(api.kCGHIDEventTap, event)
+    move(x, y, check=check, hit_test=hit_test)
+    for delta in _scroll_deltas(clicks, unit):
+        event = _create_scroll_event(api, (x, y), clicks=delta, horizontal=horizontal, unit=unit)
+        _run_check(check, (x, y))
+        _run_check(hit_test, (x, y))
+        before_input_delivery()
+        api.CGEventPost(api.kCGHIDEventTap, event)
 
 
 def move_background(
@@ -386,7 +586,7 @@ def click_background(
     flags = _modifier_flags(api, modifiers) if modifiers else 0
     target = _PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS))
     check((x, y))
-    _activate_window(pid, window_id)
+    _activate_window(pid, window_id, on_focus=on_post)
     check((x, y))
     _settle_pointer(target, (x, y), on_post)
     if button == "left":
@@ -417,6 +617,7 @@ def click_background(
                     click_state=click_count,
                     button_number=button_number,
                     flags=flags,
+                    release=True,
                 )
         if click_count < count:
             time.sleep(0.08)
@@ -428,6 +629,7 @@ def drag_background(
     end: tuple[int, int],
     *,
     duration: float,
+    waypoints: Sequence[_Point] = (),
     window_id: int | None,
     window_rect: DesktopRect | None,
     check: Callable[[tuple[int, int]], None],
@@ -435,34 +637,16 @@ def drag_background(
     before_press: Callable[[], object] | None = None,
 ) -> None:
     """Deliver a background left-button drag directly to one app and always release on failure."""
-    api = _quartz()
     target = _PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS))
     check(start)
-    _activate_window(pid, window_id)
+    _activate_window(pid, window_id, on_focus=on_post)
     check(start)
     _settle_pointer(target, start, on_post)
     if before_press is not None:
         before_press()
     check(start)
     _post_left_primer(target)
-    check(start)
-    point, pressed = start, False
-    try:
-        _post_pid_mouse(target, api.kCGEventLeftMouseDown, start, api.kCGMouseButtonLeft, subtype=0)
-        pressed = True
-        for step in range(1, 21):
-            next_point = (
-                round(start[0] + (end[0] - start[0]) * step / 20),
-                round(start[1] + (end[1] - start[1]) * step / 20),
-            )
-            check(next_point)
-            point = next_point
-            _post_pid_mouse(target, api.kCGEventLeftMouseDragged, point, api.kCGMouseButtonLeft, subtype=0)
-            time.sleep(duration / 20)
-        check(point)
-    finally:
-        if pressed:
-            _post_pid_mouse(target, api.kCGEventLeftMouseUp, point, api.kCGMouseButtonLeft, subtype=0)
+    _post_drag((start, *waypoints, end), duration, check, partial(_post_pid_mouse, target, subtype=0))
 
 
 def scroll_background(
@@ -472,31 +656,26 @@ def scroll_background(
     *,
     clicks: int,
     horizontal: bool,
+    unit: _ScrollUnit = "line",
     window_id: int | None,
     window_rect: DesktopRect | None,
     check: Callable[[tuple[int, int]], None],
     on_post: Callable[[], None] | None = None,
 ) -> None:
-    """Deliver a line-based wheel event directly to one app without moving the physical cursor."""
+    """Deliver wheel input directly to one app without moving the physical cursor."""
     api = _quartz()
     check((x, y))
     _settle_pointer(_PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS)), (x, y), on_post)
-    check((x, y))
-    event = api.CGEventCreateScrollWheelEvent(
-        None,
-        api.kCGScrollEventUnitLine,
-        2,
-        0 if horizontal else clicks,
-        clicks if horizontal else 0,
-    )
-    if event is None:
-        msg = "macOS could not create a scroll event."
-        raise RuntimeError(msg)
-    api.CGEventSetLocation(event, (x, y))
-    macos_skylight.set_window_location(event, *_window_location((x, y), window_rect))
-    _stamp_window_fields(api, event, pid, window_id)
-    api.CGEventSetFlags(event, 0)
-    _deliver_pid_event(api, pid, event, attach_auth_message=False)
+    # Unlike mouse events, AppKit always reads wheel window locations as window-local, top-left coordinates.
+    loc_x, loc_y = (x, y) if window_rect is None else (x - window_rect.x, y - window_rect.y)
+    for delta in _scroll_deltas(clicks, unit):
+        event = _create_scroll_event(api, (x, y), clicks=delta, horizontal=horizontal, unit=unit)
+        macos_skylight.set_window_location(event, float(loc_x), float(loc_y))
+        _stamp_window_fields(api, event, pid, window_id)
+        api.CGEventSetFlags(event, 0)
+        check((x, y))
+        before_input_delivery()
+        _deliver_pid_event(api, pid, event, attach_auth_message=False)
 
 
 def type_text_background(
@@ -505,6 +684,8 @@ def type_text_background(
     text: str,
     *,
     before_chunk: Callable[[], None],
+    before_focus: Callable[[], None],
+    on_focus: Callable[[], None] | None = None,
 ) -> None:
     """Post bounded UTF-16 Unicode chunks directly to one background PID on keycode 0."""
     for index, chunk in enumerate(chunk_utf16(text)):
@@ -514,6 +695,8 @@ def type_text_background(
             window_id=window_id,
             unicode_chunk=chunk,
             focus_window=index == 0,
+            before_focus=before_focus,
+            on_focus=on_focus,
             before_deliver=before_chunk,
         )
 
@@ -523,18 +706,20 @@ def keypress_background(
     window_id: int | None,
     keys: Sequence[str],
     *,
+    before_focus: Callable[[], None] | None = None,
+    on_focus: Callable[[], None] | None = None,
     before_deliver: Callable[[], None] | None = None,
 ) -> None:
     """Post one normalized macOS key chord directly to one background PID."""
-    if not keys or keys[-1] not in _MACOS_KEYCODES:
-        msg = f"Unsupported macOS background key chord: {list(keys)!r}."
-        raise ValueError(msg)
+    keycode, modifiers = _resolve_key_chord(keys, background=True)
     _post_pid_key(
         pid,
-        _MACOS_KEYCODES[keys[-1]],
+        keycode,
         window_id=window_id,
-        modifiers=keys[:-1],
+        modifiers=modifiers,
         focus_window=True,
+        before_focus=before_focus,
+        on_focus=on_focus,
         before_deliver=before_deliver,
     )
 
@@ -543,12 +728,16 @@ __all__ = [
     "chunk_utf16",
     "click",
     "click_background",
+    "cursor_position",
     "drag",
     "drag_background",
+    "keypress",
     "keypress_background",
     "move",
     "move_background",
+    "screen_size",
     "scroll",
     "scroll_background",
+    "trigger_symbolic_hotkey",
     "type_text_background",
 ]

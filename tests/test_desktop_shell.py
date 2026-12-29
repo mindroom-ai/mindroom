@@ -13,7 +13,13 @@ from pathlib import Path
 import pytest
 
 from mindroom.desktop.protocol import MAX_SHELL_OUTPUT_BYTES
-from mindroom.desktop.shell import DesktopShell, DesktopShellError, DesktopShellRequest, DesktopShellResult
+from mindroom.desktop.shell import (
+    DesktopApprovalInterlock,
+    DesktopShell,
+    DesktopShellError,
+    DesktopShellRequest,
+    DesktopShellResult,
+)
 
 ENVIRONMENT = {"PATH": os.environ["PATH"], "MINDROOM_TEST_LOGIN_VALUE": "from-login"}
 REQUESTER = "@user:local"
@@ -984,18 +990,29 @@ async def test_request_expiring_behind_agent_input_is_never_presented(
 
 
 @pytest.mark.asyncio
-async def test_revoke_while_approval_waits_for_agent_input_never_starts_the_command(tmp_path: Path) -> None:
-    """Revocation settles a request that is still held back behind agent input."""
-    shell = local_shell()
-    with shell.agent_input():
-        task = asyncio.create_task(shell.execute(request("touch marker", tmp_path)))
-        await asyncio.sleep(0.05)
-        shell.revoke()
-    with pytest.raises(DesktopShellError, match="did not run"):
-        await task
-    assert shell.status()["pending"] is None
+@pytest.mark.parametrize("outcome", ["revoke", "close", "expired"])
+async def test_pending_shell_can_settle_while_a_sibling_holds_agent_input(tmp_path: Path, outcome: str) -> None:
+    """Cancellation, drain, and expiry need not wait for another account's in-flight input."""
+    interlock = DesktopApprovalInterlock()
+    shell = local_shell(approval_interlock=interlock)
+    sibling = local_shell(approval_interlock=interlock)
+    lifetime_ms = 250 if outcome == "expired" else 60_000
+    command = request("touch marker", tmp_path, lifetime_ms=lifetime_ms)
+    with sibling.agent_input():
+        task = asyncio.create_task(shell.execute(command))
+        await asyncio.sleep(0)
+        assert shell.status()["pending"] is None
+        async with asyncio.timeout(2):
+            if outcome == "revoke":
+                shell.revoke()
+            elif outcome == "close":
+                await shell.close()
+            with pytest.raises(DesktopShellError, match="expired" if outcome == "expired" else "did not run"):
+                await task
+        assert shell.status()["pending"] is None
     assert not (tmp_path / "marker").exists()
     await shell.close()
+    await sibling.close()
 
 
 @pytest.mark.asyncio

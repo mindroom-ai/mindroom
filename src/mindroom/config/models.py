@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
@@ -10,7 +11,16 @@ from pathlib import PurePath, PureWindowsPath
 from typing import Any, Literal, Self, cast
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictInt,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from mindroom.config.access import InviteAcceptancePolicy, ResponderAccessConfig  # noqa: TC001
 from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
@@ -22,6 +32,7 @@ from mindroom.config.legacy_fields import (
     RETIRED_IDLE_SWEEP_FIELDS,
     drop_retired_fields,
     reject_legacy_defaults_fields,
+    retired_tool_message,
 )
 from mindroom.config.mid_turn import MidTurnConfig  # noqa: TC001
 from mindroom.config.participation import ParticipationConfig  # noqa: TC001
@@ -46,8 +57,8 @@ from mindroom.constants import (
 )
 from mindroom.credentials.policy import credential_service_policy
 from mindroom.credentials.service_names import validate_service_name
-from mindroom.matrix.identity import valid_matrix_server_name
-from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
+from mindroom.matrix_identifiers import valid_matrix_server_name
+from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL, uses_official_codex_endpoint
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
 
@@ -66,6 +77,7 @@ __all__ = [
     "IdleCompactionOverrideConfig",
     "ModelConfig",
     "ModelPricing",
+    "ModelPricingTier",
     "ModelTable",
     "ReasoningConfig",
     "RouterConfig",
@@ -73,12 +85,14 @@ __all__ = [
     "ToolConfigEntry",
     "ToolDeferMode",
     "ToolTracePreviewConfig",
+    "effective_model_reference",
     "fallback_references",
     "lazy_loading_prohibited_reason",
     "normalize_api_key_setting",
     "reject_unmergeable_spellings",
     "split_model_reference",
     "unsupported_level_message",
+    "valid_codex_connection",
     "validate_unique_tool_entries",
 ]
 
@@ -232,11 +246,14 @@ class BackgroundToolJobsConfig(BaseModel):
 
     @field_validator("exclude_toolkits")
     @classmethod
-    def reject_retired_workflow_exclusion(cls, names: list[str]) -> list[str]:
-        """Reject the retired alias rather than silently dropping its exclusion."""
-        if "dynamic_workflow" in names:
-            msg = "'dynamic_workflow' was removed; use 'workflow' to preserve the exclusion or remove the entry."
-            raise ValueError(msg)
+    def reject_retired_toolkit_exclusions(cls, names: list[str]) -> list[str]:
+        """Reject retired toolkits rather than silently dropping their exclusions."""
+        for name in names:
+            if name.partition(".")[0] == "dynamic_workflow":
+                msg = "'dynamic_workflow' was removed; use 'workflow' to preserve the exclusion or remove the entry."
+                raise ValueError(msg)
+            if guidance := retired_tool_message(name):
+                raise ValueError(guidance)
         return names
 
 
@@ -559,14 +576,6 @@ class CompactionOverrideConfig(BaseModel):
         description="Optional model config name to use for summary generation",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    fallback_model: str | None = Field(
-        default=None,
-        description=(
-            "Optional model config name retried once when the summary model refuses for safeguards; summary input "
-            "is rebuilt under the fallback model's context budget when needed"
-        ),
-        json_schema_extra=dashboard_hint(reference="model"),
-    )
     timeout_seconds: float | None = Field(
         default=None,
         gt=0,
@@ -626,14 +635,6 @@ class CompactionConfig(BaseModel):
     model: str | None = Field(
         default=None,
         description="Optional model config name to use for summary generation",
-        json_schema_extra=dashboard_hint(reference="model"),
-    )
-    fallback_model: str | None = Field(
-        default=None,
-        description=(
-            "Optional model config name retried once when the summary model refuses for safeguards; summary input "
-            "is rebuilt under the fallback model's context budget when needed"
-        ),
         json_schema_extra=dashboard_hint(reference="model"),
     )
     timeout_seconds: float = Field(
@@ -743,6 +744,12 @@ class DefaultsConfig(BaseModel):
             "Maximum tool calls one agent or team turn may execute; further calls return a tool error, "
             "and the turn ends with its text so far after this many plus two model requests"
         ),
+    )
+    max_automatic_wakes: int = Field(
+        default=10,
+        ge=0,
+        strict=True,
+        description="Automatic goal wakes allowed per explicit start or resume",
     )
     max_model_calls_per_turn: int | None = Field(
         default=None,
@@ -854,14 +861,19 @@ class DefaultsConfig(BaseModel):
         description="Model config name for generating thread summaries (e.g., 'haiku'). Uses 'default' if not set.",
         json_schema_extra=dashboard_hint(reference="model"),
     )
+    composer_edit_model: str | None = Field(
+        default=None,
+        description="Model alias for in-composer AI text fixes and quick rewrites (falls back to 'default')",
+        json_schema_extra=dashboard_hint(reference="model"),
+    )
     thread_summary_temperature: float | None = Field(
         default=0.2,
         description=(
             "Temperature override for automatic thread summaries. "
             "Set to null to omit temperature and use provider defaults. "
-            "MindRoom always uses provider temperature defaults for OpenAI GPT-5 and GPT-6 models, Vertex Claude, "
-            "Claude Opus 4.7, Opus 4.8, Mythos Preview, Claude 5 and 5.x models, and direct Google Gemini 4 Neon, "
-            "Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, Gemini 3.6 Flash, and Gemini 3.5 Flash-Lite thread summaries."
+            "MindRoom always uses provider temperature defaults for OpenAI GPT-5 and later, Vertex Claude, "
+            "Claude Opus 4.7 and later, Mythos Preview, Claude 5 and later, and direct Gemini 3.6 and later, "
+            "plus Gemini 3.5 Flash-Lite."
         ),
     )
     thread_summary_first_threshold: int = Field(
@@ -1009,7 +1021,7 @@ def _endpoint_settings(settings: Mapping[str, Any], field_name: str) -> dict[str
     }
 
 
-class ModelPricing(BaseModel):
+class _TokenRates(BaseModel):
     """Provider prices in USD per million tokens."""
 
     model_config = ConfigDict(extra="forbid")
@@ -1042,6 +1054,50 @@ class ModelPricing(BaseModel):
     def cache_write_price(self) -> float:
         """Return the cache-write price, charging the input price when none is set."""
         return self.input if self.cache_write is None else self.cache_write
+
+
+class ModelPricingTier(_TokenRates):
+    """Whole-request rates above an exclusive prompt token threshold."""
+
+    above_input_tokens: StrictInt = Field(
+        gt=0,
+        description="Apply above this many prompt tokens, including cached input",
+    )
+
+
+class ModelPricing(_TokenRates):
+    """Provider prices in USD per million tokens."""
+
+    tiers: list[ModelPricingTier] = Field(
+        default_factory=list,
+        description="Optional whole-request long-context prices",
+    )
+
+    @model_validator(mode="after")
+    def _validate_tiers(self) -> Self:
+        if len({tier.above_input_tokens for tier in self.tiers}) != len(self.tiers):
+            msg = "pricing.tiers must not repeat an above_input_tokens threshold"
+            raise ValueError(msg)
+        for tier in self.tiers:
+            for field in ("cache_read", "cache_write"):
+                if getattr(self, field) is not None and getattr(tier, field) is None:
+                    msg = f"pricing tier above {tier.above_input_tokens} must set {field} when base pricing sets it"
+                    raise ValueError(msg)
+        self.tiers = sorted(self.tiers, key=lambda tier: tier.above_input_tokens)
+        return self
+
+    def active_tier_for_input_tokens(self, total_input_tokens: int) -> ModelPricingTier | None:
+        """Return the tier with the highest threshold strictly exceeded, if any."""
+        return next((tier for tier in reversed(self.tiers) if total_input_tokens > tier.above_input_tokens), None)
+
+    def rates_for_input_tokens(self, total_input_tokens: int) -> _TokenRates:
+        """Return rates for the entire request, using base rates when no tier applies."""
+        return self.active_tier_for_input_tokens(total_input_tokens) or self
+
+    @property
+    def first_tier_tokens(self) -> int | None:
+        """Return the highest prompt size that is still charged at base rates, if tiered."""
+        return self.tiers[0].above_input_tokens if self.tiers else None
 
 
 _ReasoningLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -1118,7 +1174,7 @@ class ModelConfig(BaseModel):
         description=(
             "Actual provider context window size in tokens. MindRoom uses it for compaction summary input and as "
             "the default replay-planning window unless compaction.replay_window_tokens sets a smaller replay cap. "
-            "An explicit compaction.model or compaction.fallback_model also needs its own context_window for "
+            "An explicit compaction.model also needs its own context_window for "
             "summary generation. "
             "With compaction enabled, every model request of a reply is also checked against it, and the reply "
             "compacts when its next request would not fit"
@@ -1147,7 +1203,7 @@ class ModelConfig(BaseModel):
         default_factory=list,
         description=(
             "Names of other configured models to answer with, in order, when this model's provider cannot serve a "
-            "request: a quota or usage limit, an outage after automatic retries, or missing or rejected credentials"
+            "request: a safeguard refusal, a quota or usage limit, an outage after automatic retries, or missing or rejected credentials"
         ),
     )
 
@@ -1244,6 +1300,65 @@ class ModelConfig(BaseModel):
             raise ValueError(msg)
         return self
 
+    @model_validator(mode="after")
+    def _validate_codex_connection(self) -> Self:
+        extra = self.extra_kwargs or {}
+        if "connection" not in extra:
+            return self
+        if not valid_codex_connection(extra["connection"]):
+            msg = (
+                "extra_kwargs.connection must be a lowercase slug (1 to 32 characters; default and shared are reserved)"
+            )
+            raise ValueError(msg)
+        if provider_route(self.provider) != "codex" or extra.get("auth_scope") != "user":
+            msg = 'extra_kwargs.connection requires Codex auth_scope "user"'
+            raise ValueError(msg)
+        if (
+            self.host is not None
+            or self.configured_api_key() is not None
+            or (extra.get("client_params") or {}).get("api_key") is not None
+        ):
+            msg = "A named Codex connection cannot be combined with a host or API key"
+            raise ValueError(msg)
+        return self
+
+    @property
+    def codex_connection(self) -> str | None:
+        """The named personal slot, or None for the unnamed credential route."""
+        return (self.extra_kwargs or {}).get("connection")
+
+    @model_validator(mode="after")
+    def _validate_included_usage_guard(self) -> Self:
+        extra = self.extra_kwargs or {}
+        if "require_included_usage" not in extra:
+            return self
+        guard = extra["require_included_usage"]
+        if not isinstance(guard, bool):
+            msg = "extra_kwargs.require_included_usage must be a boolean"
+            raise ValueError(msg)  # noqa: TRY004 - Pydantic reports ValueError as a validation error.
+        if provider_route(self.provider) != "codex":
+            msg = "extra_kwargs.require_included_usage is only supported for Codex models"
+            raise ValueError(msg)
+        if not guard:
+            return self
+        if (
+            self.codex_connection is None
+            or not uses_official_codex_endpoint(extra)
+            or extra.get("codex_home") is not None
+        ):
+            msg = "extra_kwargs.require_included_usage requires a named Codex connection on the official endpoint without codex_home"
+            raise ValueError(msg)
+        return self
+
+    @property
+    def requires_included_usage(self) -> bool:
+        """Whether this Codex model may send only when its included allowance is verified."""
+        return (self.extra_kwargs or {}).get("require_included_usage") is True
+
+    def configured_destination(self) -> tuple[object, ...]:
+        """Return the settings that identify this provider destination, excluding metadata and fallbacks."""
+        return self.provider, self.id, self.api, self.host, self.api_key, self.extra_kwargs
+
     def configured_api_key(self) -> str | None:
         """Return the key set through ``api_key`` or ``extra_kwargs.api_key``, if any."""
         return self.api_key or (self.extra_kwargs or {}).get("api_key")
@@ -1263,6 +1378,23 @@ def split_model_reference(reference: str) -> tuple[str, str | None]:
     """Split a model reference ``name@level`` into the model name and the level, which is None without ``@``."""
     name, separator, level = reference.partition("@")
     return name, level if separator else None
+
+
+def effective_model_reference(models: Mapping[str, ModelConfig], reference: str) -> tuple[str, str | None]:
+    """Treat a bare alias as that alias at its default reasoning level."""
+    name, level = split_model_reference(reference)
+    if level is None and (model := models.get(name)) is not None and model.reasoning is not None:
+        level = model.reasoning.default
+    return name, level
+
+
+def valid_codex_connection(value: object) -> bool:
+    """Recognize a filesystem-safe named slot, excluding the implicit and shared slots."""
+    return (
+        isinstance(value, str)
+        and value not in {"default", "shared"}
+        and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", value) is not None
+    )
 
 
 def _fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:

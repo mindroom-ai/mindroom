@@ -1222,7 +1222,10 @@ class TestEncryptionEnabledDuringMediaUpload:
 
     @pytest.mark.asyncio
     async def test_uncached_encrypted_room_never_takes_the_plaintext_raw_send(self) -> None:
-        """An encrypted upload to an uncached room goes through nio's encrypting send path."""
+        """Prepare an encrypted payload and call nio's room_send, never the plaintext raw send.
+
+        Delivery returns None when nio rejects the uncached room.
+        """
         client = AsyncMock(spec=nio.AsyncClient)
         client.user_id = "@mindroom_test:localhost"
         client.rooms = {}
@@ -1236,7 +1239,8 @@ class TestEncryptionEnabledDuringMediaUpload:
             "",
             "!room:localhost",
         )
-        client.room_send.return_value = nio.RoomSendResponse("$media:localhost", "!room:localhost")
+        # nio refuses an encrypted send to a room missing from its cache.
+        client.room_send.side_effect = nio.LocalProtocolError("No such room with id !room:localhost found.")
 
         with (
             patch("mindroom.matrix.client_delivery.crypto.ENCRYPTION_ENABLED", True),
@@ -1253,7 +1257,8 @@ class TestEncryptionEnabledDuringMediaUpload:
                 provenance=SYSTEM_OUTPUT,
             )
 
-        assert event_id == "$media:localhost"
+        assert event_id is None
+        client.room_send.assert_awaited_once()
         assert _wire_content(client)["file"] == _encrypted_file("audio/ogg", 5)
         client._send.assert_not_awaited()
 

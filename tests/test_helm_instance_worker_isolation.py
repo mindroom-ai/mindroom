@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -30,14 +31,14 @@ from mindroom.matrix.personal_room_store import (
     personal_room_record_path,
     write_personal_room,
 )
-from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
+from mindroom.private_storage.private_instance_identity_store import private_instance_record_path
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage import agent_storage
-from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from mindroom.session_storage.store import ConversationStore
 
 
 def _render_chart(
@@ -1407,46 +1408,58 @@ def test_static_runner_storage_mounts_hold_no_record_or_lock_the_primary_trusts(
         if "subPath" in mount
     }
     assert runner_subpaths == {"sandbox-runner", "agents", "private_instances", "shared_directories"}
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
-    for state_root in (
-        paths.storage_root / "agents" / "helper",
-        paths.storage_root / "private_instances" / "s" / "helper",
-    ):
-        set_agent_mode(paths, state_root, "helper", "session", "minimal")
-        _open_sessions(state_root)
-    ensure_private_instance_identity(
-        paths.storage_root,
-        worker_key="v1:default:user:~@alice:example.org",
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = Config.model_validate(
+        {
+            "agents": {
+                "helper": {"display_name": "Helper"},
+                "private": {"display_name": "Private", "private": {"per": "user"}},
+            },
+        },
+    )
+    requester = build_requester_execution_identity(
+        agent_name="private",
+        runtime_paths=paths,
         requester_id="@alice:example.org",
     )
-    locks = list(paths.storage_root.rglob("*.lock"))
-    # Session recovery stays beside the sessions it guards, so its lock may sit in a mounted subPath only because
-    # a planted or held one fails storage creation after SQLite's busy timeout instead of stalling it.
-    recovery_locks = [lock for lock in locks if lock.name == ".sessions-recovery.lock"]
+    scopes = (("helper", None), ("private", requester))
+    databases = {}
+    for name, identity in scopes:
+        resolved = resolve_agent_storage(name, config, paths, identity)
+        set_agent_mode(paths, paths.storage_root / resolved.scope_path, name, "session", "minimal")
+        databases[name] = create_session_storage(name, config, paths, identity).path
+    private = resolve_agent_storage("private", config, paths, requester)
+    owner_record = private_instance_record_path(paths.storage_root, paths.storage_root / private.scope_path.parent)
+    assert owner_record.is_file()
+    locks = set(paths.storage_root.rglob("*.lock"))
+    recovery_locks = {lock for lock in locks if lock.name == ".sessions-recovery.lock"}
     trusted = [
         personal_room_record_path(paths, "helper", "@alice:example.org"),
         invited_rooms_path(paths, "helper"),
         pending_room_invites_path(paths, "helper"),
+        owner_record,
         *paths.storage_root.rglob("agent_modes.json"),
-        *(lock for lock in locks if lock not in recovery_locks),
+        *locks,
+        *databases.values(),
     ]
-    assert len(trusted) == 8
-    assert not [path for path in trusted if path.relative_to(paths.storage_root).parts[0] in runner_subpaths]
-    assert len(recovery_locks) == 2
+    assert len(set(trusted)) == 13
+    assert all(path.relative_to(paths.storage_root).parts[0] not in runner_subpaths for path in trusted)
+    assert recovery_locks == {database.parent.parent / ".sessions-recovery.lock" for database in databases.values()}
+    assert all(
+        path.is_relative_to(paths.storage_root / "agent_state") for path in (*databases.values(), *recovery_locks)
+    )
     monkeypatch.setattr(agent_storage, "BUSY_TIMEOUT_SECONDS", 0.2)
-    for lock in recovery_locks:
+    for name, identity in scopes:
+        database = databases[name]
+        lock = database.parent.parent / ".sessions-recovery.lock"
         with lock.open("a") as holder:
             fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
             # A database this process already prepared opens without the lock.
-            database = _open_sessions(lock.parent).path
+            assert create_session_storage(name, config, paths, identity).path == database
             # Its first open in a process, as after a restart, takes the lock and fails instead of stalling.
             monkeypatch.delitem(agent_storage._PREPARED, database)
             with pytest.raises(TimeoutError, match="Session recovery lock"):
-                _open_sessions(lock.parent)
-
-
-def _open_sessions(state_root: Path) -> ConversationStore:
-    return create_agent_state_storage("helper", state_root)
+                create_session_storage(name, config, paths, identity)
 
 
 def test_instance_chart_static_runner_generates_primary_api_key_without_other_auth() -> None:
@@ -1462,6 +1475,7 @@ def test_instance_chart_static_runner_generates_primary_api_key_without_other_au
         "name": "MINDROOM_API_KEY",
         "valueFrom": {"secretKeyRef": {"name": "mindroom-primary-api-key-demo", "key": "MINDROOM_API_KEY"}},
     }
+    assert "MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD" not in _env_by_name(_container(deployment, "mindroom"))
     assert "MINDROOM_API_KEY" not in _env_by_name(_container(deployment, "sandbox-runner"))
 
 
@@ -1480,7 +1494,10 @@ def test_instance_chart_skips_generated_api_key_when_not_needed(settings: tuple[
     assert not any(
         doc["kind"] == "Secret" and doc["metadata"]["name"] == "mindroom-primary-api-key-demo" for doc in docs
     )
-    assert "MINDROOM_API_KEY" not in _env_by_name(mindroom_container)
+    env = _env_by_name(mindroom_container)
+    assert "MINDROOM_API_KEY" not in env
+    expected = "true" if "allowUnauthenticatedPrimary=true" in settings else None
+    assert env.get("MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD", {}).get("value") == expected
 
 
 @pytest.mark.parametrize("key_args", [(), ("operatorApiKey=   ",)])
@@ -1502,6 +1519,7 @@ def test_instance_chart_rejects_blank_chart_managed_operator_api_key(key_args: t
     "settings",
     [
         ("operatorApiKeyEnabled=true",),
+        ("allowUnauthenticatedPrimary=true",),
         ("supabaseUrl=https://supabase.example.test", "supabaseAnonKey=anon-key"),
     ],
 )
@@ -1515,10 +1533,13 @@ def test_instance_chart_uses_operator_api_key_from_chart_managed_instance_secret
     assert not any(
         doc["kind"] == "Secret" and doc["metadata"]["name"] == "mindroom-primary-api-key-demo" for doc in docs
     )
-    assert _env_by_name(_container(deployment, "mindroom"))["MINDROOM_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+    env = _env_by_name(_container(deployment, "mindroom"))
+    assert env["MINDROOM_API_KEY"]["valueFrom"]["secretKeyRef"] == {
         "name": "mindroom-api-keys-demo",
         "key": "mindroom_api_key",
     }
+    if "allowUnauthenticatedPrimary=true" in settings:
+        assert env["MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD"]["value"] == "true"
     assert "MINDROOM_API_KEY" not in _env_by_name(_container(deployment, "sandbox-runner"))
 
 
@@ -2104,6 +2125,18 @@ def test_runtime_chart_default_configmap_source_mounts_config_only_into_the_prim
     } in mindroom_container["volumeMounts"]
     assert mindroom_env["MINDROOM_CONFIG_PATH"]["value"] == "/app/config.yaml"
     assert not any(name.startswith("MINDROOM_KUBERNETES_WORKER_CONFIG_") for name in mindroom_env)
+
+
+@pytest.mark.parametrize("public_url", ["", "https://matrix.example.org"])
+def test_runtime_chart_matrix_homeserver_urls(public_url: str) -> None:
+    """Expose the optional public homeserver separately from the internal URL."""
+    docs = _render_runtime_chart("matrix.homeserverUrl=http://tuwunel:8008", f"matrix.publicHomeserverUrl={public_url}")
+    env = _env_by_name(_container(_resource(docs, "Deployment", "mindroom-runtime"), "mindroom"))
+    assert env["MATRIX_HOMESERVER"]["value"] == "http://tuwunel:8008"
+    if public_url:
+        assert env["MATRIX_PUBLIC_HOMESERVER"]["value"] == public_url
+    else:
+        assert "MATRIX_PUBLIC_HOMESERVER" not in env
 
 
 def test_runtime_chart_mounts_appservice_token_for_passwordless_managed_accounts() -> None:
@@ -3377,6 +3410,7 @@ def test_runtime_chart_static_runner_generates_primary_api_key() -> None:
         {"secretRef": {"name": "mindroom-runtime-api-key"}},
         {"secretRef": {"name": "operator-env"}},
     ]
+    assert "MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD" not in _env_by_name(_container(deployment, "mindroom"))
     assert "envFrom" not in runner_container
     assert "MINDROOM_API_KEY" not in _env_by_name(runner_container)
 
@@ -3393,20 +3427,34 @@ def test_runtime_chart_dedicated_workers_generate_primary_api_key() -> None:
 
 
 @pytest.mark.parametrize("backend", ["static_runner", "kubernetes"])
-def test_runtime_chart_opt_out_skips_generated_api_key(backend: str) -> None:
-    """The explicit opt-out renders no generated key for either worker backend."""
+@pytest.mark.parametrize("key_source", ["none", "envFrom", "extra"])
+def test_runtime_chart_opt_out_skips_generated_api_key(backend: str, key_source: str) -> None:
+    """The opt-out skips the chart key without overriding a key in envFrom or env.extra."""
+    key_settings = {
+        "none": (),
+        "envFrom": ("env.envFrom[0].secretRef.name=operator-env",),
+        "extra": ("env.extra[0].name=MINDROOM_API_KEY", "env.extra[0].value=operator-key"),
+    }
     docs = _render_chart(
         Path("cluster/k8s/runtime"),
         f"workers.backend={backend}",
         "workers.sandbox.proxyToken.value=test-token",
         "eventCache.postgres.auth.password=test-password",
         "apiAuth.allowUnauthenticatedPrimary=true",
+        *key_settings[key_source],
         release_name="mindroom-runtime",
     )
     mindroom_container = _container(_resource(docs, "Deployment", "mindroom-runtime"), "mindroom")
 
     assert not any(doc["kind"] == "Secret" and doc["metadata"]["name"] == "mindroom-runtime-api-key" for doc in docs)
-    assert "envFrom" not in mindroom_container
+    env = _env_by_name(mindroom_container)
+    assert env["MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD"]["value"] == "true"
+    # A direct env entry would override a key supplied by the referenced Secret.
+    assert env.get("MINDROOM_API_KEY", {}).get("value") == ("operator-key" if key_source == "extra" else None)
+    assert ("MINDROOM_API_KEY" in env) == (key_source == "extra")
+    assert mindroom_container.get("envFrom", []) == (
+        [{"secretRef": {"name": "operator-env"}}] if key_source == "envFrom" else []
+    )
 
 
 @pytest.mark.parametrize("backend", ["static_runner", "kubernetes"])
@@ -3482,7 +3530,12 @@ def test_runtime_chart_dedicated_workers_skip_static_runner_storage() -> None:
     ("chart", "host", "port"),
     [("instance", "0.0.0.0", 8765), ("runtime", "127.0.0.1", 18765), ("runtime", "::", 18765)],  # noqa: S104
 )
-def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart: str, host: str, port: int) -> None:
+def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(
+    chart: str,
+    host: str,
+    port: int,
+    tmp_path: Path,
+) -> None:
     """A native sidecar startup probe reserves the external port before the worker can bind it."""
     if chart == "instance":
         deployment = _resource(_render_instance_chart(), "Deployment", "mindroom-demo")
@@ -3502,30 +3555,18 @@ def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart
     mount = {"name": "api-socket", "mountPath": "/run/mindroom-api"}
     socket_path = "/run/mindroom-api/holder.sock"
     assert holder["restartPolicy"] == "Always"
+    dispatch = holder["command"][4]
+    shell = ["/bin/sh", "-c", dispatch, "_"]
     assert holder["startupProbe"] == {
-        "exec": {
-            "command": [
-                "/app/.venv/bin/python",
-                "-P",
-                "-s",
-                "-m",
-                "mindroom.api.api_socket_holder",
-                "--probe",
-                socket_path,
-            ],
-        },
-        "periodSeconds": 1,
+        "exec": {"command": [*shell, "--probe", socket_path]},
+        "periodSeconds": 2,
         "timeoutSeconds": 5,
         "failureThreshold": 30,
     }
     assert holder["command"] == [
         "tini",
         "--",
-        "/app/.venv/bin/python",
-        "-P",
-        "-s",
-        "-m",
-        "mindroom.api.api_socket_holder",
+        *shell,
         "--listen-host",
         host,
         "--listen-port",
@@ -3533,6 +3574,25 @@ def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart
         "--control-socket",
         socket_path,
     ]
+    assert holder["resources"]["requests"]["cpu"] == "10m"
+    assert holder["resources"]["limits"]["cpu"] == "200m"
+    assert holder["resources"]["limits"]["memory"] == "128Mi"
+
+    script = tmp_path / "socket_holder_cli.py"
+    python = tmp_path / "python"
+    python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    python.chmod(0o700)
+    shell[2] = dispatch.replace("/app/.venv/bin/python", shlex.quote(str(python))).replace(
+        "/app/src/mindroom/api/socket_holder_cli.py",
+        shlex.quote(str(script)),
+    )
+    args = ["--probe", "space and $HOME/holder.sock"]
+    fallback = subprocess.check_output([*shell, *args], text=True, timeout=5)
+    assert fallback.splitlines() == ["-P", "-s", "-m", "mindroom.api.api_socket_holder", *args]
+    script.touch()
+    standalone = subprocess.check_output([*shell, *args], text=True, timeout=5)
+    assert standalone.splitlines() == ["-I", "-S", str(script), *args]
+
     assert holder["image"] == mindroom["image"]
     assert holder["imagePullPolicy"] == mindroom["imagePullPolicy"]
     assert holder["securityContext"] == mindroom["securityContext"]
@@ -4244,3 +4304,106 @@ def test_instance_chart_egress_broker_disabled_by_default() -> None:
         assert {
             name: entry.get("value") for name, entry in env.items() if name.startswith("MINDROOM_EGRESS_BROKER_")
         } == expected
+
+
+@pytest.mark.parametrize("create_secret", [True, False])
+def test_google_oauth_web_secret_is_only_mounted_by_platform_backend(create_secret: bool) -> None:
+    """Hosted tenant and frontend workloads do not receive the platform Google's Web app secret."""
+    chart = _render_chart(
+        Path("cluster/k8s/platform"),
+        f"platformSecrets.create={str(create_secret).lower()}",
+        "googleOAuth.clientId=web-client",
+        "googleOAuth.clientSecret=fixture-secret",
+        "googleOAuth.allowedProviders[0]=google_tasks",
+    )
+    config = next(
+        doc["data"] for doc in chart if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "platform-config"
+    )
+    assert config["GOOGLE_OAUTH_CLIENT_ID"] == "web-client"
+    assert config["GOOGLE_OAUTH_ALLOWED_PROVIDERS"] == "google_tasks"
+    assert "fixture-secret" not in str(config)
+    for name in ("platform-frontend", "platform-backend"):
+        deployment = next(doc for doc in chart if doc["kind"] == "Deployment" and doc["metadata"]["name"] == name)
+        assert ("/etc/secrets/google_oauth_client_secret" in str(deployment)) is (name == "platform-backend")
+        assert "fixture-secret" not in str(deployment)
+    assert ("fixture-secret" in str(chart)) is create_secret
+
+
+@pytest.mark.parametrize("hsts_enabled", [True, False])
+def test_google_oauth_callback_ingress_preserves_nginx_annotations(hsts_enabled: bool) -> None:
+    """Only access logging differs for the Google callback location on the API host."""
+    chart = _render_chart(
+        Path("cluster/k8s/platform"),
+        "ingress.proxyReadTimeout=67",
+        "ingress.proxySendTimeout=73",
+        f"ingress.enableConfigurationSnippet={str(hsts_enabled).lower()}",
+    )
+    ingress = _resource(chart, "Ingress", "platform-ingress")
+    callback = _resource(chart, "Ingress", "platform-google-oauth-callback")
+    prefix = "nginx.ingress.kubernetes.io/"
+    shared = {key: value for key, value in ingress["metadata"]["annotations"].items() if key.startswith(prefix)}
+    assert callback["metadata"]["annotations"] == {**shared, f"{prefix}enable-access-log": "false"}
+    assert shared[f"{prefix}proxy-buffer-size"] == "16k"
+    assert shared[f"{prefix}proxy-buffers-number"] == "8"
+    assert shared[f"{prefix}proxy-read-timeout"] == "67"
+    assert shared[f"{prefix}proxy-send-timeout"] == "73"
+    assert shared[f"{prefix}ssl-protocols"] == "TLSv1.2 TLSv1.3"
+    assert shared[f"{prefix}ssl-ciphers"]
+    assert (f"{prefix}configuration-snippet" in shared) is hsts_enabled
+    path = callback["spec"]["rules"][0]["http"]["paths"][0]
+    assert (path["path"], path["pathType"]) == ("/oauth/google/callback", "Exact")
+
+
+def test_hosted_instance_uses_platform_api_for_google_oauth() -> None:
+    """The tenant knows the API URL and existing SSO key, never the shared Google client secret."""
+    chart = _render_chart(Path("cluster/k8s/instance"), "platformDomain=platform.example.org")
+    deployment = next(
+        doc for doc in chart if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "mindroom-demo"
+    )
+    mindroom = _container(deployment, "mindroom")
+    names = _env_by_name(mindroom)
+    assert names["MINDROOM_PLATFORM_GOOGLE_OAUTH_URL"]["value"] == "https://api.platform.example.org/oauth/google"
+    assert names["MINDROOM_PLATFORM_SSO_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == "platform_sso_secret"
+    assert "google_oauth_client_secret" not in str(chart)
+
+
+def test_platform_rejects_google_client_id_without_managed_secret() -> None:
+    """A Helm-managed platform Secret must contain a configured Web client's secret."""
+    result = _run_helm_template(Path("cluster/k8s/platform"), "googleOAuth.clientId=fixture-client")
+    assert result.returncode != 0
+    assert "googleOAuth.clientSecret is required when googleOAuth.clientId is set" in result.stderr
+    external = _render_chart(
+        Path("cluster/k8s/platform"),
+        "googleOAuth.clientId=fixture-client",
+        "platformSecrets.create=false",
+    )
+    deployment = _resource(external, "Deployment", "platform-backend")
+    assert "GOOGLE_OAUTH_CLIENT_SECRET_FILE" in _env_by_name(_container(deployment, "app"))
+
+
+def test_platform_omits_google_secret_for_blank_client_id() -> None:
+    """A whitespace-only ID leaves the integration unconfigured and does not require a secret."""
+    chart = _render_chart(Path("cluster/k8s/platform"), set_string_args=("googleOAuth.clientId=   ",))
+    secret = _resource(chart, "Secret", "platform-secrets")
+    assert "google_oauth_client_secret" not in secret["stringData"]
+    deployment = _resource(chart, "Deployment", "platform-backend")
+    assert "GOOGLE_OAUTH_CLIENT_SECRET_FILE" not in _env_by_name(_container(deployment, "app"))
+
+
+def test_platform_google_oauth_settings_roll_backend_pods() -> None:
+    """Helm rolls the backend for Google OAuth settings it manages, including a secret-only rotation."""
+    args = ("googleOAuth.clientSecret=fixture-secret", "googleOAuth.clientId=fixture-client")
+
+    def pod_template(*overrides: str) -> dict[str, Any]:
+        manifests = _render_chart(Path("cluster/k8s/platform"), *args, *overrides)
+        deployment = _resource(manifests, "Deployment", "platform-backend")
+        return deployment["spec"]["template"]
+
+    original = pod_template()
+    assert original == pod_template()
+    assert original != pod_template("googleOAuth.clientId=other-client")
+    assert original != pod_template("googleOAuth.allowedProviders[0]=google_tasks")
+    rotated = "googleOAuth.clientSecret=rotated-fixture"
+    assert original != pod_template(rotated)
+    external_mode = "platformSecrets.create=false"
+    assert pod_template(external_mode) == pod_template(external_mode, rotated)

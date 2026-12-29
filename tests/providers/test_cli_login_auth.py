@@ -417,7 +417,7 @@ def test_each_login_refreshes_with_the_body_its_server_reads(
     [body] = sent
     assert list(body) == [body_kind]
     assert body[body_kind] == {
-        "client_id": codex_auth._CODEX_CLIENT_ID if login == "codex" else kimi_auth._KIMI_CLIENT_ID,
+        "client_id": codex_auth.CODEX_CLIENT_ID if login == "codex" else kimi_auth._KIMI_CLIENT_ID,
         "grant_type": "refresh_token",
         "refresh_token": "refresh-value",
     }

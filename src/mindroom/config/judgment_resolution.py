@@ -83,7 +83,7 @@ def mid_turn_judgment(config: Config, settings: MidTurnConfig) -> JudgmentConfig
 
 
 def cold_cache_cheap_model_issue(config: Config, agent_name: str, cheap_model_name: str) -> str | None:
-    """Explain why the model cannot be used without risking history the agent model still needs."""
+    """Reject substitutions that change Codex connections or shrink the agent's context."""
     if cheap_model_name not in config.models:
         label = f"cheap_model for agent {agent_name!r}"
         if reason := unsupported_level_message(config.models, cheap_model_name):
@@ -92,6 +92,9 @@ def cold_cache_cheap_model_issue(config: Config, agent_name: str, cheap_model_na
     agent_model = config.get_agent(agent_name).model
     if cheap_model_name == agent_model:
         return f"cheap_model must differ from the model of agent {agent_name!r}"
+    source = config.models.get(agent_model)
+    if source is not None and source.codex_connection != config.models[cheap_model_name].codex_connection:
+        return f"cheap_model {cheap_model_name!r} cannot switch Codex connections for agent {agent_name!r}"
     cheap_window = config.get_model_context_window(cheap_model_name)
     agent_window = config.get_model_context_window(agent_model)
     # Without a window on both sides, compaction cannot keep the cheap model's turns in bounds.

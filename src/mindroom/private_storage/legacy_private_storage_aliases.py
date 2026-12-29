@@ -18,6 +18,7 @@ import re
 import stat
 from typing import TYPE_CHECKING, NoReturn
 
+from mindroom.path_confinement import open_directory_within_root
 from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentityError,
     load_private_instance_identity,
@@ -83,6 +84,7 @@ def load_private_instance_legacy_alias(base_storage_path: Path, worker_key: str)
     if target_name in {"", ".", ".."} or "/" in target_name:
         _raise_invalid_record("legacy alias must name its canonical sibling")
     target = alias.parent / target_name
+    _require_real_scope(base, target)
     target_owner = load_private_instance_identity(base, target)
     if target_owner is None:
         _raise_invalid_record("legacy alias has no current target owner")
@@ -90,6 +92,14 @@ def load_private_instance_legacy_alias(base_storage_path: Path, worker_key: str)
     if private_instance_scope_root_path(base, target_historical) != alias:
         _raise_invalid_record("legacy alias does not match its current target owner")
     return alias if target == canonical else None
+
+
+def _require_real_scope(base: Path, target: Path) -> None:
+    try:
+        with open_directory_within_root(base, target.relative_to(base)):
+            pass
+    except OSError:
+        _raise_invalid_record("legacy alias target must be a real scope directory")
 
 
 def _raise_invalid_record(reason: str) -> NoReturn:

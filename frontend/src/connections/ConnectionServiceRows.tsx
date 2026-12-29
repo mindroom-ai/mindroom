@@ -1,37 +1,85 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  accountAudience,
+  accountSignInAudience,
   disconnectDescription,
-  sharedAccountStatus,
-  sharedAgentNote,
+  formatList,
+  REOPEN_CONNECTIONS,
 } from "./accountCopy";
+import { ConnectionGrantRow } from "./ConnectionGrantRow";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { servicesUsingAccount } from "./egressRowText";
-import { connectWithPopup, type OAuthAuthorization } from "./oauthPopup";
-import { errorText, requestConnection } from "./request";
+import { useConnectionsHost } from "./connectionsHost";
+import type { OAuthAuthorization } from "./oauthPopup";
+import { PreconditionFailedError } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
-import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
-import { StatusLabel, ToolName, ToolExposure } from "./ToolRow";
 import type {
   AgentConnections,
+  ConnectionIssue,
   ConnectionService,
   ConnectionStatus,
 } from "./types";
 import type { McpSelectionState } from "./useMcpSelection";
 
+const ISSUE_LABEL: Record<ConnectionIssue, string> = {
+  temporarily_unavailable: "Check unavailable",
+  reauth_required: "Reconnect required",
+  destination_mismatch: "Destination unavailable",
+};
+
+function hasExistingConnection(status: ConnectionStatus): boolean {
+  return (
+    status.connected ||
+    status.issue === "temporarily_unavailable" ||
+    status.issue === "destination_mismatch" ||
+    (status.issue === "reauth_required" && status.has_saved_grant === true)
+  );
+}
+
+/** Older responses may omit the audience; only an advertised disagreement is stale. */
+export function accountScopeChanged(
+  service: ConnectionService,
+  status?: ConnectionStatus | null,
+) {
+  return (
+    service.account_scope !== undefined &&
+    status?.account_scope !== undefined &&
+    service.account_scope !== status.account_scope
+  );
+}
+
+function connectionStatusLabel(
+  status: ConnectionStatus,
+  canManage: boolean,
+): string {
+  if (!canManage)
+    return status.connected
+      ? "Shared connection configured"
+      : "Shared connection unavailable";
+  if (status.reset_required) return "Reset required";
+  if (status.issue) return ISSUE_LABEL[status.issue];
+  return status.connected ? "Connected" : "Not connected";
+}
+
 /** One account status and operation lifecycle, even when several tools share it. */
 export function ConnectionServiceRows({
   agent,
+  agentLabel,
   service,
+  byService,
   mcp,
   refreshVersion,
   onConnectionChange,
   onStatus,
 }: {
   agent: AgentConnections;
+  agentLabel: string;
   service: ConnectionService;
+  byService: boolean;
   mcp: McpSelectionState;
   refreshVersion: number;
   onConnectionChange: () => void;
@@ -39,18 +87,33 @@ export function ConnectionServiceRows({
   onStatus?: (
     agentName: string,
     provider: string,
-    status: ConnectionStatus,
+    status: ConnectionStatus | null,
   ) => void;
 }) {
+  const {
+    request: requestConnection,
+    connect: authorizeConnect,
+    authFlow,
+  } = useConnectionsHost();
   const [status, setStatus] = useState<ConnectionStatus | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState<"connect" | "disconnect" | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [sharedOpen, setSharedOpen] = useState(false);
   const statusRequest = useRef<AbortController | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const focusOwner = useRef<HTMLButtonElement>(null);
   const basePath = `/api/connections/agents/${encodeURIComponent(agent.agent_name)}/${encodeURIComponent(service.provider)}`;
+
+  const scope = service.account_scope;
+  const body = scope ? { expected_account_scope: scope } : {};
+  const audience = accountAudience(scope, agentLabel);
+  const consentAudience = accountSignInAudience(audience, scope === "user");
+  const staleStatus = accountScopeChanged(service, status);
+  const needsReview = scope ? scope !== "user_agent" : service.is_shared;
+  const returning = authFlow === "return-code" && busy === "connect";
+  const blocked = staleStatus || error instanceof PreconditionFailedError;
 
   const loadStatus = useCallback(async () => {
     statusRequest.current?.abort();
@@ -70,12 +133,19 @@ export function ConnectionServiceRows({
     } catch {
       if (!controller.signal.aborted) {
         setStatus(null);
-        setError("Could not load connection status. Try again.");
+        onStatus?.(agent.agent_name, service.provider, null);
+        setError(new Error("Could not load connection status. Try again."));
       }
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [basePath, agent.agent_name, service.provider, onStatus]);
+  }, [
+    basePath,
+    agent.agent_name,
+    service.provider,
+    onStatus,
+    requestConnection,
+  ]);
 
   useEffect(() => {
     void loadStatus();
@@ -84,21 +154,27 @@ export function ConnectionServiceRows({
 
   useEffect(() => () => operation.current?.abort(), []);
 
-  /** Runs connect or disconnect; one abandoned by leaving the page or by Cancel changes nothing. */
+  /** The row owns disconnect and popup refreshes; Chat sign-in settles in the workspace. */
   const run = async (
     kind: "connect" | "disconnect",
     failure: string,
     action: (signal: AbortSignal) => Promise<unknown>,
   ) => {
+    operation.current?.abort();
     const controller = new AbortController();
     operation.current = controller;
     setBusy(kind);
     setError(null);
     try {
       await action(controller.signal);
-      if (!controller.signal.aborted) onConnectionChange();
+      if (
+        !controller.signal.aborted &&
+        (kind === "disconnect" || authFlow === "popup")
+      )
+        onConnectionChange();
     } catch (cause) {
-      if (!controller.signal.aborted) setError(errorText(cause, failure));
+      if (!controller.signal.aborted)
+        setError(cause instanceof Error ? cause : new Error(failure));
     } finally {
       if (!controller.signal.aborted) setBusy(null);
     }
@@ -106,33 +182,45 @@ export function ConnectionServiceRows({
 
   const connect = () => {
     // A second click on Continue, while the first connect is under way, starts nothing.
-    if (busy !== null) return;
+    if (blocked || busy !== null) return;
     void run("connect", "Could not connect. Try again.", (signal) =>
-      connectWithPopup(
+      authorizeConnect(
         service.provider,
         () =>
           requestConnection<OAuthAuthorization>(
             `${basePath}/connect`,
             signal,
             "POST",
+            body,
+            { unavailableDetail: true },
           ),
-        signal,
-        // A popup that closed after connecting is a connection, not a cancel.
-        async () =>
-          (
-            await requestConnection<ConnectionStatus>(
-              `${basePath}/status`,
-              signal,
-            )
-          ).connected,
+        authFlow === "popup" ? signal : undefined,
+        // The saved grant cannot confirm a replacement; wait for the popup to report its own result.
+        status !== null && hasExistingConnection(status)
+          ? undefined
+          : async () => {
+              const latest = await requestConnection<ConnectionStatus>(
+                `${basePath}/status`,
+                signal,
+              );
+              return latest.connected && !accountScopeChanged(service, latest);
+            },
+        {
+          agentName: agentLabel,
+          serviceName: service.display_name,
+          focusOwner: focusOwner.current,
+          ...(consentAudience ? { audience: consentAudience } : {}),
+        },
+        authFlow === "return-code" ? signal : undefined,
       ),
     );
   };
 
   const disconnect = () => {
     setConfirmOpen(false);
+    if (blocked) return;
     void run("disconnect", "Could not disconnect. Try again.", (signal) =>
-      requestConnection(`${basePath}/disconnect`, signal, "POST"),
+      requestConnection(`${basePath}/disconnect`, signal, "POST", body),
     );
   };
 
@@ -147,200 +235,242 @@ export function ConnectionServiceRows({
   ];
   // Everyone who uses a shared agent acts as its connected account, so everyone is told.
   const sharedConnected =
-    service.is_shared && status?.connected === true && !status.reset_required;
+    !scope &&
+    service.is_shared &&
+    status?.connected === true &&
+    !status.reset_required;
+  const label =
+    status &&
+    (sharedConnected
+      ? "Connected"
+      : connectionStatusLabel(status, service.can_manage));
+  const connectLabel = status?.issue ? "Reconnect" : "Connect";
+  const removeLabel = status?.reset_required
+    ? "Reset connection"
+    : "Disconnect";
+  const attention =
+    service.can_manage && (status?.reset_required || status?.issue);
+  const actionStyle =
+    "h-auto min-h-8 max-w-full rounded-lg px-2.5 text-xs whitespace-normal pointer-coarse:min-h-11";
+  const actionName = (action: string) =>
+    `${action} ${service.display_name} for ${agentLabel}`;
+  const removeButton = (
+    <Button
+      size="sm"
+      variant="ghost"
+      aria-label={actionName(removeLabel)}
+      className={`${actionStyle} border border-border bg-card`}
+      disabled={busy !== null}
+      onClick={() => setConfirmOpen(true)}
+    >
+      {removeLabel}
+    </Button>
+  );
   const dependents = users.filter(
     (name, index) =>
       users.findIndex((other) => other.toLowerCase() === name.toLowerCase()) ===
       index,
   );
-  return (
-    <>
-      {tools.map((tool, index) => (
-        <Fragment key={tool.name}>
-          {/* The Connection and Actions cells span the service's tools, so a line
-              between those tools would stop at them; only phones, where each
-              row is a card, separate them. */}
-          <tr
-            className={`${index === 0 ? "border-t" : "max-sm:border-t"} border-border/60 ${STACKED.row} max-sm:py-2`}
-          >
-            <th
-              scope="row"
-              className={`px-5 py-3 text-left font-normal ${STACKED_CELL} max-sm:px-4 max-sm:py-1`}
-            >
-              <ToolName tool={tool} />
-            </th>
-            {index === 0 && (
-              <td
-                rowSpan={tools.length}
-                data-label="Connection"
-                className={`px-5 py-3 align-top ${STACKED_CELL} ${STACKED_LABEL} max-sm:px-4 max-sm:py-1`}
-              >
-                {loading ? (
-                  <span
-                    role="status"
-                    className="flex items-center gap-2 text-sm text-muted-foreground"
-                  >
-                    <Loader2
-                      className="h-3.5 w-3.5 animate-spin"
-                      aria-hidden="true"
-                    />
-                    Checking connection…
-                  </span>
-                ) : (
-                  status && (
-                    <>
-                      <StatusLabel
-                        // Someone who cannot manage the account is told only whether it is there, and the dot says the same.
-                        tone={
-                          status.reset_required && service.can_manage
-                            ? "attention"
-                            : status.connected
-                              ? "set"
-                              : "unset"
-                        }
-                      >
-                        {sharedConnected
-                          ? sharedAccountStatus(
-                              status.account_label,
-                              agent.agent_display_name,
-                            )
-                          : !service.can_manage
-                            ? status.connected
-                              ? "Shared connection configured"
-                              : "Shared connection unavailable"
-                            : status.reset_required
-                              ? "Reset required"
-                              : status.connected
-                                ? "Connected"
-                                : "Not connected"}
-                      </StatusLabel>
-                      {status.account_label && !sharedConnected && (
-                        <p className="mt-1 max-w-56 break-all text-xs text-muted-foreground">
-                          {status.account_label}
-                        </p>
-                      )}
-                    </>
-                  )
-                )}
-                {error && (
-                  <Alert variant="destructive" className="mt-2 p-2">
-                    <AlertDescription>{error}</AlertDescription>
-                  </Alert>
-                )}
-              </td>
+  const details = (
+    <div className="space-y-1 text-xs text-muted-foreground">
+      {loading ? (
+        <span role="status" className="flex items-center gap-2">
+          <Loader2
+            className="size-3.5 shrink-0 animate-spin"
+            aria-hidden="true"
+          />
+          Checking connection…
+        </span>
+      ) : (
+        !staleStatus &&
+        status && (
+          <>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              {attention ? (
+                <Badge
+                  variant="outline"
+                  className="border-transparent whitespace-normal bg-amber-500/12 text-amber-800 dark:text-amber-300"
+                >
+                  {label}
+                </Badge>
+              ) : (
+                <span
+                  className={
+                    status.connected ? "font-medium text-foreground" : undefined
+                  }
+                >
+                  {label}
+                </span>
+              )}
+              {status.service_account !== undefined && (
+                <span>
+                  {status.service_account
+                    ? "Server service account"
+                    : service.is_shared
+                      ? "Shared account"
+                      : "Personal account"}
+                </span>
+              )}
+            </div>
+            {service.can_manage &&
+              !status.reset_required &&
+              status.issue &&
+              status.issue_detail && <p>{status.issue_detail}</p>}
+            {status.account_label &&
+              (service.can_manage || status.connected) && (
+                <p>
+                  <bdi>{status.account_label}</bdi>
+                </p>
+              )}
+            {!status.service_account && (audience || sharedConnected) && (
+              <p>{audience ?? `Shared with everyone using ${agentLabel}.`}</p>
             )}
-            <td
-              data-label="MCP gateway"
-              className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
-            >
-              <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-            </td>
-            {index === 0 && (
-              <td
-                rowSpan={tools.length}
-                className={`px-5 py-3 text-right align-top ${STACKED_CELL} max-sm:px-4 max-sm:py-2 max-sm:text-left`}
-              >
-                {!loading && !status && (
-                  <Button variant="outline" onClick={() => void loadStatus()}>
-                    Retry status
+            {!blocked && !service.can_manage && (
+              <>
+                {!status.connected && (
+                  <p>Ask a credential manager to check this connection.</p>
+                )}
+                <p>
+                  {scope === "unscoped"
+                    ? "Only authorized credential managers can change this installation-wide account."
+                    : `Only ${formatList(agent.managers) || "administrators"} can change this shared account.`}
+                </p>
+              </>
+            )}
+            {!blocked &&
+              service.can_manage &&
+              !status.connected &&
+              !status.can_connect &&
+              !status.reset_required && (
+                <p>
+                  {status.service_account
+                    ? "This service uses a shared service account, so there is no account to connect here."
+                    : "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."}
+                </p>
+              )}
+          </>
+        )
+      )}
+      {(staleStatus || error) && (
+        <Alert variant="destructive" className="mt-2 p-2">
+          <AlertDescription>
+            {staleStatus ? REOPEN_CONNECTIONS : error?.message}
+          </AlertDescription>
+        </Alert>
+      )}
+    </div>
+  );
+  const actions =
+    !loading &&
+    !blocked &&
+    (!status ? (
+      <Button
+        variant="outline"
+        className={actionStyle}
+        aria-label={actionName("Retry status for")}
+        onClick={() => void loadStatus()}
+      >
+        Retry status
+      </Button>
+    ) : (
+      service.can_manage && (
+        <div className="directory-actions flex flex-wrap items-center gap-1.5">
+          {status.reset_required ? (
+            removeButton
+          ) : (
+            <>
+              {status.issue === "temporarily_unavailable" && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className={actionStyle}
+                  disabled={busy !== null}
+                  aria-label={actionName("Retry check for")}
+                  onClick={() => void loadStatus()}
+                >
+                  Retry check
+                </Button>
+              )}
+              {!status.connected &&
+                status.issue !== "temporarily_unavailable" && (
+                  <Button
+                    ref={focusOwner}
+                    size="sm"
+                    variant="secondary"
+                    className={`${actionStyle} bg-primary/12 text-foreground hover:bg-primary/20 aria-disabled:opacity-50`}
+                    disabled={
+                      (busy !== null && !returning) || !status.can_connect
+                    }
+                    aria-disabled={returning}
+                    aria-label={actionName(connectLabel)}
+                    onClick={() =>
+                      busy === null &&
+                      (needsReview ? setSharedOpen(true) : connect())
+                    }
+                  >
+                    {busy === "connect" ? "Connecting…" : connectLabel}
                   </Button>
                 )}
-                {!loading && status && !service.can_manage && (
-                  <span className="text-xs text-muted-foreground">
-                    {sharedAgentNote(
-                      false,
-                      agent.managers,
-                      Array.isArray(agent.egress_services),
-                    )}
-                  </span>
-                )}
-                {!loading && status && service.can_manage && (
-                  <div className="flex flex-wrap items-center gap-2 max-sm:justify-start sm:justify-end">
-                    {status.reset_required ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy !== null}
-                        aria-label={`Reset connection for ${service.display_name}`}
-                        onClick={() => setConfirmOpen(true)}
-                      >
-                        Reset connection
-                      </Button>
-                    ) : status.connected ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy !== null}
-                        aria-label={`Disconnect for ${service.display_name}`}
-                        onClick={() => setConfirmOpen(true)}
-                      >
-                        Disconnect
-                      </Button>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy !== null || !status.can_connect}
-                        aria-label={`Connect ${service.display_name}`}
-                        onClick={() =>
-                          service.is_shared ? setSharedOpen(true) : connect()
-                        }
-                      >
-                        {busy === "connect" ? "Connecting…" : "Connect"}
-                      </Button>
-                    )}
-                    {busy === "connect" && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          operation.current?.abort();
-                          setBusy(null);
-                        }}
-                      >
-                        Cancel
-                      </Button>
-                    )}
-                    {!status.connected &&
-                      !status.can_connect &&
-                      !status.reset_required && (
-                        <p className="w-full text-sm text-muted-foreground">
-                          {status.service_account
-                            ? "This service uses a shared service account, so there is no account to connect here."
-                            : "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."}
-                        </p>
-                      )}
-                  </div>
-                )}
-                <SharedAccountDialog
-                  open={sharedOpen}
-                  agent={agent.agent_display_name}
-                  provider={service.display_name}
-                  onCancel={() => setSharedOpen(false)}
-                  onContinue={() => {
-                    setSharedOpen(false);
-                    connect();
-                  }}
-                />
-                <ConfirmDialog
-                  open={confirmOpen}
-                  title={`${status?.reset_required ? "Reset" : "Disconnect"} ${service.display_name}?`}
-                  description={disconnectDescription(
-                    service.display_name,
-                    agent.agent_display_name,
-                    dependents,
-                  )}
-                  confirmLabel={
-                    status?.reset_required ? "Reset connection" : "Disconnect"
-                  }
-                  onCancel={() => setConfirmOpen(false)}
-                  onConfirm={disconnect}
-                />
-              </td>
-            )}
-          </tr>
-        </Fragment>
-      ))}
+              {hasExistingConnection(status) && removeButton}
+            </>
+          )}
+          {authFlow === "popup" && busy === "connect" && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className={actionStyle}
+              onClick={() => {
+                operation.current?.abort();
+                setBusy(null);
+              }}
+            >
+              Cancel
+            </Button>
+          )}
+        </div>
+      )
+    ));
+  const dialogs = (
+    <>
+      <SharedAccountDialog
+        open={sharedOpen && !blocked}
+        agent={agentLabel}
+        audience={consentAudience}
+        shared={service.is_shared}
+        provider={service.display_name}
+        onCancel={() => setSharedOpen(false)}
+        onContinue={() => {
+          setSharedOpen(false);
+          connect();
+        }}
+      />
+      <ConfirmDialog
+        open={confirmOpen && !blocked}
+        title={`${status?.reset_required ? "Reset" : "Disconnect"} ${service.display_name}?`}
+        description={disconnectDescription(
+          service.display_name,
+          agentLabel,
+          dependents,
+          scope,
+        )}
+        confirmLabel={removeLabel}
+        onCancel={() => setConfirmOpen(false)}
+        onConfirm={disconnect}
+      />
     </>
+  );
+  return (
+    <ConnectionGrantRow
+      agent={agent}
+      agentLabel={agentLabel}
+      byService={byService}
+      service={service}
+      tools={tools}
+      mcp={mcp}
+      details={details}
+      actions={actions}
+    >
+      {dialogs}
+    </ConnectionGrantRow>
   );
 }

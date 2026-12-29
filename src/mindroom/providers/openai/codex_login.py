@@ -1,53 +1,93 @@
-"""Run Codex device sign-in in disposable CLI homes, publishing only completed OAuth logins."""
+"""Run personal and shared Codex device sign-in and publish only completed OAuth logins."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import os
-import shutil
-import signal
-import tempfile
+import secrets
 import time
-from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Literal
+
+import httpx
 
 from mindroom import __version__
+from mindroom.config.models import valid_codex_connection
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.logging_config import get_logger
 from mindroom.providers.login_notices import reset_disconnected_notice
 from mindroom.providers.openai.codex_auth import (
+    CODEX_AUTH_ISSUER,
+    CODEX_CLIENT_ID,
+    SHARED_CODEX_COOLDOWN_SCOPE,
+    USER_CODEX_CONNECTIONS_DIR,
     CodexAuthError,
     codex_login_status,
+    codex_oauth_json,
+    codex_oauth_string,
     delete_codex_auth,
-    read_codex_auth,
+    exchange_codex_code,
+    shared_codex_home,
+    user_codex_cooldown_scope,
     user_codex_home,
-    user_codex_scope_key,
     write_codex_auth,
 )
 from mindroom.providers.pipeline.fallback import clear_cooldowns_for_scope
 from mindroom.runtime_shutdown import close_at_process_shutdown
+from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from asyncio.subprocess import Process
-    from collections.abc import AsyncIterator
+    from collections.abc import Callable
+    from pathlib import Path
 
     from mindroom.constants import RuntimePaths
     from mindroom.providers.openai.codex_auth import CodexLoginStatus
 
 __all__ = ["CODEX_LOGINS", "CodexLoginChallenge", "CodexLoginUnavailableError"]
 
+logger = get_logger(__name__)
+
+_START_TIMEOUT = 30
 _LOGIN_TTL = 15 * 60
 _RESULT_TTL = 60
 _MAX_ACTIVE_LOGINS = 16
-_START_ERROR = "Could not start Codex sign-in. Check that the server has a Codex CLI with device login support."
+_DEVICE_AUTH_URL = f"{CODEX_AUTH_ISSUER}/api/accounts/deviceauth"
+_VERIFICATION_URL = f"{CODEX_AUTH_ISSUER}/codex/device"
+_START_ERROR = "Could not start Codex sign-in. Try again."
 _LOGIN_ERROR = "Codex sign-in did not complete. Try again."
-_CA_ENV = ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE")
-_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
 type _Status = Literal["pending", "completed", "failed", "expired"]
-type _Owner = tuple[Path, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _LoginOwner:
+    storage_root: Path
+    user_id: str | None = None
+    connection: str | None = None
+
+    @property
+    def codex_home(self) -> Path:
+        return (
+            shared_codex_home(self.storage_root)
+            if self.user_id is None
+            else user_codex_home(self.storage_root, self.user_id, self.connection)
+        )
+
+
+def _owner(runtime_paths: RuntimePaths, user_id: str | None = None, connection: str | None = None) -> _LoginOwner:
+    return _LoginOwner(runtime_paths.storage_root.resolve(), user_id, connection)
+
+
+def _stored_connections(default_home: Path) -> set[str]:
+    try:
+        return {
+            path.name
+            for path in (default_home / USER_CODEX_CONNECTIONS_DIR).iterdir()
+            if valid_codex_connection(path.name)
+        }
+    except FileNotFoundError:
+        return set()
+    except OSError as error:
+        logger.warning("codex_connection_discovery_failed", error_type=type(error).__name__)
+        return set()
 
 
 class CodexLoginUnavailableError(RuntimeError):
@@ -56,7 +96,7 @@ class CodexLoginUnavailableError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class CodexLoginChallenge:
-    """The device login state visible only to its owner in Connections."""
+    """The public fields of the owner's device login challenge."""
 
     login_id: str
     verification_url: str
@@ -69,162 +109,105 @@ class CodexLoginChallenge:
 @dataclass(slots=True)
 class _Login:
     ready: asyncio.Future[CodexLoginChallenge | None]
-    task: asyncio.Task[CodexLoginChallenge | None] = field(init=False)
+    can_publish: Callable[[], bool] | None = None
+    task: asyncio.Task[_Status] = field(init=False)
     saving: bool = False
+    start_error: str = _START_ERROR
+
+    def may_publish(self) -> bool:
+        return self.can_publish is None or self.can_publish()
 
 
-def _credentials_changed(owner: _Owner) -> None:
-    clear_cooldowns_for_scope(f":user:{user_codex_scope_key(owner[1])}")
-    reset_disconnected_notice(*owner, "codex")
-
-
-def _write_rpc(process: Process, method: str, request_id: int | None = None, **params: object) -> None:
-    assert process.stdin is not None
-    rpc: dict[str, object] = {"method": method}
-    if request_id is not None:
-        rpc["id"] = request_id
-    if params:
-        rpc["params"] = params
-    process.stdin.write(json.dumps(rpc).encode() + b"\n")
-
-
-async def _read_rpc(process: Process) -> dict[str, Any]:
-    assert process.stdout is not None
-    line = await process.stdout.readline()
-    message = json.loads(line)
-    if not isinstance(message, dict):
-        raise TypeError(_LOGIN_ERROR)
-    return message
-
-
-async def _result(process: Process, request_id: int) -> dict[str, Any]:
-    while (message := await _read_rpc(process)).get("id") != request_id:
-        pass
-    if not isinstance(result := message.get("result"), dict):
-        raise TypeError(_START_ERROR)
-    return result
-
-
-async def _start_challenge(process: Process) -> CodexLoginChallenge:
-    _write_rpc(
-        process,
-        "initialize",
-        1,
-        clientInfo={"name": "mindroom", "version": __version__},
-        capabilities={"experimentalApi": True},
+def _credentials_changed(owner: _LoginOwner) -> None:
+    clear_cooldowns_for_scope(
+        SHARED_CODEX_COOLDOWN_SCOPE
+        if owner.user_id is None
+        else user_codex_cooldown_scope(owner.user_id, owner.connection),
     )
-    await _result(process, 1)
-    _write_rpc(process, "initialized")
-    _write_rpc(process, "account/login/start", 2, type="chatgptDeviceCode")
-    result = await _result(process, 2)
-    login_id, url, code = (result.get(key) for key in ("loginId", "verificationUrl", "userCode"))
-    if not all(isinstance(value, str) and value.strip() for value in (login_id, url, code)):
-        raise ValueError(_START_ERROR)
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
-        raise ValueError(_START_ERROR)
-    return CodexLoginChallenge(login_id, url, code, time.time() + _LOGIN_TTL)
+    if owner.user_id is not None:
+        reset_disconnected_notice(owner.storage_root, owner.user_id, "codex", owner.connection)
 
 
-async def _wait_for_login(process: Process, challenge: CodexLoginChallenge) -> None:
+def _http_client(paths: RuntimePaths) -> httpx.AsyncClient:
+    headers = {"User-Agent": f"mindroom/{__version__}"}
+    # httpcore mutates ALPN on the context, so this client needs its own.
+    verify = verifying_ssl_context(paths.process_env, shared=False)
+    return httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), headers=headers, verify=verify)
+
+
+async def _poll(client: httpx.AsyncClient, device: dict[str, str], deadline: float, interval: int) -> tuple[str, str]:
+    async with asyncio.timeout(max(0, deadline - time.monotonic())):
+        while time.monotonic() < deadline:
+            response = await client.post(f"{_DEVICE_AUTH_URL}/token", json=device)
+            if response.status_code not in {403, 404}:
+                grant = codex_oauth_json(response)
+                code = codex_oauth_string(grant.get("authorization_code"))
+                return code, codex_oauth_string(grant.get("code_verifier"))
+            if (remaining := deadline - time.monotonic()) <= 0:
+                break
+            await asyncio.sleep(min(interval, remaining))
+    raise TimeoutError
+
+
+async def _run_login(owner: _LoginOwner, login: _Login, paths: RuntimePaths) -> _Status:
     try:
-        async with asyncio.timeout(_LOGIN_TTL):
-            while True:
-                message = await _read_rpc(process)
-                params = message.get("params")
-                if (
-                    message.get("method") == "account/login/completed"
-                    and isinstance(params, dict)
-                    and params.get("loginId") == challenge.login_id
-                ):
-                    if params.get("success") is not True:
-                        raise ValueError(_LOGIN_ERROR)
-                    return
-    except (TimeoutError, asyncio.CancelledError):
-        with suppress(OSError):
-            _write_rpc(process, "account/login/cancel", 3, loginId=challenge.login_id)
-        raise
-
-
-@asynccontextmanager
-async def _app_server(cli: str) -> AsyncIterator[tuple[Process, Path]]:
-    with tempfile.TemporaryDirectory(prefix="mindroom-codex-login-") as directory:
-        scratch = Path(directory).resolve()
-        cli_env = {name: os.environ[name] for name in (*_CA_ENV, *_PROXY_ENV) if name in os.environ}
-        cli_env.update(PATH=os.environ.get("PATH", os.defpath), HOME=str(scratch), CODEX_HOME=str(scratch))
-        spawn = asyncio.create_task(
-            asyncio.create_subprocess_exec(
-                cli,
-                "app-server",
-                "--listen",
-                "stdio://",
-                "-c",
-                'cli_auth_credentials_store="file"',
-                cwd=scratch,
-                env=cli_env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
-            ),
-        )
+        client = _http_client(paths)
         try:
-            process = await asyncio.shield(spawn)
-            yield process, scratch
-        finally:
-            # Own the process even if cancellation arrived while Python was spawning it.
-            if not spawn.done():
-                await spawn
-            if not spawn.cancelled() and spawn.exception() is None:
-                process = spawn.result()
-                with suppress(ProcessLookupError, PermissionError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                await process.communicate()
-
-
-async def _run_login(cli: str, owner: _Owner, login: _Login, runtime_paths: RuntimePaths) -> CodexLoginChallenge | None:
-    challenge = None
-    try:
-        async with _app_server(cli) as (process, scratch):
-            async with asyncio.timeout(30):
-                challenge = await _start_challenge(process)
+            async with asyncio.timeout(_START_TIMEOUT):
+                response = await client.post(f"{_DEVICE_AUTH_URL}/usercode", json={"client_id": CODEX_CLIENT_ID})
+            if response.status_code == 404:
+                login.start_error = "Device code sign-in is not enabled on the OpenAI auth server."
+                return "failed"
+            body = codex_oauth_json(response)
+            code = codex_oauth_string(body.get("user_code", body.get("usercode")))
+            device = {"device_auth_id": codex_oauth_string(body.get("device_auth_id")), "user_code": code}
+            delay = max(1, int(str(body.get("interval", 5))))
+            deadline = time.monotonic() + _LOGIN_TTL
+            challenge = CodexLoginChallenge(secrets.token_hex(16), _VERIFICATION_URL, code, time.time() + _LOGIN_TTL)
             login.ready.set_result(challenge)
-            await _wait_for_login(process, challenge)
-            # Once success is confirmed, disconnect must wait for the atomic write before deleting it.
-            login.saving = True
-            auth, _tokens = await asyncio.to_thread(read_codex_auth, scratch / "auth.json")
-        # Reap the process and wipe scratch before waiting on any refresh of the permanent login.
-        await asyncio.to_thread(
+            try:
+                authorization_code, verifier = await _poll(client, device, deadline, delay)
+            except TimeoutError:
+                return "expired"
+            payload = await exchange_codex_code(client, authorization_code, verifier)
+        finally:
+            # Cancellation can arrive while the transport is already closing.
+            close = asyncio.create_task(client.aclose())
+            try:
+                await asyncio.shield(close)
+            finally:
+                await close
+        # Cancellation must wait for the atomic write once publication begins.
+        if not login.may_publish():
+            return "failed"
+        login.saving = True
+        if owner.user_id is None:
+            payload["mindroom_shared_login"] = True
+        written = await asyncio.to_thread(
             write_codex_auth,
-            user_codex_home(*owner),
-            auth,
-            credentials_manager=get_runtime_credentials_manager(runtime_paths),
+            owner.codex_home,
+            payload,
+            credentials_manager=get_runtime_credentials_manager(paths),
+            before_write=login.can_publish,
         )
+        if not written:
+            return "failed"
         _credentials_changed(owner)
-    except TimeoutError:
-        status, error = "expired", None
-    except (CodexAuthError, OSError, TypeError, ValueError, RecursionError):
-        status, error = "failed", _LOGIN_ERROR
-    else:
-        status, error = "completed", None
-    return replace(challenge, status=status, error=error, user_code="", verification_url="") if challenge else None
+    except (httpx.HTTPError, CodexAuthError, OSError, ValueError, RecursionError):
+        return "failed"
+    return "completed"
 
 
 class _CodexLoginManager:
-    """Own at most one app-server per user in the primary runtime event loop."""
+    """Own one device sign-in per user or shared account in the primary runtime event loop."""
 
     def __init__(self) -> None:
-        self._active: dict[_Owner, _Login] = {}
-        self._recent: dict[_Owner, tuple[CodexLoginChallenge, float]] = {}
+        self._active: dict[_LoginOwner, _Login] = {}
+        self._recent: dict[_LoginOwner, tuple[CodexLoginChallenge, float]] = {}
 
-    @staticmethod
-    def cli_available() -> bool:
-        """Check whether the server can launch Codex."""
-        return shutil.which("codex") is not None
-
-    def _challenge(self, owner: _Owner) -> CodexLoginChallenge | None:
+    def _challenge(self, owner: _LoginOwner) -> CodexLoginChallenge | None:
         if (login := self._active.get(owner)) is not None:
-            return login.ready.result() if login.ready.done() else None
+            return login.ready.result() if login.ready.done() and login.may_publish() else None
         if (recent := self._recent.get(owner)) is not None:
             result, deadline = recent
             if deadline > time.time():
@@ -232,81 +215,146 @@ class _CodexLoginManager:
             del self._recent[owner]
         return None
 
+    async def known_connections(self, runtime_paths: RuntimePaths, user_id: str) -> set[str]:
+        """Find slots with storage or an in-flight login, even if they left the configuration."""
+        owner = _owner(runtime_paths, user_id)
+        stored = await asyncio.to_thread(_stored_connections, owner.codex_home)
+        return stored | {
+            key.connection
+            for key in self._active
+            if key.user_id == user_id and key.storage_root == owner.storage_root and key.connection is not None
+        }
+
     async def snapshot(
         self,
         runtime_paths: RuntimePaths,
         user_id: str,
+        connection: str | None = None,
     ) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
-        """Read credentials and challenge from the same side of a device-login publication."""
-        owner = (runtime_paths.storage_root.resolve(), user_id)
-        home = user_codex_home(*owner)
-        credentials_manager = get_runtime_credentials_manager(runtime_paths)
+        """Read the user's credentials status and challenge."""
+        return await self._snapshot(runtime_paths, _owner(runtime_paths, user_id, connection))
+
+    async def shared_snapshot(self, runtime_paths: RuntimePaths) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
+        """Read the dashboard's shared credential status and challenge."""
+        return await self._snapshot(runtime_paths, _owner(runtime_paths))
+
+    async def _snapshot(
+        self,
+        runtime_paths: RuntimePaths,
+        owner: _LoginOwner,
+    ) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
+        home = owner.codex_home
+        manager = get_runtime_credentials_manager(runtime_paths)
         while True:
+            await self._cancel_revoked_login(owner)
             challenge = self._challenge(owner)
-            status = await asyncio.to_thread(
-                codex_login_status,
-                codex_home=home,
-                credentials_manager=credentials_manager,
-            )
+            status = await asyncio.to_thread(codex_login_status, codex_home=home, credentials_manager=manager)
+            if await self._cancel_revoked_login(owner):
+                continue
             if (login := self._active.get(owner)) is not None and login.saving:
                 await asyncio.shield(login.task)
             elif challenge is self._challenge(owner):
                 return status, challenge
 
-    async def start_login(self, runtime_paths: RuntimePaths, user_id: str) -> CodexLoginChallenge:
-        """Return the pending challenge, starting a new helper if necessary."""
-        owner = (runtime_paths.storage_root.resolve(), user_id)
+    async def start_login(
+        self,
+        runtime_paths: RuntimePaths,
+        user_id: str,
+        connection: str | None = None,
+        *,
+        can_publish: Callable[[], bool] | None = None,
+    ) -> CodexLoginChallenge:
+        """Start or reuse a personal device sign-in."""
+        owner = _owner(runtime_paths, user_id, connection)
+        return await self._start_login(runtime_paths, owner, can_publish=can_publish)
+
+    async def start_shared_login(
+        self,
+        runtime_paths: RuntimePaths,
+        *,
+        can_publish: Callable[[], bool] | None = None,
+    ) -> CodexLoginChallenge:
+        """Start or reuse the dashboard's shared device sign-in."""
+        return await self._start_login(runtime_paths, _owner(runtime_paths), can_publish=can_publish)
+
+    async def _start_login(
+        self,
+        runtime_paths: RuntimePaths,
+        owner: _LoginOwner,
+        *,
+        can_publish: Callable[[], bool] | None = None,
+    ) -> CodexLoginChallenge:
+        await self._cancel_revoked_login(owner)
         login = self._active.get(owner)
         if login is None:
-            if (cli := shutil.which("codex")) is None:
-                msg = "The Codex CLI is not installed on this server."
-                raise CodexLoginUnavailableError(msg)
-            if len(self._active) >= _MAX_ACTIVE_LOGINS:
+            if owner.user_id is not None and sum(key.user_id is not None for key in self._active) >= _MAX_ACTIVE_LOGINS:
                 msg = "Too many Codex sign-ins are in progress. Try again shortly."
                 raise CodexLoginUnavailableError(msg)
             now = time.time()
             self._recent = {key: item for key, item in self._recent.items() if item[1] > now}
             self._recent.pop(owner, None)
-            login = _Login(asyncio.get_running_loop().create_future())
+            login = _Login(asyncio.get_running_loop().create_future(), can_publish=can_publish)
             self._active[owner] = login
-            login.task = asyncio.create_task(_run_login(str(Path(cli).resolve()), owner, login, runtime_paths))
+            login.task = asyncio.create_task(_run_login(owner, login, runtime_paths))
             login.task.add_done_callback(lambda task: self._settled(owner, task))
-        if (challenge := await asyncio.shield(login.ready)) is None:
-            raise CodexLoginUnavailableError(_START_ERROR)
+        challenge = await asyncio.shield(login.ready)
+        if not login.may_publish():
+            if self._active.get(owner) is login:
+                await self._cancel_login(owner)
+            challenge = None
+        if challenge is None:
+            raise CodexLoginUnavailableError(login.start_error)
         return challenge
 
-    def _settled(self, owner: _Owner, task: asyncio.Task[CodexLoginChallenge | None]) -> None:
+    def _settled(self, owner: _LoginOwner, task: asyncio.Task[_Status]) -> None:
         login = self._active.pop(owner)
         if not login.ready.done():
             login.ready.set_result(None)
-        if not task.cancelled() and task.exception() is None and (result := task.result()) is not None:
+        if task.cancelled() or task.exception() is not None or not login.may_publish():
+            return
+        if (challenge := login.ready.result()) is not None:
+            status = task.result()
+            error = _LOGIN_ERROR if status == "failed" else None
+            result = replace(challenge, status=status, error=error, user_code="", verification_url="")
             self._recent[owner] = (result, time.time() + _RESULT_TTL)
 
-    async def cancel_login(self, runtime_paths: RuntimePaths, user_id: str) -> None:
-        """Cancel and reap this user's helper without changing their existing login."""
-        await self._cancel_login((runtime_paths.storage_root.resolve(), user_id))
+    async def cancel_login(self, runtime_paths: RuntimePaths, user_id: str, connection: str | None = None) -> None:
+        """Cancel this user's pending sign-in without changing their existing login."""
+        await self._cancel_login(_owner(runtime_paths, user_id, connection))
 
-    async def _cancel_login(self, owner: _Owner) -> None:
+    async def cancel_shared_login(self, runtime_paths: RuntimePaths) -> None:
+        """Cancel the shared sign-in, leaving the saved credentials alone."""
+        await self._cancel_login(_owner(runtime_paths))
+
+    async def _cancel_revoked_login(self, owner: _LoginOwner) -> bool:
+        if (login := self._active.get(owner)) is None or login.may_publish():
+            return False
+        await self._cancel_login(owner)
+        return True
+
+    async def _cancel_login(self, owner: _LoginOwner) -> None:
         if (login := self._active.get(owner)) is not None:
             if not login.saving and not login.task.cancelling():
                 login.task.cancel()
             await asyncio.shield(asyncio.gather(login.task, return_exceptions=True))
         self._recent.pop(owner, None)
 
-    async def disconnect(self, runtime_paths: RuntimePaths, user_id: str) -> bool:
+    async def disconnect(self, runtime_paths: RuntimePaths, user_id: str, connection: str | None = None) -> bool:
         """Cancel device login and forget the stored login, if present."""
-        owner = (runtime_paths.storage_root.resolve(), user_id)
+        return await self._disconnect(_owner(runtime_paths, user_id, connection))
+
+    async def disconnect_shared(self, runtime_paths: RuntimePaths) -> bool:
+        """Drain the shared device sign-in and forget only the dashboard's stored login."""
+        return await self._disconnect(_owner(runtime_paths))
+
+    async def _disconnect(self, owner: _LoginOwner) -> bool:
         await self._cancel_login(owner)
-        deleted = await asyncio.to_thread(
-            delete_codex_auth,
-            user_codex_home(*owner),
-            credentials_manager=get_runtime_credentials_manager(runtime_paths),
-        )
+        deleted = await asyncio.to_thread(delete_codex_auth, owner.codex_home)
         _credentials_changed(owner)
         return deleted
 
     async def close_all(self) -> None:
-        """Reap every in-flight helper at primary process shutdown."""
+        """Cancel every in-flight sign-in at primary process shutdown."""
         await asyncio.gather(*(self._cancel_login(owner) for owner in tuple(self._active)))
         self._recent.clear()
 

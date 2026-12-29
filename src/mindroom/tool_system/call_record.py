@@ -7,18 +7,38 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.events import format_tool_combined
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
 
+    from mindroom.constants import ToolTracePreviewLimits
+    from mindroom.tool_system.events import ToolTraceEntry
+
 __all__ = [
+    "format_recorded_tool_call",
     "record_call",
     "recording_tool_call_summaries",
     "recording_tool_calls",
     "tool_call_summary",
     "tool_call_summary_only",
 ]
+
+
+def format_recorded_tool_call(
+    tool_name: str,
+    args: Mapping[str, object],
+    result: object,
+    preview_limits: ToolTracePreviewLimits,
+) -> ToolTraceEntry:
+    """Make a record's previews from the tool's arguments and the result the model reads."""
+    failed = isinstance(result, BaseException) or (isinstance(result, ToolOutcome) and result.is_error)
+    if isinstance(result, BaseException):
+        result = f"{type(result).__name__}: {result}"
+    elif isinstance(result, ToolValue):
+        result = result.content
+    return format_tool_combined(tool_name, dict(args), result, is_error=failed, preview_limits=preview_limits)[1]
 
 
 class _ToolCallRecorder(Protocol):

@@ -170,7 +170,7 @@ class PluginLifespans:
     _stopped: bool = field(default=False, init=False)
 
     async def apply_published(self) -> None:
-        """Follow the plugin generation published now, when it changed since the last call.
+        """Follow the primary plugin publication, ignoring worker-only changes.
 
         Its lifespans start, then the replaced plugins' websockets close and their lifespans stop. Even if the caller
         is cancelled, this finishes.
@@ -179,8 +179,13 @@ class PluginLifespans:
 
     async def _apply_published(self) -> None:
         async with self._lock:
-            generation = config_plugins(self.current_config(), self.runtime_paths).generation
+            published = config_plugins(self.current_config(), self.runtime_paths).generation
+            generation = published.primary_publication or published
             if self._stopped or generation is self._published:
+                return
+            if generation.plugins is self._published.plugins:
+                # A memory selector edit replaces the serving generation but not its code.
+                self._published = generation
                 return
             previous, self._published = self._published, generation
             replaced, self._running = self._running, {}

@@ -20,9 +20,10 @@ from mindroom.entity_resolution import configured_routable_entity_ids_for_room, 
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.state import MatrixState
 from tests.access_schema_support import refresh_memberships
-from tests.conftest import bind_runtime_paths, orchestrator_runtime_paths, runtime_paths_for
 from tests.identity_helpers import entity_names_for_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.config_reload import orchestrator_runtime_paths
 
 
 class TestResponderCandidateSelection:

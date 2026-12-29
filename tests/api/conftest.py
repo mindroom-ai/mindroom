@@ -33,7 +33,9 @@ if TYPE_CHECKING:
 
 @pytest.fixture(autouse=True)
 def _single_line_execute_responses(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep a quick /execute call to its one result line, however slowly a loaded machine runs it."""
+    """Suppress /execute keep-alives so slow test machines do not add frames to quick calls."""
+    # Shell progress (including from the separate shell_supervisor process) can still produce multi-line
+    # NDJSON. Tests calling tools that emit progress must use tests.api.sandbox_runner_support.execute_response_json.
     monkeypatch.setattr("mindroom.api.sandbox_runner.EXECUTE_KEEPALIVE_SECONDS", 3600.0)
 
 
@@ -108,7 +110,7 @@ def trusted_upstream_headers(
     *,
     user_id: str = "alice",
     email: str = "alice@example.com",
-    matrix_user_id: str = "@alice:example.org",
+    matrix_user_id: str | None = "@alice:example.org",
 ) -> dict[str, str]:
     """Return the Origin header and a gateway-signed assertion for an app set up by `use_trusted_upstream_runtime`."""
     token = trusted_upstream_jwt(

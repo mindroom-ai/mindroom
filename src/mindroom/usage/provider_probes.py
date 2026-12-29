@@ -11,26 +11,36 @@ import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
+from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.llm.errors import AuthenticationFailed
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.claude_code import launcher as claude_launcher
-from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key
+from mindroom.providers.openai.codex_auth import CodexAuthError, borrow_codex_key, borrow_managed_codex_login
+from mindroom.providers.openai.codex_usage import fetch_codex_usage, fetch_usage_json
 from mindroom.usage.limit_store import (
     PassiveWindow,
     WindowKind,
     build_window,
     claude_window_metadata,
-    codex_window_metadata,
     finite_float,
-    format_utc_iso,
+    format_codex_plan,
+    normalize_codex_scope_key,
+    parse_codex_usage_windows,
     parse_reset_timestamp,
     sort_windows,
 )
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from mindroom.credentials.manager import CredentialsManager
+    from mindroom.providers.claude_code.settings import ClaudeCodeTarget
 
 __all__ = [
     "ProbeResult",
@@ -43,20 +53,10 @@ __all__ = [
 UnavailableReason = Literal["unsupported", "not_signed_in", "probe_failed"]
 
 _CLAUDE_PROBE_TIMEOUT_SECONDS = 10.0
-_HTTP_PROBE_TIMEOUT_SECONDS = 10.0
-_CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 _OPENROUTER_KEY_URL = f"{OPENROUTER_BASE_URL_DEFAULT}/key"
 
-_CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|Max( \d+x)?)")
+_CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|(?:Max|Ultra)( \d+x)?)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
-_CODEX_PLANS = {
-    "pro": "ChatGPT Pro",
-    "plus": "ChatGPT Plus",
-    "team": "ChatGPT Team",
-    "enterprise": "ChatGPT Enterprise",
-    "free": "ChatGPT Free",
-    "edu": "ChatGPT Edu",
-}
 _CLAUDE_ISOLATION_ENV = {
     "DISABLE_AUTOUPDATER": "1",
     "DISABLE_TELEMETRY": "1",
@@ -95,57 +95,26 @@ class ProbeResult:
     unavailable_reason: UnavailableReason | None = None
     observed_at: datetime | None = None
     succeeded: bool = False
+    passive: bool = False
+    codex_windows: Mapping[str, PassiveWindow] | None = None
 
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
     return value if isinstance(value, Mapping) else None
 
 
-async def _fetch_json_or_error(url: str, headers: dict[str, str]) -> dict[str, Any] | UnavailableReason:
-    try:
-        async with httpx.AsyncClient(timeout=_HTTP_PROBE_TIMEOUT_SECONDS, follow_redirects=False) as client:
-            response = await client.get(url, headers=headers)
-    except Exception:
-        return "probe_failed"
-    if response.status_code in {401, 403}:
-        return "not_signed_in"
-    if response.status_code != 200:
-        return "probe_failed"
-    try:
-        data = response.json()
-    except ValueError:
-        return "probe_failed"
-    return data if isinstance(data, dict) else "probe_failed"
-
-
 def _parse_codex_payload(data: Mapping[str, Any], now: datetime) -> ProbeResult:
-    raw_plan = data.get("plan_type")
-    plan = (
-        _CODEX_PLANS.get(raw_plan.strip().lower(), raw_plan.strip())
-        if isinstance(raw_plan, str) and raw_plan.strip()
-        else None
-    )
-    rate_limit = _as_mapping(data.get("rate_limit")) or {}
-    windows: list[PassiveWindow] = []
-    for slot, default_mins in (("primary", 300), ("secondary", 10080)):
-        entry = _as_mapping(rate_limit.get(f"{slot}_window"))
-        if entry is None or (used := finite_float(entry.get("used_percent"))) is None:
-            continue
-        secs, mins = finite_float(entry.get("limit_window_seconds")), finite_float(entry.get("window_minutes"))
-        duration = round(secs / 60.0) if secs and secs > 0 else (round(mins) if mins and mins > 0 else default_mins)
-        resets_at = parse_reset_timestamp(entry.get("reset_at") or entry.get("resets_at"))
-        if resets_at is None and (after := finite_float(entry.get("reset_after_seconds"))) and after > 0:
-            resets_at = format_utc_iso(now + timedelta(seconds=after))
-        wid, kind, label = codex_window_metadata(slot, duration)
-        windows.append(build_window(wid, kind, label, used, duration, resets_at))
+    plan = format_codex_plan(data.get("plan_type"))
+    windows = parse_codex_usage_windows(data, now=now)
     ok = bool(windows or plan)
     return ProbeResult(
-        windows=sort_windows(windows),
+        windows=sort_windows(list(windows.values())),
         plan=plan,
         account_label=plan,
         observed_at=now,
         succeeded=ok,
         unavailable_reason=None if ok else "probe_failed",
+        codex_windows=windows,
     )
 
 
@@ -159,21 +128,45 @@ def _is_transient_codex_auth_error(exc: CodexAuthError) -> bool:
     return "token refresh returned" in message or "token refresh response" in message
 
 
-async def probe_codex(codex_home: str | None, now: datetime) -> ProbeResult:
-    """Probe Codex ChatGPT usage windows via ``borrow_codex_key`` and ``wham/usage``."""
+async def probe_codex(
+    codex_home: str | None,
+    now: datetime,
+    *,
+    credentials_manager: CredentialsManager | None = None,
+    expected_scope: str | None = None,
+    expected_owner: str | None = None,
+    user_scoped: bool = False,
+) -> ProbeResult:
+    """Probe Codex usage for CLI or managed credentials, never for a replacement login."""
     try:
-        token, account_id = await asyncio.to_thread(borrow_codex_key, codex_home=codex_home)
-    except CodexAuthError as exc:
-        reason: UnavailableReason = "probe_failed" if _is_transient_codex_auth_error(exc) else "not_signed_in"
+        if credentials_manager is None and not user_scoped and expected_owner is None and expected_scope is None:
+            token, account_id = await asyncio.to_thread(borrow_codex_key, codex_home=codex_home)
+        else:
+            assert codex_home is not None
+            # Cancellation must join the worker: it can still hold auth.lock and change auth.json.
+            login = await run_blocking_until_complete(
+                partial(
+                    borrow_managed_codex_login,
+                    codex_home,
+                    credentials_manager=credentials_manager,
+                    expected_owner=expected_owner,
+                    user_scoped=user_scoped,
+                ),
+            )
+            if expected_scope is not None and normalize_codex_scope_key(codex_home, login.owner) != expected_scope:
+                return ProbeResult(unavailable_reason="not_signed_in")
+            token, account_id = login.access_token, login.account_id
+    except (AuthenticationFailed, CodexAuthError) as exc:
+        transient = isinstance(exc, CodexAuthError) and _is_transient_codex_auth_error(exc)
+        reason: UnavailableReason = "probe_failed" if transient else "not_signed_in"
         return ProbeResult(unavailable_reason=reason)
     except Exception:
         return ProbeResult(unavailable_reason="probe_failed")
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    if account_id:
-        headers["ChatGPT-Account-Id"] = account_id
-    fetched = await _fetch_json_or_error(_CODEX_USAGE_URL, headers)
+    fetched = await fetch_codex_usage(token, account_id)
     if isinstance(fetched, str):
         return ProbeResult(unavailable_reason=fetched)
+    if account_id and (reported_id := fetched.get("account_id")) and reported_id != account_id:
+        return ProbeResult(unavailable_reason="probe_failed")
     return _parse_codex_payload(fetched, now)
 
 
@@ -181,7 +174,7 @@ async def probe_openrouter(api_key: str | None, now: datetime) -> ProbeResult:
     """Probe OpenRouter key credit cap via ``_OPENROUTER_KEY_URL``."""
     if not api_key:
         return ProbeResult(unavailable_reason="not_signed_in")
-    fetched = await _fetch_json_or_error(
+    fetched = await fetch_usage_json(
         _OPENROUTER_KEY_URL,
         {"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
     )
@@ -366,9 +359,9 @@ async def _reap_process(proc: asyncio.subprocess.Process) -> None:
             await asyncio.wait_for(proc.wait(), timeout=wait_secs)
 
 
-async def probe_claude_code(cli_path: str | None, now: datetime) -> ProbeResult:  # noqa: PLR0911
+async def probe_claude_code(target: ClaudeCodeTarget, now: datetime) -> ProbeResult:  # noqa: PLR0911
     """Probe Claude Code usage via an isolated ``launcher.py`` stream-json control session."""
-    if not cli_path or not Path(cli_path).is_file():
+    if not target.cli_path or not Path(target.cli_path).is_file() or not target.profile_available():
         return ProbeResult(unavailable_reason="not_signed_in")
     keep = {k for k in _CLAUDE_ISOLATION_ENV if k.startswith(claude_launcher.SCRUB_PREFIXES)}
     env = {
@@ -378,7 +371,8 @@ async def probe_claude_code(cli_path: str | None, now: datetime) -> ProbeResult:
     }
     env |= {
         **_CLAUDE_ISOLATION_ENV,
-        claude_launcher.CLI_ENV: cli_path,
+        **target.child_env,
+        claude_launcher.CLI_ENV: target.cli_path,
         claude_launcher.KEEP_ENV: " ".join(sorted(keep)),
     }
     proc: asyncio.subprocess.Process | None = None

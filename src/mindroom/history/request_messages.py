@@ -6,9 +6,10 @@ The replay limits keep the newest runs, messages, and tool results of a scope's 
 
 from __future__ import annotations
 
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from itertools import dropwhile, islice, takewhile
+from itertools import islice, takewhile
 from typing import TYPE_CHECKING
 
 from mindroom.history.message_content import project_history_media_for_replay, with_tool_calls
@@ -16,7 +17,13 @@ from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
-from mindroom.llm.messages import is_continuation_notice, is_queued_notice_message
+from mindroom.llm.messages import (
+    is_continuation_notice,
+    is_media_follow_up,
+    is_point_in_time_notice,
+    is_queued_notice_message,
+)
+from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -28,25 +35,37 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
 
 
+logger = get_logger(__name__)
+
+
 @dataclass(frozen=True, kw_only=True)
 class TurnMessages:
     """A new turn's input around its prompt.
 
     ``context`` holds the Matrix messages the scope has not stored yet, sent before the prompt and stored with the run.
-    ``transient`` holds turn context (``is_turn_context=True``), such as memory results, that follows the prompt
-    and is stored with the run where it was sent, unless the run stopped after a call. Later turns replay it there
-    outside a message limit, so each request extends the previous one whole: Codex's prompt cache reuses only a prompt
-    an earlier request sent whole, so a turn context left out of later requests would cap their cache hits at the first
-    message it followed.
+    Ephemeral ``transient`` messages precede the prompt and are omitted from stored history. Other turn context
+    follows the prompt and is stored there unless the run stopped after a call. Replaying it outside the history
+    message limit keeps the request prefix intact for provider caches.
     """
 
     prompt: Message
     context: tuple[Message, ...] = ()
     transient: tuple[Message, ...] = ()
 
+    def with_history_prompt(self, prompt: str | None) -> TurnMessages:
+        """Preserve the raw prompt instead of the augmented message when storing this turn."""
+        if prompt is None:
+            return self
+        return replace(self, prompt=replace(self.prompt, history_content=prompt))
+
     def in_request_order(self) -> tuple[Message, ...]:
-        """Return the turn's messages as a request sends them: the context, the prompt, then the transient context."""
-        return (*self.context, self.prompt, *self.transient)
+        """Send context, ephemeral instructions, the prompt, then the remaining transient context."""
+        return (
+            *self.context,
+            *(m for m in self.transient if m.ephemeral),
+            self.prompt,
+            *(m for m in self.transient if not m.ephemeral),
+        )
 
 
 def scope_history_messages(
@@ -62,15 +81,31 @@ def scope_history_messages(
 
     ``runs`` are the session's runs in stored order. The two limits are the request's own, which a replay plan may
     narrow from the configured policy. The run limit applies before the message limit, which counts only messages that
-    replay; a tool result whose call the message limit cut off is dropped, since it cannot replay without that call.
+    replay; leading tool results cannot replay without their calls, even when a media follow-up precedes them.
     Turn context (``is_turn_context=True``) replays where it was sent, except under a message limit, which counts
-    conversation only. Continuation notices within the window stay without taking a slot, as does the marked stem
-    preceding a scope summary if the window still starts there.
+    conversation only. Continuation notices, context meters, and compaction status notices stay in place in that window
+    without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
     Each message is a copy marked ``from_history``, so a request never changes a stored run and is never stored again.
-    Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out, as is every media
-    item except the newest viewed images.
+    Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out. Tool images replay
+    within their budgets, and audio metadata stays so the provider can render a stable omission note.
     """
-    replayed = [run for run in runs if replays_in_scope(run, scope)]
+    return _project_history(
+        [run for run in runs if replays_in_scope(run, scope)],
+        num_history_runs=num_history_runs,
+        num_history_messages=num_history_messages,
+        max_tool_calls_from_history=max_tool_calls_from_history,
+        pruned_tool_outputs=pruned_tool_outputs,
+    )
+
+
+def _project_history(
+    replayed: Sequence[AnyRunRecord],
+    *,
+    num_history_runs: int | None,
+    num_history_messages: int | None,
+    max_tool_calls_from_history: int | None,
+    pruned_tool_outputs: Mapping[str, int] | None,
+) -> list[Message]:
     if num_history_runs is not None:
         if num_history_runs <= 0:
             return []
@@ -78,15 +113,23 @@ def scope_history_messages(
     selected = replayable_messages(replayed)
     if num_history_messages is not None:
         conversation = [index for index, message in enumerate(selected) if not message.is_turn_context]
-        newest = conversation[-num_history_messages:] if num_history_messages > 0 else []
-        newest = list(dropwhile(lambda index: selected[index].role == "tool", newest))
+        newest = deque(conversation[-num_history_messages:] if num_history_messages > 0 else ())
+        while newest:
+            message = selected[newest[0]]
+            # A resumed result can follow tool media. The notice text alone could be a user quoting it.
+            before_result = len(newest) > 1 and selected[newest[1]].role == "tool"
+            if message.role != "tool" and not (before_result and is_media_follow_up(message)):
+                break
+            newest.popleft()
         keep_stem = num_history_messages > 0 and len(newest) == len(conversation)
         stem = list(takewhile(summary_follows, selected)) if keep_stem else []
-        window = selected[max(len(stem), newest[0]) : newest[-1] + 1] if newest else []
-        selected = [
-            *stem,
-            *(message for message in window if not message.is_turn_context or is_continuation_notice(message)),
-        ]
+        window = selected[max(len(stem), newest[0]) :] if newest else []
+        selected = stem
+        selected.extend(
+            message
+            for message in window
+            if not message.is_turn_context or is_continuation_notice(message) or is_point_in_time_notice(message)
+        )
     history = [_history_copy(message) for message in selected]
     if pruned_tool_outputs:
         history = apply_pruned_tool_outputs(history, pruned_tool_outputs)
@@ -105,17 +148,33 @@ def replayed_history(
 
     A request without a scope or session, or whose plan replays nothing, sends its own messages only.
     """
-    if session is None or scope is None or plan is None or not plan.add_history_to_context:
-        return [], None
-    history = scope_history_messages(
-        session.runs,
-        scope=scope,
-        num_history_runs=plan.num_history_runs,
-        num_history_messages=plan.num_history_messages,
-        max_tool_calls_from_history=settings.max_tool_calls_from_history,
-        pruned_tool_outputs=history_scope_state_from_metadata(session.metadata).pruned_tool_output_map(),
+    if plan is not None and not plan.add_history_to_context:
+        plan = None
+    history: list[Message] = []
+    summary = None
+    fields = {
+        "num_history_runs": plan.num_history_runs if plan is not None else 0,
+        "num_history_messages": plan.num_history_messages if plan is not None else 0,
+        "max_tool_calls_from_history": settings.max_tool_calls_from_history if plan is not None else 0,
+    }
+    if session is not None and scope is not None:
+        visible = [run for run in session.runs if replays_in_scope(run, scope)]
+        fields["available_messages"] = sum(len(run.messages) for run in visible)
+        if plan is not None:
+            history = _project_history(
+                visible,
+                num_history_runs=plan.num_history_runs,
+                num_history_messages=plan.num_history_messages,
+                max_tool_calls_from_history=settings.max_tool_calls_from_history,
+                pruned_tool_outputs=history_scope_state_from_metadata(session.metadata).pruned_tool_output_map(),
+            )
+            summary = session.summary
+    logger.info(
+        "Persisted history replay materialized",
+        selected_messages=len(history),
+        **{key: value for key, value in fields.items() if value is not None},
     )
-    return history, session.summary
+    return history, summary
 
 
 def replayable_messages(runs: Iterable[AnyRunRecord]) -> list[Message]:
@@ -145,24 +204,28 @@ def filter_tool_calls(messages: Sequence[Message], max_tool_calls: int) -> list[
     """Return ``messages`` keeping only the newest ``max_tool_calls`` tool results and the calls they answer.
 
     Only results that carry a call id count toward the window. An assistant message keeps only its calls in the window,
-    as a copy, and is dropped when it has neither a call nor content left. Messages holding at most ``max_tool_calls``
-    results are returned unchanged.
+    as a copy, and is dropped when it has neither a call nor content left. A media follow-up is dropped when none of
+    the immediately preceding batch's results survive. At most ``max_tool_calls`` results need no filtering.
     """
     results = [message for message in messages if message.role == "tool"]
     if len(results) <= max_tool_calls:
         return list(messages)
     kept_ids = set(islice((result.tool_call_id for result in reversed(results) if result.tool_call_id), max_tool_calls))
     filtered: list[Message] = []
+    kept_result: bool | None = None
     for message in messages:
         if message.role == "tool":
+            kept_result = bool(kept_result or message.tool_call_id in kept_ids)
             if message.tool_call_id in kept_ids:
                 filtered.append(message)
         elif message.role == "assistant" and message.tool_calls:
             kept = with_tool_calls(message, [call for call in message.tool_calls if call.get("id") in kept_ids])
             if kept is not None:
                 filtered.append(kept)
-        else:
+        elif kept_result is not False or not is_media_follow_up(message):
             filtered.append(message)
+        if message.role != "tool":
+            kept_result = None
     return filtered
 
 

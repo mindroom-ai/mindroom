@@ -15,12 +15,13 @@ from typing import TYPE_CHECKING
 from watchfiles import Change, DefaultFilter, awatch
 from watchfiles._rust_notify import WatchfilesRustInternalError
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.knowledge.file_listing import (
     include_semantic_knowledge_relative_path,
     is_utf8,
     pinned_canonical_directory,
 )
-from mindroom.knowledge.legacy_chroma_storage import chroma_era_shared_base_ids
+from mindroom.knowledge.legacy_chroma_storage import chroma_era_refreshes, retry_chroma_era_refreshes
 from mindroom.knowledge.registry import (
     KnowledgeRefreshTarget,
     KnowledgeSourceRoot,
@@ -33,6 +34,7 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.knowledge.legacy_chroma_storage import ChromaEraRefresh
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 
 __all__ = ["KnowledgeSourceWatcher"]
@@ -224,15 +226,16 @@ class KnowledgeSourceWatcher:
         self._runtime_paths = runtime_paths
         self._filesystem_tasks: dict[KnowledgeSourceRoot, _WatchTask] = {}
         self._poll_tasks: dict[KnowledgeRefreshTarget, _WatchTask] = {}
+        self._early_chroma_discovery: tuple[Config, list[ChromaEraRefresh]] | None = None
 
     async def sync(self, config: Config) -> None:
         """Replace watcher tasks so they match the current shared knowledge config, and start Chroma-era conversions."""
         await self.stop()
-        runtime_paths = self._runtime_paths
-        for watch_target in _shared_local_watch_targets(config, runtime_paths).values():
+        paths = self._runtime_paths
+        for watch_target in _shared_local_watch_targets(config, paths).values():
             stop_event = asyncio.Event()
             task = asyncio.create_task(
-                self._watch_source(watch_target, config=config, runtime_paths=runtime_paths, stop_event=stop_event),
+                self._watch_source(watch_target, config=config, runtime_paths=paths, stop_event=stop_event),
             )
             self._filesystem_tasks[watch_target.key] = _WatchTask(stop_event=stop_event, task=task)
             logger.info(
@@ -241,10 +244,10 @@ class KnowledgeSourceWatcher:
                 base_ids=list(watch_target.base_ids),
             )
 
-        for poll_target in _shared_poll_targets(config, runtime_paths).values():
+        for poll_target in _shared_poll_targets(config, paths).values():
             stop_event = asyncio.Event()
             task = asyncio.create_task(
-                self._poll_source(poll_target, config=config, runtime_paths=runtime_paths, stop_event=stop_event),
+                self._poll_source(poll_target, config=config, runtime_paths=paths, stop_event=stop_event),
             )
             self._poll_tasks[poll_target.key] = _WatchTask(stop_event=stop_event, task=task)
             logger.info(
@@ -254,11 +257,31 @@ class KnowledgeSourceWatcher:
                 git=poll_target.git,
             )
 
-        for base_id in chroma_era_shared_base_ids(config, runtime_paths):
-            target = resolve_refresh_target(base_id, config=config, runtime_paths=runtime_paths)
+        early, self._early_chroma_discovery = self._early_chroma_discovery, None
+        if early is None or early[0] is not config:
+            refreshes = (await run_blocking_until_complete(chroma_era_refreshes, config, paths)).refreshes
+        else:
+            done = [refresh for refresh in early[1] if not self._refresh_scheduler.is_refreshing(refresh.target)]
+            refreshes = await run_blocking_until_complete(retry_chroma_era_refreshes, done, paths) if done else []
+        self._schedule_chroma_refreshes(refreshes)
+
+    async def schedule_chroma_migrations(self, config: Config) -> None:
+        """Enqueue legacy refreshes before room setup, remembering a complete discovery for watcher startup."""
+        discovery = await run_blocking_until_complete(chroma_era_refreshes, config, self._runtime_paths)
+        self._schedule_chroma_refreshes(discovery.refreshes)
+        self._early_chroma_discovery = (config, discovery.refreshes) if discovery.complete else None
+
+    def _schedule_chroma_refreshes(self, refreshes: list[ChromaEraRefresh]) -> None:
+        for refresh in refreshes:
             # A reload during a conversion must not queue the same conversion again.
-            if not self._refresh_scheduler.is_refreshing(target):
-                self._refresh_scheduler.schedule_refresh(base_id, config=config, runtime_paths=runtime_paths)
+            if not self._refresh_scheduler.is_refreshing(refresh.target):
+                self._refresh_scheduler.schedule_refresh(
+                    refresh.target.base_id,
+                    config=refresh.config,
+                    runtime_paths=self._runtime_paths,
+                    execution_identity=refresh.execution_identity,
+                    policy_agent=refresh.policy_agent,
+                )
 
     async def stop(self) -> None:
         """Stop all source watchers owned by this instance."""

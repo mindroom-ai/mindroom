@@ -83,6 +83,7 @@ class OAuthConnectTarget:
     requester_id: str | None
     connection_generation: str
     include_optional_scopes: bool = False
+    egress_flow: bool = False
 
 
 def _issue_oauth_connect_token(
@@ -91,6 +92,7 @@ def _issue_oauth_connect_token(
     worker_target: ResolvedWorkerTarget | None,
     *,
     include_optional_scopes: bool = False,
+    egress_flow: bool = False,
 ) -> str | None:
     """Create an opaque token that binds an OAuth link to one requester and target."""
     if (
@@ -118,7 +120,7 @@ def _issue_oauth_connect_token(
         runtime_paths,
         kind=_OAUTH_CONNECT_TOKEN_KIND,
         ttl_seconds=_OAUTH_CONNECT_TOKEN_TTL_SECONDS,
-        data={**payload, "include_optional_scopes": include_optional_scopes},
+        data={**payload, "include_optional_scopes": include_optional_scopes, "egress_flow": egress_flow},
     )
 
 
@@ -147,6 +149,7 @@ def _connect_target_from_payload(provider: OAuthProvider, payload: dict[str, obj
         requester_id=requester_id or None,
         connection_generation=connection_generation,
         include_optional_scopes=payload.get("include_optional_scopes") is True,
+        egress_flow=payload.get("egress_flow") is True,
     )
 
 
@@ -186,9 +189,9 @@ def oauth_public_base_url(runtime_paths: RuntimePaths, provider: OAuthProvider |
         return configured
 
     if provider is not None:
-        client_config = provider.client_config(runtime_paths)
-        if client_config is not None:
-            parsed = urlparse(client_config.redirect_uri)
+        resolution = provider.client_config_resolution(runtime_paths)
+        if resolution is not None and not resolution.platform_relayed:
+            parsed = urlparse(resolution.config.redirect_uri)
             if parsed.scheme and parsed.netloc:
                 return f"{parsed.scheme}://{parsed.netloc}"
 
@@ -241,6 +244,22 @@ def oauth_connect_url(
     include_optional_scopes: bool = False,
 ) -> str:
     """Return a browser-openable MindRoom OAuth link for one credential scope."""
+    return _oauth_connect_url(
+        provider,
+        runtime_paths,
+        worker_target=worker_target,
+        include_optional_scopes=include_optional_scopes,
+    )
+
+
+def _oauth_connect_url(
+    provider: OAuthProvider,
+    runtime_paths: RuntimePaths,
+    *,
+    worker_target: ResolvedWorkerTarget | None,
+    include_optional_scopes: bool,
+    egress_flow: bool = False,
+) -> str:
     agent_name = worker_target.routing_agent_name if worker_target is not None else None
     execution_scope = worker_target.worker_scope if worker_target is not None else None
     connect_token = _issue_oauth_connect_token(
@@ -248,6 +267,7 @@ def oauth_connect_url(
         runtime_paths,
         worker_target,
         include_optional_scopes=include_optional_scopes,
+        egress_flow=egress_flow,
     )
     return _build_oauth_authorize_url(
         provider,
@@ -345,13 +365,15 @@ def oauth_connection_required(
     retry_safe: bool = True,
     missing_capabilities: tuple[str, ...] = (),
     include_optional_scopes: bool = False,
+    egress_flow: bool = False,
 ) -> OAuthConnectionRequired:
     """Build one canonical connect or reconnect error for a credential scope."""
     if reason == OAUTH_RESET_REQUIRED_REASON:
         instruction = (
             f"{context.provider.display_name} credentials for this requester cannot be read. "
-            "Use the Tools tab of the authenticated MindRoom dashboard to reset this provider connection, "
-            "then reconnect and retry the request."
+            "If you can manage the affected connection in the Connections portal, choose Reset connection there. "
+            "If eligible, you can also use an agent-issued reset link. If authorized, reset the connection in the "
+            "Tools tab of the authenticated MindRoom dashboard. Then reconnect and retry the request."
         )
         return OAuthConnectionRequired(
             instruction,
@@ -359,11 +381,12 @@ def oauth_connection_required(
             reason=reason,
             reset_required=True,
         )
-    connect_url = oauth_connect_url(
+    connect_url = _oauth_connect_url(
         context.provider,
         context.runtime_paths,
         worker_target=context.worker_target,
         include_optional_scopes=include_optional_scopes,
+        egress_flow=egress_flow,
     )
     if reason in {OAUTH_ACCESS_REJECTED_REASON, OAUTH_REFRESH_REJECTED_REASON}:
         instruction = _build_oauth_reconnect_instruction(context.provider, connect_url, retry_safe=retry_safe)

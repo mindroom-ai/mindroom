@@ -34,7 +34,6 @@ from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_roo
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
-from tests.conftest import test_runtime_paths
 from tests.contacts.test_accept import _account, _portal, _room_lifecycle
 from tests.contacts.test_tools import (
     BOB_ROOM,
@@ -50,6 +49,7 @@ from tests.contacts.test_tools import (
     _stored,
 )
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal
 
 if TYPE_CHECKING:
@@ -1233,8 +1233,9 @@ async def test_an_agent_that_loses_contacts_withdraws_its_unanswered_request_els
     without, _ = _setup(tmp_path, contacts=False)
     left: list[str] = []
 
-    async def record_left(_client: object, room_ids: list[str], **_kwargs: object) -> None:
+    async def record_left(_client: object, room_ids: list[str], **_kwargs: object) -> set[str]:
         left.extend(room_ids)
+        return set()
 
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=[REMOTE_ROOM]))
     monkeypatch.setattr("mindroom.bot_room_lifecycle.leave_non_dm_rooms", record_left)
@@ -1316,8 +1317,9 @@ async def test_a_withdrawal_that_raises_still_lets_the_agent_leave(
     without, _ = _setup(tmp_path, contacts=False)
     left: list[str] = []
 
-    async def record_left(_client: object, room_ids: list[str], **_kwargs: object) -> None:
+    async def record_left(_client: object, room_ids: list[str], **_kwargs: object) -> set[str]:
         left.extend(room_ids)
+        return set()
 
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=[REMOTE_ROOM]))
     monkeypatch.setattr("mindroom.bot_room_lifecycle.leave_non_dm_rooms", record_left)

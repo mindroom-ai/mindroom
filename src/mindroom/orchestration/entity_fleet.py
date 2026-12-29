@@ -154,7 +154,16 @@ class EntityFleet:
         results.retryable_entities.extend(sorted(blocked))
         slots = [(name, slot) for name, slot in slots if name not in blocked]
         before_start = self._hooks.before_start
-        outcomes = await asyncio.gather(*(_start_once(name, slot, before_start) for name, slot in slots))
+        tasks = [asyncio.create_task(_start_once(name, slot, before_start)) for name, slot in slots]
+        try:
+            outcomes = await asyncio.gather(*tasks)
+        except BaseException:
+            # A cancelled gather has already asked its children to cancel; do not interrupt their cleanup.
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         for (name, slot), outcome in zip(slots, outcomes, strict=True):
             slot.disabled = outcome is None
             if outcome is None:
@@ -340,6 +349,8 @@ class EntityFleet:
         """Stop every bot for process shutdown once ``cancel_retries`` ran; the slots stay, so later cleanup still finds every bot."""
         slots = dict(self._slots)
         bots = [slot.bot for slot in slots.values()]
+        for bot in bots:
+            bot.begin_call_shutdown()
         cancellations: list[asyncio.CancelledError] = []
         quiesce_results = await run_shutdown_step(
             "source_quiesce",
@@ -428,6 +439,9 @@ class EntityFleet:
             await cancel_task(slot.retry_task)
             slot.retry_task = None
         await self._hooks.entities_changing(set(slots))
+        # The hook can abort the reload while these bots are still healthy.
+        for slot in slots.values():
+            slot.bot.begin_call_shutdown()
 
 
 async def _start_once(

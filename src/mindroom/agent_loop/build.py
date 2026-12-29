@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_loop.prompt import render_system_messages
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.agent_loop.model_loop import LoopState
     from mindroom.agent_loop.prompt import PromptSpec
     from mindroom.agent_loop.spec import AgentSpec
+    from mindroom.agent_loop.tools import ToolBatch
     from mindroom.agent_modes import AgentMode
     from mindroom.history.types import ResolvedHistorySettings
     from mindroom.hooks.registry import HookRegistry
@@ -22,8 +25,11 @@ if TYPE_CHECKING:
     from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
-    from mindroom.tool_system.skills import Skill
+    from mindroom.tool_system.skills import SkillsToolkit
     from mindroom.workers.models import WorkerSandboxConfig
+
+
+type InlineToolApproval = Callable[[str, LoopState, ToolBatch], Awaitable[ToolBatch]]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -38,28 +44,28 @@ class AgentSurface:
 
     Minimal mode's bootstrap message names the agent by ``identity`` when an authored persona replaces it, lists
     ``toolkit_names`` as its roster, points at its file memory under ``memory_root``, names the CLI command that runs
-    in a named worker when ``named_workers`` says its shell offers them, and ends with the Mind agent's
-    ``runtime_context`` and the ``minimal_instructions``; ``interactive_prompt`` and ``skills`` are context documents
+    in a named worker when ``named_worker_mode`` says its shell offers them, and ends with the Mind agent's
+    ``runtime_context`` and the ``minimal_instructions``; ``interactive_prompt`` and ``skill_toolkit`` provide context documents
     beside the role and instructions. ``output_file_policy`` saves large CLI results and their media in the agent's
     workspace.
     """
 
     mode: AgentMode
-    cli_shell: bool
-    deferred: tuple[DeferredAgentToolkit, ...]
-    context_documents: tuple[str, ...]
-    context_files: tuple[str, ...]
-    knowledge_sources: tuple[KnowledgeSourceDescription, ...]
+    cli_shell: bool = False
+    deferred: tuple[DeferredAgentToolkit, ...] = ()
+    context_documents: tuple[str, ...] = ()
+    context_files: tuple[str, ...] = ()
+    knowledge_sources: tuple[KnowledgeSourceDescription, ...] = ()
     identity: str | None = None
     subagent_context: str = ""
     toolkit_names: tuple[str, ...] = ()
     memory_root: Path | None = None
     runtime_context: str = ""
-    named_workers: bool = False
+    named_worker_mode: Literal["workspace", "scratch"] | None = None
     minimal_instructions: tuple[str, ...] = ()
     interactive_prompt: str = ""
-    skills: tuple[Skill, ...] = ()
-    output_file_policy: ToolOutputFilePolicy | None
+    skill_toolkit: SkillsToolkit | None = None
+    output_file_policy: ToolOutputFilePolicy | None = None
     worker_sandbox: WorkerSandboxConfig | None = None
 
 
@@ -91,6 +97,21 @@ class AgentBuild:
     tool_hook_registry: HookRegistry | None = None
     # The configured model name that supplied spec.model, independent of the provider's model ID.
     model_name: str | None = None
+    inline_tool_approval: InlineToolApproval | None = None
+
+    @property
+    def has_compact_context(self) -> bool:
+        """Whether this build offers the compaction tool to the model, via search or the CLI if needed.
+
+        A tool filter can remove portable search's ``call_tool`` while ``compact_context`` stays in ``model_functions``
+        as a deferred function. Its schema is hidden from the model, so without the wrapper it cannot be called.
+        """
+        if self.surface.mode == "minimal":
+            return self.surface.worker_sandbox is None and "compact_context" in self.surface.toolkit_names
+        tools, deferred = self.spec.model_functions, self.request_template.deferred_tools
+        return "compact_context" in tools and (
+            not deferred.portable or "compact_context" not in deferred.names or "call_tool" in tools
+        )
 
 
 def tool_owners_by_agent(build: AgentBuild) -> dict[tuple[str, str], str]:
@@ -105,7 +126,7 @@ def tool_owners_by_agent(build: AgentBuild) -> dict[tuple[str, str], str]:
     }
 
 
-def prompt_for_turn(build: AgentBuild, *context: str) -> tuple[Message, ...]:
+def prompt_for_turn(build: AgentBuild, *context: str, meter_instructions: str | None = None) -> tuple[Message, ...]:
     """Render the system messages of one turn: the build's prompt with the turn's context blocks appended in order.
 
     The blocks join the turn part, so the stable part stays the build's own. Each block follows the context so far
@@ -114,7 +135,8 @@ def prompt_for_turn(build: AgentBuild, *context: str) -> tuple[Message, ...]:
     turn_context = build.prompt.turn_context
     for block in context:
         turn_context = appended_context(turn_context, block)
-    return render_system_messages(replace(build.prompt, turn_context=turn_context))
+    prompt = replace(build.prompt, turn_context=turn_context, meter_instructions=meter_instructions)
+    return render_system_messages(prompt)
 
 
 def appended_context[Context: (str, str | None)](existing: Context, block: str) -> Context:
@@ -131,6 +153,7 @@ def appended_context[Context: (str, str | None)](existing: Context, block: str) 
 __all__ = [
     "AgentBuild",
     "AgentSurface",
+    "InlineToolApproval",
     "appended_context",
     "prompt_for_turn",
     "tool_owners_by_agent",

@@ -37,8 +37,8 @@ from mindroom.embeddings.health_state import (
     reset_embedder_health_generation,
 )
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.knowledge_test_support import run_refresh_child_in_process
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -227,6 +227,15 @@ def test_non_openai_provider_is_never_in_use() -> None:
 def test_mem0_backend_uses_embedder() -> None:
     """The mem0 backend always embeds."""
     assert embedder_in_use(_config(memory={"backend": "mem0"}))
+
+
+def test_plugin_backend_only_embeds_for_independent_consumers(tmp_path: Path) -> None:
+    """File search preferences do not turn a plugin into a core embedder consumer."""
+    memory = {"backend": "plugin:notes", "search": {"mode": "semantic"}}
+    assert not embedder_in_use(_config(memory=memory))
+    assert embedder_in_use(
+        _config(memory=memory, knowledge_bases={"docs": {"mode": "semantic", "path": str(tmp_path)}}),
+    )
 
 
 def test_file_backend_keyword_mode_does_not_use_embedder() -> None:

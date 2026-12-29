@@ -20,6 +20,7 @@ from mindroom.config.main import (
 )
 from mindroom.config.runtime import load_config_or_user_error, validate_config_with_runtime
 from mindroom.config.schema_hints import redaction_marker_location
+from mindroom.database_runtime import pending_database_restart
 from mindroom.event_journal.opening import describe_in_force_event_journal, pending_event_journal_restart
 from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTED
@@ -356,8 +357,8 @@ async def apply_config_change(
         except (ValidationError, ConfigRuntimeValidationError) as ve:
             return format_invalid_config_message(ve, footer=_CONFIG_CHANGE_REJECTED_MESSAGE)
 
-        # Startup-pinned settings (the shared event journal store, background tool jobs) keep their in-force
-        # value until restart; saying the change affects new interactions would be untrue for them.
+        # Startup-pinned settings keep their in-force value until restart; saying the change affects new
+        # interactions would be untrue for them.
         restart_notices = []
         if pending_background_tool_jobs_restart(commit.config, runtime_paths):
             restart_notices.append("⚠️ Background tool jobs keep their startup setting until MindRoom restarts.")
@@ -366,6 +367,8 @@ async def apply_config_change(
             restart_notices.append(
                 f"⚠️ The event journal in force is still {in_force_journal}; the new value applies after MindRoom restarts.",
             )
+        if pending_database_restart(commit.config, runtime_paths):
+            restart_notices.append("⚠️ Session storage and workflow run database changes apply after MindRoom restarts.")
         if restart_notices:
             return f"✅ **Configuration updated successfully!**\n\nChanges saved to {path}.\n\n" + "\n\n".join(
                 restart_notices,

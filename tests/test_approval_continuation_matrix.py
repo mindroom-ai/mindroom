@@ -52,11 +52,12 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import message_origin, unwrap_extracted_collaborator
 from tests.contacts.test_store import _record as _contact_record
 from tests.identity_helpers import persist_entity_accounts
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -138,6 +139,7 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
         error_info: Mapping[str, Any] | None = None,
         turn_restrictions: TurnRestrictions | None = None,
         silent_schedule: Mapping[str, str] | None = None,
+        unapproved: Mapping[tuple[str, str], str] | None = None,
     ) -> bool:
         observer.notes.append((note, text if note is NoteKind.ERROR else None))
         return await write_note(
@@ -151,6 +153,7 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
             error_info=error_info,
             turn_restrictions=turn_restrictions,
             silent_schedule=silent_schedule,
+            unapproved=unapproved,
         )
 
     with (
@@ -1183,7 +1186,6 @@ def _recovery(bot: AgentBot, observer: _Observer, *, recover_final: AsyncMock) -
             deliver_unavailable_notice=notice,
             journal_provider=lambda: bot._journal_store,
             recover_unavailable_final=recover_final,
-            cancel_delegations=AsyncMock(),
             manager=MagicMock(expire_continuation_cards=observer.expire),
         ),
         notice,

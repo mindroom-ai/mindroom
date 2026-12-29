@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -12,15 +13,16 @@ import socket
 import stat
 import sys
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
+    from contextlib import AbstractContextManager
 
     from playwright.async_api import CDPSession, Frame
 
@@ -28,9 +30,11 @@ if TYPE_CHECKING:
 
 import httpx
 import pytest
+from playwright._impl.connection import Connection
+from playwright._impl.transport import PipeTransport
+from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-from playwright.async_api import async_playwright
 
 from mindroom.browser import page_act, page_act_schema, page_forms, page_snapshot
 from mindroom.browser import page_controller as pc
@@ -44,6 +48,8 @@ from mindroom.browser.fetch_guard import (
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
 from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message, give_chromium_a_short_tmpdir
 from mindroom.desktop.browser_contract import (
+    MAX_RESULT_CHARS,
+    MAX_RESULT_JSON_BYTES,
     STABLE_BROWSER_CONTROL_ACTIONS,
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
@@ -55,12 +61,20 @@ from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser, build_desktop_browser_provider
 from mindroom.desktop.local_browser_runtime import (
+    CDPTabProvenance,
     local_browser_runtime_available,
     resolve_local_cdp_ws_url,
     start_local_playwright,
 )
 from mindroom.desktop.native_config import NativeBrowserConfig
 from mindroom.server_fetch_url import ServerFetchUrlError
+from scripts.testing.pytest_probe import ignore_harness_spawns
+from tests.support.playwright_browser import (
+    SharedChromium,
+    playwright_driver_only,  # noqa: F401 - pytest fixture
+)
+
+pytestmark = pytest.mark.usefixtures("playwright_driver_only")
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-png-bytes"
 PDF_BYTES = b"%PDF-1.4\nfake-pdf\n%%EOF"
@@ -137,6 +151,9 @@ class _FakePage:
         self.goto_error: Exception | None = None
         self.pdf_bytes = PDF_BYTES
         self.context: _FakeContext | None = None
+        self.main_frame = self
+        self.frames = [self]
+        self.init_scripts: list[str] = []
 
     def on(self, event: str, handler: Any) -> None:  # noqa: ANN401
         self._listeners.setdefault(event, []).append(handler)
@@ -162,6 +179,9 @@ class _FakePage:
 
     async def route_web_socket(self, pattern: Any, handler: Any) -> None:  # noqa: ANN401
         self.ws_routes.append((pattern, handler))
+
+    async def add_init_script(self, script: str) -> None:
+        self.init_scripts.append(script)
 
     async def opener(self) -> _FakePage | None:
         return self._opener_page
@@ -259,6 +279,13 @@ class _FakeContext:
     async def route(self, pattern: str, handler: Any) -> None:  # noqa: ANN401
         self.routes.append((pattern, handler))
 
+    async def new_cdp_session(self, _page: _FakePage) -> Any:  # noqa: ANN401
+        return SimpleNamespace(
+            send=AsyncMock(return_value={"targetInfo": {"targetId": str(id(_page))}, "result": {"value": True}}),
+            detach=AsyncMock(),
+            on=Mock(),
+        )
+
     async def new_page(self) -> _FakePage:
         page = _FakePage()
         page.context = self
@@ -293,6 +320,9 @@ class _FakeBrowser:
 
     def is_connected(self) -> bool:
         return self.connected
+
+    async def new_browser_cdp_session(self) -> SimpleNamespace:
+        return SimpleNamespace(send=AsyncMock(), detach=AsyncMock(), on=Mock())
 
     async def new_context(self) -> _FakeContext:
         ctx = _FakeContext()
@@ -609,28 +639,6 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     owned_ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
     owned_ws_route.connect_to_server.assert_not_called()
 
-    # Popups opened by a bridge-owned tab inherit ownership, dialog handling, and private-network HTTP + WS guards.
-    popup_page = _FakePage(url="https://example.com/popup", title_text="Popup", opener_page=owned_page)
-    context.add_external_page(popup_page)
-    await asyncio.gather(*provider._background_tasks)
-    assert popup_page in provider.owned_pages
-    assert len(popup_page.routes) == 1
-    assert len(popup_page.ws_routes) == 1
-    popup_route = SimpleNamespace(
-        request=SimpleNamespace(url="http://127.0.0.1:8080/internal"),
-        abort=AsyncMock(),
-        continue_=AsyncMock(),
-    )
-    await popup_page.routes[0][1](popup_route)
-    popup_route.abort.assert_awaited_once_with("blockedbyclient")
-    popup_ws_route = SimpleNamespace(
-        url="ws://127.0.0.1:8080/popup-secret",
-        close=AsyncMock(),
-        connect_to_server=Mock(),
-    )
-    await popup_page.ws_routes[0][1](popup_ws_route)
-    popup_ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
-    popup_ws_route.connect_to_server.assert_not_called()
     owned_dialog = SimpleNamespace(
         type="alert",
         message="Owned alert",
@@ -772,6 +780,46 @@ async def test_closed_tab_fails_closed_without_touching_neighbor_tabs(
     assert act_b.payload["targetId"] == id_b
     assert ("click", "#submit", {}) in page_b.actions
     await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture", ["ai", "aria", "observation"])
+async def test_snapshot_json_byte_clipping_invalidates_diff_baseline(tmp_path: Path, capture: str) -> None:
+    """JSON-escaped rows can exceed the transport budget well before the character limit."""
+    page = _FakePage()
+    page.snapshot_rows = [{"selector": f"#button-{i}", "role": "button", "name": "界" * 100} for i in range(50)]
+    provider = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    provider._context = _FakeContext([page])
+    await provider.sync_contexts()
+    [target_id] = provider.registry.tabs
+    fmt = "aria" if capture == "aria" else "ai"
+    field = "elements" if fmt == "aria" else "snapshot"
+    full = await page_snapshot.capture_snapshot(
+        page_snapshot.BrowserTabState(target_id, page),
+        snapshot_format=fmt,
+        max_chars=MAX_RESULT_CHARS,
+    )
+    assert full["count"] == 50
+    assert len(json.dumps(full[field], ensure_ascii=False)) < MAX_RESULT_CHARS
+    assert len(json.dumps(full[field])) > MAX_RESULT_JSON_BYTES
+
+    snapshot_params = {"targetId": target_id, "snapshotFormat": fmt, "diff": True}
+    try:
+        if capture == "observation":
+            reply = await provider.execute(
+                "act",
+                {"targetId": target_id, "request": {"kind": "wait", "timeMs": 1}, "observation": "snapshot"},
+            )
+            assert reply.payload["snapshotWarning"] == full["warning"]
+        else:
+            reply = await provider.execute("snapshot", snapshot_params)
+            assert reply.payload["warning"] == full["warning"]
+        assert reply.payload[field] != full[field]
+        assert len(json.dumps(reply.payload[field], separators=(",", ":"))) <= MAX_RESULT_JSON_BYTES
+        following = await provider.execute("snapshot", snapshot_params)
+        assert following.payload["diff"] is False
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio
@@ -1059,14 +1107,13 @@ async def test_pdf_errors_are_definite(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale", [False, True], ids=["partial", "stale-ref"])
-async def test_failed_batch_requires_next_full_snapshot_on_its_tab(
+@pytest.mark.parametrize("failure", ["partial-batch", "stale-batch", "stale-click"])
+async def test_failed_act_requires_next_full_snapshot_on_its_tab(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    *,
-    stale: bool,
+    failure: str,
 ) -> None:
-    """A failed batch may refresh internal refs, not the caller's baseline or another tab's."""
+    """A failed action may refresh internal refs, not the caller's baseline or another tab's."""
     page, other = _FakePage(), _FakePage()
     provider = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
     provider._context = _FakeContext([page, other])
@@ -1084,16 +1131,14 @@ async def test_failed_batch_requires_next_full_snapshot_on_its_tab(
     try:
         await snapshot(target_id)
         await snapshot(other_id)
-        params = {
-            "targetId": target_id,
-            "request": {
-                "kind": "batch",
-                "steps": [
-                    {"kind": "click", "ref": "e999" if stale else "e1"},
-                    {"kind": "wait", "text": "Ready"},
-                ],
-            },
-        }
+        stale = failure != "partial-batch"
+        click_step = {"kind": "click", "ref": "e999" if stale else "e1"}
+        request = (
+            click_step
+            if failure == "stale-click"
+            else {"kind": "batch", "steps": [click_step, {"kind": "wait", "text": "Ready"}]}
+        )
+        params = {"targetId": target_id, "request": request}
         if stale:
             page.snapshot_rows[0].update(selector="#replacement", name="Replacement")
             guard = BrowserInputGuard(lambda: None, lambda: False, lambda _: None)
@@ -1684,7 +1729,13 @@ def test_cdp_validation_and_provider_factory(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="cdp_url"):
         _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path)
 
-    ext = build_desktop_browser_provider(NativeBrowserConfig(enabled=True), output_dir=tmp_path)
+    with pytest.raises(ValueError, match="extension_hub"):
+        build_desktop_browser_provider(NativeBrowserConfig(enabled=True), output_dir=tmp_path)
+    ext = build_desktop_browser_provider(
+        NativeBrowserConfig(enabled=True),
+        output_dir=tmp_path,
+        extension_hub=BrowserExtensionHub(),
+    )
     assert isinstance(ext, _LocalPlaywrightDesktopBrowser)
     assert browser_provider_capabilities(ext)["stable_targeting"] is True
     assert browser_provider_capabilities(ext)["mode"] == "extension"
@@ -1950,6 +2001,11 @@ async def test_fetch_guard_permissive_mode_blocks_metadata_and_link_local(
     await permissive_cdp.close()
 
 
+def _chromium_keychain_args() -> tuple[str, ...]:
+    # The test HOME has no login keychain. Playwright adds this flag on its own launches.
+    return ("--use-mock-keychain",) if sys.platform == "darwin" else ()
+
+
 async def _wait_for_cdp_port(
     proc: asyncio.subprocess.Process,
     profile_dir: Path,
@@ -2080,11 +2136,7 @@ def _make_loopback_http_ws_handler(
 
 
 async def _open_guarded_cdp_page(provider: _LocalPlaywrightDesktopBrowser, html: str) -> Any:  # noqa: ANN401
-    await provider.execute("start", {})
-    context = await provider._primary_context()
-    page = await context.new_page()
-    provider.owned_pages.add(page)
-    await provider._install_page_route(page)
+    page = (await provider.open_tab(focus=True)).page
     await page.set_content(html)
     return page
 
@@ -2103,6 +2155,14 @@ async def _probe_page_fetch(page: Any, url: str) -> str:  # noqa: ANN401
     )
     assert isinstance(result, str)
     return result
+
+
+def _ignore_external_chromium_spawn(chromium: str) -> AbstractContextManager[None]:
+    # An explicit executable override may resolve to a checkout-owned wrapper that TIA cannot trace.
+    executable = shutil.which(chromium)
+    if executable is None or Path(executable).resolve().is_relative_to(Path(__file__).resolve().parents[1]):
+        return nullcontext()
+    return ignore_harness_spawns()
 
 
 @pytest.mark.asyncio
@@ -2146,7 +2206,7 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
     tcp_server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
     try:
         local_port = tcp_server.sockets[0].getsockname()[1]
-        with cdp_stderr_path.open("wb") as stderr_file:
+        with cdp_stderr_path.open("wb") as stderr_file, _ignore_external_chromium_spawn(chromium):
             proc = await asyncio.create_subprocess_exec(
                 chromium,
                 "--remote-debugging-port=0",
@@ -2159,6 +2219,7 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
                 "--disable-extensions",
                 "--disable-sync",
                 "--disable-dev-shm-usage",
+                *_chromium_keychain_args(),
                 f"--user-data-dir={cdp_profile}",
                 "about:blank",
                 stdout=asyncio.subprocess.DEVNULL,
@@ -2270,85 +2331,87 @@ async def test_profile_mode_stale_playwright_cache_falls_back_to_cached_or_syste
 
 
 @pytest.mark.asyncio
-async def test_open_background_page_uses_cdp_background_create_target_and_ignores_benign_focus_errors(
+async def test_open_background_page_uses_cdp_background_create_target_and_ignores_benign_focus_errors(  # noqa: PLR0915 - one shared target fixture
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """open_background_page creates background tabs via Target.createTarget, falls back cleanly, and open(focus=True) ignores benign activate errors."""
-    from contextlib import asynccontextmanager  # noqa: PLC0415
+    """Background Open checks the exact created target without stealing focus or replaying creation."""
+    existing, background, unrelated = _FakePage(url="https://example.com/"), _FakePage(), _FakePage()
+    emitted = background
+    target_id = "created-target"
+    browser_cdp = SimpleNamespace(send=AsyncMock(return_value={"targetId": target_id}), detach=AsyncMock(), on=Mock())
+    browser_context = {"browserContextId": "ctx-123"}
+    existing_cdp = SimpleNamespace(
+        send=AsyncMock(return_value={"targetInfo": {"targetId": "existing-target", **browser_context}}),
+        detach=AsyncMock(),
+        on=Mock(),
+    )
+    emitted_cdp = SimpleNamespace(send=AsyncMock(), detach=AsyncMock(), on=Mock())
+    emitted_cdp.send.return_value = {"targetInfo": {"targetId": target_id}}
 
-    page1 = _FakePage(url="https://example.com/")
-    bg_page = _FakePage(url="about:blank")
-    sent_browser_cdp: list[tuple[str, dict[str, Any] | None]] = []
-    sent_page_cdp: list[tuple[str, dict[str, Any] | None]] = []
-    browser_cdp_detached = [False]
-    page_cdp_detached = [False]
+    @asynccontextmanager
+    async def expect_page(event: str, **_kwargs: object) -> AsyncIterator[SimpleNamespace]:
+        assert event == "page"
+        context.add_external_page(emitted)
+        ready = asyncio.get_running_loop().create_future()
+        ready.set_result(emitted)
+        yield SimpleNamespace(value=ready)
 
-    class _FakeBrowserCDP:
-        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-            sent_browser_cdp.append((method, params))
-            return {"targetId": "bg-target-1"}
-
-        async def detach(self) -> None:
-            browser_cdp_detached[0] = True
-
-    class _FakePageCDP:
-        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-            sent_page_cdp.append((method, params))
-            return {"targetInfo": {"browserContextId": "ctx-123"}}
-
-        async def detach(self) -> None:
-            page_cdp_detached[0] = True
-
-    class _EventInfo:
-        def __init__(self, page: _FakePage) -> None:
-            self._page = page
-
-        @property
-        async def value(self) -> _FakePage:
-            return self._page
-
-    class _BGContext(_FakeContext):
-        def __init__(self, pages: list[_FakePage]) -> None:
-            super().__init__(pages)
-            self.browser = SimpleNamespace(new_browser_cdp_session=AsyncMock(return_value=_FakeBrowserCDP()))
-
-        async def new_cdp_session(self, _page: _FakePage) -> _FakePageCDP:
-            return _FakePageCDP()
-
-        @asynccontextmanager
-        async def expect_event(self, event: str, **_kwargs: object) -> Any:  # noqa: ANN401
-            assert event == "page"
-            self.pages.append(bg_page)
-            yield _EventInfo(bg_page)
-
-    context = _BGContext([page1])
+    context = _FakeContext([existing])
+    context.browser = _FakeBrowser([context])
+    new_page = AsyncMock(wraps=context.new_page)
+    monkeypatch.setattr(context, "new_page", new_page)
+    monkeypatch.setattr(context, "expect_event", expect_page, raising=False)
+    monkeypatch.setattr(context.browser, "new_browser_cdp_session", AsyncMock(return_value=browser_cdp))
+    monkeypatch.setattr(
+        context,
+        "new_cdp_session",
+        AsyncMock(side_effect=lambda page: existing_cdp if page is existing else emitted_cdp),
+    )
     manager = _FakePlaywrightManager(profile_context=context)
     monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
     _install_public_url_validator(monkeypatch)
     provider = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, headless=True)
+    create = call("Target.createTarget", {"url": "about:blank", "background": True, **browser_context})
 
-    # 1. Default open (focus=False) opens via CDP Target.createTarget(background=True) without calling context.new_page().
-    opened = await provider.execute("open", {"targetUrl": "https://example.org/two", "observation": "none"})
-    assert opened.payload["url"] == "https://example.org/two"
-    assert sent_page_cdp == [("Target.getTargetInfo", None)]
-    assert sent_browser_cdp == [
-        ("Target.createTarget", {"url": "about:blank", "background": True, "browserContextId": "ctx-123"}),
-    ]
-    assert browser_cdp_detached[0] is True
-    assert page_cdp_detached[0] is True
-    assert ("bring_to_front",) not in bg_page.actions
+    try:
+        opened = await provider.execute("open", {"targetUrl": "https://example.org/two", "observation": "none"})
+        assert opened.payload["url"] == "https://example.org/two"
+        existing_cdp.send.assert_awaited_once_with("Target.getTargetInfo")
+        assert browser_cdp.send.await_args_list == [create]
+        for session in (browser_cdp, existing_cdp):
+            session.detach.assert_awaited_once()
+        assert ("bring_to_front",) not in background.actions
+        new_page.assert_not_awaited()
 
-    # 2. Explicit focus=True does NOT fail open when activate_tab raises a benign error.
-    monkeypatch.setattr(provider, "activate_tab", AsyncMock(side_effect=RuntimeError("window minimized")))
-    fg = await provider.execute(
-        "open",
-        {"targetUrl": "https://example.org/three", "focus": True, "observation": "none"},
-    )
-    assert fg.payload["url"] == "https://example.org/three"
-    assert fg.payload["status"] == "ok"
+        # An unrelated Page event must not be mistaken for the target Chrome said it created.
+        browser_cdp.send.reset_mock()
+        browser_cdp.send.return_value = {"targetId": "other-created-target"}
+        emitted = unrelated
+        emitted_cdp.send.return_value = {"targetInfo": {"targetId": "unrelated-target"}}
+        cdp = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="http://localhost:9222")
+        with pytest.raises(PlaywrightActionOutcomeUnknownError, match="not the Chromium target"):
+            await cdp._open_background_page(context, Mock())
+        assert browser_cdp.send.await_args_list == [
+            create,
+            call("Target.closeTarget", {"targetId": "other-created-target"}),
+        ]
+        new_page.assert_not_awaited()
+        assert context.pages == [existing, background, unrelated]
+        assert unrelated.actions == []
 
-    await provider.close()
+        # Foreground Open still succeeds when activation fails because the window is minimized.
+        activate = AsyncMock(side_effect=RuntimeError("window minimized"))
+        monkeypatch.setattr(provider, "activate_tab", activate)
+        fg = await provider.execute(
+            "open",
+            {"targetUrl": "https://example.org/three", "focus": True, "observation": "none"},
+        )
+        assert fg.payload["url"] == "https://example.org/three"
+        assert fg.payload["status"] == "ok"
+        activate.assert_awaited_once()
+    finally:
+        await provider.close()
 
 
 def _make_html_handler(routes: dict[str, str] | None = None) -> Any:  # noqa: ANN401 - asyncio server callback
@@ -2408,7 +2471,7 @@ async def _launch_cdp_chromium(
     give_chromium_a_short_tmpdir(launch_kwargs)
     proc = None
     try:
-        with cdp_stderr_path.open("wb") as stderr_file:
+        with cdp_stderr_path.open("wb") as stderr_file, _ignore_external_chromium_spawn(chromium):
             proc = await asyncio.create_subprocess_exec(
                 chromium,
                 "--remote-debugging-port=0",
@@ -2417,6 +2480,11 @@ async def _launch_cdp_chromium(
                 "--disable-gpu",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-dev-shm-usage",
+                *_chromium_keychain_args(),
                 *extra_args,
                 f"--user-data-dir={cdp_profile}",
                 initial_url,
@@ -2429,6 +2497,25 @@ async def _launch_cdp_chromium(
     finally:
         if proc is not None:
             await _stop_cdp_chromium(proc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("platform", "expect_mock_keychain"), [("darwin", True), ("linux", False)])
+async def test_external_chromium_uses_mock_keychain_only_on_macos(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    platform: str,
+    expect_mock_keychain: bool,
+) -> None:
+    """Chromium launched outside Playwright must not need the login keychain under pytest's fake HOME."""
+    monkeypatch.setenv("MINDROOM_TEST_BROWSER_EXECUTABLE", "chromium")
+    monkeypatch.setattr(sys, "platform", platform)
+    spawn = AsyncMock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(sys.modules[__name__], "_wait_for_cdp_port", AsyncMock(return_value=9222))
+
+    async with _launch_cdp_chromium(tmp_path, "about:blank", name="keychain"):
+        assert ("--use-mock-keychain" in spawn.call_args.args) == expect_mock_keychain
 
 
 @asynccontextmanager
@@ -2839,16 +2926,21 @@ def _install_fake_extension_page_identity(
             send=AsyncMock(
                 return_value={
                     "targetInfo": {"targetId": str(context.pages.index(page) + 1)},
-                    "mindroomAttachmentId": "fixture-session",
+                    "mindroomAttachmentId": f"fixture-session-{id(page)}",
+                    "result": {"value": True},
                 },
             ),
             detach=AsyncMock(),
+            on=Mock(),
         )
 
-    monkeypatch.setattr(context, "new_cdp_session", new_cdp_session, raising=False)
+    monkeypatch.setattr(context, "new_cdp_session", new_cdp_session)
     relay.peer.instance_id = "fixture-instance"
     relay.tab_for_page_identity = lambda target, _: int(target)
     relay.tab_ownership = lambda _tab: owned
+    relay.tab_has_opener = lambda _tab: False
+    relay.tab_created_here = lambda _tab: True
+    relay.has_announced_page = lambda _tab: False
     if not hasattr(relay, "list_tabs"):
         relay.list_tabs = AsyncMock(return_value=[])
     return new_cdp_session
@@ -2861,18 +2953,247 @@ def _install_fake_extension_start(
     *,
     timeout: float = 90,
 ) -> tuple[_LocalPlaywrightDesktopBrowser, SimpleNamespace]:
-    provider = _LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, call_timeout_seconds=timeout)
+    hub = Mock(spec=BrowserExtensionHub, active_peer=None)
+    provider = _LocalPlaywrightDesktopBrowser(
+        mode="extension",
+        output_dir=tmp_path,
+        call_timeout_seconds=timeout,
+        extension_hub=hub,
+    )
     extension = provider._extension
     assert extension is not None
     relay = SimpleNamespace(peer=SimpleNamespace(connected=True), stop=AsyncMock(return_value=frozenset()))
     _install_fake_extension_page_identity(monkeypatch, context, relay)
 
     async def start_relay(**_kwargs: object) -> str:
+        hub.active_peer = relay.peer
         extension.relay = relay
         return "ws://fixture.invalid"
 
     monkeypatch.setattr(extension, "start_relay", start_relay)
     return provider, relay
+
+
+@pytest.mark.asyncio
+async def test_owned_popup_is_hidden_while_unclassified_and_after_failed_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catalogue and direct readers cannot expose a pending or refused popup."""
+    context = _FakeContext()
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="http://localhost:9222")
+    provider._browser = _FakeBrowser([context])
+    popup = _FakePage(url="https://example.com/refused-popup", title_text="Refused popup")
+    opener_pending, classify = asyncio.Event(), asyncio.Event()
+    readers_at_gate = asyncio.Queue[page_snapshot.BrowserTabState]()
+    ensure_admitted = provider.ensure_tab_admitted
+
+    async def lookup_opener() -> _FakePage:
+        opener_pending.set()
+        await classify.wait()
+        return owned.page
+
+    async def record_reader(tab: page_snapshot.BrowserTabState) -> None:
+        readers_at_gate.put_nowait(tab)
+        await ensure_admitted(tab)
+
+    async def denied(action: str) -> None:
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute(action, {"targetId": popup_tab.target_id})
+
+    close = AsyncMock(side_effect=RuntimeError("Browser would not close the popup"))
+    opener = AsyncMock(side_effect=lookup_opener)
+    monkeypatch.setattr(popup, "opener", opener)
+    monkeypatch.setattr(popup, "close", close)
+    try:
+        owned = await provider.open_tab(focus=True)
+        monkeypatch.setattr(provider, "ensure_tab_admitted", record_reader)
+        context.add_external_page(popup)
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            await opener_pending.wait()
+            popup_tab = next(tab for tab in provider.registry.tabs.values() if tab.page is popup)
+            popup.emit("console", SimpleNamespace(type="log", location={}, text="Do not disclose"))
+            readers = [group.create_task(denied(action)) for action in ("snapshot", "screenshot")]
+            for _ in readers:
+                assert await readers_at_gate.get() is popup_tab
+            assert all(not reader.done() for reader in readers)
+            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            assert [tab["targetId"] for tab in tabs] == [owned.target_id]
+            assert (await provider.execute("console", {})).payload["entries"] == []
+            classify.set()
+
+        assert popup in context.pages
+        assert not popup.is_closed()
+        await provider.sync_contexts()
+        await denied("snapshot")
+        tabs = (await provider.execute("tabs", {})).payload["tabs"]
+        assert [tab["targetId"] for tab in tabs] == [owned.target_id]
+        close.assert_awaited_once()
+        opener.assert_awaited_once()
+        assert popup.actions == []
+    finally:
+        classify.set()
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_opener_lookup_never_admits_a_user_tab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed classification stays unavailable rather than being treated as an absent opener."""
+    page = _FakePage(url="https://example.com/unclassified")
+    monkeypatch.setattr(page, "opener", AsyncMock(side_effect=RuntimeError("opener lookup failed")))
+    context = _FakeContext([page])
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="http://localhost:9222")
+    provider._browser = _FakeBrowser([context])
+    try:
+        assert (await provider.execute("start", {})).payload["tabs"] == []
+        [target_id] = provider.registry.tabs
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("snapshot", {"targetId": target_id})
+        page.opener.assert_awaited_once()
+        assert not page.is_closed()
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_stalled_cdp_identification_does_not_hide_another_tab(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Each tab gets its own identity proof budget at startup."""
+    stalled, healthy = _FakePage(url="https://example.org/stalled"), _FakePage(url="https://example.org/healthy")
+    identify = CDPTabProvenance.identify
+
+    async def identify_one(tracker: CDPTabProvenance, page: _FakePage) -> str:
+        if page is stalled:
+            await asyncio.Future()
+        return await identify(tracker, page)
+
+    monkeypatch.setattr(CDPTabProvenance, "identify", identify_one)
+    monkeypatch.setattr("mindroom.desktop.local_browser._PAGE_ADMISSION_TIMEOUT_SECONDS", 0.1)
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="ws://127.0.0.1:9222")
+    provider._browser = _FakeBrowser([_FakeContext([stalled, healthy])])
+    try:
+        for _ in range(2):
+            [entry] = (await provider.execute("tabs", {})).payload["tabs"]
+            assert entry["url"] == healthy.url
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_cdp_navigation_rejects_redirect_during_settle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit navigation checks where the page settles, not only where goto returns."""
+    page = _FakePage(url="https://example.org/user")
+    requested = "https://93.184.216.34/next"
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="ws://127.0.0.1:9222")
+    provider._browser = _FakeBrowser([_FakeContext([page])])
+
+    @asynccontextmanager
+    async def settle_with_redirect(_page: _FakePage, **_kwargs: object) -> AsyncIterator[None]:
+        yield
+        assert page.url == requested
+        page.url = "http://127.0.0.1/private-landing"
+
+    monkeypatch.setattr(pc, "browser_settle_scope", settle_with_redirect)
+    try:
+        [entry] = (await provider.execute("tabs", {})).payload["tabs"]
+        with pytest.raises(PlaywrightBrowserError, match="redirected to a destination blocked"):
+            await provider.execute("navigate", {"targetId": entry["targetId"], "targetUrl": requested})
+        assert page.url == "about:blank"
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [False, True], ids=["aborted", "driver-timeout"])
+async def test_cdp_pre_commit_navigation_failure_distinguishes_abort_from_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    timed_out: bool,
+) -> None:
+    """A driver deadline, unlike a confirmed abort, leaves an already-dispatched load unresolved."""
+    page = _FakePage(url="http://127.0.0.1/private")
+    provider = _LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="ws://127.0.0.1:9222")
+    provider._browser = _FakeBrowser([_FakeContext([page])])
+    failure = PlaywrightTimeoutError("Timeout 30000ms exceeded.") if timed_out else PlaywrightError("net::ERR_ABORTED")
+    goto = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(page, "goto", goto)
+    try:
+        [entry] = (await provider.execute("tabs", {})).payload["tabs"]
+        requested = "https://93.184.216.34/next"
+        with pytest.raises(PlaywrightActionOutcomeUnknownError):
+            await provider.execute("navigate", {"targetId": entry["targetId"], "targetUrl": requested, "settleMs": 0})
+        goto.assert_awaited_once_with(requested, wait_until="domcontentloaded", timeout=30_000)
+        if timed_out:
+            # Chrome can commit after Playwright gives up waiting for it.
+            page.url = "http://127.0.0.1/late-commit"
+            with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+                await provider.execute("snapshot", {"targetId": entry["targetId"]})
+            tabs = await provider.execute("tabs", {})
+            assert tabs.payload["tabs"] == []
+            assert not tabs.authoritative_empty_tabs
+            assert not page.is_closed()
+        else:
+            assert (await provider.execute("tabs", {})).payload["tabs"] == [entry]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_extension_failed_redirect_blanking_stays_hidden_after_rebind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed blanking quarantines the Chrome tab, not just its former Page attachment."""
+    _install_public_url_validator(monkeypatch)
+    page = _FakePage(url="https://example.com/")
+    context = _FakeContext([page])
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    provider, relay = _install_fake_extension_start(monkeypatch, tmp_path, context)
+    relay.tab_ownership = lambda _tab: False
+    relay.tab_created_here = lambda _tab: False
+    relay.list_tabs.return_value = [{"tabId": 1, "attachable": True, "agentCreated": False}]
+    extension = provider._extension
+    assert extension is not None
+    requested_url = "https://example.com/redirect"
+    blocked_url = "http://127.0.0.1/private-landing"
+
+    async def redirect(url: str, **_kwargs: object) -> None:
+        if url == "about:blank":
+            msg = "Could not blank the private document"
+            raise RuntimeError(msg)
+        page.url = blocked_url
+
+    goto = AsyncMock(side_effect=redirect)
+    monkeypatch.setattr(page, "goto", goto)
+    try:
+        await provider.execute("start", {})
+        [target_id] = provider.registry.tabs
+        with pytest.raises(PlaywrightBrowserError, match=r"^Navigation was redirected to a destination blocked"):
+            await provider.execute("navigate", {"targetId": target_id, "targetUrl": requested_url, "settleMs": 0})
+        assert [args.args[0] for args in goto.await_args_list] == [requested_url, "about:blank"]
+        assert not page.is_closed()
+
+        extension._drop_tab(relay, 1, retire=False)
+        replacement = _FakePage(url=blocked_url)
+        replacement.context = context
+        context.pages[:] = [replacement]
+        assert await extension.bind_new_page(replacement, relay) == target_id
+        assert provider.registry.tabs[target_id].page is replacement
+        with pytest.raises(PlaywrightBrowserError, match="admission policy"):
+            await provider.execute("snapshot", {"targetId": target_id})
+        tabs = await provider.execute("tabs", {})
+        assert tabs.payload["tabs"] == []
+        assert not tabs.authoritative_empty_tabs
+        assert not replacement.is_closed()
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio
@@ -2889,6 +3210,7 @@ async def test_warm_open_waiting_for_page_proof_does_not_block_disconnect_or_tou
     old_relay = SimpleNamespace(peer=SimpleNamespace(connected=True), stop=AsyncMock(return_value=frozenset()))
     provider._browser = old_browser = _FakeBrowser([old_context])
     extension.relay = old_relay
+    monkeypatch.setattr(extension._hub, "active_peer", old_relay.peer)
     prove = _install_fake_extension_page_identity(monkeypatch, old_context, old_relay)
 
     target = await extension.bind_new_page(existing, old_relay)
@@ -2936,51 +3258,95 @@ async def test_warm_open_waiting_for_page_proof_does_not_block_disconnect_or_tou
         await provider.close()
 
 
+async def _reap_stalled_driver(transport: PipeTransport) -> None:
+    # If the test failed before the startup path reaped the driver, do it here.
+    if transport._proc.returncode is None:
+        with suppress(ProcessLookupError):
+            transport._proc.kill()
+    await asyncio.wait_for(transport.wait_until_stopped(), 3)
+    transport.on_error_future.cancel()
+    await asyncio.gather(transport.on_error_future, return_exceptions=True)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shutdown", ["cancel", "timeout"])
+@pytest.mark.parametrize("shutdown", ["cancel", "timeout", "shared-cancel"])
 async def test_cold_playwright_handshake_shutdown_reaps_driver(monkeypatch: pytest.MonkeyPatch, shutdown: str) -> None:
     """Cancel or time out a real driver while its reader and initialization are live."""
-    from playwright._impl.connection import Connection  # noqa: PLC0415
-
     manager = async_playwright()
     initializing = asyncio.get_running_loop().create_future()
+    reading = asyncio.get_running_loop().create_future()
+    run_transport = PipeTransport.run
+
+    async def read(transport: PipeTransport) -> None:
+        reading.set_result(transport)
+        await run_transport(transport)
 
     async def initialize(_connection: Connection) -> None:
         initializing.set_result(asyncio.current_task())
         await asyncio.Future()
 
     async def start() -> None:
-        async with asyncio.timeout(1 if shutdown == "timeout" else None):
-            await start_local_playwright(manager)
+        if shutdown == "shared-cancel":
+            async with AsyncExitStack() as lifetime, SharedChromium(lifetime).context("unused"):
+                pytest.fail("The shared browser was published before initialization finished.")
+        else:
+            async with asyncio.timeout(1 if shutdown == "timeout" else None):
+                await start_local_playwright(manager)
 
+    monkeypatch.setattr(PipeTransport, "run", read)
     monkeypatch.setattr(Connection, "initialize_playwright", initialize)
+    monkeypatch.setattr("tests.support.playwright_browser.async_playwright", lambda: manager)
     task = asyncio.create_task(start())
-    process = None
     try:
         init = await asyncio.wait_for(asyncio.shield(initializing), 3)
-        client = manager._client
-        transport = client._transport
+        transport = reading.result()
         process = transport._proc
         assert process.returncode is None
         assert not transport._stopped_future.done()
         assert not init.done()
-        if shutdown == "cancel":
+        if shutdown != "timeout":
             task.cancel()
-        done, _ = await asyncio.wait({task}, timeout=3)
-        assert task in done, "The handshake did not settle within its own deadline."
-        with pytest.raises(asyncio.CancelledError if shutdown == "cancel" else TimeoutError):
-            await task
+        (result,) = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+        assert isinstance(result, TimeoutError if shutdown == "timeout" else asyncio.CancelledError)
         assert process.returncode is not None
         assert transport._stopped_future.done()
-        assert client._playwright.done()
+        assert manager._client._playwright.done()
         assert init.done()
     finally:
         task.cancel()
-        if process is not None and process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-            await process.wait()
+        if reading.done():
+            await _reap_stalled_driver(reading.result())
+        if initializing.done():
+            init = initializing.result()
+            init.cancel()
+            await asyncio.gather(init, return_exceptions=True)
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_shared_chromium_closes_startup_cancelled_after_enter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancellation before the caller resumes closes a fully entered browser without waiting for teardown."""
+    closed = asyncio.Event()
+    async with AsyncExitStack() as lifetime:
+
+        async def use_browser() -> None:
+            async with SharedChromium(lifetime).context("unused"):
+                pytest.fail("The cancelled caller entered the browser context.")
+
+        @asynccontextmanager
+        async def launch(*_args: object) -> AsyncIterator[Browser]:
+            # Deliver cancellation after the startup task enters, but before the caller resumes.
+            asyncio.get_running_loop().call_soon(caller.cancel)
+            try:
+                yield Mock(spec=Browser)
+            finally:
+                closed.set()
+
+        monkeypatch.setattr("tests.support.playwright_browser._launch_chromium", launch)
+        caller = asyncio.create_task(use_browser())
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert closed.is_set()
 
 
 @pytest.mark.asyncio
@@ -3021,7 +3387,9 @@ async def test_extension_replacement_waits_only_for_same_peer_detach(
     same_peer: bool,
 ) -> None:
     """A disconnected Playwright's peer-wide cleanup must not tear down its replacement."""
-    original, replacement = (ExtensionPeer(name, Mock(is_closing=lambda: False)) for name in ("old", "new"))
+    original, replacement = (
+        ExtensionPeer(name, Mock(is_closing=lambda: False), extension_version="1.3.1") for name in ("old", "new")
+    )
     peer = original
     hub = BrowserExtensionHub()
     monkeypatch.setattr(BrowserExtensionHub, "running", property(lambda _: True))
@@ -3092,7 +3460,8 @@ async def test_extension_detach_does_not_answer_kept_tab_dialog(
     provider, relay = _install_fake_extension_start(monkeypatch, tmp_path, context)
     try:
         opener = await provider.open_tab(focus=False)
-        popup = _FakePage(opener_page=opener.page)
+        popup = _FakePage()
+        relay.tab_ownership = lambda tab_id: tab_id == 1  # A kept user tab, not an owned popup.
         dialog = Mock(
             type="prompt",
             message="Fixture prompt",

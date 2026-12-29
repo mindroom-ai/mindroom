@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Save, Wallet } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -43,12 +43,13 @@ function formatUsd(value: number): string {
   return value > 0 && value < 1 ? SMALL_USD.format(value) : USD.format(value);
 }
 const TOKENS = new Intl.NumberFormat("en-US");
+type PriceField = "input" | "output" | "cache_read" | "cache_write";
 const PRICE_FIELDS = [
   ["input", "Input"],
   ["output", "Output"],
   ["cache_read", "Cache read"],
   ["cache_write", "Cache write"],
-] as const satisfies readonly (readonly [keyof ModelPricing, string])[];
+] as const satisfies readonly (readonly [PriceField, string])[];
 
 function parseUsd(text: string): number | undefined | null {
   if (text.trim() === "") return undefined;
@@ -64,6 +65,7 @@ function UsdInput({
   onCommit,
   className,
   readOnly,
+  disabledReason,
 }: {
   label: string;
   value: number | null | undefined;
@@ -71,7 +73,9 @@ function UsdInput({
   onCommit: (value: number | undefined) => void;
   className?: string;
   readOnly?: boolean;
+  disabledReason?: string;
 }) {
+  const descriptionId = useId();
   const [text, setText] = useState(value == null ? "" : String(value));
   useEffect(() => {
     const parsed = parseUsd(text);
@@ -83,24 +87,73 @@ function UsdInput({
   }, [value]);
   const invalid = parseUsd(text) === null;
   return (
-    <Input
-      inputMode="decimal"
-      aria-label={label}
-      aria-invalid={invalid}
-      value={text}
-      placeholder={placeholder}
-      readOnly={readOnly}
-      className={cn("aria-invalid:border-destructive", className)}
-      onChange={(event) => {
-        setText(event.target.value);
-        const parsed = parseUsd(event.target.value);
-        if (parsed !== null) onCommit(parsed);
-      }}
-      // An invalid amount is never committed, so leaving the field shows the amount that will be saved.
-      onBlur={() => {
-        if (invalid) setText(value == null ? "" : String(value));
-      }}
-    />
+    <>
+      <Input
+        inputMode="decimal"
+        aria-label={label}
+        aria-invalid={invalid}
+        aria-describedby={disabledReason ? descriptionId : undefined}
+        value={text}
+        placeholder={placeholder}
+        readOnly={readOnly}
+        disabled={!!disabledReason}
+        className={cn("aria-invalid:border-destructive", className)}
+        onChange={(event) => {
+          setText(event.target.value);
+          const parsed = parseUsd(event.target.value);
+          if (parsed !== null) onCommit(parsed);
+        }}
+        // An invalid amount is never committed, so leaving the field shows the amount that will be saved.
+        onBlur={() => {
+          if (invalid) setText(value == null ? "" : String(value));
+        }}
+      />
+      {disabledReason && (
+        <p id={descriptionId} className="mt-1 text-xs text-muted-foreground">
+          {disabledReason}
+        </p>
+      )}
+    </>
+  );
+}
+
+function dashboardFallbackModels(models: Config["models"]): Config["models"] {
+  const entries = Object.entries(models);
+  if (entries.every(([, model]) => model.extra_kwargs?.connection == null))
+    return models;
+
+  // Match Codex usage identities as providers/identity.py does, not just the authored price fields.
+  const codex = entries.flatMap(([name, model]) => {
+    if (!/^(openai[-_])?codex$/i.test(model.provider.trim())) return [];
+    const id = model.id.trim().replace(/^openai-codex\//, "");
+    return [{ name, model, id: id === "gpt-5.6" ? "gpt-5.6-sol" : id }];
+  });
+  const pricedIds = new Set(
+    codex.filter(({ model }) => model.pricing != null).map(({ id }) => id),
+  );
+  const pricedNamed = codex.some(
+    ({ model, id }) =>
+      model.extra_kwargs?.connection != null && pricedIds.has(id),
+  );
+
+  const codexNames = new Set(codex.map(({ name }) => name));
+  function reachesRestrictedCodex(
+    name: string,
+    seen = new Set<string>(),
+  ): boolean {
+    if (seen.has(name)) return false;
+    seen.add(name);
+    const model = models[name];
+    return (
+      model?.extra_kwargs?.connection != null ||
+      (pricedNamed && codexNames.has(name)) ||
+      (model?.fallbacks?.some((next) => reachesRestrictedCodex(next, seen)) ??
+        false)
+    );
+  }
+
+  return Object.fromEntries(
+    entries.filter(([name]) => !reachesRestrictedCodex(name)),
   );
 }
 
@@ -125,9 +178,19 @@ function SettingsCard({
   budgets: BudgetsConfig | null;
   updateConfigValue: (path: ConfigPath, value: unknown) => void;
 }) {
-  const modelOptions = Object.keys(config.models)
+  const fallbackId = useId();
+  const hintId = `${fallbackId}-hint`;
+  const eligible = dashboardFallbackModels(config.models);
+  const options = Object.keys(eligible)
     .sort()
-    .map((name) => ({ value: name, label: name }));
+    .map((value) => ({ value, label: value }));
+  const defaultFallback = cheapestPricedModel(eligible);
+  const current = budgets?.fallback_model;
+  const retained =
+    current != null && !options.some(({ value }) => value === current)
+      ? { value: current, label: `${current} (current)`, disabled: true }
+      : undefined;
+  const limitedOptions = options.length < Object.keys(config.models).length;
   return (
     <Card>
       <CardHeader>
@@ -141,17 +204,20 @@ function SettingsCard({
       <CardContent className="space-y-4">
         {budgets == null ? (
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-sm text-muted-foreground">
-              Budgets are off, so every user can use every model.
+            <p id={hintId} className="text-sm text-muted-foreground">
+              {defaultFallback === undefined
+                ? "No eligible fallback models. Add an API model without Codex fallbacks to turn on budgets here."
+                : "Budgets are off, so every user can use every model."}
             </p>
             <Button
               type="button"
+              aria-describedby={hintId}
               onClick={() =>
                 updateConfigValue(["budgets"], {
-                  fallback_model: cheapestPricedModel(config.models),
+                  fallback_model: defaultFallback,
                 })
               }
-              disabled={Object.keys(config.models).length === 0}
+              disabled={defaultFallback === undefined}
             >
               Turn on budgets
             </Button>
@@ -173,18 +239,30 @@ function SettingsCard({
                   Leave blank to cap only users with a cap of their own.
                 </span>
               </label>
-              <div className="space-y-1.5 text-sm font-medium">
-                <span>Fallback model</span>
+              <div className="min-w-0 space-y-1.5 text-sm font-medium">
+                <label htmlFor={fallbackId}>Fallback model</label>
                 <NativeSelect
+                  id={fallbackId}
                   label="Fallback model"
+                  aria-describedby={hintId}
                   value={budgets.fallback_model}
-                  options={modelOptions}
+                  options={retained ? [retained, ...options] : options}
+                  disabled={options.length === 0}
                   onChange={(value) =>
                     updateConfigValue(["budgets", "fallback_model"], value)
                   }
                 />
-                <span className="block text-xs font-normal text-muted-foreground">
-                  Pick the cheapest model that is good enough to keep working.
+                <span
+                  id={hintId}
+                  className="block text-xs font-normal text-muted-foreground"
+                >
+                  {options.length === 0 && "No alternatives in this picker. "}
+                  {limitedOptions &&
+                    "Budget fallback chains can't use named Codex models or switch Codex connections. "}
+                  {retained && "To edit an unlisted fallback, use YAML."}
+                  {!retained &&
+                    !limitedOptions &&
+                    "Pick the cheapest model that is good enough to keep working."}
                 </span>
               </div>
             </div>
@@ -478,7 +556,7 @@ function ModelPricesCard({
 }) {
   const setPrice = (
     modelName: string,
-    field: keyof ModelPricing,
+    field: PriceField,
     value: number | undefined,
   ) => {
     const next: ModelPricing = { ...(config.models[modelName].pricing ?? {}) };
@@ -487,7 +565,8 @@ function ModelPricesCard({
     } else {
       next[field] = value;
     }
-    const empty = Object.values(next).every((price) => price == null);
+    const empty =
+      !next.tiers?.length && PRICE_FIELDS.every(([key]) => next[key] == null);
     updateConfigValue(
       ["models", modelName, "pricing"],
       empty ? undefined : next,
@@ -499,8 +578,10 @@ function ModelPricesCard({
         <CardTitle>Model prices</CardTitle>
         <CardDescription>
           USD per million tokens. Input and output prices are required for a
-          priced model; cache prices default to the input price. Models without
-          prices are free for budgets and are never swapped for the fallback.
+          priced model; cache prices default to the input price. Aliases of the
+          same model on the same provider share prices. Models without a
+          matching price don't count toward budgets and aren't swapped for the
+          fallback.
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -551,6 +632,15 @@ function ModelPricesCard({
                           value={model.pricing?.[field]}
                           placeholder={
                             field.startsWith("cache") ? "= input" : "-"
+                          }
+                          disabledReason={
+                            (field === "cache_read" ||
+                              field === "cache_write") &&
+                            model.pricing?.tiers?.some(
+                              (tier) => tier[field] == null,
+                            )
+                              ? "Set this rate for every tier in YAML first."
+                              : undefined
                           }
                           className="w-full sm:w-24"
                           onCommit={(value) =>

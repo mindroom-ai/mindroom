@@ -7,15 +7,10 @@ import time
 
 import httpx
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.worker_routing import worker_dir_name
-from mindroom.workers.backend import (
-    WorkerBackendDefaults,
-    WorkerBackendError,
-    effective_idle_status,
-    filter_and_sort_worker_handles,
-)
-from mindroom.workers.backend_kinds import WorkerBackendKind
+from mindroom.workers.backend import WorkerBackendDefaults, effective_idle_status, filter_and_sort_worker_handles
 from mindroom.workers.backends._lifecycle import (
     DEFAULT_IDLE_TIMEOUT_SECONDS,
     WorkerLifecycleState,
@@ -152,6 +147,15 @@ class StaticSandboxRunnerBackend(WorkerBackendDefaults):
             self._workers[worker_key] = lifecycle
             return self._to_handle(worker_key, lifecycle, now=timestamp)
 
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read just the requested shared-runner worker's lifecycle."""
+        timestamp = time.time() if now is None else now
+        with self._lock:
+            lifecycle = self._workers.get(worker_key)
+            if lifecycle is None:
+                return None
+            return self._to_handle(worker_key, lifecycle, now=timestamp)
+
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         """List workers seen through the shared-runner provider."""
         timestamp = time.time() if now is None else now
@@ -181,9 +185,10 @@ class StaticSandboxRunnerBackend(WorkerBackendDefaults):
         now: float | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
         """Persist one shared-runner worker failure."""
-        del startup_count, incarnation  # This backend never replaces a worker behind an in-flight request.
+        del startup_count, incarnation, stop  # This backend never stops or replaces a worker.
         timestamp = time.time() if now is None else now
         with self._lock:
             # The runner may have been replaced by one from another release, so the next call asks again.

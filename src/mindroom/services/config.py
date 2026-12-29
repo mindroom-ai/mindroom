@@ -36,10 +36,10 @@ _PACKAGE_NAME = "mindroom"
 
 @dataclass(frozen=True)
 class ServiceStatus:
-    """Status of the MindRoom user service."""
+    """Status of the MindRoom user service, with running=None when it could not be determined."""
 
     installed: bool
-    running: bool
+    running: bool | None
     pid: int | None = None
 
 
@@ -76,7 +76,7 @@ class ServiceManager(NamedTuple):
     check_uv_installed: Callable[[], tuple[bool, Path | None]]
     install_uv: Callable[[], tuple[bool, str]]
     install_runtime: Callable[[Path], bool]
-    install_service: Callable[[], InstallResult]
+    install_service: Callable[[Path, dict[str, str]], InstallResult]
     uninstall_service: Callable[[], UninstallResult]
     start_service: Callable[[], ServiceActionResult]
     stop_service: Callable[[], ServiceActionResult]

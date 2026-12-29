@@ -41,9 +41,9 @@ from mindroom.tool_system.settings import ToolConfigOverrideError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.api.test_room_triggers import ROOM_A
 from tests.api.test_room_triggers import _Harness as RoomTriggersHarness
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
 from tests.oauth_test_utils import publish_oauth_credentials
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.slack.delivery_fakes import (
     ALICE,
     APP_TOKEN,
@@ -947,6 +947,7 @@ def test_retired_slack_watch_tool_override_fails_closed(tmp_path: Path, key: str
         validate_config_with_runtime(cfg, test_runtime_paths(tmp_path))
 
 
+@pytest.mark.usefixtures("fake_plain_member_reads")
 def test_room_triggers_api_hides_slack_trigger_from_non_owners_and_shows_paused_reason(tmp_path: Path) -> None:
     """Review Focus #3: GET /api/rooms/{room_id}/triggers hides Slack triggers from non-owners and reports paused_reason."""
     h = RoomTriggersHarness(

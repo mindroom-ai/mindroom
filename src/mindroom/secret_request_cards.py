@@ -1,8 +1,8 @@
 """The card an agent's secret request posts, and the wait for the requester's answer to it.
 
 The tools that ask for a secret share this: they decide who may be asked and what the card says, then post it here
-and wait. The answer goes from MindRoom Chat to the backend route and never passes through a tool, Matrix, or the
-model.
+and wait. MindRoom Chat answers the backend over HTTPS or inline Matrix Olm, never through a room event, a tool,
+or the model.
 """
 
 from __future__ import annotations
@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from mindroom.active_runs import pause_current_active_run
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
+from mindroom.matrix.authenticated_user import MatrixDeviceAddress
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import TurnOutput
@@ -32,15 +34,16 @@ from mindroom.secret_requests import (
     secret_request_registry,
     temporary_secret_body,
 )
-from mindroom.tool_jobs.control import current_job_id, job_checkpoint
+from mindroom.tool_jobs.control import current_job_control, current_job_id, job_checkpoint
 from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_system.cli_events import cli_call_excluded_from_reply
 from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.constants import RuntimePaths
-    from mindroom.secret_requests import KeyTarget, PendingSecretRequest, SecretRequestOutcome, SecretRequestStatus
+    from mindroom.secret_requests import KeyTarget, PendingSecretRequest, SecretRequestStatus
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = [
@@ -62,8 +65,6 @@ LINK_REFUSAL = (
     "Give `url` as an `http` or `https` link with a host, no sign-in part and no spaces, at most "
     f"{_MAX_LINK_LENGTH} characters, or leave it out. No card was posted."
 )
-# How long a request whose answer the route claimed before the wait ended may still take to save (a local file write).
-_SAVE_GRACE_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -199,15 +200,9 @@ async def ask_with_card(
 
     The request returned is settled: its `outcome` is done and the posted card shows it.
 
-    The card, and each edit of it, names the reply whose tool call asks and that call, when the reply shows an event.
-    A call made through the CLI from a Bash call has a line of its own in the reply, so the card names that call.
+    The card and its edits keep the reply and call anchor chosen at publication, if the reply shows an event.
+    A CLI card has no anchor when its shell already handed off before publication.
     """
-    call = current_tool_call()
-    card = replace(
-        card,
-        response_event_id=current_reply_event_id(),
-        tool_call_id=None if call is None else call.context.call_id,
-    )
     thread_id = context.resolved_thread_id
     latest_thread_event_id = context.reply_to_event_id
     if thread_id is not None and latest_thread_event_id is None:
@@ -219,12 +214,22 @@ async def ask_with_card(
             return "The thread's latest message could not be found, so no card was posted."
     # A Stop of the reply that started this call's job, before the card is posted, posts none.
     job_checkpoint(approval=True)
+    # Decide at publication, not before the thread lookup. Edits keep the anchor the posted card used.
+    call = current_tool_call()
+    if not cli_call_excluded_from_reply():
+        card = replace(
+            card,
+            response_event_id=current_reply_event_id(),
+            tool_call_id=None if call is None else call.context.call_id,
+        )
     registry = secret_request_registry()
     request = registry.register(
         room_id=context.room_id,
         requester_id=card.requester_id,
         agent_name=agent_name,
         target=card.target,
+        asking_device=MatrixDeviceAddress.from_ids(context.client.user_id, context.client.device_id),
+        job_control=current_job_control(),
         now=time.time(),
     )
     try:
@@ -253,7 +258,13 @@ async def ask_with_card(
         )
         await _await_outcome(context, delivered.event_id, card, request)
     finally:
-        registry.discard(request.request_id)
+        request.accepting_answers = False
+        try:
+            # A cancellation can also interrupt delivery after the card reached the requester.
+            if request.claimed and not request.outcome.done():
+                await run_coroutine_until_complete(_finish_request(request))
+        finally:
+            registry.discard(request.request_id)
     return request
 
 
@@ -262,9 +273,9 @@ async def _edit_card(
     event_id: str,
     card: SecretRequestCard,
     request: PendingSecretRequest,
-    status: SecretRequestStatus,
 ) -> None:
-    """Replace the posted card with its final `status`; a failed edit is only logged, never the reason."""
+    """Replace the posted card with the request's final outcome; log a failed edit without its error detail."""
+    status = request.outcome.result()
     content = card.message(request, status)
     try:
         delivered = await edit_message_result(
@@ -292,30 +303,30 @@ async def _await_outcome(
     event_id: str,
     card: SecretRequestCard,
     request: PendingSecretRequest,
-) -> SecretRequestOutcome:
+) -> None:
     """Wait for the requester's answer until the request expires, then edit the card; a stopped reply ends it too.
 
-    An answer the route claimed before the wait ended gets up to `_SAVE_GRACE_SECONDS` more to be saved, so a key
-    stored just after expiry is reported and shown as saved. The shield keeps the registry's future intact when a wait
-    ends. A timeout or cancellation settles the request before the edit, so no answer is stored while the card turns
-    expired, and a cancellation propagates after it.
+    Close admission when the wait ends, but let an accepted write finish before showing any final status.
+    The shield keeps the registry's future intact when the normal wait ends.
     """
     try:
         async with _job_awaits_requester(context.runtime_paths):
-            outcome = await asyncio.wait_for(
+            await asyncio.wait_for(
                 asyncio.shield(request.outcome),
                 max(0.0, request.expires_at - time.time()),
             )
-    except TimeoutError:
-        outcome = await _answer_in_flight(request)
-        secret_request_registry().resolve(request.request_id, outcome)
-    except asyncio.CancelledError:
-        outcome = await _answer_in_flight(request)
-        secret_request_registry().resolve(request.request_id, outcome)
-        await _edit_card(context, event_id, card, request, outcome)
-        raise
-    await _edit_card(context, event_id, card, request, outcome)
-    return outcome
+    except (TimeoutError, asyncio.CancelledError) as interrupted:
+        request.accepting_answers = False
+        try:
+            await run_coroutine_until_complete(_finish_request(request))
+        finally:
+            # Shield the write, not the Matrix edit, which can retry on an unavailable homeserver.
+            if request.outcome.done():
+                await _edit_card(context, event_id, card, request)
+        if isinstance(interrupted, asyncio.CancelledError):
+            raise
+        return
+    await _edit_card(context, event_id, card, request)
 
 
 @contextlib.asynccontextmanager
@@ -339,19 +350,15 @@ async def _job_awaits_requester(runtime_paths: RuntimePaths) -> AsyncIterator[No
         yield
 
 
-async def _answer_in_flight(request: PendingSecretRequest) -> SecretRequestOutcome:
-    """Return the answer that arrived or is being saved as the wait ended, else `expired`.
-
-    A save that fails gives its claim back, and after expiry nobody can claim again, so the wait ends there too.
-    """
+async def _finish_request(request: PendingSecretRequest) -> None:
+    """Drain the last claim after closing admission, then expire the card if nothing was accepted."""
     if request.claimed and not request.outcome.done():
         released = asyncio.ensure_future(request.claim_released.wait())
         try:
             await asyncio.wait(
                 {request.outcome, released},
-                timeout=_SAVE_GRACE_SECONDS,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
             released.cancel()
-    return request.outcome.result() if request.outcome.done() else "expired"
+    secret_request_registry().resolve(request.request_id, "expired")

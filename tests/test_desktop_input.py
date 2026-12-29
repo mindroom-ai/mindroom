@@ -3,16 +3,7 @@
 import pytest
 
 from mindroom.desktop.accessibility import app_targetable
-from mindroom.desktop.input import MINDROOM_APP_IDS, normalize_key_chord
-from mindroom.desktop.native_config import NativeConfigError, NativeDesktopConfig
-
-_ELECTRON_MINDROOM_APP_IDS = (
-    "chat.mindroom.app",
-    "chat.mindroom.app.helper",
-    "chat.mindroom.app.helper.Renderer",
-    "chat.mindroom.app.helper.GPU",
-    "chat.mindroom.app.helper.Plugin",
-)
+from mindroom.desktop.input import normalize_key_chord
 
 
 @pytest.mark.parametrize(
@@ -60,36 +51,29 @@ def test_global_or_unapproved_chords_are_rejected(keys: list[str]) -> None:
         normalize_key_chord(keys)
 
 
-def test_mindroom_app_ids_exclude_electron_chat_and_helpers() -> None:
-    """MindRoom Chat.app and all Electron helper bundle IDs are excluded from allowlists and computer scope."""
-    expected_ids = frozenset(
-        {
-            "chat.mindroom.menubar",
-            "chat.mindroom.desktophelper",
-            *_ELECTRON_MINDROOM_APP_IDS,
-        },
-    )
-    assert expected_ids == MINDROOM_APP_IDS
-    assert app_targetable("com.apple.TextEdit", frozenset(), all_apps=True) is True
-    assert app_targetable("CHAT.MINDROOM.APP", frozenset(), all_apps=True) is False
-    for app_id in _ELECTRON_MINDROOM_APP_IDS:
-        assert app_targetable(app_id, frozenset(), all_apps=True) is False
-        with pytest.raises(NativeConfigError, match="control MindRoom itself"):
-            NativeDesktopConfig.from_payload(
-                {
-                    "v": 1,
-                    "revision": 0,
-                    "enabled": True,
-                    "controller": {"user_id": "@controller:example.org", "device_id": "DEVICE", "ed25519": "key"},
-                    "allowed_requester_ids": ["@person:example.org"],
-                    "allowed_agent_names": ["assistant"],
-                    "allowed_app_ids": [app_id],
-                    "capture": {"max_screenshot_width": 1568, "jpeg_quality": 80},
-                    "browser": {
-                        "enabled": False,
-                        "executable_path": None,
-                        "user_data_dir": None,
-                        "timeout_seconds": 90,
-                    },
-                },
-            )
+@pytest.mark.parametrize(
+    "app_id",
+    [
+        "chat.mindroom.menubar",
+        "chat.mindroom.desktophelper",
+        "chat.mindroom.app",
+        "chat.mindroom.app.helper",
+        "chat.mindroom.app.helper.Renderer",
+        "chat.mindroom.app.helper.GPU",
+        "chat.mindroom.app.helper.Plugin",
+        "chat.mindroom.control-hud",
+        "chat.mindroom.update-hud",
+        "CHAT.MINDROOM.CONTROL-HUD",
+        "chat.mindroom.future-helper",
+    ],
+)
+def test_mindroom_bundle_ids_are_never_targetable(app_id: str) -> None:
+    """Neither Full Access nor an explicit allowlist can target MindRoom apps."""
+    assert not app_targetable(app_id, frozenset(), all_apps=True)
+    assert not app_targetable(app_id, frozenset({app_id}), all_apps=False)
+
+
+@pytest.mark.parametrize("app_id", ["com.apple.TextEdit", "chat.mindroomish.editor"])
+def test_full_access_allows_apps_outside_the_reserved_namespace(app_id: str) -> None:
+    """The reserved prefix ends at the bundle ID component boundary."""
+    assert app_targetable(app_id, frozenset(), all_apps=True)

@@ -1,12 +1,17 @@
-import { watchOAuthCompletion } from "@/lib/oauthCompletion";
+import {
+  subscribeOAuthConnected,
+  watchOAuthCompletion,
+} from "../lib/oauthCompletion.js";
+import { requestConnection } from "./request";
 
 export interface OAuthAuthorization {
   provider: string;
   auth_url: string;
   completion_origin: string;
+  flow_id?: string | null;
+  /** Private proof for the Chat return-code flow, never part of the browser link. */
+  completion_secret?: string;
 }
-
-const OAUTH_FLOW_TIMEOUT_MS = 5 * 60 * 1000;
 
 /** Loopback names and addresses, or a literal private address, where MindRoom serves the portal over plain HTTP. */
 function isLocalHostname(hostname: string): boolean {
@@ -46,17 +51,17 @@ function isAllowedOAuthUrl(url: URL, allowLocalHttp: boolean): boolean {
  * Open the provider's consent page in a popup and settle when it answers.
  * A `provider` of null accepts the provider the authorization names, for a
  * sign-in whose leading provider the server picks.
- * `confirmConnected`, when given, is asked once about that provider if the
- * popup closes without answering, so a connection that completed before the
- * answer was read is not reported as cancelled.
+ * `confirmConnected`, when given, recovers connections that finish without
+ * answering, including a late callback when the user returns.
  */
 export async function connectWithPopup(
   provider: string | null,
   authorize: () => Promise<OAuthAuthorization>,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   confirmConnected?: (provider: string) => Promise<boolean>,
 ): Promise<void> {
-  if (signal.aborted) throw new Error("Authorization was cancelled.");
+  if (!signal || signal.aborted)
+    throw new Error("Authorization was cancelled.");
   const pageUrl = new URL(window.location.href);
   const allowLocalHttp =
     pageUrl.protocol === "http:" && isLocalHostname(pageUrl.hostname);
@@ -75,38 +80,30 @@ export async function connectWithPopup(
 
   return new Promise((resolve, reject) => {
     let expectedOrigin: string | null = null;
-    let expectedProvider = provider;
+    let authorization: OAuthAuthorization | undefined;
+    const expectedProvider = () => authorization?.provider ?? provider;
     const completion = watchOAuthCompletion(popup, {
-      provider: () => expectedProvider,
+      provider: expectedProvider,
       expectedOrigin: () => expectedOrigin,
+      flowId: () => authorization?.flow_id ?? null,
       pollIntervalMs: 500,
+      signal,
       cancellationMessage: "Authorization was cancelled.",
       errorMessage: "Could not connect. Try again.",
       confirmConnected:
         confirmConnected &&
-        (() =>
-          expectedProvider === null
+        (() => {
+          const provider = expectedProvider();
+          return provider === null
             ? Promise.resolve(false)
-            : confirmConnected(expectedProvider)),
-      onSettled: (error, popupClosesItself) => {
-        window.clearTimeout(deadline);
-        signal.removeEventListener("abort", onAbort);
-        // A page that answered closes itself after a moment, or stays open, so its text can be read.
-        if (!popup.closed && !popupClosesItself) popup.close();
+            : confirmConnected(provider);
+        }),
+      onSettled: (error) => {
         if (error) reject(error);
         else resolve();
       },
     });
-    const onAbort = () =>
-      completion.finish(new Error("Authorization was cancelled."));
-    const deadline = window.setTimeout(
-      () =>
-        completion.finish(
-          new Error("Authorization timed out. Try connecting again."),
-        ),
-      OAUTH_FLOW_TIMEOUT_MS,
-    );
-    signal.addEventListener("abort", onAbort, { once: true });
+    if (completion.finished) return;
     void authorize()
       .then((data) => {
         if (completion.finished) return;
@@ -120,7 +117,7 @@ export async function connectWithPopup(
         )
           throw new Error("Could not start the connection. Try again.");
         expectedOrigin = completionUrl.origin;
-        expectedProvider = data.provider;
+        authorization = data;
         popup.location.href = authUrl.href;
       })
       .catch((error) =>
@@ -132,3 +129,11 @@ export async function connectWithPopup(
       );
   });
 }
+
+/** Browser-session transport shared by the portal and dashboard account popups. */
+export const popupConnections = {
+  request: requestConnection,
+  connect: connectWithPopup,
+  authFlow: "popup" as const,
+  subscribeConnected: subscribeOAuthConnected,
+};

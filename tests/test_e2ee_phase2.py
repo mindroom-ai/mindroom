@@ -18,7 +18,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix import rooms as matrix_rooms
 from mindroom.matrix.client_room_admin import create_room, ensure_room_encryption_enabled
 from mindroom.matrix.client_session import olm_store_dir, olm_store_exists
-from tests.conftest import bind_runtime_paths, runtime_paths_for
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
     from pathlib import Path

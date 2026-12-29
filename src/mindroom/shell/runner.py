@@ -181,6 +181,7 @@ class ActiveCommand:
                 )
             argv, env, cwd = prepared.argv, prepared.env, prepared.cwd
             kill_group_after_exit = True
+        fds = prepared.pass_fds if prepared else ()
         capture: ShellOutputCapture | None = None
         try:
             if output_destination is not None:
@@ -194,7 +195,7 @@ class ActiveCommand:
             return ShellRunResult(f"Error: {exc}", execution_error=True, not_started=prepared is not None)
 
         try:
-            managed = await ManagedProcess.spawn(argv, env, cwd, stdin=stdin, stderr=stderr)
+            managed = await ManagedProcess.spawn(argv, env, cwd, stdin=stdin, stderr=stderr, pass_fds=fds)
         except BaseException as exc:
             try:
                 if isinstance(exc, Exception):
@@ -274,8 +275,11 @@ class ActiveCommand:
             self.spill.close()
             self.spill = None
 
-    async def _drain_readers(self, *, grace_seconds: float = POST_EXIT_READER_GRACE_SECONDS) -> None:
-        done, pending = await asyncio.wait((self.stdout_reader, self.stderr_reader), timeout=grace_seconds)
+    async def _drain_readers(self) -> None:
+        done, pending = await asyncio.wait(
+            (self.stdout_reader, self.stderr_reader),
+            timeout=POST_EXIT_READER_GRACE_SECONDS,
+        )
         try:
             for task in done:
                 await task

@@ -37,17 +37,15 @@ from mindroom.turn_store import ClaimContended, TurnClaim
 from mindroom.turns.dispatch import TurnDispatcher
 from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import dispatch_reaction_durably
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    live_turn_claim,
-    make_pending_event,
-    record_turn_answered,
+from tests.journal_helpers import admit_dispatch_event
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_deps import (
     replace_interactive_selection_handlers,
     replace_turn_deps,
-    turn_claim_is_live,
     unwrap_extracted_collaborator,
 )
-from tests.journal_helpers import admit_dispatch_event
+from tests.support.turn_inputs import live_turn_claim, make_pending_event, turn_claim_is_live
+from tests.support.turn_mocks import record_turn_answered
 from tests.test_live_message_coalescing import (
     _enqueue_for_dispatch,
     _image_event,
@@ -1396,7 +1394,6 @@ async def test_response_cancellation_drains_follow_up_queue(tmp_path: Path) -> N
     response_task = runner.inbox.track_inbox_response(
         blocked_response(),
         name="test_blocked_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(response_running.wait(), timeout=1.0)
@@ -1775,7 +1772,6 @@ async def test_bounded_inbox_drain_cancels_stuck_response(tmp_path: Path) -> Non
     task = runner.inbox.track_inbox_response(
         stuck_response(),
         name="test_stuck_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(started.wait(), timeout=1.0)
@@ -1811,7 +1807,6 @@ async def test_bounded_inbox_drain_rejects_indefinitely_resistant_response(tmp_p
     task = runner.inbox.track_inbox_response(
         cancellation_resistant_response(),
         name="test_cancellation_resistant_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(started.wait(), timeout=1.0)
@@ -1851,7 +1846,6 @@ async def test_bounded_inbox_drain_preserves_cancel_message(tmp_path: Path) -> N
     task = runner.inbox.track_inbox_response(
         stuck_response(),
         name="test_sync_restart_cancelled_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(started.wait(), timeout=1.0)
@@ -1886,7 +1880,6 @@ async def test_failed_inbox_response_is_contained_and_unregistered(tmp_path: Pat
     task = runner.inbox.track_inbox_response(
         failing_response(),
         name="test_failing_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.gather(task, return_exceptions=True)

@@ -12,11 +12,12 @@ import socket
 import ssl
 import sys
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -35,30 +36,33 @@ from structlog.testing import capture_logs
 import mindroom.orchestrator as orchestrator_module
 import mindroom.workers.runtime as workers_runtime_module
 from mindroom import runtime_shutdown as runtime_shutdown_module
+from mindroom.agent_activity.recorder import activity_enabled
 from mindroom.agent_cli.session import CliAuthenticationError, CliOperationOwner
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api import main as api_main
 from mindroom.api.app_state import app_state as get_app_state
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.manager import (
     _ApprovalStartupSweep,
     get_approval_store,
 )
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.calls import CallsConfig, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.config.matrix import EventJournalConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, RouterConfig
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import (
     ROUTER_AGENT_NAME,
     RuntimePaths,
     resolve_runtime_paths,
 )
 from mindroom.event_journal.opening import _record_opened_event_journal
-from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
+from mindroom.file_locks import file_lock_is_held, release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import start_heap_tasks
 from mindroom.hooks.context import AgentLifecycleContext, ConfigReloadedContext
 from mindroom.hooks.decorators import hook
@@ -70,6 +74,7 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY, AgentMatrixUser
 from mindroom.orchestration import config_lifecycle as config_lifecycle_module
+from mindroom.orchestration.agent_state_migration import _agent_state_migration_complete, migrate_agent_state
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.plugin_watch import _collect_plugin_root_changes
 from mindroom.orchestration.runtime import (
@@ -91,6 +96,14 @@ from mindroom.orchestrator import (
     _watch_event_journal,
     main,
 )
+from mindroom.reactive_triggers.dispatch import DispatchResult
+from mindroom.reactive_triggers.models import (
+    ReactiveTriggerRecord,
+    ScriptCheckCheckpoint,
+    ScriptCheckSourceSpec,
+    TriggerTargetSpec,
+)
+from mindroom.reactive_triggers.script_check_poller import ScriptCheckTickOutcome
 from mindroom.runtime_state import (
     get_api_server_address,
     get_runtime_state,
@@ -98,12 +111,25 @@ from mindroom.runtime_state import (
     set_api_server_address,
     set_runtime_ready,
 )
+from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
+from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
+from mindroom.storage_format import check_storage_format
 from mindroom.tailnet_ssh.links import GatewayStatus
-from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.instances import get_background_runtime, get_execution_authorizer
+from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system import plugins as plugins_module
+from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
-from mindroom.workers.backend import WorkerBackendError
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
+from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
+from mindroom.tool_system.worker_routing import resolve_worker_key
+from mindroom.workers.backends import docker as docker_backend_module
+from mindroom.workers.models import ConfiguredWorkerBackend, WorkerSpec
+from mindroom.workflow_runs.limits import WorkflowLimits
+from mindroom.workflow_runs.models import WorkflowRun, WorkflowRunState
+from mindroom.workflow_runs.start import reserve_workflow
 from tests.bot_helpers import (
     AgentBotTestBase,
     _configured_team_test_config,
@@ -111,21 +137,32 @@ from tests.bot_helpers import (
     _mock_managed_bot,
     _run_orchestrator_start_until_ready,
     _runtime_bound_config,
+    make_test_agent_bot,
 )
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    cached_plugin_module,
-    initialize_approval_store_for_test,
-    install_bots,
-    make_matrix_client_mock,
-    orchestrator_runtime_paths,
-    published_config_load,
-    runtime_paths_for,
-    swap_fleet_bot,
-)
+from tests.listener_helpers import record_listener_sockets, record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
+from tests.support.approvals import initialize_approval_store_for_test
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load, swap_fleet_bot
+from tests.support.plugins import cached_plugin_module
+from tests.support.turn_inputs import bound_worker_launch_config
+from tests.test_docker_worker_backend import _backend, _install_health, _use_real_wait_for_ready
+from tests.test_script_run_manager import _context as _script_launch_context
+from tests.tool_job_helpers import start_job
+
+
+def _mock_cfg(**attributes: object) -> MagicMock:
+    """Keep budget and storage policies real when the test doubles the rest of the configuration."""
+    defaults = Config()
+    return MagicMock(
+        budgets=defaults.budgets,
+        memory=defaults.memory,
+        database=defaults.database,
+        session_storage=defaults.session_storage,
+        workflow_runs=defaults.workflow_runs,
+        **attributes,
+    )
 
 
 def test_running_entity_client_returns_only_running_bot_clients(tmp_path: Path) -> None:
@@ -212,10 +249,16 @@ async def test_redacted_event_ids_read_only_synced_running_bots(tmp_path: Path) 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
+    from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
+    from mindroom.matrix.http_receiver import MatrixHttpTarget
+    from mindroom.orchestration.entity_fleet import _FleetShutdown
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
+    from mindroom.reactive_triggers.store import ReactiveTriggerStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.workers.backend import WorkerBackend
 
 
 @pytest.fixture(autouse=True)
@@ -245,9 +288,12 @@ def _startup_config_loaded() -> AbstractContextManager[AsyncMock]:
 
 def _mock_runtime_orchestrator() -> MagicMock:
     """Create a lifecycle test double with the runtime readiness contract."""
-    orchestrator = MagicMock()
+    orchestrator = MagicMock(no_matrix=False)
+    orchestrator._bind_event_journal = AsyncMock()
+    orchestrator.begin_shutdown.side_effect = lambda: _MultiAgentOrchestrator.begin_shutdown(orchestrator)
     orchestrator._runtime_ready_event = asyncio.Event()
     orchestrator.wait_until_runtime_ready = orchestrator._runtime_ready_event.wait
+    orchestrator.publish_desktop_shares = AsyncMock(side_effect=orchestrator.wait_until_runtime_ready)
     return orchestrator
 
 
@@ -280,6 +326,31 @@ async def _await_until(condition: Callable[[], bool]) -> None:
     async with asyncio.timeout(5.0):
         while not condition():  # noqa: ASYNC110 - no event exists to wait on; production owns the task
             await asyncio.sleep(0)
+
+
+_HEALTH_REQUEST = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+
+@asynccontextmanager
+async def _idle_http_connection(
+    host: str,
+    port: int,
+) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        writer.write(_HEALTH_REQUEST)
+        await writer.drain()
+        async with asyncio.timeout(2):
+            headers = await reader.readuntil(b"\r\n\r\n")
+            assert headers.startswith(b"HTTP/1.1 200")
+            length = re.search(rb"content-length: (\d+)", headers.lower())
+            assert length is not None
+            await reader.readexactly(int(length[1]))
+        yield reader, writer
+    finally:
+        writer.close()
+        with suppress(ConnectionError):
+            await writer.wait_closed()
 
 
 def _logged_errors(logs: Sequence[Mapping[str, Any]]) -> list[tuple[str, str | None, bool]]:
@@ -430,7 +501,7 @@ async def test_a_runtime_refuses_a_journal_another_runtime_holds(tmp_path: Path)
     config_path = tmp_path / "config.yaml"
     config_path.write_text("router:\n  model: default\n", encoding="utf-8")
     runtime_paths = resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env={})
-    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=MagicMock())
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=_mock_cfg())
     journal = MagicMock()
     journal.hold_exclusively = AsyncMock(return_value=False)
 
@@ -453,20 +524,48 @@ async def test_binding_the_journal_loads_its_paused_replies_before_any_bot_follo
     config_path = tmp_path / "config.yaml"
     config_path.write_text("router:\n  model: default\n", encoding="utf-8")
     runtime_paths = resolve_runtime_paths(config_path=config_path, storage_path=tmp_path / "data", process_env={})
-    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=MagicMock())
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=_mock_cfg())
     journal = MagicMock()
     journal.hold_exclusively = AsyncMock(return_value=True)
     journal.load_approval_signals = AsyncMock()
 
-    with (
-        patch.object(orchestrator, "event_journal_store", return_value=journal),
-        patch("mindroom.orchestrator.bind_event_journal", new=AsyncMock(return_value="journal-identity")),
-    ):
-        await orchestrator._bind_event_journal()
+    try:
+        with (
+            patch.object(orchestrator, "event_journal_store", return_value=journal),
+            patch("mindroom.orchestrator.bind_event_journal", new=AsyncMock(return_value="journal-identity")),
+        ):
+            await orchestrator._bind_event_journal()
+        assert activity_enabled(runtime_paths)
+        journal.load_approval_signals.assert_awaited_once_with()
+        journal.approval_signals.follow_ended_approvals.assert_called_once_with(orchestrator._end_paused_turn)
+        assert orchestrator.agent_bots == {}
+    finally:
+        await orchestrator.stop()
+    assert not activity_enabled(runtime_paths)
 
-    journal.load_approval_signals.assert_awaited_once_with()
-    journal.approval_signals.follow_ended_approvals.assert_called_once_with(orchestrator._end_paused_turn)
-    assert orchestrator.agent_bots == {}
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_path", ["corrupt-file", "directory"])
+async def test_binding_the_journal_survives_unavailable_activity_storage(tmp_path: Path, invalid_path: str) -> None:
+    """Activity startup can fail without taking down the runtime's authoritative journal."""
+    config = Config()
+    paths = orchestrator_runtime_paths(tmp_path)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=False)
+    activity_path = paths.storage_root / "tracking" / "agent_activity.sqlite"
+    activity_path.parent.mkdir(parents=True)
+    if invalid_path == "corrupt-file":
+        activity_path.write_bytes(b"not a SQLite database")
+    else:
+        activity_path.mkdir()
+
+    try:
+        await orchestrator._bind_event_journal()
+        assert orchestrator._journal_held
+        assert await orchestrator.event_journal_still_usable()
+        assert orchestrator.embedded_runtime().activity_store is None
+        assert not activity_enabled(paths)
+    finally:
+        await orchestrator.stop()
 
 
 @pytest.mark.asyncio
@@ -534,6 +633,8 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
 
     async def serving_api(*args: object, **_kwargs: object) -> None:
         # The first thing a real server does is serve, so the snapshot it sees now is what requests see.
+        assert get_execution_authorizer(runtime_paths) is not None
+        assert get_background_runtime(runtime_paths) is None
         served_with.append(api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config)
         await homeserver_waiting.wait()
         assert api_config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config is served_with[0]
@@ -565,10 +666,67 @@ async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serve
     # The config watcher covers every file the first load read while startup still waits.
     assert startup_config.source_files
     assert watched_at_start == [startup_config.source_files]
+    assert get_execution_authorizer(runtime_paths) is None
 
 
 @pytest.mark.asyncio
-async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp_path: Path) -> None:
+async def test_v2_upgrade_serves_with_a_retryable_index_cleanup_blocker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unrelated cleanup can withhold the stamp without stopping relocation or the dashboard API."""
+    reset_runtime_state()
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("router:\n  model: default\n", encoding="utf-8")
+    root = tmp_path / "data"
+    paths = resolve_runtime_paths(config_path=config_path, storage_path=root, process_env={})
+    stamp = root / "tracking/storage_format.json"
+    old_state = root / "agents/helper/chroma/index"
+    legacy_index = root / "knowledge_db/base/indexing_settings.json"
+    for path, payload in ((stamp, b'{"format_version": 1}'), (old_state, b"old agent state"), (legacy_index, b"{}")):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(payload)
+    unlink = type(legacy_index).unlink
+
+    def deny_index_cleanup(path: Path, *, missing_ok: bool = False) -> None:
+        if path == legacy_index:
+            msg = "cannot remove legacy index metadata"
+            raise PermissionError(msg)
+        unlink(path, missing_ok=missing_ok)
+
+    async def stop_after_api_serves(**_kwargs: object) -> None:
+        await _await_until(lambda: get_api_server_address() is not None)
+        address = get_api_server_address()
+        assert address is not None
+        async with httpx.AsyncClient(trust_env=False) as client:
+            health = await client.get(f"http://{address.host}:{address.port}/api/health")
+        assert health.status_code == 200
+        msg = "stop after serving the dashboard"
+        raise PermanentStartupError(msg)
+
+    monkeypatch.setattr(type(legacy_index), "unlink", deny_index_cleanup)
+    with (
+        patch("mindroom.orchestrator.setup_logging"),
+        patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts"),
+        patch("mindroom.orchestrator.wait_for_matrix_homeserver", side_effect=stop_after_api_serves),
+        pytest.raises(PermanentStartupError, match="stop after serving the dashboard"),
+    ):
+        await main("INFO", paths, api=True, api_host="127.0.0.1", api_port=0)
+
+    assert _agent_state_migration_complete(root)
+    assert not old_state.exists()
+    assert (root / "agent_state/agents/helper/chroma/index").read_bytes() == b"old agent state"
+    assert legacy_index.exists()
+    assert check_storage_format(paths)[0].format_version == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["orderly-stop", "job-stop-fails"])
+async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(
+    tmp_path: Path,
+    *,
+    cleanup_fails: bool,
+) -> None:
     """A startup error stops the served dashboard API as a signal does, so the app's shutdown runs before exit.
 
     Cancelling the server instead skips the app's shutdown, and the process then ends with a traceback after the error.
@@ -580,6 +738,7 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
 
     async def account_collision(**_kwargs: object) -> None:
         await _await_until(lambda: get_api_server_address() is not None)
+        assert get_execution_authorizer(runtime_paths) is not None
         msg = "Matrix account collision"
         raise PermanentStartupError(msg)
 
@@ -591,6 +750,11 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
         patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts"),
         patch("mindroom.orchestrator.wait_for_matrix_homeserver", side_effect=account_collision),
         patch("mindroom.orchestrator._run_auxiliary_task_forever", new=blocked_auxiliary_task),
+        (
+            patch("mindroom.orchestrator.ToolJobRuntimeCoordinator.stop", side_effect=RuntimeError("Job stop failed"))
+            if cleanup_fails
+            else nullcontext()
+        ),
         # The app's lifespan calls this last, once uvicorn has delivered its shutdown.
         patch("mindroom.api.main.close_usage_export_runner") as app_shutdown_finished,
         pytest.raises(PermanentStartupError, match="Matrix account collision"),
@@ -601,15 +765,15 @@ async def test_a_failed_start_lets_the_dashboard_api_finish_its_own_shutdown(tmp
         )
 
     app_shutdown_finished.assert_called_once_with(api_main.app)
+    assert get_execution_authorizer(runtime_paths) is None
 
 
 @pytest.mark.asyncio
-async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_storage_converts(tmp_path: Path) -> None:
-    """The first start after an upgrade converts before the API binds; probes answer meanwhile and stop when it ends.
-
-    A container's startup and liveness probes then pass while a large conversion and the config load run, and
-    readiness waits for them.
-    """
+async def test_probes_see_a_live_process_that_is_not_ready_while_storage_migrates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Startup probes pass during both the v2 copy and conversion, without opening readiness."""
 
     class _NextStartupStepError(Exception):
         pass
@@ -618,16 +782,27 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
         finder.bind(("127.0.0.1", 0))
         port = finder.getsockname()[1]
     seen: dict[str, httpx.Response] = {}
+    created = record_probe_sockets(monkeypatch)
 
-    async def convert(_runtime_paths: object) -> None:
+    def relocate(root: Path) -> None:
+        retired.assert_called_once()
+        assert retired.call_args.args[0].storage_root == runtime_paths.storage_root
+        assert file_lock_is_held(root / "tracking/runtime.lock")
+        with httpx.Client(trust_env=False) as client:
+            seen["health_while_copying"] = client.get(f"http://127.0.0.1:{port}/api/health")
+            seen["ready_while_copying"] = client.get(f"http://127.0.0.1:{port}/api/ready")
+        migrate_agent_state(root)
+
+    async def convert(_runtime_paths: object, **_kwargs: object) -> None:
         async with httpx.AsyncClient(trust_env=False) as client:
             seen["health"] = await client.get(f"http://127.0.0.1:{port}/api/health")
             seen["ready"] = await client.get(f"http://127.0.0.1:{port}/api/ready")
+        raise _NextStartupStepError
 
-    async def load_config(_runtime_paths: object, **_kwargs: object) -> None:
+    async def load_config(_runtime_paths: object, **_kwargs: object) -> Config:
         async with httpx.AsyncClient(trust_env=False) as client:
             seen["health_while_loading"] = await client.get(f"http://127.0.0.1:{port}/api/health")
-        raise _NextStartupStepError
+        return Config()
 
     runtime_paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
@@ -636,23 +811,24 @@ async def test_probes_see_a_live_process_that_is_not_ready_while_conversation_st
     )
     with (
         patch("mindroom.orchestrator.setup_logging"),
-        patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts"),
+        patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts") as retired,
+        patch("mindroom.orchestration.storage_preparation.migrate_agent_state", side_effect=relocate),
         patch("mindroom.orchestration.storage_preparation.migrate_conversation_storage", side_effect=convert),
         patch("mindroom.orchestrator.load_startup_config", side_effect=load_config),
         pytest.raises(_NextStartupStepError),
     ):
         await main(log_level="INFO", runtime_paths=runtime_paths, api=True, api_host="127.0.0.1", api_port=port)
 
-    assert seen["health"].status_code == 200
-    assert seen["health_while_loading"].status_code == 200
-    assert (seen["ready"].status_code, seen["ready"].json()) == (
-        503,
-        {"status": "starting", "detail": "Converting conversation storage"},
-    )
-    # The real API binds the address once the conversion ends; until then nothing answers for it.
-    async with httpx.AsyncClient(trust_env=False) as client:
-        with pytest.raises(httpx.ConnectError):
-            await client.get(f"http://127.0.0.1:{port}/api/health")
+    for phase in ("health_while_copying", "health_while_loading", "health"):
+        assert seen[phase].status_code == 200
+    for phase in ("ready_while_copying", "ready"):
+        assert (seen[phase].status_code, seen[phase].json()) == (
+            503,
+            {"status": "starting", "detail": "Preparing runtime storage"},
+        )
+    [(probe_sock, bound_port)] = created
+    assert bound_port == port
+    assert probe_sock.fileno() == -1
 
 
 @pytest.mark.asyncio
@@ -1052,6 +1228,118 @@ class TestAgentBot(AgentBotTestBase):
             reset_runtime_state()
 
     @pytest.mark.asyncio
+    async def test_matrix_http_drain_leaves_time_for_fastapi_lifespan_shutdown(self, tmp_path: Path) -> None:
+        """Fence even an accepted HTTP keep-alive while Matrix drains, then run lifespan with state still bound."""
+        runtime = _serving_runtime(self._runtime_paths(tmp_path))
+        shutdown = asyncio.Event()
+        events: list[str] = []
+
+        async def run_orchestrator() -> None:
+            await asyncio.Event().wait()
+
+        async def stuck_matrix_work() -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("matrix_handler_joined")
+
+        @asynccontextmanager
+        async def lifespan(_app: object) -> AsyncIterator[None]:
+            yield
+            assert get_app_state(api_main.app).embedded is not None
+            events.append("lifespan_shutdown")
+
+        with patch.object(api_main.app.router, "lifespan_context", lifespan):
+            api_task = asyncio.create_task(_run_api_server("127.0.0.1", 0, "ERROR", runtime, shutdown))
+            orchestrator_task = asyncio.create_task(run_orchestrator())
+            shutdown_wait_task = asyncio.create_task(shutdown.wait())
+            monitor = asyncio.create_task(
+                _wait_for_runtime_completion(
+                    orchestrator_task=orchestrator_task,
+                    shutdown_wait_task=shutdown_wait_task,
+                    api_task=api_task,
+                    shutdown_requested=shutdown,
+                    api_server=_EmbeddedApiServerContext(host="127.0.0.1", port=0),
+                ),
+            )
+            tasks = (api_task, orchestrator_task, shutdown_wait_task, monitor)
+            try:
+                await _await_until(lambda: runtime.matrix_http_target is not None)
+                target = runtime.matrix_http_target
+                address = get_api_server_address()
+                assert target is not None
+                assert address is not None
+                async with _idle_http_connection(address.host, address.port) as (reader, writer):
+                    target.send_notice(stuck_matrix_work, start_task=asyncio.create_task)
+                    shutdown.set()
+                    await _await_until(lambda: runtime.matrix_http_target is None)
+                    with pytest.raises(ConnectionRefusedError):
+                        await asyncio.open_connection(address.host, address.port)
+                    # Send the next request over the already accepted keep-alive.
+                    with suppress(ConnectionError):
+                        writer.write(_HEALTH_REQUEST)
+                        await writer.drain()
+                        assert await asyncio.wait_for(reader.read(1), timeout=1) == b""
+                    assert events == []
+                await monitor
+                await api_task
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        assert events == ["matrix_handler_joined", "lifespan_shutdown"]
+        assert get_app_state(api_main.app).embedded is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("during_drain", [False, True], ids=["before-grace", "during-grace"])
+    async def test_second_sigint_interrupts_matrix_grace(self, tmp_path: Path, during_drain: bool) -> None:
+        """Force exit skips the grace wait, but joins cancelled handlers before unbinding shared state."""
+        runtime = _serving_runtime(self._runtime_paths(tmp_path))
+        app_state = get_app_state(api_main.app)
+        started, joined = asyncio.Event(), asyncio.Event()
+        servers: list[_SignalAwareUvicornServer] = []
+
+        @contextmanager
+        def capture_signals(server: _SignalAwareUvicornServer) -> Iterator[None]:
+            # Call the real signal handler without delivering OS signals to the test process.
+            servers.append(server)
+            yield
+
+        async def stuck_matrix_work() -> None:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                assert app_state.embedded is not None
+                joined.set()
+
+        with patch.object(_SignalAwareUvicornServer, "capture_signals", capture_signals):
+            api_task = asyncio.create_task(_run_api_server("127.0.0.1", 0, "ERROR", runtime, asyncio.Event()))
+            try:
+                await _await_until(lambda: runtime.matrix_http_target is not None)
+                target = runtime.matrix_http_target
+                assert target is not None
+                target.send_notice(stuck_matrix_work, start_task=asyncio.create_task)
+                await asyncio.wait_for(started.wait(), timeout=2)
+                server = servers[0]
+                server.handle_exit(signal.SIGINT, None)
+                if during_drain:
+                    await _await_until(lambda: runtime.matrix_http_target is None)
+                    assert not joined.is_set()
+                server.handle_exit(signal.SIGINT, None)
+                await asyncio.wait_for(api_task, timeout=2)
+            finally:
+                api_task.cancel()
+                await asyncio.gather(api_task, return_exceptions=True)
+
+        assert joined.is_set()
+        assert runtime.matrix_http_target is None
+        assert app_state.embedded is None
+
+    @pytest.mark.asyncio
     async def test_run_api_server_fails_fast_when_serve_returns_unexpectedly(self, tmp_path: Path) -> None:
         """server.serve() returning outside shutdown should be a fatal API lifecycle failure."""
 
@@ -1066,8 +1354,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
@@ -1096,6 +1385,7 @@ class TestAgentBot(AgentBotTestBase):
             port=0,
             log_level="info",
             ws="websockets-sansio",
+            timeout_graceful_shutdown=5,
         )
         # The run that awaits the server logs the error once it ends.
         assert _logged_errors(logs) == []
@@ -1106,6 +1396,8 @@ class TestAgentBot(AgentBotTestBase):
         """The served API reads the runtime's own live state, and none of it once the server stops."""
         runtime = _serving_runtime(self._runtime_paths(tmp_path))
         app_state = get_app_state(api_main.app)
+
+        targets: list[MatrixHttpTarget] = []
 
         class ReturningServer:
             should_exit = True
@@ -1118,10 +1410,20 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_stopping
+                self.on_started = on_started
 
             async def serve(self) -> None:
+                assert runtime.matrix_http_target is None
+                assert self.on_started is not None
+                await self.on_started("127.0.0.1", 8765)
+                target = runtime.matrix_http_target
+                assert target is not None
+                assert target.asgi_app is api_main.client_api_app
+                assert target.boot_epoch == app_state.boot_epoch
+                targets.append(target)
                 lent = app_state.runtime
                 assert lent.knowledge_refresh_scheduler is runtime.knowledge_refresh_scheduler
                 assert lent.agent_reply_memberships is runtime.agent_reply_memberships
@@ -1146,6 +1448,9 @@ class TestAgentBot(AgentBotTestBase):
         ):
             await _run_api_server("127.0.0.1", 8765, "INFO", runtime, shutdown_requested)
 
+        assert runtime.matrix_http_target is None
+        assert len(targets) == 1
+        assert targets[0].closing
         assert app_state.embedded is None
         assert app_state.agent_cli_registry is None
         assert api_main.app.state.script_tool_broker is None
@@ -1180,8 +1485,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 [provider] = providers
@@ -1207,8 +1513,10 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
         unused_tcp_port: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """With its port set, the plugin origins listener answers while the API serves, and stops with it."""
+        created = record_listener_sockets(monkeypatch)
         port = unused_tcp_port
         config_path = tmp_path / "config.yaml"
         config_path.write_text("router:\n  model: default\n", encoding="utf-8")
@@ -1230,23 +1538,28 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 # The listener's socket listens before the API serves, so the request waits for it rather than fail.
                 async with httpx.AsyncClient() as client:
                     answers.append(await client.get(f"http://127.0.0.1:{port}/", headers={"host": "x.demo.localhost"}))
+                shutdown_requested.set()
+                await _await_until(lambda: created[0][0].fileno() == -1)
 
         shutdown_requested = asyncio.Event()
-        shutdown_requested.set()
         await config_lifecycle_module.load_startup_config(runtime_paths, api_enabled=True)
         with patch("mindroom.orchestrator._SignalAwareUvicornServer", ReturningServer):
             await _run_api_server("127.0.0.1", 8765, "INFO", _serving_runtime(runtime_paths), shutdown_requested)
 
         [answer] = answers
         assert (answer.status_code, answer.headers["content-security-policy"]) == (404, "frame-ancestors 'self'")
-        socket.create_server(("127.0.0.1", port)).close()
+        [(sock, bound_port)] = created
+        assert bound_port == port
+        assert sock.fileno() == -1
+        assert not any(task.get_name() == "plugin_origins_listener" for task in asyncio.all_tasks())
 
     @pytest.mark.asyncio
     async def test_run_api_server_refuses_a_plugin_origin_port_that_is_the_apis(self, tmp_path: Path) -> None:
@@ -1272,8 +1585,10 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
         unused_tcp_port: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """With the gateway's token set, its listener answers from the runtime's config while the API serves."""
+        created = record_listener_sockets(monkeypatch)
         port = unused_tcp_port
         config_path = tmp_path / "config.yaml"
         config_path.write_text("router:\n  model: default\n", encoding="utf-8")
@@ -1295,8 +1610,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 assert get_app_state(api_main.app).tailnet_ssh_status == GatewayStatus()
@@ -1304,16 +1620,20 @@ class TestAgentBot(AgentBotTestBase):
                     for headers in ({}, {"Authorization": "Bearer tok"}):
                         answer = await client.get("/links", headers=headers)
                         answers.append((answer.status_code, answer.json()))
+                shutdown_requested.set()
+                await _await_until(lambda: created[0][0].fileno() == -1)
 
         shutdown_requested = asyncio.Event()
-        shutdown_requested.set()
         await config_lifecycle_module.load_startup_config(runtime_paths, api_enabled=True)
         with patch("mindroom.orchestrator._SignalAwareUvicornServer", ReturningServer):
             await _run_api_server("127.0.0.1", 8765, "INFO", _serving_runtime(runtime_paths), shutdown_requested)
 
         assert answers == [(401, {"detail": "Unauthorized"}), (200, [])]
         assert get_app_state(api_main.app).tailnet_ssh_status is None
-        socket.create_server(("127.0.0.1", port)).close()
+        [(sock, bound_port)] = created
+        assert bound_port == port
+        assert sock.fileno() == -1
+        assert not any(task.get_name() == "tailnet_ssh_gateway_listener" for task in asyncio.all_tasks())
 
     @pytest.mark.asyncio
     async def test_run_api_server_binds_process_local_script_runtime(self, tmp_path: Path) -> None:
@@ -1330,7 +1650,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1374,6 +1696,7 @@ class TestAgentBot(AgentBotTestBase):
             log_level="INFO",
             agent_cli_registry=runtime.agent_cli_registry,
             workflow_engine=runtime._workflow_runtime.engine,
+            stop_event=shutdown_requested,
         )
 
     @pytest.mark.asyncio
@@ -1391,7 +1714,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1451,7 +1776,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1512,7 +1839,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: Callable[[str, int], Awaitable[None]] | None = None,
+                on_stopping: object | None = None,
             ) -> None:
+                del on_stopping
                 self.on_started = on_started
 
             async def serve(self) -> None:
@@ -1571,8 +1900,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: object | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
@@ -1610,8 +1940,9 @@ class TestAgentBot(AgentBotTestBase):
                 _shutdown_requested: asyncio.Event | None,
                 *,
                 on_started: object | None = None,
+                on_stopping: object | None = None,
             ) -> None:
-                del on_started
+                del on_started, on_stopping
 
             async def serve(self) -> None:
                 raise SystemExit(1)
@@ -1783,7 +2114,7 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
     ) -> None:
-        """Shutdown should let the embedded API server run its own cleanup before teardown."""
+        """Fence script checks and calls before the embedded API drains, then tear down the orchestrator."""
         reset_runtime_state()
         api_shutdown_started = asyncio.Event()
         api_allow_finish = asyncio.Event()
@@ -1791,10 +2122,8 @@ class TestAgentBot(AgentBotTestBase):
         api_cancelled = asyncio.Event()
         start_blocker = asyncio.Event()
         mock_orchestrator = _mock_runtime_orchestrator()
+        mock_orchestrator.agent_bots = {"helper": MagicMock()}
         mock_orchestrator.stop = AsyncMock()
-
-        async def _start() -> None:
-            await start_blocker.wait()
 
         async def _api_requests_shutdown_then_finishes(
             _host: str,
@@ -1819,7 +2148,7 @@ class TestAgentBot(AgentBotTestBase):
         async def _blocked_auxiliary_task(*_args: object, **_kwargs: object) -> None:
             await asyncio.Event().wait()
 
-        mock_orchestrator.start = AsyncMock(side_effect=_start)
+        mock_orchestrator.start = AsyncMock(side_effect=start_blocker.wait)
 
         with (
             patch("mindroom.orchestrator.setup_logging"),
@@ -1841,8 +2170,13 @@ class TestAgentBot(AgentBotTestBase):
             )
             try:
                 await asyncio.wait_for(api_shutdown_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
+                await _await_until(lambda: mock_orchestrator.begin_shutdown.called)
+                mock_orchestrator.reactive_triggers.begin_shutdown.assert_called_once()
+                mock_orchestrator.config_reload.begin_shutdown.assert_called_once()
+                mock_orchestrator.workflow_engine.begin_shutdown.assert_called_once()
+                mock_orchestrator.agent_cli_registry.begin_shutdown.assert_called_once()
+                mock_orchestrator.agent_bots["helper"].begin_call_shutdown.assert_called_once_with()
+                mock_orchestrator.stop.assert_not_awaited()
                 assert not main_task.done()
                 assert not api_cancelled.is_set()
                 api_allow_finish.set()
@@ -1859,7 +2193,7 @@ class TestAgentBot(AgentBotTestBase):
         probes.assert_called_once_with(
             "127.0.0.1",
             0,
-            detail="Converting conversation storage",
+            detail="Preparing runtime storage",
             socket_holder=tmp_path / "holder.sock",
         )
 
@@ -2009,6 +2343,26 @@ class TestAgentBot(AgentBotTestBase):
         assert api_task.cancelled()
 
     @pytest.mark.asyncio
+    async def test_worker_teardown_does_not_block_the_event_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The loop can process callbacks while the worker manager is still shutting down."""
+        loop = asyncio.get_running_loop()
+        loop_ran = threading.Event()
+
+        def shutdown_workers() -> None:
+            loop.call_soon_threadsafe(loop_ran.set)
+            assert loop_ran.wait(timeout=3), "worker shutdown blocked the event loop"
+
+        monkeypatch.setattr(orchestrator_module, "shutdown_primary_worker_manager", shutdown_workers)
+        await _finish_runtime_shutdown(
+            shutdown_wait_task=None,
+            api_task=None,
+            orchestrator_task=None,
+            auxiliary_tasks=[],
+            orchestrator=None,
+            stall_detector=None,
+        )
+
+    @pytest.mark.asyncio
     async def test_runtime_shutdown_runs_every_process_closer_when_one_fails(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -2153,7 +2507,7 @@ class TestAgentBot(AgentBotTestBase):
         applied = Config()
         mock_orchestrator = _mock_runtime_orchestrator()
         mock_orchestrator.stop = AsyncMock()
-        mock_orchestrator.config_reload = SimpleNamespace(fully_applied_config=None, record_load_sources=MagicMock())
+        mock_orchestrator.config_reload.fully_applied_config = None
         seen: dict[str, object] = {}
 
         async def _start() -> None:
@@ -2386,12 +2740,11 @@ class TestAgentBot(AgentBotTestBase):
         assert runtime_storage.resolve().is_dir()
 
     @pytest.mark.asyncio
-    async def test_orchestrator_main_offloads_initial_storage_setup(
+    async def test_orchestrator_main_offloads_storage_stamp(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Initial storage creation must not block the event loop."""
+        """Final storage stamping must not block the event loop."""
         runtime_paths = self._runtime_paths(tmp_path)
         storage_path = runtime_paths.storage_root
         event_loop_thread_id = threading.get_ident()
@@ -2401,22 +2754,20 @@ class TestAgentBot(AgentBotTestBase):
         mock_orchestrator.start = AsyncMock(side_effect=RuntimeError("stop after setup"))
         mock_orchestrator.stop = AsyncMock()
         stall_detector = MagicMock()
-        original_mkdir = Path.mkdir
 
-        def _record_storage_mkdir(path: Path, *args: object, **kwargs: object) -> None:
-            if path == storage_path:
-                setup_thread_ids.append(threading.get_ident())
-                events.append("storage")
-            original_mkdir(path, *args, **kwargs)
+        def _record_stamp(*_args: object, **_kwargs: object) -> tuple[()]:
+            setup_thread_ids.append(threading.get_ident())
+            events.append("stamp")
+            return ()
 
         def _construct_orchestrator(*_args: object, **_kwargs: object) -> MagicMock:
             assert storage_path.is_dir()
             events.append("orchestrator")
             return mock_orchestrator
 
-        monkeypatch.setattr(Path, "mkdir", _record_storage_mkdir)
         with (
             patch("mindroom.orchestrator.setup_logging"),
+            patch("mindroom.orchestrator.finalize_storage_format", side_effect=_record_stamp),
             patch("mindroom.orchestrator.reset_primary_worker_manager"),
             patch(
                 "mindroom.orchestrator.start_event_loop_stall_detector",
@@ -2429,7 +2780,7 @@ class TestAgentBot(AgentBotTestBase):
             await main(log_level="INFO", runtime_paths=runtime_paths, api=False)
 
         start_detector.assert_called_once_with(runtime_paths)
-        assert events == ["storage", "orchestrator"]
+        assert events == ["orchestrator", "stamp"]
         assert len(setup_thread_ids) == 1
         assert setup_thread_ids[0] != event_loop_thread_id
         stall_detector.stop.assert_called_once_with()
@@ -2631,6 +2982,68 @@ class TestMultiAgentOrchestrator:
         orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
         assert orchestrator.agent_bots == {}
         assert not orchestrator.running
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["delayed-sync", "timeout", "already-invited"])
+    async def test_setup_joins_after_a_new_invite_reaches_sync(self, tmp_path: Path, case: str) -> None:
+        """Only a new invite can delay setup, and a timeout still permits joining."""
+        room_id, user_id = "!room:localhost", "@mindroom_general:localhost"
+        config = _runtime_bound_config(
+            Config(agents={"general": AgentConfig(display_name="General", rooms=["lobby"])}),
+            tmp_path,
+        )
+        paths = runtime_paths_for(config)
+        state = MatrixState.load(runtime_paths=paths)
+        state.add_room("lobby", room_id, "#lobby:localhost", "Lobby")
+        save_matrix_state(state, paths)
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+        setup = orchestrator._rooms
+        owner = make_matrix_client_mock(user_id="@owner:localhost")
+        owner.room_invite = AsyncMock(return_value=nio.RoomInviteResponse())
+        bot = make_test_agent_bot(
+            AgentMatrixUser("general", user_id, "General", TEST_PASSWORD),
+            config,
+            paths,
+        )
+        bot.client = make_matrix_client_mock(user_id=user_id)
+        bot.client.rooms = {}
+        sleep = asyncio.sleep
+        invite_seen_on_join = []
+
+        async def sync_while_waiting(_delay: float) -> None:
+            await sleep(0)
+            if case == "delayed-sync":
+                bot.client.invited_rooms[room_id] = nio.MatrixInvitedRoom(room_id, user_id)
+
+        async def join_rooms() -> None:
+            invite_seen_on_join.append(room_id in bot.client.invited_rooms)
+
+        bot.ensure_rooms = AsyncMock(side_effect=join_rooms)
+        members = {"@mindroom_router:localhost"}
+        if case == "already-invited":
+            members.add(user_id)
+        with (
+            patch.object(setup, "owner_client", return_value=owner),
+            patch.object(setup, "ensure_rooms_exist", new=AsyncMock(return_value={"lobby": room_id})),
+            patch.object(setup, "link_root_space", new=AsyncMock()),
+            patch.object(setup, "ensure_server_emoji_room", new=AsyncMock()),
+            patch.object(setup, "refresh_agent_reply_memberships", new=AsyncMock()),
+            patch.object(setup, "publish_room_state", new=AsyncMock()),
+            patch("mindroom.orchestration.rooms.reconcile_managed_rooms", new=AsyncMock(return_value={})),
+            patch("mindroom.orchestration.rooms.get_joined_rooms", new=AsyncMock(return_value=[room_id])),
+            patch("mindroom.orchestration.rooms.get_room_members", new=AsyncMock(return_value=members)),
+            patch("mindroom.bot._ROOM_SETUP_INVITE_WAIT_SECONDS", 0 if case == "timeout" else 2),
+            patch("mindroom.bot.asyncio.sleep", side_effect=sync_while_waiting) as poll,
+        ):
+            await setup.setup([bot])
+
+        assert invite_seen_on_join == [case == "delayed-sync"]
+        if case == "already-invited":
+            owner.room_invite.assert_not_awaited()
+            poll.assert_not_awaited()
+        else:
+            owner.room_invite.assert_awaited_once_with(room_id, user_id, reason=None)
+            poll.assert_awaited_once_with(0.05)
 
     @pytest.mark.asyncio
     async def test_ensure_room_invitations_invites_authorized_users(self, tmp_path: Path) -> None:
@@ -3017,7 +3430,7 @@ class TestMultiAgentOrchestrator:
 
         with (
             patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock()),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()),
+            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock(return_value={})),
             patch.object(
                 orchestrator,
                 "refresh_agent_reply_memberships",
@@ -3067,7 +3480,11 @@ class TestMultiAgentOrchestrator:
 
         with (
             patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock()),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()) as mock_invitations,
+            patch.object(
+                orchestrator._rooms,
+                "_ensure_room_invitations",
+                new=AsyncMock(return_value={}),
+            ) as mock_invitations,
             patch("mindroom.orchestration.rooms.get_rooms_for_entity", return_value=["lobby"]),
             patch("mindroom.orchestration.rooms.resolve_room_aliases", return_value=["!room1:localhost"]),
             patch(
@@ -3135,7 +3552,7 @@ class TestMultiAgentOrchestrator:
             patch.object(orchestrator._rooms, "link_root_space", new=AsyncMock()),
             patch.object(orchestrator._rooms, "ensure_server_emoji_room", new=AsyncMock()),
             patch("mindroom.orchestration.rooms.reconcile_managed_rooms", new=record_room_reconciliation),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()),
+            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock(return_value={})),
             patch("mindroom.orchestration.rooms.get_rooms_for_entity", return_value=["lobby"]),
             patch("mindroom.orchestration.rooms.resolve_room_aliases", return_value=["!room1:localhost"]),
             patch(
@@ -3351,8 +3768,10 @@ class TestMultiAgentOrchestrator:
                 ),
                 config=mock_config,
             )
-            await orchestrator.initialize()
+            with patch.object(orchestrator, "_sync_mcp_manager", new=AsyncMock()) as sync_mcp:
+                await orchestrator.initialize()
 
+        sync_mcp.assert_awaited_once_with(mock_config)
         assert create_managed_bot.call_count == 2
         assert any(log["event"] == "calls_dependency_preload_failed" for log in logs) is (import_error is not None)
 
@@ -3362,7 +3781,7 @@ class TestMultiAgentOrchestrator:
         tmp_path: Path,
     ) -> None:
         """Startup must not swap the live hook runtime before user-account prep succeeds."""
-        config = MagicMock()
+        config = _mock_cfg()
         config.agents = {}
         config.teams = {}
         orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=config)
@@ -3388,7 +3807,7 @@ class TestMultiAgentOrchestrator:
         """Room creation/invites should happen before auxiliary runtime workers."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
 
         bot = MagicMock()
@@ -3426,7 +3845,7 @@ class TestMultiAgentOrchestrator:
     @pytest.mark.asyncio
     async def test_orchestrator_start_syncs_knowledge_watchers_after_runtime_starts(self, tmp_path: Path) -> None:
         """Normal startup should start watch-owned knowledge refresh after reply paths are live."""
-        config = MagicMock(source_fingerprint=None)
+        config = _mock_cfg(source_fingerprint=None)
         orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=config)
 
         bot = MagicMock()
@@ -3466,7 +3885,7 @@ class TestMultiAgentOrchestrator:
         """Router readiness should trigger Matrix-backed startup discard after room setup."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = [SimpleNamespace(timeout_days=10.0)]
@@ -3564,7 +3983,7 @@ class TestMultiAgentOrchestrator:
         tmp_path: Path,
     ) -> None:
         """Router first sync alone must not discard startup approval cards before runtime support is ready."""
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = [SimpleNamespace(timeout_days=10.0)]
 
@@ -3592,7 +4011,7 @@ class TestMultiAgentOrchestrator:
         tmp_path: Path,
     ) -> None:
         """Router-ready and runtime-ready races must still run startup discard once."""
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3620,7 +4039,7 @@ class TestMultiAgentOrchestrator:
         tmp_path: Path,
     ) -> None:
         """A fresh runtime start must be able to run startup discard after the previous run did."""
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3656,7 +4075,7 @@ class TestMultiAgentOrchestrator:
         else will bring the sweep back for it, so an unfinished pass has to
         arrange the next one itself rather than mark the work done.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3697,7 +4116,7 @@ class TestMultiAgentOrchestrator:
         transient explains it, and the quiet warning has already been ignored
         nine times.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3759,7 +4178,7 @@ class TestMultiAgentOrchestrator:
         retry chain nobody can stop is a task that outlives the runtime, so
         both ways of standing it down are checked against the same chain.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3823,7 +4242,7 @@ class TestMultiAgentOrchestrator:
         error handling is broad. If anything swallowed it the task would
         outlive the runtime that is tearing down around it.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3881,7 +4300,7 @@ class TestMultiAgentOrchestrator:
         to do. Merely dropping the handle to it leaves a task no shutdown can
         reach, so the sweep that made it unnecessary has to stand it down.
         """
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
         orchestrator.config.tool_approval.timeout_days = 7.0
         orchestrator.config.tool_approval.rules = []
 
@@ -3919,14 +4338,15 @@ class TestMultiAgentOrchestrator:
         """Matrix readiness must gate initialize(), which creates the internal Matrix user."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
         call_order: list[str] = []
 
         async def _wait_for_homeserver(*_args: object, **_kwargs: object) -> None:
             call_order.append("wait_for_homeserver")
 
-        async def _initialize() -> None:
+        async def _initialize(*, sync_mcp: bool = True) -> None:
+            assert not sync_mcp
             call_order.append("initialize")
             bot = MagicMock()
             bot.agent_name = "router"
@@ -4181,7 +4601,7 @@ class TestMultiAgentOrchestrator:
         """Startup should keep degraded agents around and retry them in the background."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
 
         router_bot = MagicMock()
@@ -4217,7 +4637,7 @@ class TestMultiAgentOrchestrator:
         """Initial startup must wait for router and responder generation first syncs."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
         orchestrator.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True)
         responder_started = False
@@ -4767,7 +5187,7 @@ class TestMultiAgentOrchestrator:
         """Permanent startup failures should leave bots disabled without retry loops."""
         orchestrator = _MultiAgentOrchestrator(
             runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-            config=MagicMock(source_fingerprint=None),
+            config=_mock_cfg(source_fingerprint=None),
         )
 
         router_bot = MagicMock()
@@ -4798,7 +5218,7 @@ class TestMultiAgentOrchestrator:
     @pytest.mark.asyncio
     async def test_background_bot_recovery_stops_on_permanent_room_setup_failure(self, tmp_path: Path) -> None:
         """Recovered background starts should not retry permanent room setup failures forever."""
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=_mock_cfg())
 
         bot = MagicMock()
         bot.agent_name = "general"
@@ -4892,6 +5312,11 @@ class TestMultiAgentOrchestrator:
             removed_entities=(),
             plugin_changes=(),
         )
+
+        async def record_first_shutdown_step() -> None:
+            assert orchestrator.reactive_triggers._process_shutting_down
+            assert orchestrator.reactive_triggers._script_checks_stopped
+
         active_during_script_shutdown: list[bool] = []
         scheduling_registries: list[HookRegistry] = []
 
@@ -4902,6 +5327,7 @@ class TestMultiAgentOrchestrator:
         assert context.is_active()
         assert orchestrator.scheduled_tasks.hooks.registry is active_registry
         with (
+            patch.object(orchestrator._startup_maintenance, "cancel", side_effect=record_first_shutdown_step) as cancel,
             patch.object(
                 type(orchestrator._script_runtime),
                 "shutdown",
@@ -4915,6 +5341,7 @@ class TestMultiAgentOrchestrator:
         ):
             await orchestrator.stop()
 
+        cancel.assert_awaited_once()
         assert active_during_script_shutdown == [False]
         # Schedule hooks no longer see the active registry once shutdown begins.
         assert [registry is active_registry for registry in scheduling_registries] == [False]
@@ -5280,10 +5707,10 @@ class TestMultiAgentOrchestrator:
     async def test_update_config_uses_custom_config_path(self, tmp_path: Path) -> None:
         """Hot reload should keep reading the orchestrator's custom config path."""
         config_path = tmp_path / "custom-config.yaml"
-        current_config = MagicMock(source_fingerprint=None)
+        current_config = _mock_cfg(source_fingerprint=None)
         current_config.administrators = []
         current_config.event_journal = EventJournalConfig()
-        new_config = MagicMock(source_fingerprint=None)
+        new_config = _mock_cfg(source_fingerprint=None)
         new_config.administrators = []
         # The same journal, because a *changed* one is refused before the
         # reload reaches the support-only apply path under test here.
@@ -5352,10 +5779,10 @@ class TestMultiAgentOrchestrator:
         answer, because the field then reads as live when it is not.
         """
         runtime_paths = TestAgentBot._runtime_paths(tmp_path)
-        current_config = MagicMock(source_fingerprint=None)
+        current_config = _mock_cfg(source_fingerprint=None)
         current_config.administrators = []
         current_config.event_journal = EventJournalConfig()
-        new_config = MagicMock(source_fingerprint=None)
+        new_config = _mock_cfg(source_fingerprint=None)
         new_config.administrators = []
         new_config.event_journal = EventJournalConfig(
             backend="postgres",
@@ -5387,10 +5814,10 @@ class TestMultiAgentOrchestrator:
     @pytest.mark.asyncio
     async def test_update_config_does_not_swap_hook_runtime_on_failed_reload(self, tmp_path: Path) -> None:
         """Failed reloads must leave the active hook snapshot and scheduling registry untouched."""
-        current_config = MagicMock(source_fingerprint=None)
+        current_config = _mock_cfg(source_fingerprint=None)
         current_config.administrators = []
         current_config.event_journal = MagicMock()
-        new_config = MagicMock(source_fingerprint=None)
+        new_config = _mock_cfg(source_fingerprint=None)
         new_config.administrators = []
         # The same journal config object, because a *changed* one is refused
         # outright before the reload reaches the behaviour under test here.
@@ -5735,7 +6162,7 @@ class TestMultiAgentOrchestrator:
             patch.object(orchestrator.fleet, "schedule_retries") as mock_schedule_retry,
             patch.object(orchestrator._memory_auto_flush, "sync", new=AsyncMock()),
             patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock()),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()),
+            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock(return_value={})),
         ):
             updated = await orchestrator.config_reload._update_config()
 
@@ -5824,7 +6251,7 @@ class TestMultiAgentOrchestrator:
             patch.object(orchestrator.fleet, "schedule_retries") as mock_schedule_retry,
             patch.object(orchestrator._memory_auto_flush, "sync", new=AsyncMock()),
             patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock()),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()),
+            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock(return_value={})),
         ):
             updated = await orchestrator.config_reload._update_config()
 
@@ -5851,7 +6278,7 @@ async def test_shutdown_must_stop_startup_before_releasing_resources(
         homeserver_wait_started.set()
         await homeserver_available.wait()
 
-    async def initialize() -> None:
+    async def initialize(**_kwargs: object) -> None:
         # Production initialize acquires its journal and MCP manager at this seam.
         acquired_after_teardown.append(teardown_started)
         await asyncio.Event().wait()
@@ -5883,6 +6310,58 @@ async def test_shutdown_must_stop_startup_before_releasing_resources(
 
 
 @pytest.mark.asyncio
+async def test_no_api_shutdown_joins_workflow_recovery_before_closing_engine(tmp_path: Path) -> None:
+    """Maintenance cannot enqueue a stop for a closed reply after the engine snapshots its tasks."""
+    context = _script_launch_context(tmp_path)
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths=context.runtime_paths,
+        config=context.config,
+        api_enabled=False,
+    )
+    scripts, workflows = orchestrator._script_runtime, orchestrator._workflow_runtime
+    engine = orchestrator.workflow_engine
+    run = await reserve_workflow(
+        WorkflowLimits(),
+        engine,
+        context,
+        "turn:reply:delivery",
+        {"source": "def main(args): return args"},
+    )
+    assert run.state is WorkflowRunState.STARTING
+
+    checking_reply = asyncio.Event()
+    cancelling_reply_check = asyncio.Event()
+    finish_reply_check = asyncio.Event()
+
+    async def reply_open(agent: str, reply: str, delivery: str) -> bool:
+        assert (agent, reply, delivery) == (run.agent_name, "reply", "delivery")
+        checking_reply.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelling_reply_check.set()
+            await finish_reply_check.wait()
+        return False
+
+    workflows.reply_open = reply_open
+    scripts.worker_lease_provider = lambda _locator: None
+    scripts.reconcile_interval_seconds = 0  # Make the first full pass due immediately.
+    stop = None
+    try:
+        await scripts.start()
+        await workflows.start()
+        await asyncio.wait_for(checking_reply.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        stop = asyncio.create_task(orchestrator.stop())
+        await asyncio.wait_for(cancelling_reply_check.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        assert not engine.closed, "Workflow engine closed before the reply check finished cancelling"
+    finally:
+        finish_reply_check.set()
+        await (orchestrator.stop() if stop is None else stop)
+
+    assert engine.closed
+
+
+@pytest.mark.asyncio
 async def test_dashboard_departure_uses_live_membership_owner(tmp_path: Path) -> None:
     """A dashboard departure shares the current bot's gateway and replacement gate."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data", process_env={})
@@ -5908,6 +6387,260 @@ async def test_dashboard_departure_uses_live_membership_owner(tmp_path: Path) ->
     with pytest.raises(RuntimeError, match="No running Matrix owner"):
         await orchestrator.leave_matrix_room("general", "!room:localhost")
     assert gate.in_flight_response_count == 0
+
+
+@pytest.mark.asyncio
+async def test_worker_shutdown_starts_after_owner_fencing_and_before_runtime_drains(tmp_path: Path) -> None:
+    """API drain leaves worker starts alone; process stop fences owners before waking their worker waits."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    steps: list[str] = []
+    stop_fleet = orchestrator.fleet.stop_all
+    begin_shutdown = orchestrator.begin_shutdown
+
+    def fence_api() -> None:
+        steps.append("api fence")
+        begin_shutdown()
+
+    async def stop_fleet_after_workers() -> _FleetShutdown:
+        steps.append("fleet")
+        return await stop_fleet()
+
+    with (
+        patch.object(orchestrator, "begin_shutdown", side_effect=fence_api),
+        patch.object(orchestrator.fleet, "begin_process_shutdown", side_effect=lambda: steps.append("fleet fence")),
+        patch.object(
+            type(orchestrator._tool_job_runtime),
+            "begin_shutdown",
+            side_effect=lambda: steps.append("job fence"),
+        ),
+        patch.object(
+            orchestrator_module,
+            "begin_primary_worker_manager_shutdown",
+            side_effect=lambda: steps.append("workers"),
+        ),
+        patch.object(type(orchestrator._workflow_runtime), "shutdown", side_effect=lambda: steps.append("workflow")),
+        patch.object(
+            orchestrator.reactive_triggers,
+            "stop_script_checks",
+            side_effect=lambda *, drain_cleanup=True: None if drain_cleanup else steps.append("checks"),
+        ),
+        patch.object(type(orchestrator._script_runtime), "shutdown", side_effect=lambda: steps.append("scripts")),
+        patch.object(type(orchestrator._tool_job_runtime), "quiesce", side_effect=lambda: steps.append("jobs")),
+        patch.object(orchestrator.fleet, "stop_all", side_effect=stop_fleet_after_workers),
+    ):
+        orchestrator.begin_shutdown()
+        assert steps == ["api fence"]
+        steps.clear()
+        await orchestrator.stop()
+
+    before_fleet_stops = ["api fence", "fleet fence", "job fence", "workers", "workflow", "checks", "scripts", "jobs"]
+    assert steps[: steps.index("fleet")] == before_fleet_stops
+
+
+@pytest.mark.asyncio
+async def test_tool_job_coordinator_quiescence_joins_worker_cleanup(tmp_path: Path) -> None:
+    """Quiesce joins the worker without interrupting cleanup already started by begin_shutdown."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    coordinator = orchestrator._tool_job_runtime
+    started, cleaning, release_cleanup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned_up = False
+
+    async def worker() -> None:
+        nonlocal cleaned_up
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release_cleanup.wait()
+            cleaned_up = True
+
+    task = coordinator._task = asyncio.create_task(worker())
+    try:
+        await asyncio.wait_for(started.wait(), SETTLE_TIMEOUT_SECONDS)
+        coordinator.begin_shutdown()
+        await asyncio.wait_for(cleaning.wait(), SETTLE_TIMEOUT_SECONDS)
+        quiesce = asyncio.create_task(coordinator.quiesce())
+        try:
+            await asyncio.sleep(0)
+            assert not quiesce.done()
+        finally:
+            release_cleanup.set()
+            await quiesce
+
+        assert (task.cancelling(), cleaned_up) == (1, True)
+    finally:
+        release_cleanup.set()
+        await coordinator.quiesce()
+
+
+@pytest.mark.asyncio
+async def test_tool_job_coordinator_cancellation_survives_expiring_timeout(tmp_path: Path) -> None:
+    """Shutdown cancels the worker even if a timeout is already unwinding."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    coordinator = orchestrator._tool_job_runtime
+    timeout_cleanup, release_timeout, release_if_swallowed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned_up = False
+
+    async def worker() -> None:
+        nonlocal cleaned_up
+        try:
+            async with asyncio.timeout(0):
+                try:
+                    await asyncio.Future()
+                finally:
+                    timeout_cleanup.set()
+                    await release_timeout.wait()
+        except TimeoutError:
+            await release_if_swallowed.wait()
+        finally:
+            await asyncio.sleep(0)  # A second coordinator cancel could interrupt cleanup here.
+            cleaned_up = True
+
+    task = coordinator._task = asyncio.create_task(worker())
+    try:
+        await asyncio.wait_for(timeout_cleanup.wait(), SETTLE_TIMEOUT_SECONDS)
+        assert task.cancelling() == 1
+        coordinator.begin_shutdown()
+        quiesce = asyncio.create_task(coordinator.quiesce())
+        # Let quiesce reach the join before the timeout can clear its own cancellation.
+        asyncio.get_running_loop().call_soon(release_timeout.set)
+        try:
+            done, _ = await asyncio.wait({quiesce}, timeout=SETTLE_TIMEOUT_SECONDS)
+            assert quiesce in done, "Worker did not quiesce after cancellation"
+        finally:
+            release_if_swallowed.set()
+            await quiesce
+
+        assert (task.cancelling(), cleaned_up) == (1, True)
+    finally:
+        release_timeout.set()
+        release_if_swallowed.set()
+        await coordinator.quiesce()
+
+
+@pytest.fixture
+def blocked_docker_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[ToolRuntimeContext, WorkerBackend, threading.Event]]:
+    """Run real Docker readiness and worker locking, with an unready container and no Docker daemon."""
+    context = _script_launch_context(tmp_path, backend="docker")
+    context.config.models = {"default": ModelConfig(provider="openai", id="test-model")}
+    paths = context.runtime_paths
+    backend, _, _ = _backend(
+        monkeypatch,
+        tmp_path,
+        storage_root=paths.storage_root,
+        runtime_paths=paths,
+        config_text=context.config.model_dump_json(exclude_unset=True),
+        ready_timeout_seconds=60.0,
+    )
+    _use_real_wait_for_ready(monkeypatch, backend)
+    _install_health(monkeypatch, lambda _url: httpx.Response(503))
+    monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 60.0)
+    waiting = threading.Event()
+    wait = backend._shutdown_event.wait
+
+    def observe_wait(timeout: float | None = None) -> bool:
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(backend._shutdown_event, "wait", observe_wait)
+    configured = ConfiguredWorkerBackend(signature=("docker",), cleanup_signature=("docker",), build=lambda _: backend)
+    with (
+        bound_worker_launch_config(context.config),
+        workers_runtime_module._lease_primary_worker_manager(paths, configured) as manager,
+    ):
+        yield context, manager, waiting
+
+
+async def _stop_with_blocked_worker(orchestrator: _MultiAgentOrchestrator, waiting: threading.Event) -> None:
+    stop = None
+    try:
+        assert await asyncio.to_thread(waiting.wait, SETTLE_TIMEOUT_SECONDS), "Docker did not reach its readiness wait"
+        stop = asyncio.create_task(orchestrator.stop())
+        await asyncio.wait_for(asyncio.shield(stop), timeout=2.0)
+    finally:
+        if stop is None or not stop.done():
+            # Failure cleanup only: wake the real readiness event so a regression doesn't hang test teardown.
+            workers_runtime_module.begin_primary_worker_manager_shutdown()
+            await (orchestrator.stop() if stop is None else stop)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow", [True, False], ids=["workflow", "standalone"])
+async def test_stop_drains_script_launch_blocked_in_docker_readiness(
+    blocked_docker_worker: tuple[ToolRuntimeContext, WorkerBackend, threading.Event],
+    *,
+    workflow: bool,
+) -> None:
+    """Stop wakes readiness before joining launch admission or retiring the workflow attempt's worker."""
+    context, backend, waiting = blocked_docker_worker
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=context.runtime_paths, config=context.config)
+    initialize_approval_store_for_test(context.runtime_paths)
+    scripts = orchestrator._script_runtime
+    scripts.bind_api("http://primary.test/api/script-gateway")
+    scripts.manager.worker_backend = backend
+    if workflow:
+        engine = orchestrator.workflow_engine
+        engine.owner_access = lambda _run: context
+        source = {"source": "def main(args): return args"}
+        run = await reserve_workflow(WorkflowLimits(), engine, context, "owner", source)
+        launch = asyncio.create_task(engine.launch(run.run_id, context))
+    else:
+        launch = asyncio.create_task(scripts.manager.run(context, source="print('hello')"))
+
+    try:
+        await _stop_with_blocked_worker(orchestrator, waiting)
+    finally:
+        [launched] = await asyncio.gather(launch, return_exceptions=True)
+
+    [attempt] = scripts.store.list_runs()
+    assert (attempt.state, attempt.cancellation_reason) == (ScriptRunState.INTERRUPTED, RUNTIME_SHUTDOWN)
+    if workflow:
+        assert isinstance(launched, WorkflowRun)
+        assert (launched.state, launched.attempt, launched.script_run_id) == (WorkflowRunState.STARTING, 0, None)
+    else:
+        assert isinstance(launched, ScriptRuntimeNotReadyError)
+
+
+@pytest.mark.asyncio
+async def test_stop_interrupts_tool_job_blocked_in_docker_readiness(
+    blocked_docker_worker: tuple[ToolRuntimeContext, WorkerBackend, threading.Event],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancel the managed operation before waking its owned synchronous leaf, so the job isn't failed."""
+    context, backend, waiting = blocked_docker_worker
+    context.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=context.runtime_paths, config=context.config)
+    coordinator = orchestrator._tool_job_runtime
+    monkeypatch.setattr(type(coordinator), "_grant", lambda _self, _job: "allowed")
+    await coordinator.initialize()
+    runtime = coordinator.runtime
+    worker_key = resolve_worker_key("user_agent", context.execution_identity)
+    assert worker_key is not None
+    spec = WorkerSpec(worker_key, private_agent_names=frozenset())
+
+    async def operation() -> BackgroundOutcome:
+        async with owned_sync_tool_completion(JOB_CALL_EXECUTOR):
+            await run_sync_tool_entrypoint(partial(backend.ensure_worker, spec))
+        return BackgroundOutcome("completed", "done")
+
+    job = await start_job(
+        runtime,
+        "job",
+        tool_name="tool",
+        depth=0,
+        adapter={},
+        owner=context.execution_identity,
+        operation=operation,
+    )
+    await _stop_with_blocked_worker(orchestrator, waiting)
+
+    stopped = runtime.retained_job(job.job_id)
+    assert stopped is not None
+    assert stopped.status == "interrupted"
 
 
 @pytest.mark.asyncio
@@ -5959,6 +6692,7 @@ async def test_grant_refresh_follow_up_runs_only_after_a_publication(tmp_path: P
     published = outcome != "voided"
     bot.schedule_pending_invite_reconciliation.assert_called_once_with()
     assert recover_turns.call_count == published
+    assert bot.personal_room_reply_memberships_published.call_count == published
     assert bot.revoke_reply_authorized_calls.await_count == published
     assert bot.schedule_reply_authorized_call_reconciliation.call_count == published
 
@@ -6032,6 +6766,188 @@ def _matrix_free_startup(orchestrator: _MultiAgentOrchestrator) -> Iterator[Asyn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("required_fails", [False, True])
+async def test_startup_overlaps_optional_bots_but_waits_for_required_mcp(
+    tmp_path: Path,
+    *,
+    required_fails: bool,
+) -> None:
+    """Only required dependents wait for discovery; a failed required server prevents login and schedules a retry."""
+    paths = orchestrator_runtime_paths(tmp_path, config_path=tmp_path / "config.yaml")
+    config = Config.model_validate(
+        {
+            "agents": {
+                "optional": {"display_name": "Optional", "tools": ["mcp_extra"]},
+                "dependent": {"display_name": "Dependent", "tools": ["mcp_needed"]},
+            },
+            "matrix_space": {"enabled": False},
+            "mcp_servers": {
+                "needed": {"transport": "stdio", "command": "unused", "required": True},
+                "extra": {"transport": "stdio", "command": "unused"},
+            },
+        },
+        context={"runtime_paths": paths},
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    syncing, optional_start, synced = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    dependent_start = asyncio.Event()
+
+    async def sync_mcp(_config: Config) -> None:
+        syncing.set()
+        await asyncio.wait_for(optional_start.wait(), SETTLE_TIMEOUT_SECONDS)
+        failed = {"needed"} if required_fails else set()
+        orchestrator._mcp_manager = MagicMock(
+            failed_required_server_ids=MagicMock(return_value=failed),
+            failed_server_ids=MagicMock(return_value=failed),
+            shutdown=AsyncMock(),
+        )
+        synced.set()
+
+    async def start_optional() -> None:
+        assert syncing.is_set()
+        assert not synced.is_set()
+        optional_start.set()
+        await asyncio.wait_for((synced if required_fails else dependent_start).wait(), SETTLE_TIMEOUT_SECONDS)
+
+    async def start_dependent() -> None:
+        assert synced.is_set()
+        dependent_start.set()
+
+    optional = _startable_bot("optional", start=AsyncMock(side_effect=start_optional))
+    dependent = _startable_bot("dependent", start=AsyncMock(side_effect=start_dependent))
+    bots = {"optional": optional, "dependent": dependent}
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator, "_sync_mcp_manager", side_effect=sync_mcp),
+        patch(
+            "mindroom.orchestrator.prepare_managed_accounts",
+            return_value={name: AgentMatrixUser(name, f"@{name}:localhost", name, password=None) for name in bots},
+        ),
+        patch("mindroom.orchestrator.create_bot_for_entity", side_effect=lambda name, *_a, **_kw: bots[name]),
+        patch.object(orchestrator.fleet, "schedule_retries") as retries,
+        patch.object(orchestrator.fleet, "start_sync") as start_sync,
+    ):
+        await _run_orchestrator_start_until_ready(orchestrator)
+
+    optional.start.assert_awaited_once()
+    assert dependent.start.await_count == (0 if required_fails else 1)
+    retries.assert_called_once_with(["dependent"] if required_fails else [])
+    start_sync.assert_called_once_with([optional] if required_fails else [optional, dependent])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failing", "error"),
+    [
+        ("mcp", RuntimeError),
+        ("bots", RuntimeError),
+        ("mcp", asyncio.CancelledError),
+        ("bots", asyncio.CancelledError),
+        ("startup", asyncio.CancelledError),
+    ],
+)
+async def test_failed_startup_drains_both_parallel_tasks(
+    tmp_path: Path,
+    failing: str,
+    error: type[BaseException],
+) -> None:
+    """Either child failure or cancellation of startup must await both branches' asynchronous cleanup."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    entered = {name: asyncio.Event() for name in ("mcp", "bots")}
+    cleaned: set[str] = set()
+
+    async def branch(name: str, _arg: object) -> None:
+        entered[name].set()
+        try:
+            await entered["bots" if name == "mcp" else "mcp"].wait()
+            if name == failing:
+                raise error
+            if failing == "startup" and name == "mcp":
+                startup.cancel()
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned.add(name)
+
+    with (
+        patch("mindroom.orchestrator.wait_for_matrix_homeserver", new=AsyncMock()),
+        patch.object(orchestrator, "initialize", new=AsyncMock()),
+        patch.object(orchestrator, "_sync_mcp_manager", side_effect=partial(branch, "mcp")),
+        patch.object(orchestrator.fleet, "try_start", side_effect=partial(branch, "bots")),
+    ):
+        startup = asyncio.create_task(orchestrator._start_runtime())
+        with pytest.raises(error):
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+
+    assert cleaned == entered.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_startup", [False, True], ids=["mcp-fails", "startup-cancelled"])
+async def test_parallel_startup_waits_for_every_bot_to_finish_cancellation(
+    tmp_path: Path,
+    *,
+    cancel_startup: bool,
+) -> None:
+    """A fast bot's cancellation must not let startup leave a sibling's session cleanup running."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    fast_started, slow_started, discovering = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    fail_mcp, cleaning, release_cleanup, cleaned = (asyncio.Event() for _ in range(4))
+    slow_task: asyncio.Task | None = None
+
+    async def start_fast() -> None:
+        fast_started.set()
+        await asyncio.Event().wait()
+
+    async def start_slow() -> None:
+        nonlocal slow_task
+        slow_task = asyncio.current_task()
+        slow_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release_cleanup.wait()
+            cleaned.set()
+
+    async def sync_mcp(_config: Config) -> None:
+        discovering.set()
+        await fail_mcp.wait()
+        msg = "MCP discovery failed"
+        raise RuntimeError(msg)
+
+    for name, start in (("fast", start_fast), ("slow", start_slow)):
+        orchestrator.fleet.add(name, _startable_bot(name, start=AsyncMock(side_effect=start)))
+
+    with patch.object(orchestrator, "_sync_mcp_manager", side_effect=sync_mcp):
+        startup = asyncio.create_task(orchestrator._sync_mcp_and_start_bots())
+        try:
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await discovering.wait()
+                await fast_started.wait()
+                await slow_started.wait()
+                if cancel_startup:
+                    startup.cancel()
+                else:
+                    fail_mcp.set()
+                await cleaning.wait()
+            done, _ = await asyncio.wait({startup}, timeout=0.05)
+            assert not done
+            release_cleanup.set()
+            with pytest.raises(
+                asyncio.CancelledError if cancel_startup else RuntimeError,
+                match=None if cancel_startup else "MCP discovery failed",
+            ):
+                await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+            assert cleaned.is_set()
+        finally:
+            release_cleanup.set()
+            if not startup.done() and not startup.cancelling():
+                startup.cancel()
+            await asyncio.gather(startup, *([slow_task] if slow_task is not None else []), return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_starts_with_no_owner_account_when_config_has_no_rooms(tmp_path: Path) -> None:
     """A config with no room, root Space, or emoji room builds no owner bot, and the runtime still gets ready."""
     paths = orchestrator_runtime_paths(tmp_path, config_path=tmp_path / "config.yaml")
@@ -6057,7 +6973,7 @@ async def test_owner_login_failure_does_not_block_agents(tmp_path: Path) -> None
     """An owner account that cannot log in is retried like any entity while agents start, and its start sets up every room."""
     orchestrator = _MultiAgentOrchestrator(
         runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-        config=MagicMock(source_fingerprint=None),
+        config=_mock_cfg(source_fingerprint=None),
     )
     owner = _startable_bot(ROUTER_AGENT_NAME, start=AsyncMock(side_effect=RuntimeError("login failed")))
     owner.running = False
@@ -6085,7 +7001,7 @@ async def test_owner_retry_runs_orphaned_bot_cleanup_even_when_room_setup_fails(
     """Owner startup via background retry still cleans orphaned bots if subsequent room setup raises."""
     orchestrator = _MultiAgentOrchestrator(
         runtime_paths=TestAgentBot._runtime_paths(tmp_path),
-        config=MagicMock(source_fingerprint=None),
+        config=_mock_cfg(source_fingerprint=None),
     )
     owner = _startable_bot(ROUTER_AGENT_NAME)
     install_bots(orchestrator, {ROUTER_AGENT_NAME: owner})
@@ -6174,7 +7090,9 @@ async def test_dispatch_waits_for_every_started_bot_first_sync(tmp_path: Path, e
         patch.object(orchestrator, "refresh_agent_reply_memberships", new=AsyncMock()) as refresh,
         patch("mindroom.orchestrator.matrix_sync_startup_timeout_seconds", return_value=deadline),
     ):
-        gate = asyncio.create_task(orchestrator._wait_for_first_syncs(shutdown, [synced, slow]))
+        gate = asyncio.create_task(
+            orchestrator._wait_for_first_syncs(shutdown, [synced, slow], deadline=orchestrator._first_sync_deadline()),
+        )
         await asyncio.sleep(0.2)
         assert not gate.done()
         refresh.assert_not_awaited()
@@ -6229,7 +7147,7 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
     real_wait = orchestrator._wait_for_first_syncs
     real_start = orchestrator._startup_maintenance.start
 
-    async def tracked_wait(shutdown: asyncio.Event, bots: list[Any], *, deadline: float | None = None) -> bool:
+    async def tracked_wait(shutdown: asyncio.Event, bots: list[Any], *, deadline: float) -> bool:
         slow.first_sync_complete = True
         result = await real_wait(shutdown, bots, deadline=deadline)
         events.append("wait_for_first_syncs")
@@ -6251,6 +7169,274 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
 
 
 @pytest.mark.asyncio
+async def test_initial_budget_scan_finishes_while_startup_room_setup_is_blocked(tmp_path: Path) -> None:
+    """Monthly spend is ready before unrelated room setup completes."""
+    paths = orchestrator_runtime_paths(tmp_path, config_path=tmp_path / "config.yaml")
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "gpt-6.2-sol", "pricing": {"input": 1, "output": 1}}},
+            "budgets": {"fallback_model": "default"},
+        },
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    monitor = orchestrator.budgets
+    requester = "@alice:example.org"
+    monitor.caps.set(requester, 10, updated_by=requester, now=monitor.clock())
+    rooms_blocked = asyncio.Event()
+
+    async def block_room_setup(_bots: list[AgentBot]) -> None:
+        rooms_blocked.set()
+        await asyncio.Future()
+
+    assert not monitor.spend_ready_for(config)
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator._startup_maintenance, "setup_rooms_and_memberships", side_effect=block_room_setup),
+    ):
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(rooms_blocked.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            await _await_until(lambda: monitor.spend_ready_for(config))
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, timeout=SETTLE_TIMEOUT_SECONDS)
+
+
+def _startup_with_due_script_check(tmp_path: Path) -> tuple[_MultiAgentOrchestrator, ReactiveTriggerStore, str]:
+    """Build a ready source bot and seed its check one error away from a health notice."""
+    owner, room = "@alice:localhost", "!existing:localhost"
+    agent = {"display_name": "General", "tools": ["triggers", "script"], "access": {"users": [owner]}}
+    config = _runtime_bound_config(
+        Config.model_validate(
+            {
+                "agents": {"general": agent},
+                "budgets": {"fallback_model": "default"},
+                "models": {"default": {"provider": "openai", "id": "test-model"}},
+            },
+        ),
+        tmp_path,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    store = orchestrator.reactive_triggers.store
+    assert store is not None
+    bot = _startable_bot("general")
+    bot.refresh_presence = AsyncMock()
+    bot.refresh_server_state = AsyncMock()
+    bot.client = make_matrix_client_mock()
+    bot.client.rooms = {room: nio.MatrixRoom(room, bot.client.user_id)}
+    bot.client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
+        {"membership": "join"},
+        "m.room.member",
+        owner,
+        room,
+    )
+    install_bots(orchestrator, {"general": bot})
+    rule = ReactiveTriggerRecord(
+        trigger_id="sc_startup",
+        owner_user_id=owner,
+        source=ScriptCheckSourceSpec(agent="general", room_id=room, source_digest="1" * 64, runtime="monty"),
+        target=TriggerTargetSpec(agent="general", room_id=room, prompt="Handle the check"),
+        created_at=1,
+        updated_at=1,
+    )
+    store.create_trigger(
+        rule,
+        initial_script_check_checkpoint=ScriptCheckCheckpoint(
+            source_utf8="def check(): return None",
+            next_poll_at=0.0,
+            consecutive_errors=1,
+            updated_at=1,
+        ),
+    )
+    return orchestrator, store, rule.trigger_id
+
+
+async def _reload_startup_replacing_only_bot(orchestrator: _MultiAgentOrchestrator, allow_retry: asyncio.Event) -> None:
+    """Replace the sole bot, fail its first login, and hold its real fleet retry until released."""
+    original = orchestrator.agent_bots["general"]
+    original.prepare_for_sync_shutdown = AsyncMock()
+    replacement = _startable_bot("general")
+    replacement.running = False
+    replacement.client = original.client
+    replacement.refresh_presence = AsyncMock()
+    replacement.refresh_server_state = AsyncMock()
+
+    async def start_replacement() -> None:
+        if replacement.start.await_count == 1:
+            msg = "transient login failure"
+            raise OSError(msg)
+        await allow_retry.wait()
+        replacement.running = True
+
+    replacement.start.side_effect = start_replacement
+    reloaded = orchestrator.config.model_copy(deep=True)
+    reloaded.defaults = reloaded.defaults.model_copy(
+        update={"tool_output_auto_save_threshold_bytes": reloaded.defaults.tool_output_auto_save_threshold_bytes + 1},
+    )
+    with (
+        patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(reloaded)),
+        patch(
+            "mindroom.orchestrator.prepare_managed_accounts",
+            new=AsyncMock(return_value={"general": original.agent_user}),
+        ),
+        patch("mindroom.orchestrator.create_bot_for_entity", return_value=replacement),
+        patch("mindroom.orchestration.entity_fleet.retry_delay_seconds", return_value=0),
+    ):
+        assert await asyncio.wait_for(orchestrator.config_reload._update_config(), SETTLE_TIMEOUT_SECONDS)
+    assert orchestrator.agent_bots["general"] is replacement
+    assert not replacement.running
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload_during_retry", ["none", "policy", "replacement"])
+async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PLR0915 - one startup, reload, and replay
+    tmp_path: Path,
+    reload_during_retry: str,
+) -> None:
+    """Only polling starts early; the durable firing and health notices wait for normal delivery."""
+    orchestrator, store, trigger_id = _startup_with_due_script_check(tmp_path)
+    service = orchestrator.reactive_triggers
+    runner = AsyncMock(
+        side_effect=[
+            ScriptCheckTickOutcome(status="error", error_code="timeout"),
+            ScriptCheckTickOutcome(status="ok", state={"cursor": 2}, result={"changed": True}),
+        ],
+    )
+    service.set_script_check_runner(runner)
+    clock = SimpleNamespace(time=MagicMock(return_value=time.time() - 3600))
+    room_retry, rooms_ready = asyncio.Event(), asyncio.Event()
+
+    async def retry_room_setup(_bots: list[AgentBot]) -> None:
+        if setup.await_count == 1:
+            msg = "unrelated room unavailable"
+            raise OSError(msg)
+        room_retry.set()
+        await rooms_ready.wait()
+
+    dispatch = AsyncMock(return_value=DispatchResult("delivered", "$firing"))
+    notice_dispatch = AsyncMock(return_value=DispatchResult("delivered", "$notice"))
+    sync_support = orchestrator._sync_runtime_support_services
+    with (
+        _matrix_free_startup(orchestrator) as setup,
+        patch.object(orchestrator, "_sync_runtime_support_services", sync_support),
+        patch("mindroom.orchestration.runtime.retry_delay_seconds", return_value=0),
+        patch("mindroom.reactive_triggers.script_check_poller.time", clock),
+        patch.object(service, "_script_check_poll_interval_seconds", 0.01),
+        patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", dispatch),
+        patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger_health_notice", notice_dispatch),
+    ):
+        setup.side_effect = retry_room_setup
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(room_retry.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert orchestrator._runtime_ready_event.is_set()
+            assert orchestrator._reminders._loop.running
+            assert orchestrator._budgets._loop.running
+            await _await_until(lambda: bool(store.list_due_health_notices()))
+            first = store.get_script_check_checkpoint(trigger_id)
+            assert first is not None
+            assert first.last_run_at == clock.time()
+            assert first.next_poll_at is not None
+            clock.time.return_value = first.next_poll_at
+            await _await_until(lambda: bool(store.list_firings(trigger_id=trigger_id)))
+            second = store.get_script_check_checkpoint(trigger_id)
+            assert second is not None
+            assert (second.last_run_at, second.state) == (first.next_poll_at, {"cursor": 2})
+
+            if reload_during_retry != "none":
+                allow_retry = asyncio.Event()
+                if reload_during_retry == "replacement":
+                    await _reload_startup_replacing_only_bot(orchestrator, allow_retry)
+                    assert not service._loop.running
+                # A policy reload must defer delivery even if replay is still waiting for a live bot.
+                reloaded = orchestrator.config.model_copy(deep=True)
+                reloaded.triggers.script_check_timeout_seconds += 1
+                with patch.object(
+                    orchestrator.config_reload,
+                    "load_config",
+                    return_value=published_config_load(reloaded),
+                ):
+                    assert not await asyncio.wait_for(
+                        orchestrator.config_reload._update_config(),
+                        SETTLE_TIMEOUT_SECONDS,
+                    )
+                assert service._script_check_loop.running
+                assert not service._loop.running
+                allow_retry.set()
+                await _await_until(lambda: setup.await_count == 3)  # Replayed room setup is still blocked.
+                assert not service._loop.running
+
+            (firing,) = store.list_firings(trigger_id=trigger_id)
+            (notice,) = store.list_due_health_notices()
+            assert (firing.status, firing.attempt_count, notice.attempt_count) == ("pending", 0, 0)
+            dispatch.assert_not_awaited()
+            notice_dispatch.assert_not_awaited()
+
+            rooms_ready.set()
+            await _await_until(lambda: not store.list_due_firings() and not store.list_due_health_notices())
+            await service.stop()
+            await service.sync(orchestrator.config)
+            await service._drain_due_firings_once()
+            await service._drain_due_health_notices_once()
+            dispatch.assert_awaited_once()
+            assert [call.kwargs["kind"] for call in notice_dispatch.await_args_list] == ["failed", "recovered"]
+            assert store.list_firings(trigger_id=trigger_id)[0].status == "delivered"
+            assert runner.await_count == 2
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+        assert (orchestrator._reminders._loop.running, orchestrator._budgets._loop.running) == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_cold_start_and_reload_leave_script_checks_due_until_first_sync(tmp_path: Path) -> None:
+    """Publication and a reload can finish before the first sync without spending a due tick on deferral."""
+    orchestrator, store, trigger_id = _startup_with_due_script_check(tmp_path)
+    service = orchestrator.reactive_triggers
+    bot = orchestrator.agent_bots["general"]
+    bot.first_sync_complete = False
+
+    def checkpoint() -> ScriptCheckCheckpoint:
+        cp = store.get_script_check_checkpoint(trigger_id)
+        assert cp is not None
+        return cp
+
+    async def tick(*_args: object) -> ScriptCheckTickOutcome:
+        if not bot.first_sync_complete:
+            return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
+        return ScriptCheckTickOutcome(status="ok", state={"cursor": 1})
+
+    async def hold_rooms(_bots: list[AgentBot]) -> None:
+        await asyncio.Event().wait()
+
+    service.set_script_check_runner(tick)
+    sync_support = orchestrator._sync_runtime_support_services
+    with (
+        _matrix_free_startup(orchestrator) as setup,
+        patch.object(orchestrator, "_sync_runtime_support_services", sync_support),
+        patch.object(orchestrator.agent_reply_memberships, "needs_refresh", return_value=False),
+    ):
+        setup.side_effect = hold_rooms
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            reloaded = orchestrator.config.model_copy(deep=True)
+            reloaded.triggers.script_check_timeout_seconds += 1
+            with patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(reloaded)):
+                assert not await asyncio.wait_for(orchestrator.config_reload._update_config(), SETTLE_TIMEOUT_SECONDS)
+            await _await_until(lambda: not service._script_check_loop.running or checkpoint().next_poll_at != 0.0)
+            assert checkpoint().next_poll_at == 0.0
+            setup.assert_not_awaited()
+
+            bot.first_sync_complete = True
+            await _await_until(lambda: setup.await_count == 1 and checkpoint().state == {"cursor": 1})
+            assert not service._loop.running
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ended_by", ["first_sync", "stop", "timeout"])
 async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh_skipped(
     tmp_path: Path,
@@ -6266,6 +7452,9 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
         events.append("set_runtime_ready")
         ready.set()
 
+    async def enqueue_chroma(_cfg: Config) -> None:
+        events.append("schedule_chroma")
+
     async def tracked_cleanup(_cfg: Config) -> None:
         events.append("cleanup_orphaned_bots")
         cleanup_called.set()
@@ -6276,6 +7465,7 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
     timeout_seconds = 0.15 if ended_by == "timeout" else 10.0
     with (
         _matrix_free_startup(orchestrator),
+        patch.object(orchestrator._knowledge_source_watcher, "schedule_chroma_migrations", side_effect=enqueue_chroma),
         patch.object(orchestrator.agent_reply_memberships, "needs_refresh", return_value=False),
         patch("mindroom.orchestrator.matrix_sync_startup_timeout_seconds", return_value=timeout_seconds),
         patch("mindroom.orchestrator.set_runtime_ready", side_effect=mark_ready),
@@ -6289,7 +7479,7 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
             # while startup maintenance is still gated on the bot's initial sync.
             await asyncio.sleep(0.05)
             assert not cleanup_called.is_set()
-            assert events == ["set_runtime_ready"]
+            assert events == ["schedule_chroma", "set_runtime_ready"]
 
             if ended_by == "first_sync":
                 slow.first_sync_complete = True
@@ -6307,7 +7497,196 @@ async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh
                 with suppress(asyncio.CancelledError):
                     await runtime_task
 
-    assert events == ["set_runtime_ready", "cleanup_orphaned_bots", "setup_rooms"]
+    assert events == ["schedule_chroma", "set_runtime_ready", "cleanup_orphaned_bots", "setup_rooms"]
+
+
+def _install_service_ready_hook(orchestrator: _MultiAgentOrchestrator) -> tuple[list[tuple[str, ...]], asyncio.Event]:
+    """Record the joined rooms the service hook receives and signal its emission."""
+    joined: list[tuple[str, ...]] = []
+    emitted = asyncio.Event()
+
+    @hook(EVENT_BOT_READY, scope="service")
+    async def on_ready(ctx: AgentLifecycleContext) -> None:
+        joined.append(ctx.joined_room_ids)
+        emitted.set()
+
+    orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("test-plugin", [on_ready])])
+    return joined, emitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True], ids=["sync-completes", "shutdown-interrupts"])
+async def test_service_ready_waits_for_first_sync_without_delaying_runtime_ready(
+    tmp_path: Path,
+    *,
+    shutdown: bool,
+) -> None:
+    """Without room-based grants, readiness and recovery precede sync, but service hooks see synced room IDs."""
+    config = _runtime_bound_config(
+        Config(router=RouterConfig(access=ResponderAccessConfig(current_room_members=False))),
+        tmp_path,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    bot = _startable_bot("general", synced=False)
+    bot.client.rooms = {}
+    install_bots(orchestrator, {"general": bot})
+    assert not orchestrator.agent_reply_memberships.needs_refresh(config)
+    joined, emitted = _install_service_ready_hook(orchestrator)
+    room_id = "!synced:localhost"
+    with (
+        _matrix_free_startup(orchestrator),
+        patch("mindroom.orchestrator.matrix_sync_startup_timeout_seconds", return_value=60),
+        patch.object(orchestrator.turn_recovery, "schedule", wraps=orchestrator.turn_recovery.schedule) as recovery,
+    ):
+        runtime = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            assert get_runtime_state().phase == "ready"
+            recovery.assert_called()
+            assert not bot.first_sync_complete
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(emitted.wait(), timeout=0.1)
+
+            if shutdown:
+                assert orchestrator._runtime_shutdown_event is not None
+                orchestrator._runtime_shutdown_event.set()
+                await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+                assert not bot.first_sync_complete
+                assert joined == []
+            else:
+                bot.client.rooms = {room_id: nio.MatrixRoom(room_id, "@mindroom_general:localhost")}
+                bot.first_sync_complete = True
+                await asyncio.wait_for(emitted.wait(), SETTLE_TIMEOUT_SECONDS)
+                assert joined == [(room_id,)]
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [False, True], ids=["no-grant-refresh", "grant-refresh"])
+async def test_service_ready_waits_for_a_replacement_bots_first_sync(tmp_path: Path, refresh: bool) -> None:
+    """A reload can end the original wait, but service readiness still needs the live fleet's room list."""
+    orchestrator, _config, original = _startup_waiting_for_first_sync(tmp_path)
+    original.client.rooms = {}
+    replacement = _startable_bot("general", synced=False)
+    replacement.client.rooms = {}
+    waits: asyncio.Queue[tuple[list[AgentBot], float]] = asyncio.Queue()
+    joined, emitted = _install_service_ready_hook(orchestrator)
+    wait_for_sync = orchestrator._wait_for_bots_first_sync
+
+    async def track_wait(bots: list[AgentBot], deadline: float) -> None:
+        waits.put_nowait((bots, deadline))
+        await wait_for_sync(bots, deadline)
+
+    async def replace_bot() -> None:
+        original.running = False
+        swap_fleet_bot(orchestrator, "general", replacement)
+
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator.agent_reply_memberships, "needs_refresh", return_value=refresh),
+        patch.object(orchestrator, "_wait_for_bots_first_sync", side_effect=track_wait),
+    ):
+        runtime = asyncio.create_task(orchestrator.start())
+        try:
+            bots, deadline = await asyncio.wait_for(waits.get(), SETTLE_TIMEOUT_SECONDS)
+            assert bots == [original]
+            await orchestrator.config_reload.apply_with_response_admission(
+                replace_bot,
+                operation_name="test config reload",
+                request_is_current=lambda: True,
+            )
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            assert await asyncio.wait_for(waits.get(), SETTLE_TIMEOUT_SECONDS) == ([replacement], deadline)
+            assert not emitted.is_set()
+
+            room_id = "!replacement:localhost"
+            replacement.client.rooms = {room_id: nio.MatrixRoom(room_id, "@mindroom_general:localhost")}
+            replacement.first_sync_complete = True
+            await asyncio.wait_for(emitted.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert joined == [(room_id,)]
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_interrupts_service_ready_capture_blocked_on_apply_lock(tmp_path: Path) -> None:
+    """Shutdown cancels the deferred capture even if a reload still holds the apply lock."""
+    orchestrator, _config, _bot = _startup_waiting_for_first_sync(tmp_path)
+    apply_lock, shutdown, waiting_for_lock = asyncio.Lock(), asyncio.Event(), asyncio.Event()
+    acquire = apply_lock.acquire
+
+    async def track_acquire() -> bool:
+        waiting_for_lock.set()
+        return await acquire()
+
+    async with apply_lock:
+        with patch.object(apply_lock, "acquire", side_effect=track_acquire):
+            capture = asyncio.create_task(
+                orchestrator._capture_service_bot_ready_after_first_syncs(
+                    shutdown,
+                    apply_lock,
+                    deadline=orchestrator._first_sync_deadline(),
+                ),
+            )
+            try:
+                await asyncio.wait_for(waiting_for_lock.wait(), SETTLE_TIMEOUT_SECONDS)
+                assert not capture.done()
+                shutdown.set()
+                assert await asyncio.wait_for(capture, SETTLE_TIMEOUT_SECONDS) is None
+                assert apply_lock.locked()
+            finally:
+                capture.cancel()
+                await asyncio.gather(capture, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deadline", [float("-inf"), float("nan")], ids=["expired", "nan"])
+async def test_service_ready_capture_logs_unsynced_bots_at_the_deadline(tmp_path: Path, deadline: float) -> None:
+    """Expiration emits a warning and still permits the service hook to run."""
+    orchestrator, _config, _bot = _startup_waiting_for_first_sync(tmp_path)
+    _, emitted = _install_service_ready_hook(orchestrator)
+    with capture_logs() as logs:
+        emit = await orchestrator._capture_service_bot_ready_after_first_syncs(
+            asyncio.Event(),
+            asyncio.Lock(),
+            deadline=deadline,
+        )
+    assert emit is not None
+    await emit()
+    assert emitted.is_set()
+    assert logs == [
+        {
+            "event": "service_bot_ready_first_sync_timeout",
+            "log_level": "warning",
+            "unsynced_count": 1,
+            "unsynced_bots": ["general"],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_service_ready_capture_logs_failures_before_startup_waiter_drains_them(tmp_path: Path) -> None:
+    """Snapshot failures are reported even though runtime startup continues without the hook."""
+    orchestrator, _config, bot = _startup_waiting_for_first_sync(tmp_path)
+    bot.first_sync_complete = True
+    _, emitted = _install_service_ready_hook(orchestrator)
+    with (
+        capture_logs() as logs,
+        patch("mindroom.orchestrator.service_bot_ready_emission", side_effect=RuntimeError("snapshot failed")),
+    ):
+        assert (
+            await orchestrator._capture_service_bot_ready_after_first_syncs(
+                asyncio.Event(),
+                asyncio.Lock(),
+                deadline=orchestrator._first_sync_deadline(),
+            )
+            is None
+        )
+    assert logs == [{"event": "service_bot_ready_capture_failed", "log_level": "error", "exc_info": True}]
+    assert not emitted.is_set()
 
 
 @pytest.mark.asyncio
@@ -6320,7 +7699,7 @@ async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and
     orchestrator, _config, stuck = _startup_waiting_for_first_sync(tmp_path)
     cleanup_called = asyncio.Event()
     timeout_calls = 0
-    seen_deadlines: list[float | None] = []
+    seen_deadlines: list[float] = []
     real_wait = orchestrator._wait_for_bots_first_sync
 
     def short_timeout(_runtime_paths: object) -> float:
@@ -6328,7 +7707,7 @@ async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and
         timeout_calls += 1
         return 0.06
 
-    async def tracked_wait(bots: list[Any], deadline: float | None = None) -> None:
+    async def tracked_wait(bots: list[Any], deadline: float) -> None:
         seen_deadlines.append(deadline)
         if replaced_during_wait and len(seen_deadlines) == 1:
             swap_fleet_bot(orchestrator, "general", _startable_bot("general", synced=False))
@@ -6349,9 +7728,8 @@ async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and
 
     assert cleanup_called.is_set()
     assert len(seen_deadlines) == 2
-    assert seen_deadlines[0] is not None
     if replaced_during_wait:
-        assert seen_deadlines[1] is None
+        assert seen_deadlines[1] > seen_deadlines[0]
         assert timeout_calls == 2
     else:
         assert not stuck.first_sync_complete
@@ -6366,6 +7744,44 @@ def _startup_waiting_for_first_sync(tmp_path: Path) -> tuple[_MultiAgentOrchestr
     slow = _startable_bot("general", synced=False)
     install_bots(orchestrator, {"general": slow})
     return orchestrator, startup_config, slow
+
+
+@pytest.mark.asyncio
+async def test_reload_cannot_start_reactive_work_before_runtime_publication(tmp_path: Path) -> None:
+    """A reload that wins the apply lock during first sync must leave script admission to startup."""
+    orchestrator, config, slow = _startup_waiting_for_first_sync(tmp_path)
+    config.models["default"] = ModelConfig(provider="openai", id="test-model")
+    config.budgets = BudgetsConfig(fallback_model="default")
+    service = orchestrator.reactive_triggers
+    sync_support = orchestrator._sync_runtime_support_services
+    sync = AsyncMock(wraps=service.sync_script_checks)
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(service, "sync_script_checks", sync),
+    ):
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await _await_until(lambda: orchestrator.running)
+            await orchestrator.config_reload.apply_with_response_admission(
+                partial(sync_support, config, previous_config=config),
+                operation_name="test_reload_before_publication",
+                request_is_current=lambda: True,
+            )
+            assert not orchestrator._runtime_ready_event.is_set()
+            sync.assert_not_awaited()
+            assert not service._loop.running
+
+            slow.first_sync_complete = True
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            await _await_until(lambda: service._script_check_loop.running)
+            sync.assert_awaited_once_with(config)
+            assert service._script_check_loop.running
+            assert orchestrator._reminders._loop.running
+            assert orchestrator._budgets._loop.running
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+        assert (orchestrator._reminders._loop.running, orchestrator._budgets._loop.running) == (False, False)
 
 
 @pytest.mark.asyncio

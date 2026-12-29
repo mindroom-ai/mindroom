@@ -19,7 +19,7 @@ from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import live_turn_tools_for_test
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog
 
 if TYPE_CHECKING:

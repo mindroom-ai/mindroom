@@ -12,9 +12,10 @@ from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.constants import ROUTER_AGENT_NAME, primary_records_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock
-from mindroom.tool_system.worker_routing import agent_state_root_path
+from mindroom.tool_system.worker_routing import agent_scope_root_path
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from contextlib import AbstractAsyncContextManager
     from pathlib import Path
     from typing import TextIO
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "PERSONAL_ROOM_OWNERSHIP_EVENT",
     "PersonalRoomAdoption",
     "PersonalRoomRecord",
     "is_personal_room",
@@ -29,11 +31,20 @@ __all__ = [
     "personal_room_create_lock",
     "personal_room_digest",
     "personal_room_ids",
+    "personal_room_ownership",
     "personal_room_record_path",
     "read_personal_room",
     "retained_personal_rooms",
     "write_personal_room",
 ]
+
+
+PERSONAL_ROOM_OWNERSHIP_EVENT = "org.mindroom.personal_room"
+
+
+def personal_room_ownership(user_id: str, agent_user_id: str) -> dict[str, str]:
+    """Return the exact Matrix ownership marker for one requester and assistant account."""
+    return {"user_id": user_id, "agent_user_id": agent_user_id}
 
 
 class PersonalRoomAdoption(BaseModel):
@@ -86,6 +97,25 @@ class PersonalRoomRecord(BaseModel):
     adoption: PersonalRoomAdoption | None = None
     initial_join_pending: bool = False
 
+    def matches_agent(self, agent_user_id: str) -> bool:
+        """Check the attested agent account, when the room was adopted."""
+        return self.adoption is None or self.adoption.agent_user_id == agent_user_id
+
+    def matches_identity(self, agent_user_id: str, creator_user_id: object, marker: Mapping[str, object]) -> bool:
+        """Compare the reported room creator and ownership marker with the record."""
+        adoption = self.adoption
+        return (
+            self.matches_agent(agent_user_id)
+            and creator_user_id == (agent_user_id if adoption is None else adoption.creator_user_id)
+            and marker.get("sender") == agent_user_id
+            and marker.get("content") == personal_room_ownership(self.user_id, agent_user_id)
+        )
+
+    def matches_join_and_history(self, join: Mapping[str, object], history: Mapping[str, object]) -> bool:
+        """Compare the join rule and history to the record, independent of access policy."""
+        expected = "invited" if self.adoption is None else self.adoption.expected_history_visibility
+        return join.get("join_rule") == "invite" and history.get("history_visibility") == expected
+
     @model_validator(mode="after")
     def require_adoption_room_id(self) -> PersonalRoomRecord:
         """Operator trust applies only to an explicit immutable room ID."""
@@ -109,7 +139,7 @@ def personal_room_digest(user_id: str) -> str:
 def personal_room_record_path(runtime_paths: RuntimePaths, agent_name: str, user_id: str) -> Path:
     """Keep lifecycle records in primary-only storage, outside every directory a worker mounts."""
     return (
-        primary_records_dir(agent_state_root_path(runtime_paths.storage_root, agent_name), runtime_paths)
+        primary_records_dir(agent_scope_root_path(runtime_paths.storage_root, agent_name), runtime_paths)
         / "personal_rooms"
         / f"{personal_room_digest(user_id)}.json"
     )
@@ -180,7 +210,7 @@ def _personal_room_records(runtime_paths: RuntimePaths, agent_name: str) -> list
 def _every_agents_personal_room_records(runtime_paths: RuntimePaths) -> list[PersonalRoomRecord]:
     """Read the room lifecycle records of every agent."""
     directory = primary_records_dir(
-        agent_state_root_path(runtime_paths.storage_root, ROUTER_AGENT_NAME),
+        agent_scope_root_path(runtime_paths.storage_root, ROUTER_AGENT_NAME),
         runtime_paths,
     ).parent
     return [

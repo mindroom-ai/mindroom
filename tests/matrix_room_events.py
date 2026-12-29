@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import nio
 
-from tests.conftest import make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

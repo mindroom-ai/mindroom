@@ -1,0 +1,157 @@
+# Example only: set the worker and maintenance namespaces below before applying as an operator.
+# Keep maintenance separate so worker quotas cannot prevent the sweep from starting.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: scratch-expiry
+  namespace: mindroom-scratch-maintenance
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: scratch-expiry
+  namespace: mindroom-scratch
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [list, delete]
+  - apiGroups: ['']
+    resources: [services, secrets]
+    verbs: [list, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: scratch-expiry
+  namespace: mindroom-scratch
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: scratch-expiry
+subjects:
+  - kind: ServiceAccount
+    name: scratch-expiry
+    namespace: mindroom-scratch-maintenance
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: scratch-expiry
+  namespace: mindroom-scratch-maintenance
+spec:
+  schedule: '*/5 * * * *'
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 0
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 240
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: scratch-expiry
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sweep
+              image: python:3.13-alpine
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests: {cpu: 25m, memory: 32Mi}
+                limits: {cpu: 100m, memory: 64Mi}
+              command: [python, -c]
+              args:
+                - |
+                  import json
+                  import ssl
+                  import sys
+                  from datetime import datetime, timezone
+                  from pathlib import Path
+                  from urllib.error import HTTPError
+                  from urllib.parse import quote, urlencode
+                  from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+
+                  SELECTOR = "mindroom.ai/off-cluster-scratch=true"
+                  TTL = "mindroom.ai/scratch-ttl-seconds"
+                  CREATED_AT = "mindroom.ai/created-at"
+                  DEFAULT_TTL = 4 * 60 * 60  # Kubernetes named worker maximum age.
+                  METADATA = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+
+                  def sweep(request, namespace, now):
+                      now_seconds = now.timestamp()
+                      failed = False
+                      for group, kind in (("apis/apps/v1", "deployments"), ("api/v1", "services"), ("api/v1", "secrets")):
+                          path = f"/{group}/namespaces/{quote(namespace, safe='')}/{kind}"
+                          cursor = ""
+                          while True:
+                              query = urlencode({"labelSelector": SELECTOR, "limit": 100, "continue": cursor})
+                              page = request(f"{path}?{query}", accept=METADATA)
+                              for item in page["items"] or ():
+                                  metadata = item["metadata"]
+                                  if metadata.get("labels", {}).get("mindroom.ai/off-cluster-scratch") != "true":
+                                      continue
+                                  annotations = metadata.get("annotations", {})
+                                  try:
+                                      ttl = max(1, int(annotations.get(TTL, DEFAULT_TTL)))
+                                  except ValueError:
+                                      ttl = DEFAULT_TTL
+                                  created = datetime.fromisoformat(metadata["creationTimestamp"]).timestamp()
+                                  if kind == "deployments" and CREATED_AT in annotations:
+                                      try:
+                                          original = float(annotations[CREATED_AT])
+                                      except ValueError:
+                                          pass
+                                      else:
+                                          # Preserve worker age across replacement without moving the object's deadline later.
+                                          if 0 <= original < created:
+                                              created = original
+                                  if now_seconds - created < ttl:
+                                      continue
+                                  try:
+                                      request(f"{path}/{quote(metadata['name'], safe='')}", body={
+                                          "apiVersion": "v1", "kind": "DeleteOptions",
+                                          "preconditions": {"uid": metadata["uid"]}, "propagationPolicy": "Foreground",
+                                      })
+                                  except HTTPError as err:
+                                      if err.code not in (404, 409):
+                                          failed = True
+                                          print(f"Failed to expire a scratch {kind} object: HTTP {err.code}")
+                              cursor = page.get("metadata", {}).get("continue")
+                              if not cursor:
+                                  break
+                      return not failed
+
+                  def main():
+                      class NoRedirect(HTTPRedirectHandler):
+                          def redirect_request(self, req, fp, code, msg, headers, newurl):
+                              return None
+
+                      account = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+                      token = (account / "token").read_text().strip()
+                      tls = ssl.create_default_context(cafile=str(account / "ca.crt"))
+                      opener = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), NoRedirect())
+
+                      def request(path, *, accept="application/json", body=None):
+                          headers = {"Authorization": f"Bearer {token}", "Accept": accept}
+                          data = None if body is None else json.dumps(body).encode()
+                          if data is not None:
+                              headers["Content-Type"] = "application/json"
+                          req = Request("https://kubernetes.default.svc" + path, data=data, headers=headers,
+                                        method="GET" if body is None else "DELETE")
+                          with opener.open(req, timeout=10) as response:
+                              return json.load(response)
+
+                      if not sweep(request, sys.argv[1], datetime.now(timezone.utc)):
+                          raise SystemExit(1)
+
+                  if __name__ == "__main__":
+                      main()
+                - mindroom-scratch

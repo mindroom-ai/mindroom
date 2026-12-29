@@ -1,9 +1,8 @@
 """Daily room-scoped snapshots of thread-tag usage for cache-stable prompts.
 
-The `thread_tags` tool description embeds the most-used short tags for the
-current room so agents converge on a shared vocabulary without leaking tag
-names between rooms. The ranked list is rebuilt at most once per day at local
-midnight instead of on every tag change.
+Automatic enrichment can use a ranked list of the room's short tags, after
+verifying its current history policy. The list is rebuilt at most once per
+day at local midnight instead of on every tag change.
 """
 
 from __future__ import annotations
@@ -19,35 +18,43 @@ from typing import TYPE_CHECKING, cast
 from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
+import nio
+
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.logging_config import get_logger
-from mindroom.thread_tags import AUTOMATIC_THREAD_TAG_EXCLUSIONS, COERCED_TAG_MAX_LENGTH, list_tagged_threads
+from mindroom.matrix.history_visibility import RoomHistoryState, is_valid_history_timestamp, read_event_timestamp
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
+from mindroom.thread_tags import (
+    AUTOMATIC_THREAD_TAG_EXCLUSIONS,
+    COERCED_TAG_MAX_LENGTH,
+    THREAD_TAGS_EVENT_TYPE,
+    list_tagged_threads,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
-
-    import nio
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 __all__ = [
     "claim_vocabulary_check",
-    "format_tag_vocabulary_for_description",
     "format_tag_vocabulary_with_counts",
-    "load_tag_vocabulary_snapshot",
     "maybe_rebuild_tag_vocabulary",
 ]
 
 logger = get_logger(__name__)
 
-_VOCABULARY_DESCRIPTION_TAG_LIMIT = 20
+_VOCABULARY_TAG_LIMIT = 20
 _REBUILD_BOUNDARY_HOUR = 0
 _VOCABULARY_DIRECTORY = "thread_tag_vocabulary"
-_SNAPSHOT_VERSION = 1
+# Earlier snapshots did not check history visibility and must not be offered after an upgrade.
+_SNAPSHOT_VERSION = 2
 _REBUILD_FAILURE_RETRY_DELAY = timedelta(minutes=5)
 _MAX_TRACKED_ROOM_SCOPES = 2048
+_VOCABULARY_STATE_TYPES = (*AUTHORIZATION_STATE_TYPES, THREAD_TAGS_EVENT_TYPE)
 
 type _VocabularyScopeKey = tuple[Path, str]
 
@@ -69,10 +76,11 @@ class _TagUsage:
 
 @dataclass(frozen=True, slots=True)
 class _TagVocabularySnapshot:
-    """Ranked tag-usage snapshot with its build timestamp."""
+    """Ranked tag usage under the policy verified at build time."""
 
     built_at: datetime
     tags: tuple[_TagUsage, ...]
+    policy_event_id: str | None = None
 
 
 def _scope_key(runtime_paths: RuntimePaths, room_id: str) -> _VocabularyScopeKey:
@@ -139,7 +147,12 @@ def _parse_snapshot_payload(payload: object, *, room_id: str) -> _TagVocabularyS
         return None
 
     built_at = _parse_built_at(typed_payload.get("built_at"))
-    if built_at is None:
+    policy_event_id = typed_payload.get("policy_event_id")
+    if (
+        built_at is None
+        or "policy_event_id" not in typed_payload
+        or (policy_event_id is not None and not isinstance(policy_event_id, str))
+    ):
         return None
 
     raw_tags = typed_payload.get("tags")
@@ -153,10 +166,10 @@ def _parse_snapshot_payload(payload: object, *, room_id: str) -> _TagVocabularyS
         if usage.tag not in AUTOMATIC_THREAD_TAG_EXCLUSIONS:
             usages.append(usage)
 
-    return _TagVocabularySnapshot(built_at=built_at, tags=tuple(usages))
+    return _TagVocabularySnapshot(built_at=built_at, tags=tuple(usages), policy_event_id=policy_event_id)
 
 
-def load_tag_vocabulary_snapshot(
+def _load_tag_vocabulary_snapshot(
     runtime_paths: RuntimePaths,
     room_id: str,
 ) -> _TagVocabularySnapshot | None:
@@ -225,9 +238,74 @@ def _release_rebuild_claim(scope_key: _VocabularyScopeKey, boundary: datetime) -
         _reserved_rebuild_boundaries.pop(scope_key, None)
 
 
-async def _count_tag_usage(client: nio.AsyncClient, room_id: str) -> Counter[str]:
-    """Count tag usage across threads in one room."""
-    listing = await list_tagged_threads(client, room_id)
+def _public_room_policy(response: nio.RoomGetStateResponse) -> tuple[str | None, int | None] | None:
+    """Read the policy identity and cutoff, or deny room-wide vocabulary for this snapshot."""
+    try:
+        state = RoomHistoryState.from_response(response)
+    except ValueError:
+        return None
+    if state.visibility not in {"shared", "world_readable"}:
+        return None
+    event = state.visibility_event
+    if event is None:
+        return (None, None) if state.has_initial_visibility else None
+    event_id, timestamp = event.get("event_id"), event.get("origin_server_ts")
+    if not isinstance(event_id, str) or not is_valid_history_timestamp(timestamp):
+        return None
+    return event_id, timestamp
+
+
+async def _read_public_room_state(
+    client: nio.AsyncClient,
+    room_id: str,
+    runtime_paths: RuntimePaths,
+    event_types: tuple[str, ...],
+    *,
+    now: datetime,
+    boundary: datetime,
+) -> tuple[nio.RoomGetStateResponse, str | None, int | None] | None:
+    """Read and authorize one snapshot, recording the appropriate cache outcome on failure."""
+    scope_key = _scope_key(runtime_paths, room_id)
+    try:
+        response = await read_filtered_room_state(client, room_id, event_types)
+    except Exception:
+        response = None
+    if not isinstance(response, nio.RoomGetStateResponse):
+        # Do not offer a cached snapshot without live verification, but keep it for recovery.
+        _remember_boundary(_rebuild_retry_not_before, scope_key, now + _REBUILD_FAILURE_RETRY_DELAY)
+        return None
+    policy = _public_room_policy(response)
+    if policy is None:
+        _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
+        _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
+        _rebuild_retry_not_before.pop(scope_key, None)
+        return None
+    policy_event_id, visibility_ts = policy
+    return response, policy_event_id, visibility_ts
+
+
+async def _count_tag_usage(
+    client: nio.AsyncClient,
+    room_id: str,
+    state_events: Sequence[Mapping[str, object]],
+    *,
+    visibility_ts: int | None,
+) -> Counter[str]:
+    """Count only tags visible to the whole room, not to a particular membership."""
+
+    async def allows_timestamp(timestamp: object) -> bool:
+        return is_valid_history_timestamp(timestamp) and (visibility_ts is None or timestamp >= visibility_ts)
+
+    async def allows_root(root: str) -> bool:
+        return await allows_timestamp(await read_event_timestamp(client, room_id, root))
+
+    listing = await list_tagged_threads(
+        client,
+        room_id,
+        state_events=state_events,
+        allows_timestamp=allows_timestamp if visibility_ts is not None else None,
+        allows_thread_root=allows_root if visibility_ts is not None else None,
+    )
     usage: Counter[str] = Counter()
     for state in listing.tag_state.values():
         usage.update(state.tags.keys())
@@ -244,7 +322,7 @@ def _ranked_tag_usage(usage: Counter[str]) -> tuple[_TagUsage, ...]:
         ),
         key=lambda item: (-item[1], item[0]),
     )
-    return tuple(_TagUsage(tag=tag, count=count) for tag, count in ranked[:_VOCABULARY_DESCRIPTION_TAG_LIMIT])
+    return tuple(_TagUsage(tag=tag, count=count) for tag, count in ranked[:_VOCABULARY_TAG_LIMIT])
 
 
 def _write_snapshot(
@@ -257,6 +335,7 @@ def _write_snapshot(
         "version": _SNAPSHOT_VERSION,
         "room_id": room_id,
         "built_at": snapshot.built_at.isoformat(),
+        "policy_event_id": snapshot.policy_event_id,
         "tags": [{"tag": usage.tag, "count": usage.count} for usage in snapshot.tags],
     }
     write_json_file_durable(
@@ -274,27 +353,77 @@ async def maybe_rebuild_tag_vocabulary(
     runtime_paths: RuntimePaths,
     *,
     now: datetime,
+    return_verified: bool = False,
 ) -> _TagVocabularySnapshot | None:
-    """Return a snapshot when this check reads or rebuilds one."""
+    """Check daily freshness, or revalidate live room policy before offering tags to enrichment."""
     scope_key = _scope_key(runtime_paths, room_id)
     boundary = _most_recent_rebuild_boundary(now, config.timezone)
     try:
         async with _rebuild_lock(scope_key):
             confirmed_boundary = _last_confirmed_fresh_boundaries.get(scope_key)
-            if confirmed_boundary is not None and confirmed_boundary >= boundary:
-                return None
+            confirmed_today = confirmed_boundary is not None and confirmed_boundary >= boundary
             retry_not_before = _rebuild_retry_not_before.get(scope_key)
-            if retry_not_before is not None and retry_not_before > now:
+            cooling_down = retry_not_before is not None and retry_not_before > now
+            if not return_verified and (confirmed_today or cooling_down):
                 return None
 
-            snapshot = load_tag_vocabulary_snapshot(runtime_paths, room_id)
-            if not _snapshot_is_stale(snapshot, now=now, timezone_name=config.timezone):
+            snapshot = _load_tag_vocabulary_snapshot(runtime_paths, room_id)
+            if _snapshot_is_stale(snapshot, now=now, timezone_name=config.timezone):
+                snapshot = None
+            event_types = AUTHORIZATION_STATE_TYPES if snapshot is not None else _VOCABULARY_STATE_TYPES
+            public_state = await _read_public_room_state(
+                client,
+                room_id,
+                runtime_paths,
+                event_types,
+                now=now,
+                boundary=boundary,
+            )
+            if public_state is None:
+                return None
+            response, policy_event_id, visibility_ts = public_state
+            if (
+                snapshot is not None
+                and snapshot.policy_event_id == policy_event_id
+                and (visibility_ts is None or snapshot.built_at.timestamp() * 1000 >= visibility_ts)
+            ):
                 _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
                 _rebuild_retry_not_before.pop(scope_key, None)
                 return snapshot
 
-            usage = await _count_tag_usage(client, room_id)
-            rebuilt = _TagVocabularySnapshot(built_at=now, tags=_ranked_tag_usage(usage))
+            # Never offer a stale snapshot or one built under a different policy event.
+            _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
+            if cooling_down:
+                return None
+
+            # A full-state fallback already includes both tags and their governing policy.
+            if (
+                event_types == AUTHORIZATION_STATE_TYPES
+                and getattr(response, "is_strict_filtered_state", False) is True
+            ):
+                public_state = await _read_public_room_state(
+                    client,
+                    room_id,
+                    runtime_paths,
+                    _VOCABULARY_STATE_TYPES,
+                    now=now,
+                    boundary=boundary,
+                )
+                if public_state is None:
+                    return None
+                response, policy_event_id, visibility_ts = public_state
+
+            usage = await _count_tag_usage(
+                client,
+                room_id,
+                response.events,
+                visibility_ts=visibility_ts,
+            )
+            rebuilt = _TagVocabularySnapshot(
+                built_at=now,
+                tags=_ranked_tag_usage(usage),
+                policy_event_id=policy_event_id,
+            )
             _write_snapshot(runtime_paths, room_id, rebuilt)
             _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
             _rebuild_retry_not_before.pop(scope_key, None)
@@ -316,16 +445,8 @@ async def maybe_rebuild_tag_vocabulary(
         _release_rebuild_claim(scope_key, boundary)
 
 
-def format_tag_vocabulary_for_description(snapshot: _TagVocabularySnapshot | None) -> str:
-    """Format the ranked tag list without counts for the thread_tags description."""
-    if snapshot is None or not snapshot.tags:
-        return "No reusable short tags are in use yet; coin sensible new ones."
-    ranked_tags = ", ".join(usage.tag for usage in snapshot.tags[:_VOCABULARY_DESCRIPTION_TAG_LIMIT])
-    return f"Most-used short tags in this room, ranked (rebuilt once a day): {ranked_tags}"
-
-
 def format_tag_vocabulary_with_counts(snapshot: _TagVocabularySnapshot | None) -> str:
     """Format the ranked tag list with usage counts for initial enrichment."""
     if snapshot is None or not snapshot.tags:
         return "(no reusable short tags in use yet)"
-    return "\n".join(f"- {usage.tag} ({usage.count})" for usage in snapshot.tags[:_VOCABULARY_DESCRIPTION_TAG_LIMIT])
+    return "\n".join(f"- {usage.tag} ({usage.count})" for usage in snapshot.tags[:_VOCABULARY_TAG_LIMIT])

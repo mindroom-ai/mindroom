@@ -64,8 +64,9 @@ agents:
 | `options[].emoji` | string | No | Reaction button for the option. Defaults to `"❓"`. |
 | `options[].label` | string | No | Text shown for the option. Defaults to `"Option"`. |
 | `options[].value` | string | No | Value passed back to the agent. Defaults to the label in lowercase. |
+| `options[].recommended` | boolean | No | Set to `true` on exactly one option with an explicit, distinct `emoji` to suggest it without selecting it; omitting `emoji` does not recommend the default reaction. |
 
-Give every option a different emoji; reacting with an emoji that several options share, including the default `❓`, selects the last of them, so the others can only be chosen by number.
+MindRoom replaces repeated emojis, including repeated `❓` defaults, with distinct reactions so every option stays selectable by emoji or number.
 
 ## Answering a Question
 
@@ -74,6 +75,7 @@ Users answer where the question was asked, in its thread or in the main room, in
 - **Reaction**: click one of the option emojis on the question.
 - **Text**: send just the option number, a single digit from `1` to `5`.
   When several questions there are unanswered, a number answers the oldest question from each agent that asked one; react to answer a specific question.
+  A plugin that answers for a person, such as a Slack button, answers its own question.
 
 Either way, the agent that asked receives the question text and the selected option's label and value, and continues the conversation there.
 Each question accepts one answer, and questions stay answerable across restarts.

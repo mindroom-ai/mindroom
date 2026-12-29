@@ -13,26 +13,25 @@ from pydantic import BaseModel, ConfigDict
 
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import ensure_app_state
-from mindroom.matrix_openid import (
-    MatrixOpenIDError,
-    MatrixOpenIDToken,
-    homeserver_openid_binding,
-    verify_matrix_openid,
-)
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
+from mindroom.matrix_openid import MatrixOpenIDError, MatrixOpenIDToken, verify_bound_matrix_openid
 from mindroom.origins import allowed_client_origins
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mindroom.constants import RuntimePaths
-
 __all__ = [
+    "AUTHENTICATED_USER_SCOPE_KEY",
+    "CLIENT_SESSION_TTL_SECONDS",
     "SESSION_PROTOCOL",
+    "AuthenticatedMatrixUser",
     "ClientSession",
     "ClientSessionStore",
     "allowed_client_origin",
+    "authenticated_client_user_id",
     "client_session_store",
+    "client_sessions_health",
     "exchange_openid_token",
     "has_any_session_subprotocol",
     "offered_credential",
@@ -43,7 +42,7 @@ __all__ = [
     "router",
 ]
 
-_CLIENT_SESSION_TTL_SECONDS = 3600
+CLIENT_SESSION_TTL_SECONDS = 3600
 # About 13 MB when full; high enough that sign-ins evict only their own user's sessions in practice.
 _CLIENT_SESSION_CAPACITY = 10_000
 _CLIENT_SESSIONS_PER_USER = 8
@@ -64,6 +63,8 @@ class ClientSession:
     user_id: str
     expires_at: float
     revoked: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+    # Some users of this store bind sessions to their client and deployment origins.
+    origins: tuple[str, str] | None = None
 
 
 class ClientSessionStore:
@@ -96,8 +97,8 @@ class ClientSessionStore:
             del self._tokens_by_user[session.user_id]
         session.revoked.set()
 
-    def create(self, user_id: str) -> ClientSession:
-        """Start a session for ``user_id`` that lasts :data:`_CLIENT_SESSION_TTL_SECONDS`."""
+    def create(self, user_id: str, *, origins: tuple[str, str] | None = None) -> ClientSession:
+        """Start a session for ``user_id`` that lasts :data:`CLIENT_SESSION_TTL_SECONDS`."""
         now = self.clock()
         while self._sessions and (oldest := next(iter(self._sessions.values()))).expires_at <= now:
             self.revoke(oldest.token)
@@ -105,7 +106,7 @@ class ClientSessionStore:
             self.revoke(self._tokens_by_user[user_id][0])
         while len(self._sessions) >= self.capacity:
             self.revoke(next(iter(self._sessions)))
-        session = ClientSession(secrets.token_urlsafe(32), user_id, now + _CLIENT_SESSION_TTL_SECONDS)
+        session = ClientSession(secrets.token_urlsafe(32), user_id, now + CLIENT_SESSION_TTL_SECONDS, origins=origins)
         self._sessions[session.token] = session
         self._tokens_by_user.setdefault(user_id, []).append(session.token)
         return session
@@ -133,6 +134,12 @@ def client_session_store(app: FastAPI) -> ClientSessionStore:
     if state.client_sessions is None:
         state.client_sessions = ClientSessionStore()
     return state.client_sessions
+
+
+def authenticated_client_user_id(request: Request) -> str:
+    """Resolve the internal Olm identity, or require a live direct HTTP session."""
+    internal = AuthenticatedMatrixUser.from_scope(request.scope)
+    return internal.user_id if internal is not None else presented_session(request).user_id
 
 
 def presented_session(request: Request) -> ClientSession:
@@ -195,30 +202,25 @@ def allowed_client_origin(websocket: WebSocket) -> bool:
     return websocket.headers.get("origin") in allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
 
 
-async def _verified_user(token: MatrixOpenIDToken, paths: RuntimePaths, request: Request) -> str:
-    try:
-        return await verify_matrix_openid(token, paths, request_origin=str(request.base_url))
-    except MatrixOpenIDError as error:
-        raise HTTPException(error.status_code, error.detail) from None
+@router.get("/health")
+async def client_sessions_health() -> dict[str, str]:
+    """Report direct HTTP reachability without checking Matrix or other runtime services."""
+    return {"status": "ok", "service": "mindroom"}
 
 
 @router.post("")
 async def exchange_openid_token(payload: _ExchangeRequest, request: Request) -> dict[str, str | int]:
-    """Exchange a configured-homeserver OpenID token for a client session token.
-
-    Without binding, any backend a user opens from the client could replay their token here. `/versions` shows only
-    that binding was on after the first verification, so the token is verified again afterwards, as Connections'
-    dashboard sign-in does: a binding switch between the requests cannot then pass an unbound token in either direction.
-    """
+    """Exchange a deployment-bound Matrix OpenID token for a client session token."""
     paths = config_lifecycle.require_api_state(request.app).snapshot.runtime_paths
-    user_id = await _verified_user(payload.openid_token, paths, request)
-    binding = await homeserver_openid_binding(paths)
-    if binding is None:
-        raise HTTPException(503, "Could not check whether the homeserver binds OpenID tokens.")
-    if not binding:
-        raise HTTPException(403, "Client sessions need a homeserver that binds OpenID tokens to this deployment.")
-    if await _verified_user(payload.openid_token, paths, request) != user_id:
-        raise HTTPException(401, "Matrix OpenID verification failed.")
+    try:
+        user_id = await verify_bound_matrix_openid(
+            payload.openid_token,
+            paths,
+            binding_required_detail="Client sessions need a homeserver that binds OpenID tokens to this deployment.",
+            request_origin=str(request.base_url),
+        )
+    except MatrixOpenIDError as error:
+        raise HTTPException(error.status_code, error.detail) from None
     session = client_session_store(request.app).create(user_id)
     return {"session_token": session.token, "user_id": session.user_id, "expires_at": int(session.expires_at)}
 

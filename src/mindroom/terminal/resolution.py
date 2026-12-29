@@ -38,7 +38,7 @@ def agent_terminals(
     agent_tools = resolve_agent_tools(config, agent_name, tools)
     placement = tool_placement(runtime_paths, tools)
     entry = next((entry for entry in agent_tools.candidates() if entry.name == "shell"), None)
-    if entry is None:
+    if entry is None or not agent_tools.ordinary_tool_route(entry.name, placement):
         return None
     shell = toolkit_builder.build_agent_toolkit(
         "shell",

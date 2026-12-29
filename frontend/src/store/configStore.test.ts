@@ -164,7 +164,9 @@ describe("configStore", () => {
             recoveryConfigSource: draft.recoveryConfigSource,
             recoveryConfigSourceOriginal: draft.recoveryConfigSourceOriginal,
             committedGeneration: 7,
+            loadedConfig: draft.loadedConfig,
             draftVersion: draft.draftVersion,
+            dirtyRoots: draft.dirtyRoots,
             isDirty: true,
             isLoading: false,
             syncStatus: "error",
@@ -426,28 +428,38 @@ describe("configStore", () => {
       expect(useConfigStore.getState().configUsesIncludes).toBe(true);
     });
 
-    it("records when the saved event journal only takes effect after a restart", async () => {
-      // The backend accepts the edit and keeps using the store it opened at
-      // startup, so the editor showing the saved value without saying so would
-      // be reporting a database nothing is writing to.
-      const mockConfig = {
-        agents: {},
-        models: { default: { provider: "ollama", id: "test-model" } },
-      };
+    it.each([
+      ["a session storage change alone", "session_storage", false],
+      ["an event journal move", "event_journal", true],
+    ])(
+      "records a pending restart for %s",
+      async (_label, section, journalMove) => {
+        const mockConfig = {
+          agents: {},
+          models: { default: { provider: "ollama", id: "test-model" } },
+          [section]: { backend: "postgres" },
+        };
 
-      vi.mocked(fetch).mockResolvedValueOnce(
-        Response.json(mockConfig, {
-          headers: { "x-mindroom-config-pending-restart": "true" },
-        }),
-      );
-      vi.mocked(fetch).mockResolvedValueOnce(
-        Response.json({ agent_policies: {} }),
-      );
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json(mockConfig, {
+            headers: {
+              "x-mindroom-config-pending-restart": "true",
+              "x-mindroom-config-journal-pending-restart": String(journalMove),
+            },
+          }),
+        );
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json({ agent_policies: {} }),
+        );
 
-      await useConfigStore.getState().loadConfig();
+        await useConfigStore.getState().loadConfig();
 
-      expect(useConfigStore.getState().configJournalPendingRestart).toBe(true);
-    });
+        expect(useConfigStore.getState().configPendingRestart).toBe(true);
+        expect(useConfigStore.getState().configJournalPendingRestart).toBe(
+          journalMove,
+        );
+      },
+    );
 
     it("uses the room id fallback for blank authored room display names", async () => {
       const mockConfig = {
@@ -2001,118 +2013,160 @@ describe("configStore", () => {
       });
     });
 
-    it("ignores stale successful save results after a newer validation failure", async () => {
-      const pendingSaveResponse = deferred<Response>();
+    describe("overlapping saves", () => {
       const config: Config = {
-        models: {
-          default: { provider: "test", id: "test-model" },
-        },
+        agents: {},
+        knowledge_bases: {},
+        models: { default: { provider: "test", id: "test-model" } },
         memory: {
-          embedder: {
-            provider: "openai",
-            config: {
-              model: "text-embedding-3-small",
-            },
-          },
+          embedder: { provider: "test", config: { model: "test-embedder" } },
         },
-        agents: {
-          helper: {
-            display_name: "Helper",
-            role: "Helpful",
-            tools: [],
-            skills: [],
-            instructions: [],
-            rooms: [],
-          },
-        },
-        defaults: {
-          markdown: true,
-        },
-        router: {
-          model: "default",
-        },
+        defaults: { markdown: true },
+        router: { model: "default" },
       };
-      const agents = [
-        {
-          id: "helper",
-          display_name: "Helper",
-          role: "Helpful",
-          tools: [],
-          skills: [],
-          instructions: [],
-          rooms: [],
-        },
-      ];
-      useConfigStore.setState({
-        config,
-        agents,
-        isDirty: true,
+      const acceptedConfig = { ...config, defaults: { markdown: false } };
+      // A reload can update an untouched root in the base without replacing the draft.
+      const oldModels = { default: { provider: "test", id: "old-model" } };
+      const generationHeaders = (generation: number) => ({
+        "x-mindroom-config-generation": String(generation),
+      });
+      const receipt = (generation: number) =>
+        Response.json(
+          { success: true },
+          { headers: generationHeaders(generation) },
+        );
+      const expectSave = (call: number, generation: number, body: Config) => {
+        expect(fetch).toHaveBeenNthCalledWith(call, "/api/config/save", {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            ...generationHeaders(generation),
+          },
+          body: JSON.stringify(body),
+        });
+      };
+
+      beforeEach(() => {
+        useConfigStore.setState({
+          committedGeneration: 7,
+          loadedConfig: config,
+          config: { ...config, models: oldModels },
+        });
       });
 
-      vi.mocked(fetch)
-        .mockReturnValueOnce(pendingSaveResponse.promise)
-        .mockResolvedValueOnce(
-          Response.json(
-            {
-              detail: [
-                {
-                  loc: ["agents", "helper", "role"],
-                  msg: "role is required",
-                  type: "value_error",
-                },
-              ],
+      it.each(["before", "after"])(
+        "retains the accepted base when its receipt arrives %s a newer 422",
+        async (arrival) => {
+          const firstResponse = deferred<Response>();
+          const secondResponse = deferred<Response>();
+          vi.mocked(fetch)
+            .mockReturnValueOnce(firstResponse.promise)
+            .mockReturnValueOnce(secondResponse.promise);
+          const { saveConfig, updateConfigValue, updateKnowledgeBase } =
+            useConfigStore.getState();
+          const knowledgeBase = {
+            path: "./docs",
+            watch: false,
+            git: {
+              repo_url: "https://example.com/docs",
+              include_patterns: ["../*.md"],
             },
-            { status: 422 },
-          ),
-        );
-
-      const firstSavePromise = useConfigStore.getState().saveConfig();
-      const secondSavePromise = useConfigStore.getState().saveConfig();
-
-      await secondSavePromise;
-
-      let state = useConfigStore.getState();
-      expect(state.saveConfigRequestId).toBe(2);
-      expect(state.syncStatus).toBe("error");
-      expect(state.isDirty).toBe(true);
-      expect(state.diagnostics).toEqual([
-        {
-          kind: "global",
-          message: "Configuration validation failed",
-          blocking: false,
-        },
-        {
-          kind: "validation",
-          issue: {
-            loc: ["agents", "helper", "role"],
-            msg: "role is required",
+          };
+          const issue = {
+            loc: ["knowledge_bases", "docs", "git", "include_patterns"],
+            msg: "Pattern must be root-relative",
             type: "value_error",
-          },
-        },
-      ]);
+          };
+          const failure = Response.json({ detail: [issue] }, { status: 422 });
 
-      pendingSaveResponse.resolve(Response.json({ success: true }));
-      await firstSavePromise;
+          updateConfigValue(["defaults", "markdown"], false);
+          const firstSave = saveConfig();
+          updateKnowledgeBase("docs", knowledgeBase);
+          const secondSave = saveConfig();
+          const invalidConfig = {
+            ...acceptedConfig,
+            knowledge_bases: { docs: knowledgeBase },
+          };
+          expectSave(1, 7, acceptedConfig);
+          expectSave(2, 7, invalidConfig);
 
-      state = useConfigStore.getState();
-      expect(state.saveConfigRequestId).toBe(2);
-      expect(state.syncStatus).toBe("error");
-      expect(state.isDirty).toBe(true);
-      expect(state.diagnostics).toEqual([
-        {
-          kind: "global",
-          message: "Configuration validation failed",
-          blocking: false,
+          if (arrival === "after") {
+            secondResponse.resolve(failure);
+            await secondSave;
+          }
+          const beforeReceipt = useConfigStore.getState();
+          expect(beforeReceipt.isLoading).toBe(arrival === "before");
+          firstResponse.resolve(receipt(8));
+          expect(await firstSave).toEqual({ status: "stale" });
+          expect(useConfigStore.getState()).toEqual({
+            ...beforeReceipt,
+            committedGeneration: 8,
+            loadedConfig: acceptedConfig,
+          });
+
+          if (arrival === "before") secondResponse.resolve(failure);
+          expect(await secondSave).toMatchObject({ status: "error" });
+          expect(useConfigStore.getState()).toMatchObject({
+            committedGeneration: 8,
+            loadedConfig: acceptedConfig,
+            config: { ...invalidConfig, models: oldModels },
+            dirtyRoots: ["defaults", "knowledge_bases"],
+            isDirty: true,
+            isLoading: false,
+            diagnostics: [
+              {
+                kind: "global",
+                message: "Configuration validation failed",
+                blocking: false,
+              },
+              { kind: "validation", issue },
+            ],
+            syncStatus: "error",
+          });
+
+          const correctedBase = {
+            ...knowledgeBase,
+            git: { ...knowledgeBase.git, include_patterns: ["*.md"] },
+          };
+          updateKnowledgeBase("docs", correctedBase);
+          vi.mocked(fetch).mockResolvedValueOnce(receipt(9));
+          expect(await saveConfig()).toEqual({ status: "saved" });
+          expectSave(3, 8, {
+            ...acceptedConfig,
+            knowledge_bases: { docs: correctedBase },
+          });
         },
-        {
-          kind: "validation",
-          issue: {
-            loc: ["agents", "helper", "role"],
-            msg: "role is required",
-            type: "value_error",
-          },
-        },
-      ]);
+      );
+
+      it("does not roll back a newer committed base on a late receipt", async () => {
+        const firstResponse = deferred<Response>();
+        vi.mocked(fetch).mockReturnValueOnce(firstResponse.promise);
+        const { saveConfig, loadConfig, updateConfigValue } =
+          useConfigStore.getState();
+        updateConfigValue(["defaults", "markdown"], false);
+        const firstSave = saveConfig();
+
+        // A reload sees the first commit before its save response arrives.
+        vi.mocked(fetch)
+          .mockResolvedValueOnce(
+            Response.json(acceptedConfig, { headers: generationHeaders(8) }),
+          )
+          .mockResolvedValueOnce(Response.json({ agent_policies: {} }));
+        await loadConfig();
+        updateConfigValue(["defaults", "markdown"], true);
+        vi.mocked(fetch).mockResolvedValueOnce(receipt(9));
+        expect(await saveConfig()).toEqual({ status: "saved" });
+        expectSave(4, 8, config);
+        const newerState = useConfigStore.getState();
+        expect(newerState).toMatchObject({
+          committedGeneration: 9,
+          loadedConfig: config,
+        });
+
+        firstResponse.resolve(receipt(8));
+        expect(await firstSave).toEqual({ status: "stale" });
+        expect(useConfigStore.getState()).toBe(newerState);
+      });
     });
 
     it("preserves newer draft edits when an older save finishes later", async () => {

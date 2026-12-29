@@ -13,7 +13,6 @@ icon: lucide/layout
 - [Durable Turn Authority](durable-turn-authority.md) - Which limits survive an approval, a derived execution, or a rerun, and which owner records them
 - [Reply Messages](reply-messages.md) - The outcomes the reply design rules out, the decisions behind it, its accepted limitations, and the invariants tests pin
 - [Egress Broker Design](egress-broker-design.md) - Why the credential-injecting egress broker is built the way it is
-- [Code Map](code-map.md) - The inbound turn pipeline at module level, key modules and their purpose, and where persistent state lives
 - [Migration and Compatibility Boundaries](migrations.md) - Why historical formats are handled as they are, and which migrations dependencies own
 - [Matrix Event-Journal Security](matrix-event-journal-security.md) - Which decrypted plaintext is durable, who owns it, and what removes it
 - [Background Tool Jobs](background-tool-jobs.md) - The decisions, invariant purposes, and limits behind background tool jobs

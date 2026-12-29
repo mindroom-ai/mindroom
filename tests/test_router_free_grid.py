@@ -25,7 +25,8 @@ from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, _VoiceNormal
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.response_sources import Owned, SourceFate
 from mindroom.routing_judgment import ResponderSelection
-from tests.conftest import approval_manager_for_test, bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.approvals import approval_manager_for_test
 from tests.test_approval_receipt_transport import (  # noqa: F401 - sending_clients is a pytest fixture
     _ROOM,
     _bot,
@@ -286,7 +287,7 @@ async def test_a_gated_tool_call_shows_one_card_from_the_agent_whose_turn_asks(
     )
     assert card is not None
     transport = _transport(bots, card.sender_principal_id)
-    send, _resolve, _device_id = await transport.pinned_delivery("card-1")
+    send, _resolve = await transport.pinned_delivery("card-1")
     await send(_delivery(edits_event_id=edits_event_id))
 
     assert sending_clients == [bots[envelope.agent_name].client]

@@ -10,7 +10,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.active_runs import pause_current_active_run
-from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.approval.continuation_rules import CliExit
 from mindroom.approval.failure import cancelled_failure
@@ -25,7 +24,9 @@ from mindroom.final_delivery import (
     TurnEnding,
     approval_failure,
 )
+from mindroom.reply_scope import current_span
 from mindroom.response_turn import ResponsePausedForApproval, apply_exact_approval_decisions
+from mindroom.tool_system.cli_events import emit_cli_suspension
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -117,7 +118,11 @@ class CliApprovalWaits:
         current = await self.store.approval_continuation_for_source(source)
         if current is None:
             await publish(paused)
-        elif current.state == "claimed" and current.cli_call is not None:
+        elif (
+            current.state == "claimed"
+            and (handle := current_span()) is not None
+            and current.claim_span_id == handle.span_id
+        ):
             await self.advance(current, paused, target)
         else:
             msg = "CLI approval source already has another owner"

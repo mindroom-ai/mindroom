@@ -8,8 +8,8 @@ across refactors.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, cast
+from dataclasses import asdict, dataclass, fields, replace
+from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
 from mindroom.knowledge.legacy_metadata import normalize_legacy_indexing_settings
@@ -34,42 +34,17 @@ __all__ = [
 _INDEXING_MODES: set[str] = {"semantic", "files"}
 #: Storage format semantic indexes are written in; a change rebuilds every semantic index.
 _VECTOR_STORE_FORMAT = "sqlite-1"
-
-
-class _QueryCompatibilityKey(NamedTuple):
-    """Fields that must match for safe vector queries against a published index."""
-
-    base_id: str
-    storage_root: str
-    knowledge_path: str
-    mode: KnowledgeBaseMode
-    embedder_provider: str
-    embedder_model: str
-    embedder_host: str
-    embedder_dimensions: str
-    vector_store: str
-
-
-class _CorpusCompatibilityKey(NamedTuple):
-    """Fields that must match for safe source-corpus reuse of a published index."""
-
-    base_id: str
-    storage_root: str
-    knowledge_path: str
-    mode: KnowledgeBaseMode
-    repo_identity: str
-    git_branch: str
-    git_lfs: str
-    git_skip_hidden: str
-    git_include_patterns: str
-    git_exclude_patterns: str
-    include_patterns: str
-    exclude_patterns: str
-    include_extensions: str
-    exclude_extensions: str
-    extra_extensions: str
-    skip_hidden: str
-    require_content_before_publish: str
+#: Settings that stored metadata may lack; ``normalize_legacy_indexing_settings`` fills each of them.
+_OPTIONAL_METADATA_KEYS = {
+    "include_patterns",
+    "exclude_patterns",
+    "extra_extensions",
+    "skip_hidden",
+    "require_content_before_publish",
+    "vector_store",
+    "chunk_context_model",
+    "chunk_strategy",
+}
 
 
 @dataclass(frozen=True)
@@ -100,7 +75,7 @@ class IndexingSettings:
     #: Effective hidden-path filtering for non-Git bases; "" for Git bases,
     #: whose filtering is already identified by git_skip_hidden. Optional in
     #: persisted metadata so pre-existing indexes (built while hidden paths
-    #: were still indexed) parse but no longer match the corpus key.
+    #: were still indexed) parse but are no longer compatible.
     skip_hidden: str = ""
     #: Runtime file-memory bases use this to invalidate cold empty indexes
     #: created before content-aware publication existed. False stays empty so
@@ -116,149 +91,37 @@ class IndexingSettings:
     @classmethod
     def from_metadata(cls, settings: Mapping[str, str]) -> IndexingSettings | None:
         """Build typed settings from the persisted JSON object."""
-        required_keys = {
-            "base_id",
-            "storage_root",
-            "knowledge_path",
-            "mode",
-            "embedder_provider",
-            "embedder_model",
-            "embedder_host",
-            "embedder_dimensions",
-            "chunk_size",
-            "chunk_overlap",
-            "repo_identity",
-            "git_branch",
-            "git_lfs",
-            "git_skip_hidden",
-            "git_include_patterns",
-            "git_exclude_patterns",
-            "include_extensions",
-            "exclude_extensions",
-        }
-        optional_keys = {
-            "include_patterns",
-            "exclude_patterns",
-            "extra_extensions",
-            "skip_hidden",
-            "require_content_before_publish",
-            "vector_store",
-            "chunk_context_model",
-            "chunk_strategy",
-        }
-        if not required_keys.issubset(settings) or set(settings) - required_keys - optional_keys:
+        known_keys = {field.name for field in fields(cls)}
+        required_keys = known_keys - _OPTIONAL_METADATA_KEYS
+        if not required_keys.issubset(settings) or set(settings) - known_keys:
             return None
-        mode = settings["mode"]
-        if mode not in _INDEXING_MODES:
+        if settings["mode"] not in _INDEXING_MODES:
             return None
-        settings = normalize_legacy_indexing_settings(settings, empty_filter_key=_EMPTY_FILTER_KEY)
-
-        return cls(
-            base_id=settings["base_id"],
-            storage_root=settings["storage_root"],
-            knowledge_path=settings["knowledge_path"],
-            mode=cast("KnowledgeBaseMode", mode),
-            embedder_provider=settings["embedder_provider"],
-            embedder_model=settings["embedder_model"],
-            embedder_host=settings["embedder_host"],
-            embedder_dimensions=settings["embedder_dimensions"],
-            chunk_size=settings["chunk_size"],
-            chunk_overlap=settings["chunk_overlap"],
-            repo_identity=settings["repo_identity"],
-            git_branch=settings["git_branch"],
-            git_lfs=settings["git_lfs"],
-            git_skip_hidden=settings["git_skip_hidden"],
-            git_include_patterns=settings["git_include_patterns"],
-            git_exclude_patterns=settings["git_exclude_patterns"],
-            include_patterns=settings["include_patterns"],
-            exclude_patterns=settings["exclude_patterns"],
-            include_extensions=settings["include_extensions"],
-            exclude_extensions=settings["exclude_extensions"],
-            extra_extensions=settings["extra_extensions"],
-            skip_hidden=settings["skip_hidden"],
-            require_content_before_publish=settings["require_content_before_publish"],
-            vector_store=settings["vector_store"],
-            chunk_context_model=settings["chunk_context_model"],
-            chunk_strategy=settings["chunk_strategy"],
-        )
+        normalized = normalize_legacy_indexing_settings(settings, empty_filter_key=_EMPTY_FILTER_KEY)
+        return cls(**cast("dict[str, Any]", normalized))
 
     def to_metadata(self) -> dict[str, str]:
         """Return the JSON object persisted in index metadata."""
-        return {
-            "base_id": self.base_id,
-            "storage_root": self.storage_root,
-            "knowledge_path": self.knowledge_path,
-            "mode": self.mode,
-            "embedder_provider": self.embedder_provider,
-            "embedder_model": self.embedder_model,
-            "embedder_host": self.embedder_host,
-            "embedder_dimensions": self.embedder_dimensions,
-            "chunk_size": self.chunk_size,
-            "chunk_overlap": self.chunk_overlap,
-            "repo_identity": self.repo_identity,
-            "git_branch": self.git_branch,
-            "git_lfs": self.git_lfs,
-            "git_skip_hidden": self.git_skip_hidden,
-            "git_include_patterns": self.git_include_patterns,
-            "git_exclude_patterns": self.git_exclude_patterns,
-            "include_patterns": self.include_patterns,
-            "exclude_patterns": self.exclude_patterns,
-            "include_extensions": self.include_extensions,
-            "exclude_extensions": self.exclude_extensions,
-            "extra_extensions": self.extra_extensions,
-            "skip_hidden": self.skip_hidden,
-            "require_content_before_publish": self.require_content_before_publish,
-            "vector_store": self.vector_store,
-            "chunk_context_model": self.chunk_context_model,
-            "chunk_strategy": self.chunk_strategy,
-        }
-
-    def _query_compatibility_key(self) -> _QueryCompatibilityKey:
-        """Return fields that must match for safe vector queries."""
-        return _QueryCompatibilityKey(
-            base_id=self.base_id,
-            storage_root=self.storage_root,
-            knowledge_path=self.knowledge_path,
-            mode=self.mode,
-            embedder_provider=self.embedder_provider,
-            embedder_model=self.embedder_model,
-            embedder_host=self.embedder_host,
-            embedder_dimensions=self.embedder_dimensions,
-            vector_store=self.vector_store,
-        )
-
-    def _corpus_compatibility_key(self) -> _CorpusCompatibilityKey:
-        """Return fields that must match for safe source-corpus reuse."""
-        return _CorpusCompatibilityKey(
-            base_id=self.base_id,
-            storage_root=self.storage_root,
-            knowledge_path=self.knowledge_path,
-            mode=self.mode,
-            repo_identity=self.repo_identity,
-            git_branch=self.git_branch,
-            git_lfs=self.git_lfs,
-            git_skip_hidden=self.git_skip_hidden,
-            git_include_patterns=self.git_include_patterns,
-            git_exclude_patterns=self.git_exclude_patterns,
-            include_patterns=self.include_patterns,
-            exclude_patterns=self.exclude_patterns,
-            include_extensions=self.include_extensions,
-            exclude_extensions=self.exclude_extensions,
-            extra_extensions=self.extra_extensions,
-            skip_hidden=self.skip_hidden,
-            require_content_before_publish=self.require_content_before_publish,
-        )
+        return asdict(self)
 
 
 def published_index_settings_compatible(
     published_settings: IndexingSettings,
     current_settings: IndexingSettings,
 ) -> bool:
-    """Return whether a published index can be queried under the current config."""
-    return (
-        published_settings._query_compatibility_key() == current_settings._query_compatibility_key()
-        and published_settings._corpus_compatibility_key() == current_settings._corpus_compatibility_key()
+    """Return whether a published index can be queried under the current config.
+
+    An index stays searchable when only the chunk size, overlap, strategy or context model changed.
+    Any other difference makes it unusable.
+    """
+    published_with_current_chunking = replace(
+        published_settings,
+        chunk_size=current_settings.chunk_size,
+        chunk_overlap=current_settings.chunk_overlap,
+        chunk_context_model=current_settings.chunk_context_model,
+        chunk_strategy=current_settings.chunk_strategy,
     )
+    return published_with_current_chunking == current_settings
 
 
 def _safe_identifier(value: str) -> str:

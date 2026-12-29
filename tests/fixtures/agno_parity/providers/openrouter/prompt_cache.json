@@ -22,7 +22,7 @@
         "cache_system_prompt": true,
         "extended_cache_time": true
       },
-      "id": "anthropic/claude-sonnet-5.5",
+      "id": "anthropic/claude-sonnet-5.6",
       "provider": "openrouter"
     },
     "output_schema": null,
@@ -83,7 +83,7 @@
       "provider_data": {
         "id": "chatcmpl-parity",
         "mindroom_model": {
-          "id": "anthropic/claude-sonnet-5.5",
+          "id": "anthropic/claude-sonnet-5.6",
           "provider": "OpenRouter"
         }
       },
@@ -100,7 +100,7 @@
   },
   "request": {
     "body": {
-      "model": "anthropic/claude-sonnet-5.5",
+      "model": "anthropic/claude-sonnet-5.6",
       "stream": true,
       "messages": [
         {
@@ -220,7 +220,7 @@
           ],
           "created": 1792540800,
           "id": "chatcmpl-parity",
-          "model": "anthropic/claude-sonnet-5.5",
+          "model": "anthropic/claude-sonnet-5.6",
           "object": "chat.completion.chunk",
           "system_fingerprint": "fp_parity"
         }
@@ -238,7 +238,7 @@
           ],
           "created": 1792540800,
           "id": "chatcmpl-parity",
-          "model": "anthropic/claude-sonnet-5.5",
+          "model": "anthropic/claude-sonnet-5.6",
           "object": "chat.completion.chunk",
           "system_fingerprint": "fp_parity"
         }
@@ -256,7 +256,7 @@
           ],
           "created": 1792540800,
           "id": "chatcmpl-parity",
-          "model": "anthropic/claude-sonnet-5.5",
+          "model": "anthropic/claude-sonnet-5.6",
           "object": "chat.completion.chunk",
           "system_fingerprint": "fp_parity"
         }
@@ -272,7 +272,7 @@
           ],
           "created": 1792540800,
           "id": "chatcmpl-parity",
-          "model": "anthropic/claude-sonnet-5.5",
+          "model": "anthropic/claude-sonnet-5.6",
           "object": "chat.completion.chunk",
           "system_fingerprint": "fp_parity"
         }
@@ -282,7 +282,7 @@
           "choices": [],
           "created": 1792540800,
           "id": "chatcmpl-parity",
-          "model": "anthropic/claude-sonnet-5.5",
+          "model": "anthropic/claude-sonnet-5.6",
           "object": "chat.completion.chunk",
           "system_fingerprint": "fp_parity",
           "usage": {

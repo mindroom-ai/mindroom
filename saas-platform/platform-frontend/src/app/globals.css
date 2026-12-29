@@ -34,14 +34,15 @@
   --color-brand-800: #462c93;
   --color-brand-900: #2f2161;
   --color-brand-950: #1e1b35;
-  --animate-rise: rise 1.1s cubic-bezier(0.16, 1, 0.3, 1) both;
+  --color-cream: #fdf1dc;
+  --color-night: #14122b;
+  --color-dusk-ground: #0b1a28;
+  --animate-rise: rise 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
 
-  /* Starts visible, so the picture never depends on the animation running. */
   @keyframes rise {
     from {
-      opacity: 0.55;
-      transform: translateY(28px) scale(0.985);
-      filter: blur(3px);
+      opacity: 0;
+      transform: translateY(8px);
     }
   }
 }
@@ -54,6 +55,11 @@ body {
 }
 
 @layer base {
+  /* The page behind an open modal dialog does not scroll. */
+  html:has(dialog:modal) {
+    overflow: hidden;
+  }
+
   /* Browser surfaces carry the brand too: selection, focus, form accents, and scrollbars. */
   :root {
     accent-color: var(--color-brand-600);
@@ -75,7 +81,7 @@ body {
     color: #ffffff;
   }
 
-  /* Sections on a violet field set --focus-ring to a light tone so the ring stays visible. */
+  /* Coloured or dark surfaces set --focus-ring so it stays visible. */
   :focus-visible {
     outline: 2px solid var(--focus-ring, var(--color-brand-600));
     outline-offset: 2px;
@@ -86,42 +92,24 @@ body {
   }
 }
 
-.auth-glass-page .supabase-auth-ui_ui-button {
-  border-color: rgba(255, 255, 255, 0.18) !important;
-  background: rgba(255, 255, 255, 0.08) !important;
-  color: rgba(248, 245, 255, 0.9) !important;
-  box-shadow: none !important;
+@utility paint {
+  background-image: url('/house/paint.webp');
+  background-size: 512px;
+  background-blend-mode: soft-light;
 }
 
-.auth-glass-page .supabase-auth-ui_ui-button:hover {
-  background: rgba(255, 255, 255, 0.14) !important;
-  color: #ffffff !important;
-}
+@supports (animation-timeline: scroll()) {
+  .landing-nav {
+    animation: landing-nav-ground linear both;
+    animation-timeline: scroll(root);
+    animation-range: 0 8rem;
+  }
 
-.auth-glass-page .supabase-auth-ui_ui-button[type='submit'] {
-  border-color: rgba(244, 180, 126, 0.45) !important;
-  background: rgba(244, 180, 126, 0.92) !important;
-  color: #12102a !important;
-}
-
-.auth-glass-page .supabase-auth-ui_ui-button[type='submit']:hover {
-  background: rgba(255, 214, 176, 0.96) !important;
-}
-
-.auth-glass-page .supabase-auth-ui_ui-input {
-  border-color: rgba(255, 255, 255, 0.18) !important;
-  background: rgba(8, 10, 22, 0.46) !important;
-  color: #f8f5ff !important;
-}
-
-.auth-glass-page .supabase-auth-ui_ui-label {
-  color: rgba(248, 245, 255, 0.72) !important;
-}
-
-.auth-glass-page .supabase-auth-ui_ui-divider {
-  background-color: rgba(255, 255, 255, 0.16) !important;
-}
-
-.auth-glass-page .supabase-auth-ui_ui-anchor[href$='#auth-sign-up'] {
-  display: none !important;
+  @keyframes landing-nav-ground {
+    from {
+      background-color: transparent;
+      border-color: transparent;
+      backdrop-filter: blur(0);
+    }
+  }
 }

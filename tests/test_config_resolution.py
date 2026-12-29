@@ -13,6 +13,7 @@ from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import AgentMemorySearchConfig, MemoryConfig, MemorySearchConfig
 from mindroom.config.models import (
+    TOOL_PRESETS,
     CompactionConfig,
     CompactionOverrideConfig,
     DefaultsConfig,
@@ -24,7 +25,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.history.types import HistoryPolicy
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.registry import builtin_tool_registry
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -93,6 +94,22 @@ def _representative_config() -> Config:
         memory=MemoryConfig(backend="none", search=MemorySearchConfig(include=["notes/**/*.md"])),
         knowledge_bases={"engineering_docs": KnowledgeBaseConfig(path="./knowledge_docs")},
     )
+
+
+def test_tool_expansion_cache_tracks_names_not_mutable_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _representative_config()
+    tools = ["local_preset", "matrix_message", "local_preset"]
+    monkeypatch.setitem(TOOL_PRESETS, "local_preset", ("calculator",))
+    expanded = config.expand_tool_names(tools)
+    assert expanded == ["local_preset", "matrix_message", "calculator", "attachments", "matrix_room"]
+    expanded.clear()
+    assert config.expand_tool_names(tools)[2] == "calculator"
+    monkeypatch.setitem(TOOL_PRESETS, "local_preset", ("shell",))
+    assert config.expand_tool_names(tools)[2] == "shell"
+
+    assert config.resolve_agent("inheriting_agent").tools.tool_names == ()
+    config.defaults.tools.append(ToolConfigEntry(name="matrix_message"))
+    assert config.resolve_agent("inheriting_agent").tools.tool_names == ("matrix_message", "attachments", "matrix_room")
 
 
 def test_history_settings_resolution() -> None:

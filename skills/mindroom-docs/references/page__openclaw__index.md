@@ -9,7 +9,7 @@ Supported:
 
 - File-based identity and instruction documents, loaded through `context_files`
 - File-first memory (`MEMORY.md` plus `memory/` notes) through MindRoom's `file` memory backend
-- OpenClaw skills, including `metadata.openclaw` eligibility gating
+- OpenClaw skill folders and their supporting files
 - A matching tool bundle through the [`openclaw_compat`](#openclaw_compat) preset, including Matrix messaging with `matrix_message`
 
 Not included:
@@ -129,4 +129,5 @@ cp -r /path/to/openclaw-workspace/skills/transcribe ~/.mindroom/skills/
 ```
 
 Set any environment variables the skill's `SKILL.md` requires, such as `WHISPER_URL`.
-See [Skill locations and precedence](https://docs.mindroom.chat/skills/#skill-locations-and-precedence) and [`metadata.openclaw` eligibility gating](https://docs.mindroom.chat/skills/#eligibility-gating-openclaw-metadata) (`os`, `requires`, `always`).
+See [Skill locations and precedence](https://docs.mindroom.chat/skills/#skill-locations-and-precedence).
+`metadata.openclaw` can stay in the file, but its eligibility rules do not affect loading.

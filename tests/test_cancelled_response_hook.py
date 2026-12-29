@@ -62,29 +62,29 @@ from mindroom.reply_presentation import Segment
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_sources import Owned, ResponseSources
-from mindroom.streaming import StreamCompletion
+from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    finish_edit_regenerations,
-    ignore_final_delivery_handoff,
-    install_runtime_journal_support,
-    make_conversation_reader_mock,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    message_origin,
-    replace_edit_regenerator_deps,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-    wrap_extracted_collaborators,
-)
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.outbox import ignore_final_delivery_handoff
+from tests.support.turn_deps import (
+    finish_edit_regenerations,
+    install_runtime_journal_support,
+    replace_edit_regenerator_deps,
+    wrap_extracted_collaborators,
+)
+from tests.support.turn_inputs import make_ingress_facts, message_origin, request_envelope
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -445,6 +445,8 @@ async def _emit_after_response(service: ResponseHookService, *, response_kind: s
         response_text="final reply",
         response_event_id="$reply",
         delivery_kind="sent",
+        interactive_prompt=None,
+        revision_event_id="$reply",
     )
     assert await wait_for_background_tasks(5.0, owner=service.hook_context.runtime)
 
@@ -487,6 +489,8 @@ async def test_after_response_does_not_wait_for_the_reply_mirror(tmp_path: Path)
             response_text="final reply",
             response_event_id="$reply",
             delivery_kind="sent",
+            interactive_prompt=None,
+            revision_event_id="$reply",
         ),
         timeout=1,
     )
@@ -1002,7 +1006,7 @@ async def test_final_only_provider_runs_before_response_then_after_response_once
                     event_id="$thinking",
                     acknowledged_body="Thinking...",
                     acknowledged_visible_state="placeholder_only",
-                    canonical_final_body_candidate="final body",
+                    terminal=TerminalStreamAnswer("final body"),
                 ),
                 identity=ResponseIdentity(
                     response_kind="ai",

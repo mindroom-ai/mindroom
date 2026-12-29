@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import base64
 import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from daytona_api_client import Configuration
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
@@ -118,62 +116,6 @@ def test_docker_inspect_container_resource_and_include_tools() -> None:
     assert net_events == ["connect:cid-1", "disconnect:cid-1"]
 
 
-def test_daytona_scoped_credentials_tls_isolation_and_safe_file_io(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DaytonaTools fails closed without API key, isolates verify_ssl=False per instance, and preserves file bytes."""
-    monkeypatch.setenv("DAYTONA_API_KEY", "ambient-daytona-key")
-    daytona_cls = cast("Any", builtin_tool_registry().factory("daytona")())
-
-    with pytest.raises(ValueError, match="Daytona API key is required"):
-        daytona_cls()
-
-    # Disabling TLS on one Daytona instance never mutates Configuration.__init__ globally.
-    original_init = Configuration.__init__
-    fake_api_client = SimpleNamespace(configuration=Configuration(host="https://daytona.invalid"), rest_client=None)
-    fake_sdk_client = SimpleNamespace(_api_client=fake_api_client, _http_client=None)
-    daytona_cls._disable_client_tls_verification(fake_sdk_client)
-    assert fake_api_client.configuration.verify_ssl is False
-    assert Configuration.__init__ is original_init
-    assert Configuration().verify_ssl is True
-
-    # Test code, shell, cwd persistence, and safe base64 file creation (quotes + EOF preserved).
-    exec_calls: list[tuple[str, str | None]] = []
-    code_calls: list[str] = []
-
-    def fake_exec(cmd: str, cwd: str | None = None) -> SimpleNamespace:
-        exec_calls.append((cmd, cwd))
-        if cmd.startswith("test -d "):
-            return SimpleNamespace(exit_code=0, result="exists")
-        if cmd.startswith("cat "):
-            return SimpleNamespace(exit_code=0, result="hello 'world'\nEOF\n")
-        return SimpleNamespace(exit_code=0, result="ok")
-
-    def fake_code_run(code: str) -> SimpleNamespace:
-        code_calls.append(code)
-        return SimpleNamespace(result="42")
-
-    fake_sandbox = SimpleNamespace(
-        id="sbx-dt-1",
-        state="started",
-        process=SimpleNamespace(exec=fake_exec, code_run=fake_code_run),
-    )
-    tool = daytona_cls(api_key="dt-scoped", sandbox_id="sbx-dt-1")
-    tool._client = SimpleNamespace(get=lambda _sid: fake_sandbox)
-
-    assert tool.daytona_run("code", code="x = true\nprint(x)") == "42"
-    assert code_calls == ["x = True\nprint(x)"]
-
-    assert tool.daytona_files("change_directory", path="project") == "Changed directory to: /home/daytona/project"
-    payload = "hello 'world'\nEOF\n"
-    assert tool.daytona_files("create_file", path="sub/a.txt", content=payload) == (
-        "File created/updated: /home/daytona/project/sub/a.txt"
-    )
-    write_cmd = exec_calls[-1][0]
-    assert base64.b64encode(payload.encode("utf-8")).decode("ascii") in write_cmd
-    assert tool.daytona_inspect("read_file", path="sub/a.txt") == payload
-    assert tool.daytona_run("shell", command="ls") == "ok"
-    assert exec_calls[-1][1] == "/home/daytona/project"
-
-
 def test_wave6_batch4_action_scoped_grants_and_fail_closed_migration(tmp_path: Path) -> None:
     """Batch 4 tools bind timed grants per action and fail closed on retired approval rules."""
     registry = builtin_tool_registry()
@@ -208,6 +150,7 @@ def test_wave6_batch4_action_scoped_grants_and_fail_closed_migration(tmp_path: P
         ("e2b", "upload_file"),
         ("daytona", "run_code"),
         ("daytona", "delete_file"),
+        ("daytona", "change_directory"),
     ):
         with pytest.raises(ConfigRuntimeValidationError, match=retired):
             validate_config_with_runtime(
@@ -264,54 +207,3 @@ def test_docker_client_isolates_ambient_docker_config_for_pull_and_build(
     )
     assert "b1" in tool.docker_resource("build_image", path=".", tag="app:test")
     assert build_kwargs[0]["use_config_proxy"] is False
-
-
-def test_daytona_rejects_ambient_target_and_org_before_sdk_construction(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Ambient DAYTONA_TARGET / DAYTONA_ORGANIZATION_ID fail closed before Daytona(config) constructs services."""
-    import daytona  # noqa: PLC0415
-
-    daytona_cls = cast("Any", builtin_tool_registry().factory("daytona")())
-    constructed: list[object] = []
-
-    def spy_daytona(config: object) -> object:
-        constructed.append(config)
-        return SimpleNamespace(_api_client=None, _http_client=None)
-
-    monkeypatch.setattr(daytona, "Daytona", spy_daytona)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("DAYTONA_TARGET", raising=False)
-    monkeypatch.delenv("DAYTONA_ORGANIZATION_ID", raising=False)
-    monkeypatch.delenv("DAYTONA_JWT_TOKEN", raising=False)
-
-    monkeypatch.setenv("DAYTONA_TARGET", "ambient-eu")
-    with pytest.raises(ValueError, match="DAYTONA_TARGET"):
-        daytona_cls(api_key="dt-scoped")._get_client()
-    assert constructed == []
-    monkeypatch.delenv("DAYTONA_TARGET")
-
-    monkeypatch.setenv("DAYTONA_ORGANIZATION_ID", "ambient-org")
-    with pytest.raises(ValueError, match="DAYTONA_ORGANIZATION_ID"):
-        daytona_cls(api_key="dt-scoped")._get_client()
-    assert constructed == []
-    monkeypatch.delenv("DAYTONA_ORGANIZATION_ID")
-
-    # Dotenv files in CWD are also blocked before Daytona() runs.
-    (tmp_path / ".env").write_text("DAYTONA_TARGET=dotenv-region\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="DAYTONA_TARGET"):
-        daytona_cls(api_key="dt-scoped")._get_client()
-    assert constructed == []
-
-    # Explicit scoped values succeed and pass explicit target/org/polling/otel settings.
-    monkeypatch.setenv("DAYTONA_TARGET", "ambient-eu")
-    monkeypatch.setenv("DAYTONA_ORGANIZATION_ID", "ambient-org")
-    tool = daytona_cls(api_key="dt-scoped", sandbox_target="us", organization_id="scoped-org")
-    tool._get_client()
-    assert len(constructed) == 1
-    cfg = constructed[0]
-    assert getattr(cfg, "target", None) == "us"
-    assert getattr(cfg, "organization_id", None) == "scoped-org"
-    assert getattr(cfg, "use_deprecated_polling", None) is False
-    assert getattr(cfg, "otel_enabled", None) is False

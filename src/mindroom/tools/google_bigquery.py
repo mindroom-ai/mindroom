@@ -88,6 +88,10 @@ __all__ = ["google_bigquery_tools"]
     helper_text="Connect Google Cloud, then set the project, dataset, and location. Queries run as the connected account with read-only access.",
     function_names=("google_bigquery_inspect", "google_bigquery_run_sql_query"),
     action_scoped_grants=("google_bigquery_inspect",),
+    function_action_toggles={
+        "google_bigquery_inspect": ("list_tables", "describe_table"),
+        "google_bigquery_run_sql_query": ("run_sql_query",),
+    },
 )
 def google_bigquery_tools() -> type[GoogleBigQueryTools]:
     """Return Google BigQuery tools for data analytics."""

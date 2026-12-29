@@ -90,7 +90,7 @@ class CliBackend:
             raise self._error_type(str(exc), kind="unavailable") from exc
 
     def tool(self, toolkit: str, function: str | None, arguments: dict[str, object]) -> object:
-        """Resolve, submit once, and read the terminal receipt by ID."""
+        """Resolve exact function names or toolkit shorthand, submit once, and read the terminal receipt."""
         if function is None:
             toolkit, function = self._resolve_tool(toolkit)
         call_id = str(uuid4())
@@ -145,7 +145,7 @@ class CliBackend:
     def _split_selector(self, selector: str, helper: str) -> tuple[str, str]:
         toolkit, _, function = selector.rpartition(".")
         if not toolkit or not function:
-            msg = f"{helper}() requires TOOLKIT, TOOLKIT and FUNCTION, or TOOLKIT.FUNCTION"
+            msg = f"{helper}() requires TOOLKIT, FUNCTION, TOOLKIT and FUNCTION, or TOOLKIT.FUNCTION"
             raise self._error_type(msg, kind="failed")
         return toolkit, function
 
@@ -184,7 +184,7 @@ class CliBackend:
         return cast("list[dict[str, object]]", page["items"])
 
     def describe_tool(self, toolkit: str, function: str | None = None) -> dict[str, object] | list[dict[str, object]]:
-        """Read one tool's descriptor, or all descriptors for a multi-function toolkit."""
+        """Describe a named toolkit or an exact or qualified function."""
         if function is None and "." in toolkit:
             toolkit, function = self._split_selector(toolkit, "describe_tool")
         payload: dict[str, object] = {"operation": "tools.describe", "toolkit": toolkit}

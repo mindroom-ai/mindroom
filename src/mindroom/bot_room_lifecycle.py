@@ -22,6 +22,7 @@ from mindroom.contacts.federation import (
 from mindroom.contacts.flow import withdraw_removed_contact_invites
 from mindroom.contacts.parties import agent_party
 from mindroom.contacts.store import contact_room_ids, is_contact_room, remove_kept_contacts
+from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.managed_room_notice import managed_room_join_notice
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, edit_message_outcome
 from mindroom.matrix.client_room_admin import get_joined_rooms, names_canonical_parent
@@ -39,8 +40,10 @@ from mindroom.matrix.invited_rooms_store import (
 )
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.matrix.rooms import leave_non_dm_rooms
+from mindroom.matrix.rooms import is_dm_room, leave_non_dm_rooms
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix.state import resolve_room_aliases
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
 from mindroom.thread_summary.notices import send_welcome_thread_summary
@@ -51,12 +54,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import structlog
+    from nio.durable.transport import HttpError
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.conversation_reads import ConversationReader
-    from mindroom.matrix.sync_continuity import SyncContinuityRecord, SyncContinuityStore
     from mindroom.matrix.users import AgentMatrixUser
 
 __all__ = ["BotRoomLifecycle", "BotRoomLifecycleDeps"]
@@ -92,6 +95,7 @@ class _ChangeRoomMembership(Protocol):
         target_membership: str,
         *,
         is_authorized: Callable[[], bool] | None = None,
+        on_http_error: Callable[[HttpError], None] | None = None,
     ) -> Awaitable[bool]:
         """Join or leave through the owned ingestion gateway."""
         ...
@@ -105,7 +109,6 @@ class BotRoomLifecycleDeps:
     agent_user: AgentMatrixUser
     runtime: SupportsClientConfigMemberships
     runtime_paths: RuntimePaths
-    continuity_store: SyncContinuityStore
     get_logger: Callable[[], structlog.stdlib.BoundLogger]
     get_configured_rooms: Callable[[], Sequence[str]]
     # Exact durable ownership authorizes rejoining; cleanup exclusions may be broader.
@@ -156,8 +159,6 @@ class BotRoomLifecycle:
         self._welcome_locks: dict[str, asyncio.Lock] = {}
         self._welcomed_room_ids: set[str] = set()
         self._sent_welcomes: dict[str, _SentWelcome] = {}
-        self._decrypt_notice_fenced_room_ids: set[str] = set()
-        self._applied_continuity_revision = -1
 
     def _lock_for_room(self, locks: dict[str, asyncio.Lock], room_id: str) -> asyncio.Lock:
         return locks.setdefault(room_id, asyncio.Lock())
@@ -191,72 +192,9 @@ class BotRoomLifecycle:
         """Return whether this entity persists invited room IDs across restarts."""
         return should_persist_invited_rooms(self._config(), self.deps.agent_name)
 
-    def decrypt_notice_is_fenced(self, room_id: str) -> bool:
-        """Return whether pre-join decrypt failures in this room stay silent."""
-        return room_id in self._decrypt_notice_fenced_room_ids
-
-    async def observe_trusted_sync_rooms(self, room_ids: Iterable[str]) -> None:
-        """Clear join fences for rooms included in one trusted sync response."""
-        record = await asyncio.to_thread(
-            self.deps.continuity_store.update_join_fences,
-            remove=tuple(room_ids),
-        )
-        self._apply_continuity_record(record)
-
-    def _apply_continuity_record(self, record: SyncContinuityRecord) -> None:
-        """Expose join fences from one already-persisted continuity update."""
-        if record.revision <= self._applied_continuity_revision:
-            return
-        self._applied_continuity_revision = record.revision
-        self._decrypt_notice_fenced_room_ids = set(record.pending_join_decrypt_fences)
-
-    async def restore_pending_join_decrypt_fences(self) -> None:
-        """Validate durable unfinished-join fences before sync can start."""
-        self._apply_continuity_record(await asyncio.to_thread(self.deps.continuity_store.load))
-        if not self._decrypt_notice_fenced_room_ids:
-            return
-        joined_rooms = await get_joined_rooms(self._client())
-        if joined_rooms is None:
-            self._logger().warning(
-                "matrix_join_fence_restore_joined_rooms_unavailable",
-                pending_join_decrypt_fence_count=len(self._decrypt_notice_fenced_room_ids),
-            )
-            return
-        record = await asyncio.to_thread(
-            self.deps.continuity_store.update_join_fences,
-            retain=joined_rooms,
-        )
-        self._apply_continuity_record(record)
-
-    async def _join_room_with_decrypt_notice_fence(
-        self,
-        room_id: str,
-    ) -> bool:
-        """Fence decrypt callbacks before a live join can race its first sync."""
-        await self._add_join_decrypt_notice_fence(room_id)
-        return await self.deps.change_membership(room_id, "join")
-
-    async def _add_join_decrypt_notice_fence(self, room_id: str) -> None:
-        """Persist the decrypt-notice fence required before one Matrix join."""
-        self._apply_continuity_record(
-            await asyncio.to_thread(
-                self.deps.continuity_store.update_join_fences,
-                add=(room_id,),
-            ),
-        )
-
     def _client_has_joined_room(self, room_id: str) -> bool:
         """Return whether the owned client already projects this room as joined."""
         return room_id in self._client().rooms
-
-    async def _clear_join_decrypt_notice_fence(self, room_id: str) -> None:
-        """Clear a join fence after the current join work becomes terminal."""
-        self._apply_continuity_record(
-            await asyncio.to_thread(
-                self.deps.continuity_store.update_join_fences,
-                remove=(room_id,),
-            ),
-        )
 
     def _invited_rooms_file_path(self) -> Path:
         """Return the durable path for invited room IDs for this entity."""
@@ -430,35 +368,62 @@ class BotRoomLifecycle:
         if event_id is None:
             self._logger().warning("Managed room notice delivery failed", room_id=room.room_id)
 
-    async def join_configured_rooms(self) -> None:
-        """Join all rooms this bot should preserve across restarts."""
+    async def join_configured_rooms(self) -> tuple[set[str], set[str]]:
+        """Join configured, retained and invited rooms; return the first inventory and rooms in this pass."""
         invited_rooms = await self._invited_room_ids_after_joined_invites()
         client = self._client()
         joined_rooms = await get_joined_rooms(client)
         current_rooms = set(joined_rooms or ())
-        desired_rooms = set(self.deps.get_configured_rooms())
-        desired_rooms.update(self.deps.get_retained_room_ids())
+        configured_and_retained = set(self.deps.get_configured_rooms()) | self.deps.get_retained_room_ids()
+        invited_only = invited_rooms - configured_and_retained
+        desired_rooms = sorted(configured_and_retained)
         if self._should_accept_invite():
-            desired_rooms.update(invited_rooms)
-        # A room saved for an account that accepts no invite is never joined; one it is in is restored as joined.
-        for room_id in sorted(invited_rooms & current_rooms - desired_rooms):
-            await self.deps.publish_server_state(room_id)
-            await self._room_joined(room_id)
-            await self.deps.on_configured_room_joined(room_id)
+            # A restricted invited room can require membership in a configured or retained room.
+            desired_rooms.extend(sorted(invited_only))
+        else:
+            # An account that accepts no invite only restores saved rooms it is already in.
+            for room_id in sorted(invited_only & current_rooms):
+                await self.deps.publish_server_state(room_id)
+                await self._room_joined(room_id)
+                await self.deps.on_configured_room_joined(room_id)
 
+        # A missing or newly joined prerequisite can make a denied room reachable on the next pass.
+        can_prune = (
+            joined_rooms is not None
+            and not self._pending_room_invites
+            and not any(self._allowed_current_inviter(room_id) is not None for room_id in tuple(client.invited_rooms))
+        )
+        denied_invited: list[tuple[str, HttpError]] = []
         for room_id in desired_rooms:
             if room_id in current_rooms:
                 self._logger().debug("Already joined room", room_id=room_id)
                 if not await self.deps.change_membership(room_id, "join"):
+                    can_prune = False
                     self._logger().warning("Failed to reconcile joined room", room_id=room_id)
                     continue
-            elif await self._join_room_with_decrypt_notice_fence(room_id):
-                self._logger().info("Joined room", room_id=room_id)
             else:
-                self._logger().warning("Failed to join room", room_id=room_id)
-                continue
+                http_errors: list[HttpError] = []
+                if not await self.deps.change_membership(room_id, "join", on_http_error=http_errors.append):
+                    error = http_errors[0] if http_errors else None
+                    if (
+                        room_id in invited_only
+                        and error is not None
+                        and (error.status, error.errcode) in {(403, "M_FORBIDDEN"), (404, "M_NOT_FOUND")}
+                    ):
+                        denied_invited.append((room_id, error))
+                    else:
+                        can_prune = False
+                        self._logger().warning("Failed to join room", room_id=room_id)
+                    continue
+                can_prune = can_prune and room_id not in invited_only
+                self._logger().info("Joined room", room_id=room_id)
             await self._room_joined(room_id)
             await self.deps.on_configured_room_joined(room_id)
+
+        for room_id, error in denied_invited:
+            if not can_prune or not await self._forget_unreachable_invited_room(room_id, error):
+                self._logger().warning("Failed to join room", room_id=room_id)
+
         # Membership of a contact room with another deployment's agent can change while no live event reaches it.
         await reconcile_remote_contacts(
             self._config(),
@@ -466,9 +431,60 @@ class BotRoomLifecycle:
             self.deps.agent_name,
             self.deps.get_agent_bot,
         )
+        handled = configured_and_retained | invited_only
+        await self._publish_joined_contact_rooms(current_rooms - handled)
+        return current_rooms, handled
 
-    async def leave_unconfigured_rooms(self) -> None:
-        """Leave any rooms this bot is no longer configured for.
+    async def _publish_joined_contact_rooms(self, candidates: set[str]) -> None:
+        """Refresh discovery for joined contacts outside setup without changing membership or recovery."""
+        if not candidates:
+            return
+        contact_rooms = await asyncio.to_thread(
+            self._retained_contact_rooms,
+            self._config(),
+            include_pending_outbound=False,
+        )
+        await asyncio.gather(*(self.deps.publish_server_state(room_id) for room_id in candidates & contact_rooms))
+
+    async def _forget_unreachable_invited_room(self, room_id: str, error: HttpError) -> bool:
+        """Remove a stale saved room, without dropping its pending invite or racing a new join."""
+        # Serialize persistence with invite/listed joins, but never wait for one in progress.
+        lock = self._lock_for_room(self._invite_join_locks, room_id)
+        try:
+            async with asyncio.timeout(0):
+                await lock.acquire()
+        except TimeoutError:
+            return False
+        try:
+            if (
+                room_id in self._pending_room_invites
+                or room_id in self._client().invited_rooms
+                or self._client_has_joined_room(room_id)
+            ):
+                return False
+            if self._should_persist_invited_rooms():
+                await asyncio.to_thread(forget_invited_room, self._invited_rooms_file_path(), room_id)
+            self._welcomed_room_ids.discard(room_id)
+        except OSError:
+            self._logger().warning("Failed to forget unreachable invited room", room_id=room_id, exc_info=True)
+            return False
+        finally:
+            lock.release()
+        self._logger().info(
+            "Forgot unreachable invited room",
+            room_id=room_id,
+            http_status=error.status,
+            errcode=error.errcode,
+        )
+        return True
+
+    async def leave_unconfigured_rooms(
+        self,
+        *,
+        joined_at_setup: set[str] | None = None,
+        handled: Iterable[str] = (),
+    ) -> set[str]:
+        """Leave unconfigured rooms and return those cleanup kept outside the setup pass.
 
         A personal agent without contacts leaves its contact rooms, so it ends those contacts in the store first.
         """
@@ -476,16 +492,14 @@ class BotRoomLifecycle:
         if agent_party(config, name) is None:
             await self._end_contacts(config)
         client = self._client()
-        rooms_to_leave = await self._rooms_to_leave()
+        rooms_to_leave, kept = await self._room_cleanup_plan(joined_at_setup)
         await withdraw_removed_contact_invites(client, config, self.deps.runtime_paths, name, rooms_to_leave)
-        await leave_non_dm_rooms(
+        dms = await leave_non_dm_rooms(
             client,
             rooms_to_leave,
-            leave_room_action=lambda room_id: self.deps.change_membership(
-                room_id,
-                "leave",
-            ),
+            leave_room_action=lambda room_id: self.deps.change_membership(room_id, "leave"),
         )
+        return (kept | dms).difference(handled)
 
     async def leave_all_rooms(self, *, timeout_seconds: float) -> None:
         """Leave non-DM rooms for entity removal before sync stops, bounding durable command waits.
@@ -545,37 +559,66 @@ class BotRoomLifecycle:
         if removed:
             self._logger().info("contacts_removed_as_agent_leaves", contact_ids=removed)
 
-    async def _rooms_to_leave(self) -> list[str]:
-        """Return joined rooms this bot should now leave before DM filtering.
+    def _retained_contact_rooms(self, config: Config, *, include_pending_outbound: bool = True) -> frozenset[str]:
+        paths, name = self.deps.runtime_paths, self.deps.agent_name
+        if agent_party(config, name) is None:
+            return frozenset()
+        return contact_room_ids(config, paths, name, include_pending_outbound=include_pending_outbound)
 
-        A room that one of the rooms this bot stays in lists, as this bot would follow it, is not returned but kept as
-        followed from then on.
-        """
+    def _has_retained_room_record(self, room_id: str) -> bool:
+        config, name = self._config(), self.deps.agent_name
+        # The bot's setup list can still reflect the old config after an interrupted reload.
+        configured = get_rooms_for_entity(name, config)
+        return (
+            room_id in configured
+            or (bool(configured) and room_id in resolve_room_aliases(configured, self.deps.runtime_paths))
+            or room_id in self.deps.get_retained_room_ids()
+            or room_id in self.invited_room_ids()
+            or room_id in self._retained_contact_rooms(config, include_pending_outbound=False)
+        )
+
+    async def is_room_retained(self, room_id: str) -> bool:
+        """Return positive retention evidence without joining, leaving, or completing a pending invite."""
+        client = self.deps.runtime.client
+        if client is None:
+            return False
+        if self.deps.agent_name == ROUTER_AGENT_NAME:
+            return True  # The owner stays in every room it joined.
+        try:
+            retained = await asyncio.to_thread(self._has_retained_room_record, room_id)
+        except (OSError, ValueError):
+            return False
+        if not retained:
+            retained = await is_dm_room(client, room_id) is True
+        lock = self._invite_join_locks.get(room_id)
+        return retained and (lock is None or not lock.locked())  # A listed join may still be validating its parent.
+
+    async def _room_cleanup_plan(self, joined_at_setup: set[str] | None) -> tuple[list[str], set[str]]:
+        """Separate possible departures before DM filtering from positively retained rooms."""
         if self.deps.agent_name == ROUTER_AGENT_NAME:
             # The owner account stays in every room it joined: it administers rooms no configuration lists.
-            return []
-        client = self._client()
-        joined_rooms = await get_joined_rooms(client)
+            return [], joined_at_setup or set()
+        joined_rooms = await get_joined_rooms(self._client())
         if joined_rooms is None:
-            return []
+            return [], set()
 
         current_rooms = set(joined_rooms)
-        configured_rooms = set(self.deps.get_configured_rooms())
-        configured_rooms.update(await self.deps.get_cleanup_exclusions())
-        configured_rooms.update(await self._invited_room_ids_after_joined_invites())
+        retained = set(self.deps.get_configured_rooms())
         # An active contact keeps its room while the agent has contacts, whatever the agent's invite policy says.
-        config = self._config()
-        if agent_party(config, self.deps.agent_name) is not None:
-            configured_rooms.update(
-                await asyncio.to_thread(contact_room_ids, config, self.deps.runtime_paths, self.deps.agent_name),
-            )
+        retained.update(await asyncio.to_thread(self._retained_contact_rooms, self._config()))
 
-        leaving, parent_ids = current_rooms - configured_rooms, current_rooms & configured_rooms
+        # An exclusion can protect an interrupted room create without confirming it. Invites have their own join path.
+        protected = (
+            retained | await self.deps.get_cleanup_exclusions() | await self._invited_room_ids_after_joined_invites()
+        )
+        kept = current_rooms & retained
+        leaving, parent_ids = current_rooms - protected, current_rooms & protected
         # A room kept this way can list others in turn, so the rooms it lists are checked against it next.
         while parent_ids:
             parent_ids = {room_id for room_id in leaving if await self._keep_listed_room(room_id, parent_ids)}
             leaving -= parent_ids
-        return list(leaving)
+            kept.update(parent_ids)
+        return list(leaving), kept
 
     async def send_welcome_message_if_empty(self, room_id: str) -> bool:
         """Send the owner account's welcome only after confirming a configured room has no message history."""
@@ -773,7 +816,6 @@ class BotRoomLifecycle:
     async def _join_current_invitation(self, room_id: str, sender: str) -> bool:
         """Authorize a new join at the point Nio takes command ownership."""
         self._logger().info("Received invite", room_id=room_id, sender=sender)
-        await self._add_join_decrypt_notice_fence(room_id)
 
         def invite_is_current() -> bool:
             return self._allowed_current_inviter(room_id) == sender
@@ -781,7 +823,6 @@ class BotRoomLifecycle:
         if await self.deps.change_membership(room_id, "join", is_authorized=invite_is_current):
             return True
         if not invite_is_current():
-            await self._clear_join_decrypt_notice_fence(room_id)
             return False
         # False covers HTTP failures (logged by change_local_membership), stale positions,
         # and lost room readiness; none proves a terminal rejection of this invitation.
@@ -790,7 +831,7 @@ class BotRoomLifecycle:
         raise RuntimeError(msg)
 
     async def _room_joined(self, room_id: str) -> None:
-        """Finish a room this bot joined or rejoined, its state now synced, and follow the rooms it lists."""
+        """Restore after the configured, invite or canonical-listing admission; then follow the room's listings."""
         await self.deps.on_room_joined(room_id)
         self._follow_listed_rooms(room_id)
 
@@ -848,7 +889,7 @@ class BotRoomLifecycle:
                 return
             # Kept as an accepted invitation is, and before the join, so a cleanup pass meanwhile never leaves it.
             await self._remember_invited_room(room_id)
-            joined = await self._join_room_with_decrypt_notice_fence(room_id)
+            joined = await self.deps.change_membership(room_id, "join")
             if joined and await names_canonical_parent(self._client(), room_id, parent_id):
                 self._logger().info("Joined listed room", room_id=room_id, parent_id=parent_id)
                 await self._room_joined(room_id)
@@ -917,7 +958,7 @@ async def _listed_rooms(client: nio.AsyncClient, room_id: str) -> dict[str, str]
 
     A Space's rooms are its own, so a Space, like a room whose state cannot be read, returns None.
     """
-    response = await client.room_get_state(room_id)
+    response = await read_filtered_room_state(client, room_id, ("m.room.create", "m.space.child"))
     if not isinstance(response, nio.RoomGetStateResponse):
         return None
     listed: dict[str, str] = {}

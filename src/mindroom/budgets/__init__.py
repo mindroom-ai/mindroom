@@ -1,1 +1,1 @@
-"""Per-user monthly spending budgets."""
+"""Per-user monthly and run-scoped spending budgets."""

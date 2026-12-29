@@ -20,7 +20,7 @@ from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliv
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from tests.api.conftest import request_for, save_config
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

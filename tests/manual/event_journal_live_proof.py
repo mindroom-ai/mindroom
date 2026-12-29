@@ -41,7 +41,8 @@ import nio
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
@@ -247,22 +248,24 @@ async def prove_recursion_depth(
     """
     root = await _send(client, room_id, _text("depth root"))
     reply = await _send(client, room_id, _threaded(root, "depth reply"))
-    await _send(client, room_id, _edit(reply, "depth reply edited"))
+    edit = await _send(client, room_id, _edit(reply, "depth reply edited"))
 
+    # The public iterator exposes the server's exact report on refusal. The
+    # impossible floor must raise before yielding even the first event.
     reported: int | None = None
-    seen: list[str] = []
-    method, path = nio.Api.room_get_event_relations(
-        client.access_token,
-        room_id,
-        root,
+    depth_enforced = False
+    relations = client.room_get_event_relations(
+        room_id=room_id,
+        event_id=root,
         recurse=True,
+        minimum_recursion_depth=99,
     )
-    async with httpx.AsyncClient(timeout=30) as http:
-        response = await http.request(method, f"{client.homeserver}{path}")
-        response.raise_for_status()
-        body = response.json()
-        reported = body.get("recursion_depth")
-        seen = [event["event_id"] for event in body["chunk"]]
+    try:
+        async with contextlib.aclosing(relations):
+            await anext(relations, None)
+    except nio.InsufficientRecursionDepthError as error:
+        reported = error.reported
+        depth_enforced = True
 
     findings.record(
         "a non-empty recursive page reports recursion_depth",
@@ -284,36 +287,27 @@ async def prove_recursion_depth(
         f" ({'the deepest event it returned' if isinstance(reported, int) and reported < 3 else 'the depth it recursed to'})",
     )
     findings.record(
-        "recursive traversal returns the indirectly related edit",
-        all(event_id in seen for event_id in (reply,)),
-        f"{len(seen)} related events",
-    )
-
-    depth_enforced = True
-    with contextlib.suppress(nio.InsufficientRecursionDepthError):
-        async for _ in client.room_get_event_relations(
-            room_id=room_id,
-            event_id=root,
-            recurse=True,
-            minimum_recursion_depth=99,
-        ):
-            depth_enforced = False
-    findings.record(
         "an impossible depth requirement is refused, not silently met",
         depth_enforced,
     )
 
-    honored = True
-    async for _ in client.room_get_event_relations(
-        room_id=room_id,
-        event_id=root,
-        recurse=True,
-        minimum_recursion_depth=0,
-    ):
-        honored = True
+    seen = [
+        event.event_id
+        async for event in client.room_get_event_relations(
+            room_id=room_id,
+            event_id=root,
+            recurse=True,
+            minimum_recursion_depth=0,
+        )
+    ]
+    findings.record(
+        "recursive traversal returns the reply and its indirectly related edit",
+        reply in seen and edit in seen,
+        f"{len(seen)} related events",
+    )
     findings.record(
         "the requirement MindRoom actually uses is satisfied",
-        honored,
+        bool(seen),
         "recursion_depth=0 means only 'the server honored recurse'",
     )
 
@@ -502,8 +496,7 @@ async def prove_deterministic_retry(
     recorded it" harmless -- and the second half of this proof is where that
     stops being true. Servers scope the deduplication to the sending device,
     so it survives a restart that keeps its login and not one that does not.
-    The outbox records the sending device for exactly this reason, and
-    delivery reads the room instead of resending when it has changed.
+    MindRoom refuses to start with another device for exactly this reason.
     """
     client = account.client
     turn_id = f"live-{secrets.token_hex(4)}"
@@ -527,9 +520,7 @@ async def prove_deterministic_retry(
 
     # The same user, a second device. A different account would also produce
     # a second event, but it would prove nothing about a re-login: the sender
-    # differs, so the server has no reason to collapse it either way. What
-    # MindRoom restarts into is this -- one account, one room, a new device
-    # holding transaction IDs the old one minted.
+    # differs, so the server has no reason to collapse it either way.
     relogged_in = await _login_another_device(account)
     try:
         third = await _send(
@@ -608,7 +599,7 @@ async def _admit_from_server(
     kind = EventKind.REDACTION if isinstance(event, nio.RedactionEvent) else EventKind.MESSAGE
     await store.admit(
         _inbound_event(room_id, event, kind, EventClass.ACTIONABLE),
-        _projected_event(room_id, event, kind, self_sender=client.user_id),
+        projected_event(room_id, event),
     )
     await store.settle(event_id)
 

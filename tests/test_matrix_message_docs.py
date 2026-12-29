@@ -54,6 +54,7 @@ def test_matrix_message_description_stays_compact() -> None:
         "When a normal Matrix reply is available, use it for text here without a recipient or attachments."
         in description
     )
-    assert len(description) <= 1_050
+    # Azure OpenAI caps tool descriptions at 1,024 characters.
+    assert len(description) <= 1_024
     assert docstring is not None
     assert len(docstring) <= 2_500

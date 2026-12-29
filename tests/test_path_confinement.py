@@ -6,12 +6,94 @@ from pathlib import Path
 import pytest
 
 from mindroom.path_confinement import (
+    LinuxMount,
+    linux_mounts,
     open_directory_within_root,
     open_regular_file_at,
     open_regular_file_within_root,
     read_regular_file_within_root,
     resolve_path_within_root,
 )
+
+
+def test_linux_mounts_decodes_backing_roots_and_mountpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mountpoints and backing subtrees preserve mountinfo order and decode octal escapes."""
+    snapshot = (
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda rw\n"
+        r"51 50 8:1 /agents/team\040notes/space\134name /mnt/session\040state rw shared:7 - ext4 /dev/vda rw"
+        "\n52 20 0:4 net:[42] /run/netns/default rw - nsfs nsfs rw\n"
+    )
+    monkeypatch.setattr(Path, "read_text", lambda _: snapshot)
+    assert linux_mounts() == [
+        LinuxMount("8:1", Path("/"), Path("/mnt/pvc")),
+        LinuxMount("8:1", Path(r"/agents/team notes/space\name"), Path("/mnt/session state")),
+        LinuxMount("0:4", Path("/net:[42]"), Path("/run/netns/default")),
+    ]
+
+
+@pytest.mark.parametrize(
+    "root",
+    ["relative", "net:[42]", "/agents/../private", r"/agents/\056\056/private", r"/agents/\x"],
+)
+def test_linux_mounts_rejects_invalid_backing_roots(monkeypatch: pytest.MonkeyPatch, root: str) -> None:
+    """Invalid roots cannot disguise the filesystem path of a bind mount."""
+    monkeypatch.setattr(Path, "read_text", lambda _: f"50 20 8:1 {root} /mnt/pvc rw - ext4 /dev/vda rw\n")
+    with pytest.raises(ValueError, match="Linux mount table"):
+        linux_mounts()
+
+
+@pytest.mark.parametrize(
+    ("line", "root"),
+    [
+        ("50 20 0:4 / /mnt/pvc rw - tmpfs  rw,relatime", "/"),
+        ("50 20 0:4 / /mnt/pvc rw shared:7 - tmpfs  rw,relatime", "/"),
+        ("50 20 0:4 / /mnt/pvc rw - tmpfs - rw,relatime", "/"),
+        ("50 20 0:4 / /mnt/pvc rw - tmpfs custom source - name rw", "/"),
+        ("50 20 0:4 / /mnt/pvc rw - ext4 /dev/vda  rw", "/"),
+        ("50 20 0:4 / /mnt/pvc rw - erofs /dev/loop0 rw,domain_id=foo ", "/"),
+        ("50 20 0:4 net:[42] /mnt/pvc rw - nsfs nsfs rw,label=custom - value", "/net:[42]"),
+    ],
+)
+def test_linux_mounts_parses_source_and_options(monkeypatch: pytest.MonkeyPatch, line: str, root: str) -> None:
+    """Kernel sources and super options can contain spaces and dashes."""
+    monkeypatch.setattr(Path, "read_text", lambda _: f"{line}\n")
+    assert linux_mounts() == [LinuxMount("0:4", Path(root), Path("/mnt/pvc"))]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "50 20 8:1 / /mnt/pvc rw ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc - ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc - - ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc rw - ext4",
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda",
+        "50 20 8:1 / /mnt/pvc rw -  /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc  - ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc rw  - ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda ",
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda   ",
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda \t ",
+        "50\t20\t8:1\t/\t/mnt/pvc\trw\t-\text4\t/dev/vda\trw",
+        "50 20 8:1 / /mnt/pvc\trw shared:7 - ext4 /dev/vda rw",
+        "\uff150 20 8:1 / /mnt/pvc rw - ext4 /dev/vda rw",
+        "50 \uff120 8:1 / /mnt/pvc rw - ext4 /dev/vda rw",
+        "50 20 8:\uff11 / /mnt/pvc rw - ext4 /dev/vda rw",
+        "",
+    ],
+)
+def test_linux_mounts_rejects_malformed_lines(monkeypatch: pytest.MonkeyPatch, line: str) -> None:
+    """Reject the whole snapshot when any line is malformed."""
+    monkeypatch.setattr(Path, "read_text", lambda _: f"49 20 8:1 / /mnt rw - ext4 /dev/vda rw\n{line}\n")
+    with pytest.raises(ValueError, match=r"^Linux mount table is malformed$"):
+        linux_mounts()
+
+
+def test_linux_mounts_rejects_empty_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing snapshot cannot be treated as having no mounts."""
+    monkeypatch.setattr(Path, "read_text", lambda _: "")
+    with pytest.raises(ValueError, match=r"^Linux mount table is empty$"):
+        linux_mounts()
 
 
 @pytest.mark.parametrize("source", ["inside", "link", "nested/../inside"])

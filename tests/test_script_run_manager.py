@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -21,9 +21,11 @@ from fastapi.testclient import TestClient
 
 from mindroom.api import sandbox_runner as sandbox_runner_module
 from mindroom.api.sandbox_runner_scripts import router as sandbox_runner_scripts_router
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths
 from mindroom.message_target import MessageTarget
 from mindroom.path_confinement import write_file_within_root
@@ -36,9 +38,10 @@ from mindroom.script_runs.manager import (
     ScriptRunManager,
     ScriptRunManagerError,
     ScriptRunStatus,
+    ScriptRuntimeNotReadyError,
 )
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState, ScriptToolGrant
-from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
+from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, RUNTIME_SHUTDOWN, SUPERVISOR_UNAVAILABLE
 from mindroom.script_runs.recovery import script_recovery_signature
 from mindroom.script_runs.store import MAX_RUN_ERROR_BYTES, ScriptRunStore
 from mindroom.script_runs.wire import (
@@ -54,8 +57,7 @@ from mindroom.shell.supervisor import ShellSupervisorStartupError
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, worker_root_path
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backends.local import _LocalWorkerBackend
+from mindroom.workers.backend import WorkerBackendDefaults, WorkerBackendShuttingDownError
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import (
     ScriptResourceProfile,
@@ -66,13 +68,9 @@ from mindroom.workers.models import (
 )
 from mindroom.workers.runtime import _build_worker_launch_config
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bound_worker_launch_config,
-    loop_runs_while_blocked,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-)
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, loop_runs_while_blocked
+from tests.support.turn_inputs import bound_worker_launch_config
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -204,17 +202,18 @@ class _Broker:
 
 
 @dataclass
-class _WorkerBackend:
+class _NonRetiringWorkerBackend(WorkerBackendDefaults):
+    """Implement every worker backend method except exact retirement."""
+
     store: ScriptRunStore
     runtime_paths: RuntimePaths
     cleanup_locator: str | None = "locator-a"
     backend_name: str = "test"
+    idle_timeout_seconds: float = 10.0
     handles: dict[str, WorkerHandle] = field(default_factory=dict)
     specs: list[WorkerSpec] = field(default_factory=list)
     saw_starting: bool = False
-    list_worker_thread_ids: list[int] = field(default_factory=list)
-    retired_worker_keys: list[str] = field(default_factory=list)
-    retire_failures: list[BaseException] = field(default_factory=list)
+    get_worker_thread_ids: list[int] = field(default_factory=list)
 
     def ensure_worker(
         self,
@@ -245,8 +244,12 @@ class _WorkerBackend:
 
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
         del include_idle, now
-        self.list_worker_thread_ids.append(threading.get_ident())
         return list(self.handles.values())
+
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        del now
+        self.get_worker_thread_ids.append(threading.get_ident())
+        return self.handles.get(worker_key)
 
     def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         del now
@@ -267,14 +270,20 @@ class _WorkerBackend:
         del failure_reason, now
         return self.handles[worker_key]
 
+    def shutdown(self) -> None:
+        return None
+
+
+@dataclass
+class _WorkerBackend(_NonRetiringWorkerBackend):
+    retired_worker_keys: list[str] = field(default_factory=list)
+    retire_failures: list[BaseException] = field(default_factory=list)
+
     def retire_worker(self, worker_key: str) -> None:
         if self.retire_failures:
             raise self.retire_failures.pop(0)
         self.retired_worker_keys.append(worker_key)
         self.handles.pop(worker_key, None)
-
-    def shutdown(self) -> None:
-        return None
 
 
 def _profiles(standard: dict[str, dict[str, str]] | None = None) -> ScriptResourceProfiles:
@@ -789,19 +798,34 @@ async def test_local_launch_puts_mindroom_agent_first_on_the_script_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unsafe-local script finds the `mindroom-agent` installed beside MindRoom's interpreter."""
+    """An unsafe-local script finds `mindroom-agent` without inheriting the service virtualenv."""
+    service_venv = tmp_path / "service-venv"
+    service_bin = service_venv / "bin"
+    service_bin.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(service_venv))
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base-python"))
+    monkeypatch.setattr(sys, "executable", str(service_bin / "python"))
+    monkeypatch.setenv("VIRTUAL_ENV", str(service_venv))
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(service_venv))
+    monkeypatch.setenv("UV_ACTIVE", "1")
+    monkeypatch.setenv("PATH", os.pathsep.join((str(service_bin), os.defpath)))
     manager, _backend, _client = _manager(tmp_path, mode="local")
-    launched_paths: list[str] = []
+    launched_envs: list[dict[str, str]] = []
 
     async def launch_local(*args: object, **kwargs: object) -> ShellRunResult:
-        launched_paths.append(cast("dict[str, str]", kwargs["env"])["PATH"])
+        launched_envs.append(cast("dict[str, str]", kwargs["env"]))
         return await _started(*args, **kwargs)
 
     _fake_local_supervisor(monkeypatch, launch=launch_local)
+    context = _context(tmp_path, mode="local")
 
-    await manager.run(_context(tmp_path, mode="local"), source="print('ok')\n")
+    await manager.run(context, source="print('ok')\n")
 
-    assert [path.split(os.pathsep)[0] for path in launched_paths] == [str(Path(sys.executable).parent)]
+    (env,) = launched_envs
+    assert {name: env[name] for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_ACTIVE") if name in env} == {}
+    launcher_bin = context.runtime_paths.storage_root / "agent_cli_bin"
+    assert env["PATH"] == os.pathsep.join((str(launcher_bin), os.defpath))
+    assert os.access(launcher_bin / "mindroom-agent", os.X_OK)
 
 
 @pytest.mark.asyncio
@@ -851,11 +875,39 @@ async def test_worker_launch_without_a_backend_is_rejected_before_creating_durab
     """A safe unavailable backend must not create a script row that can never launch."""
     manager, _backend, _client = _manager(tmp_path)
     manager.worker_backend = None
+    grant_resolver = Mock(return_value=())
+    manager.grant_resolver = grant_resolver
 
     with pytest.raises(ScriptRunManagerError, match="worker backend is unavailable"):
         await manager.run(_context(tmp_path), source="print('unavailable')\n")
 
+    grant_resolver.assert_not_called()
     assert manager.store.list_runs() == []
+
+
+@pytest.mark.asyncio
+async def test_worker_workflow_launch_checks_startup_fence_before_backend(tmp_path: Path) -> None:
+    """A worker-backed workflow can retry while startup has yet to publish the backend."""
+    manager, backend, client = _manager(tmp_path, mode=None, backend="docker")
+    context = _context(tmp_path, mode=None, backend="docker")
+    launch = functools.partial(manager.run, context, source="print('ok')\n", workflow_run_id="workflow-first")
+    manager.worker_backend = None
+    await manager.begin_startup_reconciliation()
+    try:
+        with pytest.raises(ScriptRuntimeNotReadyError, match="reconciliation is in progress"):
+            await launch()
+    finally:
+        await manager.end_startup_reconciliation()
+
+    with pytest.raises(ScriptRunManagerError, match="worker backend is unavailable"):
+        await launch()
+    assert manager.store.list_runs() == []
+    assert client.launched_run_ids == []
+
+    manager.worker_backend = backend
+    run = await launch()
+    assert run.state is ScriptRunState.RUNNING
+    assert client.launched_run_ids == [run.run_id]
 
 
 @pytest.mark.asyncio
@@ -867,23 +919,22 @@ async def test_static_worker_backend_rejects_script_before_creating_any_state(tm
         auth_token="token",  # noqa: S106
     )
     manager.worker_backend = static_backend
+    grant_resolver = Mock(return_value=())
+    manager.grant_resolver = grant_resolver
 
     with pytest.raises(ScriptRunManagerError, match="dedicated Docker or isolated Kubernetes worker backend"):
         await manager.run(_context(tmp_path, backend="static"), source="print('unavailable')\n")
 
+    grant_resolver.assert_not_called()
     assert manager.store.list_runs() == []
     assert static_backend.list_workers() == []
     assert client.launched_run_ids == []
 
 
-def test_script_backend_must_actually_support_exact_retirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_script_backend_must_actually_support_exact_retirement(tmp_path: Path) -> None:
     """A cleanup locator is not enough without a real method that can retire a worker."""
-    backend = _LocalWorkerBackend(
-        worker_root=tmp_path / "workers",
-        api_root="/api/sandbox-runner",
-        idle_timeout_seconds=10.0,
-    )
-    monkeypatch.setattr(backend, "cleanup_locator", "cleanup-locator")
+    runtime_paths = _runtime_paths(tmp_path)
+    backend = _NonRetiringWorkerBackend(store=ScriptRunStore(runtime_paths), runtime_paths=runtime_paths)
 
     with pytest.raises(ScriptRunManagerError, match="does not support exact worker retirement"):
         manager_module._require_script_worker_backend(backend)
@@ -893,10 +944,13 @@ def test_script_backend_must_actually_support_exact_retirement(tmp_path: Path, m
 async def test_kubernetes_worker_rejects_scripts_without_a_gateway_only_listener(tmp_path: Path) -> None:
     """A pod must not receive network access to the primary API's non-gateway routes."""
     manager, backend, client = _manager(tmp_path)
+    grant_resolver = Mock(return_value=())
+    manager.grant_resolver = grant_resolver
 
     with pytest.raises(ScriptRunManagerError, match="gateway-only listener"):
         await manager.run(_context(tmp_path, backend="kubernetes"), source="print('unavailable')\n")
 
+    grant_resolver.assert_not_called()
     assert manager.store.list_runs() == []
     assert backend.specs == []
     assert client.launched_run_ids == []
@@ -940,6 +994,8 @@ async def test_kubernetes_worker_requires_an_explicit_gateway_with_isolation_att
         backend="kubernetes",
         isolated_script_gateway=True,
     )
+    grant_resolver = Mock(return_value=())
+    manager.grant_resolver = grant_resolver
     context = _context(
         tmp_path,
         backend="kubernetes",
@@ -960,6 +1016,7 @@ async def test_kubernetes_worker_requires_an_explicit_gateway_with_isolation_att
     with pytest.raises(ScriptRunManagerError, match="gateway-only listener"):
         await manager.run(context, source="print('ok')\n")
 
+    grant_resolver.assert_not_called()
     assert manager.store.list_runs() == []
     assert backend.specs == []
     assert client.launched_run_ids == []
@@ -999,8 +1056,9 @@ async def test_worker_launch_requires_primary_visible_state_before_snapshot(
         *,
         source: bytes,
         token: str,
+        fresh_attempt: bool,
     ) -> ScriptSnapshot:
-        del source, token
+        del source, token, fresh_attempt
         snapshot_writes.append(run_id)
         message = "snapshot creation must not be reached"
         raise AssertionError(message)
@@ -1440,6 +1498,25 @@ async def test_worker_backend_failure_fails_the_start_request_with_the_manager_e
         await manager.run(_context(tmp_path), source="print('ok')\n")
 
     assert manager.store.list_runs()[0].state is ScriptRunState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_worker_backend_shutdown_interrupts_a_script_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker shutdown is temporary runtime unavailability, not a failed script."""
+    manager, backend, client = _manager(tmp_path)
+    refusal = WorkerBackendShuttingDownError("Worker backend is shutting down.")
+    monkeypatch.setattr(backend, "ensure_worker", Mock(side_effect=refusal))
+
+    with pytest.raises(ScriptRuntimeNotReadyError, match="shutting down") as error:
+        await manager.run(_context(tmp_path), source="print('ok')\n")
+
+    assert error.value.__cause__ is refusal
+    [stored] = manager.store.list_runs()
+    assert (stored.state, stored.cancellation_reason) == (ScriptRunState.INTERRUPTED, RUNTIME_SHUTDOWN)
+    assert client.launched_run_ids == []
 
 
 @pytest.mark.asyncio
@@ -1983,6 +2060,44 @@ async def test_local_cancel_waits_for_snapshot_write_and_removes_capability(
 
 
 @pytest.mark.asyncio
+async def test_script_check_shutdown_during_local_snapshot_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not hand a local check off to reconciliation until its snapshot write has finished."""
+    manager, _, _ = _manager(tmp_path, mode="local")
+    context = _context(tmp_path, mode="local")
+    writing, release = threading.Event(), threading.Event()
+    write_snapshot = manager_module._write_snapshot
+
+    def held_write(*args: object, **kwargs: object) -> ScriptSnapshot:
+        writing.set()
+        assert release.wait(timeout=SETTLE_TIMEOUT_SECONDS)
+        return write_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(manager_module, "_write_snapshot", held_write)
+    _fake_local_supervisor(monkeypatch)
+    launch = asyncio.create_task(manager.run(context, source="print('ok')\n", script_check_rule_uid="test-check"))
+    try:
+        assert await asyncio.to_thread(writing.wait, SETTLE_TIMEOUT_SECONDS)
+        request_task_cancel(launch, process_shutdown=True)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(launch), timeout=0.1)
+    finally:
+        release.set()
+        await asyncio.gather(launch, return_exceptions=True)
+
+    assert launch.cancelled()
+    [pending] = manager.store.list_runs(include_finished=False)
+    assert (pending.state, pending.cancellation_reason) == (ScriptRunState.STARTING, RUNTIME_SHUTDOWN)
+    assert pending.snapshot_locator is not None
+    snapshot = context.runtime_paths.storage_root / pending.snapshot_locator
+    assert (snapshot / "source.py").is_file()
+    assert (await manager.reconcile_durable(run_id=pending.run_id)).state is ScriptRunState.INTERRUPTED
+    assert not snapshot.exists()
+
+
+@pytest.mark.asyncio
 async def test_task_cancellation_during_durable_reservation_finishes_as_interrupted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2175,8 +2290,9 @@ async def test_worker_launch_rechecks_durable_intent_immediately_before_spawn(
         *,
         source: bytes,
         token: str,
+        fresh_attempt: bool,
     ) -> ScriptSnapshot:
-        snapshot = original_write_snapshot(workspace, run_id, source=source, token=token)
+        snapshot = original_write_snapshot(workspace, run_id, source=source, token=token, fresh_attempt=fresh_attempt)
         manager.store.request_cancel(run_id, reason=interruption_reason)
         return snapshot
 
@@ -2212,8 +2328,8 @@ async def test_worker_lookup_is_offloaded_from_event_loop(tmp_path: Path) -> Non
 
     await manager.status(context, run_id=run.run_id)
 
-    assert backend.list_worker_thread_ids
-    assert all(thread_id != event_loop_thread for thread_id in backend.list_worker_thread_ids)
+    assert backend.get_worker_thread_ids
+    assert all(thread_id != event_loop_thread for thread_id in backend.get_worker_thread_ids)
 
 
 def test_worker_workspace_symlink_cannot_escape_primary_storage(tmp_path: Path) -> None:
@@ -2911,8 +3027,9 @@ async def test_local_launch_rechecks_durable_intent_immediately_before_spawn(
         *,
         source: bytes,
         token: str,
+        fresh_attempt: bool,
     ) -> ScriptSnapshot:
-        snapshot = original_write_snapshot(workspace, run_id, source=source, token=token)
+        snapshot = original_write_snapshot(workspace, run_id, source=source, token=token, fresh_attempt=fresh_attempt)
         manager.store.request_cancel(run_id, reason="cancelled during snapshot")
         return snapshot
 

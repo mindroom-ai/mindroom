@@ -2,8 +2,8 @@
 
 OpenRouter forwards ``cache_control`` markers on content parts and function tools to Anthropic-family upstreams,
 which cache only up to explicit breakpoints, so only model ids routed to Anthropic are marked. Placement follows
-:mod:`mindroom.providers.cache_ladder`: the stable system prompt (the first system message), the two newest cacheable
-messages, and the last tool, with one TTL and at most four markers.
+:mod:`mindroom.providers.cache_ladder`: the stable system prompt (the first system message), two cacheable message
+boundaries, and the last tool, with one TTL and at most four markers.
 """
 
 from __future__ import annotations
@@ -12,14 +12,19 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.providers.cache_ladder import (
     MESSAGE_RUNG_COUNT,
-    contains_cache_marker,
+    cache_breakpoints,
+    has_cache_marker,
     mark_last_tool,
     mark_message_cache_rungs,
     prompt_cache_control,
 )
+from mindroom.providers.names import is_openrouter_anthropic_model
+from mindroom.providers.wire_options import merge_body_layers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from mindroom.llm.provider import ModelRequest
 
 __all__ = [
     "openrouter_prompt_cache_control",
@@ -27,7 +32,6 @@ __all__ = [
     "takes_automatic_markers",
 ]
 
-_ANTHROPIC_MODEL_PREFIXES = ("anthropic/", "~anthropic/")
 _SYSTEM_ROLES = frozenset({"system", "developer"})
 # Roles whose non-empty string content is sent as a text part on the automatic cache path.
 _TEXT_PART_ROLES = frozenset({"user", "assistant", "tool"})
@@ -40,7 +44,7 @@ def openrouter_prompt_cache_control(
     extended_cache_time: bool,
 ) -> dict[str, str] | None:
     """Return the breakpoint marker for an Anthropic-routed model, or None when caching does not apply."""
-    if not cache_system_prompt or not model_id.startswith(_ANTHROPIC_MODEL_PREFIXES):
+    if not cache_system_prompt or not is_openrouter_anthropic_model(model_id):
         return None
     return prompt_cache_control(extended_cache_time=extended_cache_time)
 
@@ -72,11 +76,13 @@ def _with_text_part_content(message: dict[str, Any]) -> dict[str, Any]:
 def takes_automatic_markers(request_kwargs: dict[str, Any]) -> bool:
     """Return whether Chat Completions kwargs take the automatic markers: they have messages and author no marker.
 
-    Any authored ``cache_control`` (on messages, tools, or the ``extra_body`` the SDK merges into the payload) turns
-    them all off.
+    A request-level, tool, or content-part marker in the effective SDK body turns automatic placement off.
     """
-    return isinstance(request_kwargs.get("messages"), list) and not any(
-        contains_cache_marker(request_kwargs.get(key)) for key in ("messages", "tools", "extra_body")
+    body = merge_body_layers(request_kwargs, request_kwargs.get("extra_body"))
+    return (
+        isinstance(request_kwargs.get("messages"), list)
+        and not has_cache_marker(body)
+        and not any(cache_breakpoints(messages=body.get("messages"), tools=body.get("tools")))
     )
 
 
@@ -84,6 +90,7 @@ def request_kwargs_with_prompt_cache(
     request_kwargs: dict[str, Any],
     cache_control: dict[str, str],
     system: Sequence[str],
+    request: ModelRequest,
 ) -> dict[str, Any]:
     """Return Chat Completions kwargs with Claude ladder breakpoints; ``system`` holds the request's system texts.
 
@@ -104,7 +111,19 @@ def request_kwargs_with_prompt_cache(
 
     # Keep the text-part form even after a marker moves so the cached prefix stays byte-identical.
     candidates = [_with_text_part_content(message) for message in prepared[system_count:]]
-    prepared[system_count:] = mark_message_cache_rungs(candidates, cache_control, MESSAGE_RUNG_COUNT)
+    anchor = None
+    if (answer_id := request.cache_anchor_id) is not None:
+        answers = [message.id for message in request.messages if message.role == "assistant"]
+        wire = [index for index, turn in enumerate(candidates) if turn["role"] == "assistant"]
+        if len(answers) == len(wire) and answer_id in answers:
+            index = wire[answers.index(answer_id)]
+            anchor = index if candidates[index].get("content") or candidates[index].get("tool_calls") else None
+    prepared[system_count:] = mark_message_cache_rungs(
+        candidates,
+        cache_control,
+        MESSAGE_RUNG_COUNT,
+        anchor_turn=anchor,
+    )
     prepared_kwargs = {**request_kwargs, "messages": prepared}
 
     marked_tools, tools_marked = mark_last_tool(request_kwargs.get("tools"), cache_control)

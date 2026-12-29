@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from mindroom.commands.parsing import command_input, command_parser, goal_has_task
-from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.commands.parsing import CommandType, command_input, command_parser, parse_goal_text
+from mindroom.constants import ROUTER_AGENT_NAME, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     IMAGE_SOURCE_KIND,
@@ -16,12 +16,16 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
+from mindroom.matrix.media import extract_media_caption
+from mindroom.mid_turn import MidTurnMode, mid_turn_mode
 from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
+    from mindroom.dispatch_handoff import PreparedIngress
+    from mindroom.tool_system.plugins import ConfigPlugins
 
 __all__ = ["IngressFacts", "RunIdentity", "command_for", "is_voice_echo", "source_disposition_for"]
 
@@ -75,9 +79,16 @@ class IngressFacts:
     aimed_at_owner: bool = False
     # Whether contact admission refused the event; only an active contact's agents can take turns in its room.
     contact_refused: bool = False
+    # The contact room assigned its local owner as requester, not an authenticated managed reply delegating to them.
+    contact_owner_substituted: bool = False
+    in_contact_room: bool = False
     physical_sender_is_human: bool = False
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
+    # Keep the command resolver and its handlers on the same generation through async dispatch.
+    command_plugins: ConfigPlugins | None = field(default=None, compare=False, repr=False)
+    recovering_command: bool = False
+    _mixed_authorship: bool = field(default=False, kw_only=True, repr=False)
 
     @property
     def routed_event_id(self) -> str | None:
@@ -91,7 +102,7 @@ class IngressFacts:
 
     @property
     def run_requester_id(self) -> str:
-        """Return who the turn runs as: the acting requester when an entity wrote it for one, else the lane requester."""
+        """Return who the turn runs as, including a delegate's requester or the contact room's owner."""
         return self.acting_requester_id or self.lane_requester_id
 
     @property
@@ -152,10 +163,21 @@ class IngressFacts:
             and (self.original_sender is not None)
         )
 
+    def mid_turn_mode(self, event: PreparedIngress) -> MidTurnMode:
+        """Resolve the sent mode without letting a relay's address promote a textless upload to Steer."""
+        default = MidTurnMode.STEER if not self.in_contact_room and self.origin._human_authored else MidTurnMode.AUTO
+        content = event.source.get("content")
+        mode = mid_turn_mode(content, default)
+        if event.payload_trusted and isinstance(content, dict) and content.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True:
+            return MidTurnMode.AUTO if mode is MidTurnMode.STEER else mode
+        if mode is MidTurnMode.STEER and (media := event.raw_event) is not None and not self.mention_names:
+            return mode if extract_media_caption(media, default="").strip() else MidTurnMode.AUTO
+        return mode
+
     @property
     def origin(self) -> TurnOrigin:
         """Return the canonical turn origin these facts describe."""
-        return classify_turn_origin(
+        origin = classify_turn_origin(
             transport_sender_id=self.physical_sender,
             requester_id=self.run_requester_id,
             sender_entity_name=self.sender_entity_name,
@@ -169,6 +191,14 @@ class IngressFacts:
             restrictions=self.restrictions,
             silent=self.silent,
         )
+        if (
+            not self._mixed_authorship
+            and self.physical_sender_is_human
+            and not self.acts_for_requester
+            and origin.intent is TurnIntent.USER_MESSAGE
+        ):
+            return replace(origin, _human_authored=True)
+        return origin
 
 
 def is_voice_echo(facts: IngressFacts, content: object) -> bool:
@@ -198,15 +228,20 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     """
     if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner:
         return None
-    return command_parser.parse(command_text, facts.mention_names)
-
-
-def _recognize_source_disposition(text: str) -> SourceDisposition | None:
-    """Recognize a normalized modifier candidate without rewriting the source prompt."""
-    has_task = goal_has_task(text)
-    if has_task is None:
+    resolver = facts.command_plugins.commands.canonical_plugin_name if facts.command_plugins is not None else None
+    parsed = command_parser.parse(
+        command_text,
+        facts.mention_names,
+        # The journal has a command claim even if reload removed the spelling. Never route it to a model on replay.
+        resolve_plugin_name=(lambda token: token.lower()) if facts.recovering_command else resolver,
+    )
+    if (
+        parsed
+        and parsed.type is CommandType.GOAL
+        and (not facts.physical_sender_is_human or facts.sender_is_managed or facts.acts_for_requester)
+    ):
         return None
-    return SourceDisposition.GOAL if has_task else SourceDisposition.GOAL_USAGE
+    return parsed
 
 
 def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition | None:
@@ -220,4 +255,9 @@ def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition 
         or facts.origin.intent is not TurnIntent.USER_MESSAGE
     ):
         return None
-    return _recognize_source_disposition(command_input(text, facts.mention_names))
+    if goal := parse_goal_text(command_input(text, facts.mention_names)):
+        return {
+            "resume": SourceDisposition.GOAL_RESUME,
+            "start": SourceDisposition.GOAL,
+        }.get(goal[0], SourceDisposition.GOAL_USAGE)
+    return None

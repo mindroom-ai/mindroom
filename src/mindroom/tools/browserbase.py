@@ -29,8 +29,8 @@ logger = get_logger(__name__)
 
 _BrowserbaseAction = Literal["navigate", "get_page_content", "close_session"]
 _ACTION_FIELDS: dict[str, str] = {
-    "navigate": "url connect_url",
-    "get_page_content": "connect_url",
+    "navigate": "url",
+    "get_page_content": "",
     "close_session": "",
 }
 
@@ -77,7 +77,6 @@ class _BrowserbaseTools(Toolkit):
         self._async_browser: Any = None
         self._async_page: Any = None
         self._session: Any = None
-        self._connect_url: str | None = None
 
         toggles: dict[_BrowserbaseAction, bool] = {
             "navigate": all or enable_navigate_to,
@@ -104,25 +103,21 @@ class _BrowserbaseTools(Toolkit):
         if not self._session:
             try:
                 self._session = self.app.sessions.create(project_id=self.project_id)
-                self._connect_url = self._session.connect_url if self._session else ""
                 if self._session:
                     logger.debug("browserbase_session_created", session_id=self._session.id)
             except Exception:
                 logger.exception("browserbase_session_creation_failed")
                 raise
 
-    async def _initialize_browser(self, connect_url: str | None = None) -> None:
+    async def _initialize_browser(self) -> None:
         from playwright.async_api import async_playwright
 
-        if connect_url:
-            self._connect_url = connect_url
-        elif not self._connect_url:
+        if not self._session:
             await asyncio.to_thread(self._ensure_session)
-
         if not self._async_playwright:
             self._async_playwright = await async_playwright().start()
-            if self._async_playwright and self._connect_url:
-                self._async_browser = await self._async_playwright.chromium.connect_over_cdp(self._connect_url)
+            if self._async_playwright and self._session and self._session.connect_url:
+                self._async_browser = await self._async_playwright.chromium.connect_over_cdp(self._session.connect_url)
             context = self._async_browser.contexts[0] if self._async_browser else None
             if context:
                 self._async_page = context.pages[0] if context.pages else await context.new_page()
@@ -162,22 +157,17 @@ class _BrowserbaseTools(Toolkit):
             f"Showing first {self.max_content_length} characters.]"
         )
 
-    async def browserbase(
-        self,
-        action: _BrowserbaseAction,
-        url: str | None = None,
-        connect_url: str | None = None,
-    ) -> str:
+    async def browserbase(self, action: _BrowserbaseAction, url: str | None = None) -> str:
         """Control a remote Browserbase headless browser session.
 
-        - `navigate`: Open `url` (optional `connect_url`).
-        - `get_page_content`: Return current page text or HTML (optional `connect_url`).
+        - `navigate`: Open `url`.
+        - `get_page_content`: Return current page text or HTML.
         - `close_session`: Close and clean up the active browser session.
         """
         error = require_enabled_action(action, self._enabled_actions) or reject_unexpected_args(
             action,
             _ACTION_FIELDS,
-            {"url": url is not None, "connect_url": connect_url is not None},
+            {"url": url is not None},
         )
         if error is not None:
             return error_json(error)
@@ -186,7 +176,7 @@ class _BrowserbaseTools(Toolkit):
         if action == "navigate" and not url:
             return error_json("url is required for navigate.")
         try:
-            await self._initialize_browser(connect_url)
+            await self._initialize_browser()
             return await self._run_page_action(action, url=url)
         except Exception:
             await self._cleanup()
@@ -205,12 +195,12 @@ class _BrowserbaseTools(Toolkit):
         content = self._extract_text_content(raw_content) if self.parse_html else raw_content
         return self._truncate_content(content)
 
-    async def browserbase_screenshot(self, path: str, full_page: bool = True, connect_url: str | None = None) -> str:
-        """Capture a screenshot of the current Browserbase page and save it to `path` (`full_page`, optional `connect_url`)."""
+    async def browserbase_screenshot(self, path: str, full_page: bool = True) -> str:
+        """Capture a screenshot of the current Browserbase page and save it to `path` (`full_page`)."""
         if not path.strip():
             return error_json("path is required for screenshot.")
         try:
-            await self._initialize_browser(connect_url)
+            await self._initialize_browser()
             if self._async_page:
                 await self._async_page.screenshot(path=path, full_page=full_page)
             return json.dumps({"status": "success", "path": path})
@@ -222,7 +212,6 @@ class _BrowserbaseTools(Toolkit):
         try:
             await self._cleanup()
             self._session = None
-            self._connect_url = None
             return json.dumps(
                 {
                     "status": "closed",

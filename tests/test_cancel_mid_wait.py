@@ -11,7 +11,7 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.scheduling.tasks import CronSchedule, ScheduledTaskRecord, ScheduledWorkflow
-from tests.conftest import test_runtime_paths as runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 from tests.scheduling_helpers import joined_member_state, run_cron_task
 
 if TYPE_CHECKING:

@@ -26,7 +26,7 @@ class TestSetPresenceStatus:
         mock_response = nio.PresenceSetResponse()
         mock_client.set_presence.return_value = mock_response
 
-        await set_presence_status(mock_client, "Test status", "online")
+        await set_presence_status(mock_client, "Test status")
 
         mock_client.set_presence.assert_called_once_with("online", "Test status")
 

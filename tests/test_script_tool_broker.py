@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sys
 import threading
 from collections.abc import Iterator  # noqa: TC003 - tool schema reads annotations at runtime.
 from concurrent.futures import ThreadPoolExecutor
@@ -14,14 +15,19 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 import mindroom.tools  # noqa: F401
+from mindroom.api.listener import serve_listener
+from mindroom.api.script_gateway import bind_script_tool_broker
+from mindroom.api.script_gateway import router as script_gateway_router
 from mindroom.approval.tool_approval import ToolApprovalDecision
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import RuntimePaths, tracking_dir
 from mindroom.custom_tools.claude_agent import ClaudeAgentTools
 from mindroom.hooks.context import (
@@ -45,7 +51,13 @@ from mindroom.script_runs.broker import (
     ScriptToolCallRequest,
     drain_script_tool_cleanup,
 )
-from mindroom.script_runs.launch_contract import digest_arguments
+from mindroom.script_runs.launch_contract import (
+    ENTRY_ENV,
+    GATEWAY_URL_ENV,
+    RUN_ID_ENV,
+    TOKEN_PATH_ENV,
+    digest_arguments,
+)
 from mindroom.script_runs.models import (
     ScriptCallClaim,
     ScriptCallRecord,
@@ -53,9 +65,12 @@ from mindroom.script_runs.models import (
     ScriptRunRecord,
     ScriptRunState,
     ScriptToolGrant,
+    script_worker_key_for_run,
 )
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
+    ScriptCallNotFoundError,
+    ScriptCallRateLimitError,
     ScriptCapabilityError,
     ScriptRunStore,
     mint_script_capability,
@@ -63,8 +78,8 @@ from mindroom.script_runs.store import (
 from mindroom.tool_system import sandbox_proxy, toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.progress import report_tool_metadata
-from mindroom.tool_system.tool_function import ToolFunction, ToolGate, ToolValue
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
+from mindroom.tool_system.tool_function import ToolFunction, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
     WorkerScope,
@@ -72,16 +87,22 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
 )
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
+from mindroom.workers.runtime import idle_worker_cleanup_owner
+from mindroom.workflow import ToolError, shell
+from tests.agent_activity.helpers import recording
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
+from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
+from tests.bot_helpers import _hook_plugin
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    loop_runs_while_blocked,
+    flush_tool_call_logs,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
 )
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, loop_runs_while_blocked
+from tests.test_named_workers import _FakeBackend, _route_through
 from tests.tool_approval_helpers import judge_test_tool_function_as_shell
 
 if TYPE_CHECKING:
@@ -91,6 +112,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
 
+_CALCULATE = ScriptToolGrant("calculator", "calculate")
 _WORKER_RUN_ID = f"script-{'a' * 32}"
 
 
@@ -136,20 +158,14 @@ def _hook_registry(events: list[str], *, decline: str | None = None) -> HookRegi
     async def after(_context: ToolAfterCallContext) -> None:
         events.append("tool:after_call")
 
-    plugin = SimpleNamespace(
-        name="script-broker-test",
-        discovered_hooks=(before, environment, after),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/script-broker-test"),
-        plugin_order=0,
-    )
-    return HookRegistry.from_plugins([plugin])
+    return HookRegistry.from_plugins([_hook_plugin("script-broker-test", [before, environment, after])])
 
 
 def _context(
     tmp_path: Path,
     *,
     hook_registry: HookRegistry,
+    grant: ScriptToolGrant = _CALCULATE,
     require_approval: bool = False,
     log_tool_calls: bool = False,
     preapprove_script_tool: bool = False,
@@ -164,7 +180,7 @@ def _context(
             agents={
                 "watcher": AgentConfig(
                     display_name="Watcher",
-                    tools=["calculator"],
+                    tools=[grant.toolkit_name],
                     worker_scope=worker_scope,
                     private=({"per": "user_agent", "root": "private/watcher"} if private else None),
                     worker_tools=worker_tools,
@@ -178,7 +194,7 @@ def _context(
                     if preapprove_script_tool
                     else [
                         {
-                            "match": "calculate",
+                            "match": grant.function_name,
                             "action": "require_approval" if require_approval else "auto_approve",
                         },
                     ]
@@ -292,6 +308,7 @@ def _broker(
     tmp_path: Path,
     *,
     events: list[str],
+    grant: ScriptToolGrant = _CALCULATE,
     require_approval: bool = False,
     turn_restrictions: TurnRestrictions | None = None,
     log_tool_calls: bool = False,
@@ -319,6 +336,7 @@ def _broker(
     context = _context(
         tmp_path,
         hook_registry=_hook_registry(events, decline=decline),
+        grant=grant,
         require_approval=require_approval,
         log_tool_calls=log_tool_calls,
         preapprove_script_tool=preapprove_script_tool,
@@ -346,7 +364,7 @@ def _broker(
                 else serialize_tool_execution_identity(context.execution_identity)
             ),
             source_digest="source-digest",
-            grants=(ScriptToolGrant("calculator", "calculate"),),
+            grants=(grant,),
             token_hash=token_hash,
             preapprove_launch_grants=preapprove_script_tool,
             worker_key=durable_worker_key,
@@ -373,11 +391,18 @@ def _broker(
     return broker, token
 
 
-def _request(*, call_id: str = "call-1", b: int = 2, run_id: str = "run-1") -> ScriptToolCallRequest:
+def _request(
+    *,
+    call_id: str = "call-1",
+    b: int = 2,
+    run_id: str = "run-1",
+    bare: bool = False,
+    function: str = "calculate",
+) -> ScriptToolCallRequest:
     return ScriptToolCallRequest(
         run_id=run_id,
         call_id=call_id,
-        grant=ScriptToolGrant("calculator", "calculate"),
+        grant=ScriptToolGrant("" if bare else "calculator", function),
         arguments={"action": "add", "a": 1, "b": b},
     )
 
@@ -728,6 +753,28 @@ async def test_script_call_receipt_records_that_the_tool_was_invoked(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gate_only", [True, False], ids=["gate", "execution"])
+async def test_workflow_gate_does_not_record_a_tool_execution(tmp_path: Path, gate_only: bool) -> None:
+    """A completed gate receipt authorizes a future call; it does not say the tool ran."""
+    broker, _ = _broker(tmp_path, events=[], workflow_run_id="workflow-1")
+    request = _request()
+    async with recording(_runtime_paths(tmp_path).storage_root) as recorder:
+        receipt = await broker.execute_for_workflow(
+            broker.store.get_run(request.run_id),
+            call_id=request.call_id,
+            grant=request.grant,
+            arguments=request.arguments,
+            gate_only=gate_only,
+        )
+    assert receipt.state is ScriptCallState.COMPLETED
+    assert (receipt.effect_started_at is None) == gate_only
+    rows = await recorder.store.read("source_kind = 'tool'", (), 2)
+    assert [(row.detail.tool_name, row.detail.status) for row in rows] == (
+        [] if gate_only else [("calculate", "completed")]
+    )
+
+
+@pytest.mark.asyncio
 async def test_script_broker_receipt_carries_the_sdk_argument_digest(tmp_path: Path) -> None:
     """A receipt carries the digest the SDK computes for the same JSON-wire arguments, which the SDK requires.
 
@@ -943,6 +990,37 @@ async def test_script_broker_requests_approval_before_body_and_denial_prevents_e
 
 
 @pytest.mark.asyncio
+async def test_script_broker_refuses_service_before_shell_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unmanaged service request never posts an approval card or runs the tool hooks."""
+    grant = ScriptToolGrant("shell", "run_shell_command")
+    events: list[str] = []
+    broker, token = _broker(tmp_path, events=events, grant=grant, require_approval=True)
+    request_approval = AsyncMock(return_value=ToolApprovalDecision(approved=False))
+    monkeypatch.setattr(broker.runtime_resolver, "request_approval", request_approval)
+    request = ScriptToolCallRequest("run-1", "service", grant, {"args": "true", "service": True})
+
+    receipt = await _call_through_gateway(broker, request, token)
+
+    assert receipt.state is ScriptCallState.FAILED
+    request_approval.assert_not_awaited()
+    assert events == []
+    assert "requires a managed top-level" in str(receipt.error)
+
+    ordinary = await _call_through_gateway(
+        broker,
+        replace(request, call_id="ordinary", arguments={"args": "true"}),
+        token,
+    )
+    assert ordinary.state is ScriptCallState.FAILED
+    assert isinstance(ordinary.error, dict)
+    assert ordinary.error["kind"] == "approval_denied"
+    request_approval.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_script_capability_refusal_is_not_approval_denial(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1058,10 +1136,11 @@ async def test_approved_call_rechecks_durable_authority_before_tool_body(
 
 
 @pytest.mark.asyncio
-async def test_orphaned_pending_receipt_settles_exact_approval(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bare", [False, True], ids=["qualified", "bare"])
+async def test_orphaned_pending_receipt_settles_exact_approval(tmp_path: Path, bare: bool) -> None:
     """Restart orphan detection closes the approval paired with its indeterminate receipt."""
     broker, token = _broker(tmp_path, events=[])
-    request = _request(call_id="orphaned-approval")
+    request = _request(call_id="orphaned-approval", bare=bare)
     _claim_unowned(broker, request)
 
     receipt = await broker.get_authenticated(
@@ -1070,9 +1149,10 @@ async def test_orphaned_pending_receipt_settles_exact_approval(tmp_path: Path) -
         f"Bearer {token}",
     )
 
-    assert receipt.state is ScriptCallState.INDETERMINATE
+    assert (receipt.state, receipt.grant) == (ScriptCallState.INDETERMINATE, request.grant)
     resolver = cast("_RuntimeResolver", broker.runtime_resolver)
-    assert resolver.settled_approvals[0][0].call_id == request.call_id
+    origin, _reason = resolver.settled_approvals[0]
+    assert (origin.run_id, origin.call_id) == (request.run_id, request.call_id)
 
 
 @pytest.mark.asyncio
@@ -1136,9 +1216,10 @@ async def test_script_broker_records_background_origin_and_durable_request_prove
     receipt = await _call_through_gateway(broker, _request(call_id="audited-call"), token)
 
     assert receipt.state is ScriptCallState.COMPLETED
+    runtime_paths = _runtime_paths(tmp_path)
+    flush_tool_call_logs()
     [record] = [
-        json.loads(line)
-        for line in (tracking_dir(_runtime_paths(tmp_path)) / "tool_calls.jsonl").read_text().splitlines()
+        json.loads(line) for line in (tracking_dir(runtime_paths) / "tool_calls.jsonl").read_text().splitlines()
     ]
     assert record["origin"] == "background_script"
     assert record["run_id"] == "run-1"
@@ -1282,6 +1363,7 @@ async def test_script_broker_offloads_blocking_sync_toolkit_connect(
     ],
     ids=["connect-with-text", "connect-without-text", "connect-rejects", "call-with-text", "call-without-text"],
 )
+@pytest.mark.parametrize("bare", [False, True], ids=["qualified", "bare"])
 async def test_script_broker_reports_why_a_call_failed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1290,6 +1372,7 @@ async def test_script_broker_reports_why_a_call_failed(
     kind: str,
     text: str,
     retryable: bool,
+    bare: bool,
 ) -> None:
     """A call whose toolkit or tool raises fails with the exception's text, or its type name when it has none.
 
@@ -1314,8 +1397,10 @@ async def test_script_broker_reports_why_a_call_failed(
     _replace_calculator_toolkit(monkeypatch, FailingToolkit)
     broker, token = _broker(tmp_path, events=[])
 
-    receipt = await _call_through_gateway(broker, _request(call_id=f"failed-{stage}"), token)
+    request = _request(call_id=f"failed-{stage}", bare=bare)
+    receipt = await _call_through_gateway(broker, request, token)
 
+    assert receipt.grant == request.grant
     assert receipt.state is ScriptCallState.FAILED
     assert receipt.error == {"kind": kind, "message": text, "retryable": retryable}
     assert lifecycle == (["connect", "close"] if stage == "connect" else ["add"])
@@ -1391,9 +1476,11 @@ async def test_script_broker_persists_rejection_without_invalid_metadata(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bare", [False, True], ids=["qualified", "bare"])
 async def test_cancelled_sync_connect_closes_only_after_connect_returns(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    bare: bool,
 ) -> None:
     """Cancellation transfers a synchronous connect operation to the toolkit cleanup owner."""
     connect_started = threading.Event()
@@ -1416,7 +1503,7 @@ async def test_cancelled_sync_connect_closes_only_after_connect_returns(
 
     _replace_calculator_toolkit(monkeypatch, BlockingConnectToolkit)
     broker, token = _broker(tmp_path, events=[])
-    request = _request(call_id="cancelled-connect")
+    request = _request(call_id="cancelled-connect", bare=bare)
     accepted = await broker.accept_authenticated(request, f"Bearer {token}")
     assert accepted.state is ScriptCallState.PENDING
     assert await asyncio.to_thread(connect_started.wait, SETTLE_TIMEOUT_SECONDS)
@@ -1560,6 +1647,144 @@ async def test_script_broker_cancel_run_closes_accepted_receipt_as_indeterminate
     receipt = broker.get_call(request.run_id, request.call_id)
     assert receipt.state is ScriptCallState.INDETERMINATE
     assert broker._tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_waits_for_in_flight_receipt_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Revocation drains an entered publication instead of orphaning a completed tool's result."""
+    broker, token = _broker(tmp_path, events=[])
+    request = _request()
+    publishing, release_publish, published = threading.Event(), threading.Event(), threading.Event()
+    cancel_requested = asyncio.Event()
+    publish = ScriptToolBroker._publish
+
+    def pause_publication(
+        self: ScriptToolBroker,
+        call: ScriptCallRecord,
+        **kwargs: Any,  # noqa: ANN401 - Forwards _publish's keyword arguments.
+    ) -> ScriptCallRecord:
+        publishing.set()
+        release_publish.wait()
+        try:
+            return publish(self, call, **kwargs)
+        finally:
+            published.set()
+
+    def cancel_then_notify(task: asyncio.Task[ScriptCallRecord], *, process_shutdown: bool) -> None:
+        request_task_cancel(task, process_shutdown=process_shutdown)
+        # Cancellation wakes the execution task before this event wakes the test.
+        cancel_requested.set()
+
+    monkeypatch.setattr(ScriptToolBroker, "_publish", pause_publication)
+    monkeypatch.setattr(broker_module, "request_task_cancel", cancel_then_notify)
+    await broker.accept_authenticated(request, f"Bearer {token}")
+    [execution] = broker._tasks.values()
+    cancellation = None
+    try:
+        assert await asyncio.to_thread(publishing.wait, SETTLE_TIMEOUT_SECONDS)
+        broker.store.request_cancel(request.run_id)
+        cancellation = asyncio.create_task(broker.cancel_run(request.run_id))
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await cancel_requested.wait()
+            assert not execution.done(), "The execution task exited while receipt publication was still blocked."
+            release_publish.set()
+            await cancellation
+            assert published.is_set()
+    finally:
+        release_publish.set()
+        if cancellation is not None:
+            await asyncio.gather(cancellation, return_exceptions=True)
+        if publishing.is_set():
+            assert await asyncio.to_thread(published.wait, SETTLE_TIMEOUT_SECONDS)
+
+    receipt = broker.store.get_call(request.run_id, request.call_id)
+    assert receipt.state is ScriptCallState.COMPLETED
+    assert receipt.result == '{"operation": "addition", "result": 3.0}'
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_timeout_retains_blocked_receipt_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown deadline stops waiting without abandoning the execution task's receipt write."""
+    broker, token = _broker(tmp_path, events=[])
+    request = _request()
+    publishing, release_publish = threading.Event(), threading.Event()
+    publish = broker.store.publish_call_result
+
+    def pause_publication(**kwargs: Any) -> ScriptCallRecord:  # noqa: ANN401 - Forwards publish_call_result's keywords.
+        publishing.set()
+        release_publish.wait()
+        return publish(**kwargs)
+
+    monkeypatch.setattr(broker.store, "publish_call_result", pause_publication)
+    await broker.accept_authenticated(request, f"Bearer {token}")
+    [execution] = broker._tasks.values()
+    cancellation = None
+    try:
+        assert await asyncio.to_thread(publishing.wait, SETTLE_TIMEOUT_SECONDS)
+        run = broker.store.request_cancel(request.run_id)
+        cancellation = asyncio.create_task(asyncio.wait_for(broker.cancel_run(run.run_id), timeout=1.0))
+        # Observe expiry without cancelling the waiter again or unblocking the publish thread.
+        done, _pending = await asyncio.wait({cancellation}, timeout=3.0)
+        assert cancellation in done, "cancel_run outlived its deadline while receipt publication was blocked."
+        with pytest.raises(TimeoutError):
+            await cancellation
+        assert execution.cancelling() == 1
+        assert not await drain_script_tool_cleanup(broker, timeout_seconds=0.0)
+
+        release_publish.set()
+        assert await drain_script_tool_cleanup(broker, timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        receipt = broker.store.get_call(request.run_id, request.call_id)
+        assert receipt.state is ScriptCallState.COMPLETED
+        assert receipt.result == '{"operation": "addition", "result": 3.0}'
+    finally:
+        release_publish.set()
+        if cancellation is not None:
+            await asyncio.gather(cancellation, return_exceptions=True)
+        await asyncio.gather(execution, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_run_id", [None, "workflow-1"], ids=["script", "workflow"])
+async def test_cancel_run_preserves_receipt_committed_after_pending_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_run_id: str | None,
+) -> None:
+    """A stale pending scan cannot overwrite or conflict with a concurrently published receipt."""
+    broker, _token = _broker(tmp_path, events=[], workflow_run_id=workflow_run_id)
+    request = _request()
+    _claim_unowned(broker, request)
+    broker.store.request_cancel(request.run_id)
+    pending_read, release_read = threading.Event(), threading.Event()
+    pending_calls = broker.store.pending_calls
+
+    def pause_after_pending_scan(run_id: str) -> list[ScriptCallRecord]:
+        pending = pending_calls(run_id)
+        pending_read.set()
+        release_read.wait()
+        return pending
+
+    monkeypatch.setattr(broker.store, "pending_calls", pause_after_pending_scan)
+    cancellation = asyncio.create_task(broker.cancel_run(request.run_id))
+    try:
+        assert await asyncio.to_thread(pending_read.wait, SETTLE_TIMEOUT_SECONDS)
+        winner = broker.store.publish_call_result(
+            run_id=request.run_id,
+            call_id=request.call_id,
+            state=ScriptCallState.COMPLETED,
+            result=3,
+        )
+    finally:
+        release_read.set()
+        await asyncio.wait_for(cancellation, timeout=SETTLE_TIMEOUT_SECONDS)
+
+    assert broker.store.get_call(request.run_id, request.call_id) == winner
 
 
 @pytest.mark.asyncio
@@ -1801,11 +2026,6 @@ async def test_lifecycle_shutdown_bounds_and_preserves_cancelled_sync_cleanup(
     steps.release_close.set()
     broker, token = _broker(tmp_path, events=[])
     request = _request(call_id="shutdown-sync-cleanup")
-    await broker.accept_authenticated(request, f"Bearer {token}")
-    assert await asyncio.to_thread(steps.body_entered.wait, SETTLE_TIMEOUT_SECONDS)
-    broker.store.request_cancel(request.run_id)
-    await broker.cancel_run(request.run_id)
-    [original_cleanup] = broker._cleanups.tasks
 
     lifecycle = ScriptRuntimeLifecycle(
         runtime_paths=_runtime_paths(tmp_path),
@@ -1826,10 +2046,10 @@ async def test_lifecycle_shutdown_bounds_and_preserves_cancelled_sync_cleanup(
     # The interrupt phase before the drain spends half the budget, so a drain given the whole budget shows.
     interrupt_seconds = shutdown_budget_seconds / 2
 
-    async def interrupt_and_prune(_lifecycle: ScriptRuntimeLifecycle, _runs: object) -> None:
+    async def interrupt(_lifecycle: ScriptRuntimeLifecycle, _runs: object) -> None:
         await asyncio.sleep(interrupt_seconds)
 
-    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_and_prune_for_shutdown", interrupt_and_prune)
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_interrupt_for_shutdown", interrupt)
     drain_started = asyncio.Event()
     # For each drain shutdown runs: its timeout, a lower bound on the shutdown budget left then, and its result.
     shutdown_drains: list[tuple[float, float, bool]] = []
@@ -1847,9 +2067,15 @@ async def test_lifecycle_shutdown_bounds_and_preserves_cancelled_sync_cleanup(
         return drained
 
     monkeypatch.setattr("mindroom.orchestration.script_runtime.drain_script_tool_cleanup", observing_drain)
-    shutdown_started_at = loop.time()
-    shutdown = asyncio.create_task(lifecycle.shutdown(timeout_seconds=shutdown_budget_seconds))
     try:
+        await broker.accept_authenticated(request, f"Bearer {token}")
+        assert await asyncio.to_thread(steps.body_entered.wait, SETTLE_TIMEOUT_SECONDS)
+        broker.store.request_cancel(request.run_id)
+        await broker.cancel_run(request.run_id)
+        [original_cleanup] = broker._cleanups.tasks
+
+        shutdown_started_at = loop.time()
+        shutdown = asyncio.create_task(lifecycle.shutdown(timeout_seconds=shutdown_budget_seconds))
         await asyncio.wait_for(drain_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         await _cancel_a_drain(broker)
         close_started_before_body_returned = steps.close_started.is_set()
@@ -2462,12 +2688,256 @@ async def test_script_broker_rechecks_live_authorization_before_tool_body(
     assert events == ["tool:before_call", "tool:after_call"]
 
 
+@pytest.mark.asyncio
+async def test_exact_script_call_receipt_survives_revocation_without_rebinding(tmp_path: Path) -> None:
+    """An exact launch grant executes under its canonical approval, but its receipt is the original request."""
+    events: list[str] = []
+    broker, token = _broker(tmp_path, events=events, require_approval=True)
+    request = _request(bare=True)
+    receipt = await _call_through_gateway(broker, request, token)
+    assert (receipt.state, receipt.grant) == (ScriptCallState.COMPLETED, request.grant)
+    assert events == [
+        "tool:before_call",
+        "approval:run-1:call-1",
+        "tool:environment:calculator.calculate",
+        "tool:after_call",
+    ]
+    with pytest.raises(ScriptCallConflictError):
+        await _call_through_gateway(broker, _request(), token)
+
+    resolver = cast("_RuntimeResolver", broker.runtime_resolver)
+    resolver.context = replace(resolver.context, tool_function_filter=lambda _function: False)
+    assert receipt == await _call_through_gateway(broker, request, token)
+    refused = await _call_through_gateway(broker, replace(request, call_id="after-revocation"), token)
+    assert refused.state is ScriptCallState.FAILED
+    assert refused.error == {"kind": "capability_revoked", "message": "Tool is unavailable", "retryable": False}
+    assert events.count("tool:before_call") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["missing", "ambiguous", "disabled", "direct_only", "resolution_error", "authority"])
+async def test_unavailable_exact_script_call_has_a_caller_shaped_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    denial: str,
+) -> None:
+    """Lookup failures all consume a claim without revealing owners or reaching an ungranted live namesake."""
+
+    def fail_resolution() -> Toolkit:
+        msg = "private provider detail for calculator"
+        raise RuntimeError(msg)
+
+    class DirectCalculator(_Calculator):
+        def offered_function(self, function: ToolFunction) -> ToolFunction:
+            return replace(function, direct_only=True)
+
+    events: list[str] = []
+    broker, token = _broker(tmp_path, events=events, live_local_unsafe=denial != "authority")
+    run = broker.store.get_run("run-1")
+    other_grant = ScriptToolGrant("other", "calculate")
+    grants = (_CALCULATE, other_grant) if denial == "ambiguous" else run.grants
+    broker.store.create_run(replace(run, run_id="denied", grants=grants, max_tool_calls_per_minute=1))
+    context = cast("_RuntimeResolver", broker.runtime_resolver).context
+    if denial == "disabled":
+        context.config.agents["watcher"].tools = ["other"]
+    build = MagicMock(
+        side_effect={"direct_only": DirectCalculator, "resolution_error": fail_resolution}.get(
+            denial,
+            _Calculator,
+        ),
+    )
+    _replace_calculator_toolkit(monkeypatch, build)
+
+    app = FastAPI()
+    app.include_router(script_gateway_router)
+    bind_script_tool_broker(app, broker)
+    function = "Calculate" if denial == "missing" else "calculate"
+    request = _request(run_id="denied", bare=True, function=function)
+    payload = {
+        "run_id": request.run_id,
+        "call_id": request.call_id,
+        "function_name": request.grant.function_name,
+        "arguments": request.arguments,
+    }
+    headers = {"Authorization": f"Bearer {token}"}
+    route = "/api/script-gateway/calls"
+    with registered_toolkit("other", _Calculator, function_names=("calculate",)):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.test") as client:
+            if denial == "missing":
+                for invalid_toolkit in (None, ""):
+                    payload_with_toolkit = payload | {"toolkit_name": invalid_toolkit}
+                    invalid = await client.post(route, json=payload_with_toolkit, headers=headers)
+                    assert invalid.status_code == 422
+            admitted = await client.post(route, json=payload, headers=headers)
+            assert admitted.status_code == 202, admitted.text
+            assert admitted.json()["toolkit_name"] == ""
+            await _call_through_gateway(broker, request, token)
+            fetched = await client.get("/api/script-gateway/runs/denied/calls/call-1", headers=headers)
+            assert fetched.status_code == 200
+            assert fetched.json() == admitted.json() | {
+                "state": "failed",
+                "error": {"kind": "capability_revoked", "message": "Tool is unavailable", "retryable": False},
+            }
+            limited = await client.post(route, json=payload | {"call_id": "call-2"}, headers=headers)
+            assert limited.status_code == 429
+    assert events == []
+    assert build.call_count == int(denial in {"direct_only", "resolution_error", "authority"})
+
+
+@pytest.mark.asyncio
+async def test_exact_script_build_follows_durable_rate_limit_and_run_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one admitted request builds only once under its run lock; the rate-limited request never builds."""
+    build = MagicMock(side_effect=_Calculator)
+    _replace_calculator_toolkit(monkeypatch, build)
+    broker, token = _broker(tmp_path, events=[])
+    run = broker.store.get_run("run-1")
+    broker.store.create_run(replace(run, run_id="limited", max_tool_calls_per_minute=1))
+    request = _request(run_id="limited", bare=True)
+    lock = broker._run_locks.setdefault(request.run_id, asyncio.Lock())
+    async with lock:
+        accepted = await broker.accept_authenticated(request, f"Bearer {token}")
+        with pytest.raises(ScriptCallRateLimitError):
+            await broker.accept_authenticated(replace(request, call_id="limited"), f"Bearer {token}")
+        build.assert_not_called()
+    assert accepted.state is ScriptCallState.PENDING
+    receipt = await _call_through_gateway(broker, request, token)
+    assert (receipt.state, receipt.result) == (ScriptCallState.COMPLETED, 3)
+    build.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_exact_bare_claims_are_reserved_for_plain_worker_scripts(tmp_path: Path) -> None:
+    """Neither a worker check nor a trusted call can use the plain-script omission contract."""
+    broker, token = _broker(tmp_path, events=[])
+    run = broker.store.get_run("run-1")
+    broker.store.create_run(replace(run, run_id="check", grants=(), script_check_rule_uid="rule-1"))
+    request = _request(run_id="check", bare=True)
+    with pytest.raises((ScriptBrokerAuthenticationError, ScriptCapabilityError), match=r"unavailable|not granted"):
+        await broker.accept_authenticated(request, f"Bearer {token}")
+    with pytest.raises(ScriptCallNotFoundError):
+        broker.store.get_call(request.run_id, request.call_id)
+    with pytest.raises(ScriptBrokerAuthenticationError, match=r"^Background script call is unavailable\.$"):
+        await broker._execute_trusted_call(replace(request, run_id=run.run_id))
+    with pytest.raises(ScriptCallNotFoundError):
+        broker.store.get_call(run.run_id, request.call_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service", "rejection"),
+    [
+        (False, None),
+        (True, "service=True requires a managed top-level run_shell_command call"),
+        ("yes", "service must be a boolean or null"),
+    ],
+    ids=["exit", "service-forbidden", "bad-service-type"],
+)
+async def test_exact_script_shell_uses_canonical_structured_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    service: object,
+    rejection: str | None,
+) -> None:
+    """A proven bare shell obeys service rejection and structured nonzero exit handling."""
+
+    class FakeShell(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="shell", tools=[self.run_shell_command])
+
+        def offered_function(self, function: ToolFunction) -> ToolFunction:
+            return replace(function, offer_service=True)
+
+        def run_shell_command(self, args: str) -> ToolOutcome:
+            """Return a simulated nonzero shell exit."""
+            report_tool_metadata(exit_code=2)
+            return ToolOutcome(content=args, is_error=True, counts_as_tool_failure=False)
+
+    grant = ScriptToolGrant("shell", "run_shell_command")
+    request = ScriptToolCallRequest(
+        "run-1",
+        "shell",
+        ScriptToolGrant("", grant.function_name),
+        {"args": "output", "service": service},
+        structured_shell=True,
+    )
+    monkeypatch.setattr(toolkit_builder, "build_agent_toolkit", lambda *_args, **_kwargs: FakeShell())
+    broker, token = _broker(tmp_path, events=[], grant=grant)
+    receipt = await _call_through_gateway(broker, request, token)
+    assert receipt.grant == request.grant
+    if rejection is not None:
+        assert receipt.state is ScriptCallState.FAILED
+        assert receipt.error == {"kind": "call_rejected", "message": rejection, "retryable": False}
+    else:
+        assert receipt.state is ScriptCallState.COMPLETED, receipt.error
+        assert receipt.result == {"exit_code": 2, "output": "output"}
+
+
+@pytest.mark.asyncio
+async def test_background_script_sdk_refuses_named_shell_without_starting_a_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A script can use its shell grant but cannot borrow a reply or workflow's scratch fleet."""
+    monkeypatch.setattr(sys.modules[__name__], "_runtime_paths", scratch_runtime_paths)
+    broker, token = _broker(
+        tmp_path,
+        events=[],
+        grant=ScriptToolGrant("shell", "run_shell_command"),
+        worker_tools=[],
+        run_id=_WORKER_RUN_ID,
+        durable_worker_key=script_worker_key_for_run(
+            "v1:default:user_agent:~@alice:example.test:watcher",
+            _WORKER_RUN_ID,
+        ),
+        durable_worker_id="script-container",
+        live_worker_id="script-container",
+    )
+    resolver = cast("_RuntimeResolver", broker.runtime_resolver)
+    config = resolver.context.config
+    config.defaults.allow_shell_without_worker = True
+    config.agents["watcher"].named_workers = 1
+    resolver.context = replace(resolver.context, turn_id=None, config_provider=lambda: config)
+    backend = _FakeBackend()
+    wire = _route_through(monkeypatch, backend, lambda *_: {"ok": True, "result": "unexpected"})
+    route_scratch(monkeypatch, backend)
+
+    app = FastAPI()
+    app.include_router(script_gateway_router)
+    bind_script_tool_broker(app, broker)
+    capability = tmp_path / "capability"
+    capability.write_text(token)
+    monkeypatch.setenv(ENTRY_ENV, "script")
+    monkeypatch.setenv(RUN_ID_ENV, _WORKER_RUN_ID)
+    monkeypatch.setenv(TOKEN_PATH_ENV, str(capability))
+    with idle_worker_cleanup_owner(auxiliary_scratch=True):
+        async with serve_listener(
+            app,
+            name="script_test_gateway",
+            host="127.0.0.1",
+            port=0,
+            log_level="WARNING",
+            ws="none",
+            access_log=False,
+        ) as port:
+            monkeypatch.setenv(GATEWAY_URL_ENV, f"http://127.0.0.1:{port}/api/script-gateway")
+            assert (await asyncio.to_thread(shell, "printf plain")).output == "plain"
+            with pytest.raises(ToolError, match="A named worker needs a live reply or job"):
+                await asyncio.to_thread(shell, "true", worker="box")
+    assert not backend.specs
+    assert not backend.workers
+    assert not backend.retired
+    assert not wire
+
+
 def test_script_broker_refuses_a_call_outside_its_launch_grants(tmp_path: Path) -> None:
     """Preparation refuses a call record whose grant the run never received, even past the store's own check."""
     broker, _token = _broker(tmp_path, events=[])
     call = _claim_unowned(broker, _request()).call
     run = broker.store.get_run(call.run_id)
-    forged = replace(call, grant=ScriptToolGrant("calculator", "other"))
+    forged = ScriptToolGrant("calculator", "other")
 
     with pytest.raises(broker_module._CurrentGrantRevokedError):
         broker._prepare_execution(run, forged, "background-script:forged")

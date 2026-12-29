@@ -28,6 +28,7 @@ import {
   withAgentName,
   withQueryParams,
 } from "@/lib/api";
+import { subscribeOAuthConnected } from "@/lib/oauthCompletion";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -259,6 +260,7 @@ function ServiceSection({
       latest.current += 1;
     };
   }, [load, preloaded]);
+  useEffect(() => subscribeOAuthConnected(() => void load()), [load]);
 
   // Writes one config service through the store, as Settings does. When the
   // save fails the value goes back to what it was before this write. So does
@@ -451,7 +453,7 @@ function ServiceSection({
       )}
       {services && services.length > 0 && (
         <div className="overflow-hidden rounded-md border border-border/60">
-          <EgressServiceTable label={`Services for ${agentLabel}`}>
+          <EgressServiceTable dashboard label={`Services for ${agentLabel}`}>
             <EgressServiceRows
               secretPath={(serviceName) =>
                 withAgentName(

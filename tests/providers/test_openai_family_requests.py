@@ -10,8 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
-from openai.types.chat import ChatCompletionChunk
-from openai.types.responses import Response, ResponseStreamEvent, ResponseUsage
+from openai.types.responses import Response, ResponseUsage
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -33,11 +32,10 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, RequestOverrides, TurnCompleted
 from mindroom.llm.runs import RunRecord
 from mindroom.media_inputs import MediaInputs
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
+from mindroom.model_defaults import CODEX_BASE_URL, OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.openai.build import accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs, sdk_call_kwargs
-from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
 from mindroom.providers.openai.media import chat_file_part, responses_file_part
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
@@ -127,9 +125,6 @@ def _response(output: list[dict[str, Any]], *, status: str = "completed") -> Res
     )
 
 
-_STREAM_EVENT = TypeAdapter(ResponseStreamEvent)
-
-
 def _streamed(
     response: Response,
     *,
@@ -146,7 +141,7 @@ def _streamed(
         conversation_digest=conversation_digest([]),
     )
     for event in responses_events(response.model_dump(mode="json", exclude_none=True)):
-        stream.add(_STREAM_EVENT.validate_python(event))
+        stream.add(event)
     assert stream.ended
     return stream.finish()
 
@@ -745,6 +740,7 @@ def _request(adapter: ResponsesAdapter, messages: list[Message], **request: Any)
         settings=adapter.settings,
         wire=adapter.wire,
         provider=adapter.identity.provider,
+        codex_home=adapter.settings.codex_home,
     )
     return {**kwargs.pop("extra_body", {}), **kwargs}
 
@@ -804,7 +800,7 @@ def test_a_stored_tool_turn_continues_whatever_the_model_name(tmp_path: Path) ->
 
 def _claude_tool_turn() -> list[Message]:
     """Return a Claude tool turn as a thread stores it: text beside a ``toolu_`` call, its result, then the answer."""
-    claude = MessageMeta(model=ModelProvenance("claude-sonnet-5-5", "Anthropic"))
+    claude = MessageMeta(model=ModelProvenance("claude-sonnet-5-6", "Anthropic"))
     call = {
         "id": "toolu_01Weather",
         "type": "function",
@@ -1096,7 +1092,6 @@ async def test_a_turn_after_an_approved_run_finished_continues_the_chain_it_left
                 build_resume_request(paused=stored.messages, summary=None, history=[]),
                 approved=[approval],
                 denied={},
-                external_results={},
                 context=lambda run_id: context(run_id=run_id),
                 hooks=LoopHooks(before_request=(approval_receipt_hook,)),
                 persist=None,
@@ -1710,7 +1705,7 @@ def _chat_usage(adapter: ChatAdapter, usage: dict[str, Any]) -> MessageMetrics |
     report = {"x_groq": {"usage": usage}} if adapter.wire.route == "groq" else {"usage": usage}
     chunk = {"id": "chatcmpl_test", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": []}
     stream = ChatStream(adapter.wire)
-    stream.add(ChatCompletionChunk.model_validate({**chunk, **report}))
+    stream.add({**chunk, **report})
     stream.finish()
     return stream.parts.usage
 
@@ -2007,3 +2002,35 @@ def test_invalid_extra_body_cannot_silently_drop_routing_options() -> None:
     """Reject a list instead of sending an unpinned request to a gateway."""
     with pytest.raises(TypeError, match="not a mapping"):
         sdk_call_kwargs({"extra_body": [{"provider": {"only": ["upstream"]}}]}, "chat")
+
+
+@pytest.mark.asyncio
+async def test_disabled_storage_skips_computing_conversation_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stateless Responses streams never record a digest, so they skip hashing the conversation."""
+    monkeypatch.setattr(
+        "mindroom.providers.openai.responses.conversation_digest",
+        lambda _messages: pytest.fail("unstored Responses streams must not compute conversation_digest"),
+    )
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        reply = _response([{**_ANSWER, "id": "msg_1"}]).model_dump(mode="json")
+        return streamed_reply({**reply, "id": "resp_1"})
+
+    config = {
+        "provider": "openai",
+        "id": "gpt-6-astra",
+        "api": "responses",
+        "api_key": "test-key",
+        "extra_kwargs": {"store": False},
+    }
+    adapter = openai_family_adapter(config, tmp_path, respond)
+    assert isinstance(adapter, ResponsesAdapter)
+
+    turn = await _reply(adapter, [Message(role="user", content="Hello")])
+
+    assert turn.provider_data is not None
+    assert turn.provider_data["mindroom_response_stored"] is False
+    assert "mindroom_conversation_sha256" not in turn.provider_data

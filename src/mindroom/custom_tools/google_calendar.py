@@ -5,6 +5,9 @@ from __future__ import annotations
 import datetime
 import json
 import uuid
+from email.errors import HeaderParseError
+from email.headerregistry import Address
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -19,7 +22,7 @@ from mindroom.custom_tools.google_service import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.oauth.google import google_oauth_provider
-from mindroom.tools.native_helpers import UNSET, restrict_actions
+from mindroom.tools.native_helpers import UNSET, reject_unexpected_args, restrict_actions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
@@ -48,6 +51,7 @@ _ReadAction = Literal[
 _WriteAction = Literal[
     "create_event",
     "update_event",
+    "add_attendees",
     "delete_event",
     "quick_add_event",
     "move_event",
@@ -66,6 +70,7 @@ _READ_ACTION_FIELDS: dict[str, str] = {
 _WRITE_ACTION_FIELDS: dict[str, str] = {
     "create_event": "title start_date end_date description location timezone attendees add_google_meet_link notify_attendees",
     "update_event": "event_id title start_date end_date description location timezone attendees notify_attendees",
+    "add_attendees": "event_id attendees occurrence_start send_updates",
     "delete_event": "event_id notify_attendees",
     "quick_add_event": "text",
     "move_event": "event_id destination_calendar_id notify_attendees",
@@ -269,6 +274,84 @@ def _calendar_http_error(operation: str, exc: HttpError) -> str:
     return json.dumps({"error": f"An error occurred: {exc}"})
 
 
+def _attendee_emails(attendees: list[str] | None) -> list[str]:
+    if not isinstance(attendees, list) or not attendees or not all(isinstance(email, str) for email in attendees):
+        msg = "attendees must be a non-empty list of email strings."
+        raise ValueError(msg)
+    emails = [email.strip() for email in attendees]
+    try:
+        if all(Address(addr_spec=email).addr_spec == email for email in emails):
+            return emails
+    except (ValueError, HeaderParseError):
+        pass
+    msg = "attendees must contain valid email addresses without display names."
+    raise ValueError(msg)
+
+
+def _parse_occurrence_start(value: str) -> datetime.date:
+    try:
+        if value[10:11] in ("T", " "):
+            return datetime.datetime.fromisoformat(value)
+        day = datetime.date.fromisoformat(value)
+        if day.isoformat() == value:
+            return day
+    except (TypeError, ValueError):
+        pass
+    msg = "occurrence_start must be an ISO date (YYYY-MM-DD) or datetime."
+    raise ValueError(msg)
+
+
+def _occurrence_instant(value: datetime.datetime, timezone: str | None) -> datetime.datetime:
+    if value.tzinfo is None:
+        try:
+            local = value.replace(tzinfo=ZoneInfo(timezone or ""))
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            msg = "Include an offset in occurrence_start; the series has no usable time zone."
+            raise ValueError(msg) from exc
+        if local.utcoffset() != local.replace(fold=1).utcoffset():
+            msg = "occurrence_start is ambiguous or nonexistent in the series time zone; include an offset."
+            raise ValueError(msg)
+        value = local
+    return value.astimezone(datetime.UTC)
+
+
+def _matches_occurrence(original: dict[str, str], occurrence: datetime.date, timezone: str | None) -> bool:
+    if not isinstance(occurrence, datetime.datetime):
+        return original.get("date") == occurrence.isoformat()
+    return bool(
+        (start := original.get("dateTime"))
+        and _occurrence_instant(datetime.datetime.fromisoformat(start), original.get("timeZone") or timezone)
+        == occurrence,
+    )
+
+
+def _split_attendee_emails(existing: list[dict[str, Any]], emails: list[str]) -> tuple[list[str], list[str]]:
+    seen = {email.casefold() for guest in existing if isinstance(email := guest.get("email"), str)}
+    added: list[str] = []
+    skipped: dict[str, str] = {}
+    for email in emails:
+        key = email.casefold()
+        if key in seen:
+            skipped.setdefault(key, email)
+        else:
+            seen.add(key)
+            added.append(email)
+    return added, list(skipped.values())
+
+
+def _attendee_update_etag(event: dict[str, Any]) -> str:
+    etag = event.get("etag")
+    if event.get("status") == "cancelled":
+        msg = "Cannot add attendees to a cancelled event."
+    elif event.get("attendeesOmitted"):
+        msg = "Cannot safely add attendees: Google Calendar omitted some attendees."
+    elif not isinstance(etag, str) or not etag.strip():
+        msg = "Cannot safely add attendees: the event has no etag."
+    else:
+        return etag
+    raise ValueError(msg)
+
+
 class GoogleCalendarTools(GoogleApiToolkit):
     """Manage Google Calendar events and availability with MindRoom-scoped OAuth credentials."""
 
@@ -276,6 +359,7 @@ class GoogleCalendarTools(GoogleApiToolkit):
     _oauth_tool_name = "google_calendar"
     _google_api_name = "calendar"
     _google_api_version = "v3"
+    _oauth_validate_before_auth = ("google_calendar_write",)
 
     default_scopes: ClassVar[list[str]] = [
         "https://www.googleapis.com/auth/calendar.readonly",
@@ -304,6 +388,7 @@ class GoogleCalendarTools(GoogleApiToolkit):
         search_events: bool | None = True,
         create_event: object = UNSET,
         update_event: object = UNSET,
+        add_attendees: object = UNSET,
         delete_event: object = UNSET,
         quick_add_event: object = UNSET,
         move_event: object = UNSET,
@@ -335,6 +420,7 @@ class GoogleCalendarTools(GoogleApiToolkit):
         write_toggles: tuple[tuple[object, str], ...] = (
             (create_event, "create_event"),
             (update_event, "update_event"),
+            (add_attendees, "add_attendees"),
             (delete_event, "delete_event"),
             (quick_add_event, "quick_add_event"),
             (move_event, "move_event"),
@@ -814,6 +900,122 @@ class GoogleCalendarTools(GoogleApiToolkit):
             return _calendar_http_error("update_event", exc)
         return json.dumps(updated_event)
 
+    def _resolve_occurrence_id(
+        self,
+        events: Any,  # noqa: ANN401  # dynamically generated Google Calendar resource
+        event_id: str,
+        master: dict[str, Any],
+        occurrence: datetime.date,
+    ) -> str:
+        if not master.get("recurrence") or master.get("recurringEventId") or master.get("status") == "cancelled":
+            msg = "occurrence_start requires a recurring series master that is not cancelled."
+            raise ValueError(msg)
+
+        timezone = master.get("start", {}).get("timeZone")
+        if isinstance(occurrence, datetime.datetime):
+            occurrence = _occurrence_instant(occurrence, timezone)
+        # Filtering by current start/end would exclude occurrences moved outside that window.
+        params: dict[str, object] = {
+            "calendarId": self.calendar_id,
+            "eventId": event_id,
+            "originalStart": occurrence.isoformat(),
+            "showDeleted": True,
+        }
+        matches: list[dict[str, Any]] = []
+        while True:
+            page = events.instances(**params).execute()
+            matches.extend(
+                item
+                for item in page.get("items", [])
+                if _matches_occurrence(item.get("originalStartTime", {}), occurrence, timezone)
+            )
+            if len(matches) > 1:
+                msg = "Multiple occurrences match occurrence_start. Use the specific instance event_id."
+                raise ValueError(msg)
+            if not (token := page.get("nextPageToken")):
+                break
+            params["pageToken"] = token
+
+        if not matches:
+            msg = "No match for occurrence_start. Check the original start or use the instance event_id directly."
+        elif matches[0].get("status") == "cancelled":
+            msg = "The matching occurrence is cancelled."
+        elif not (instance_id := matches[0].get("id")):
+            msg = "The matching occurrence has no instance event_id."
+        else:
+            return instance_id
+        raise ValueError(msg)
+
+    def _add_attendees(
+        self,
+        event_id: str | None,
+        attendees: list[str] | None,
+        occurrence_start: str | None,
+        send_updates: str | None,
+    ) -> str:
+        if not isinstance(event_id, str) or not event_id.strip():
+            return json.dumps({"error": "event_id must be a non-blank string."})
+        if send_updates is not None and send_updates not in ("all", "externalOnly", "none"):
+            return json.dumps({"error": "send_updates must be 'all', 'externalOnly', or 'none'."})
+        effective_send_updates = send_updates or "none"
+        try:
+            emails = _attendee_emails(attendees)
+            occurrence = _parse_occurrence_start(occurrence_start) if occurrence_start is not None else None
+            if auth_result := self._ensure_structured_auth():
+                return auth_result
+            events = self._google_api_service().events()
+            target_id = event_id.strip()
+            event = events.get(calendarId=self.calendar_id, eventId=target_id).execute()
+            if occurrence is not None:
+                target_id = self._resolve_occurrence_id(events, target_id, event, occurrence)
+                event = events.get(calendarId=self.calendar_id, eventId=target_id).execute()
+            return self._patch_attendees(events, target_id, event, emails, effective_send_updates)
+        except (ValueError, OverflowError) as exc:
+            return json.dumps({"error": str(exc)})
+        except HttpError as exc:
+            return _calendar_http_error("add_attendees", exc)
+
+    def _patch_attendees(
+        self,
+        events: Any,  # noqa: ANN401  # dynamically generated Google Calendar resource
+        target_id: str,
+        event: dict[str, Any],
+        emails: list[str],
+        send_updates: str,
+    ) -> str:
+        for attempt in range(2):
+            etag = _attendee_update_etag(event)
+            existing = event.get("attendees", [])
+            added, skipped = _split_attendee_emails(existing, emails)
+            if added:
+                merged = [guest.copy() for guest in existing] + [{"email": email} for email in added]
+                request = events.patch(
+                    calendarId=self.calendar_id,
+                    eventId=target_id,
+                    body={"attendees": merged},
+                    sendUpdates=send_updates,
+                )
+                request.headers["If-Match"] = etag
+                try:
+                    event = request.execute()
+                except HttpError as exc:
+                    if exc.resp.status != HTTPStatus.PRECONDITION_FAILED:
+                        raise
+                    if attempt == 0:
+                        event = events.get(calendarId=self.calendar_id, eventId=target_id).execute()
+                    continue
+            return json.dumps(
+                {
+                    "event": event,
+                    "target_event_id": target_id,
+                    "added_attendees": added,
+                    "skipped_attendees": skipped,
+                    "send_updates": send_updates if added else "none",
+                    "updated": bool(added),
+                },
+            )
+        return json.dumps({"error": "The event changed again while adding attendees (HTTP 412). Try again."})
+
     def _delete_event(self, event_id: str = "", notify_attendees: bool | None = None) -> str:
         should_notify = True if notify_attendees is None else notify_attendees
         send_updates = "all" if should_notify else "none"
@@ -948,7 +1150,7 @@ class GoogleCalendarTools(GoogleApiToolkit):
             )
         return json.dumps({"error": f"Unsupported Google Calendar read action {action!r}."})
 
-    def google_calendar_write(  # noqa: PLR0911
+    def google_calendar_write(  # noqa: C901, PLR0911
         self,
         action: _WriteAction,
         event_id: str | None = None,
@@ -959,16 +1161,19 @@ class GoogleCalendarTools(GoogleApiToolkit):
         location: str | None = None,
         timezone: str | None = None,
         attendees: list[str] | None = None,
-        add_google_meet_link: bool = False,
+        add_google_meet_link: bool | None = None,
         notify_attendees: bool | None = None,
         text: str | None = None,
         destination_calendar_id: str | None = None,
         response: Literal["accepted", "declined", "tentative"] | None = None,
+        occurrence_start: str | None = None,
+        send_updates: Literal["all", "externalOnly", "none"] | None = None,
     ) -> str:
         """Create, update, move, RSVP to, or delete Google Calendar events.
 
         - `create_event`: create event (`start_date`, `end_date`, optional `title`, `description`, `location`, `timezone` default UTC, `attendees`, `add_google_meet_link`, `notify_attendees` default False)
         - `update_event`: update `event_id` (`title`, `start_date`, `end_date`, `description`, `location`, `timezone`, `attendees`, `notify_attendees` default False)
+        - `add_attendees`: append email addresses in `attendees` to `event_id` without replacing guests (optional `occurrence_start`: original ISO date or datetime of an occurrence on a series master; `send_updates`: `all`, `externalOnly`, or `none` by default)
         - `delete_event`: delete `event_id` (optional `notify_attendees` default True)
         - `quick_add_event`: create event from natural-language `text`
         - `move_event`: move `event_id` to `destination_calendar_id` (optional `notify_attendees` default False)
@@ -976,6 +1181,19 @@ class GoogleCalendarTools(GoogleApiToolkit):
         """
         if action not in self._write_actions:
             return json.dumps({"error": f"Google Calendar action {action!r} is disabled."})
+        # Keep existing actions' handling of their original arguments.
+        provided = {
+            name: value is not None
+            for name, value in locals().items()
+            if name not in {"self", "action"}
+            and (action == "add_attendees" or name in {"occurrence_start", "send_updates"})
+        }
+        if error := reject_unexpected_args(action, _WRITE_ACTION_FIELDS, provided):
+            return json.dumps({"error": error})
+        if action == "add_attendees":
+            return self._add_attendees(event_id, attendees, occurrence_start, send_updates)
+        if auth_result := self._ensure_structured_auth():
+            return auth_result
         if action == "create_event":
             return self._create_event(
                 start_date=start_date or "",
@@ -985,7 +1203,7 @@ class GoogleCalendarTools(GoogleApiToolkit):
                 location=location,
                 timezone=timezone,
                 attendees=attendees,
-                add_google_meet_link=add_google_meet_link,
+                add_google_meet_link=bool(add_google_meet_link),
                 notify_attendees=notify_attendees,
             )
         if action == "update_event":

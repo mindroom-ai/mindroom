@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
 import threading
 import time
 from contextlib import asynccontextmanager, nullcontext
@@ -17,6 +16,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
@@ -51,9 +51,11 @@ from mindroom.tailnet_ssh import links as link_service
 from mindroom.tailnet_ssh.links import GatewayStatus, StatusReport, _ConnectRefused
 from mindroom.tailnet_ssh.store import Link, read_links, update_links
 from mindroom.worker_computer.sessions import ComputerSessionStore
+from mindroom.workers import in_use
 from mindroom.workers.backend import WorkerBackend
 from mindroom.workers.models import WorkerMaintenanceResult, WorkerSpec, WorkerSshEndpoint
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.listener_helpers import record_listener_sockets
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_computer_sessions import authorized_target
 
 if TYPE_CHECKING:
@@ -188,7 +190,11 @@ def test_listener_app_has_only_three_routes(api_app: FastAPI) -> None:
     """The listener serves the gateway's three routes: no docs, no schema, nothing of the primary API."""
     app = _gateway_app(api_app, "tok")
 
-    assert {route.path for route in app.routes} == {"/links", "/status", "/links/{link_id}/connect"}  # type: ignore[attr-defined]
+    assert {route.path for route in iter_route_contexts(app.routes)} == {
+        "/links",
+        "/status",
+        "/links/{link_id}/connect",
+    }
 
 
 def test_get_links_returns_desired_rows(
@@ -455,10 +461,12 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
     api_app: FastAPI,
     tmp_path: Path,
     unused_tcp_port_factory: Callable[[], int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The listener serves only while the primary has the gateway's token, and never on another listener's port."""
     app_state(api_app).tailnet_ssh_status = None
     port, api_port = unused_tcp_port_factory(), unused_tcp_port_factory()
+    created = record_listener_sockets(monkeypatch)
 
     def listener(**env: str) -> Any:  # noqa: ANN401
         return serve_tailnet_ssh_gateway_listener(
@@ -472,8 +480,7 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
     async with listener(**{_PORT_ENV: str(port)}):
         assert _status(api_app) is None
         assert active_tailnet_ssh_worker_keys(api_app) == frozenset()
-        with pytest.raises(ConnectionRefusedError):
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    assert created == []
 
     for taken in ({_PORT_ENV: str(api_port)}, {_PORT_ENV: str(port), "MINDROOM_SCRIPT_GATEWAY_PORT": str(port)}):
         with pytest.raises(ValueError, match=_PORT_ENV):
@@ -489,7 +496,10 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
             [row] = response.json()
             assert row["allowed_logins"] == ["alice@github"]
     assert _status(api_app) is None
-    socket.create_server(("127.0.0.1", port)).close()
+    [(sock, bound_port)] = created
+    assert bound_port == port
+    assert sock.fileno() == -1
+    assert not any(task.get_name() == "tailnet_ssh_gateway_listener" for task in asyncio.all_tasks())
 
 
 @pytest.mark.asyncio
@@ -508,12 +518,14 @@ async def test_listener_port_defaults_to_8769(
 
     monkeypatch.setattr(tailnet_ssh_gateway, "serve_listener", serve_listener)
 
+    stop = asyncio.Event()
     async with serve_tailnet_ssh_gateway_listener(
         _paths(tmp_path, **{_TOKEN_ENV: "tok"}),
         host="10.1.2.3",
         api_port=8765,
         api_app=api_app,
         log_level="INFO",
+        stop_event=stop,
     ):
         pass
 
@@ -525,6 +537,7 @@ async def test_listener_port_defaults_to_8769(
             "log_level": "INFO",
             "ws": "none",
             "access_log": False,
+            "stop_event": stop,
         },
     ]
 
@@ -595,10 +608,14 @@ async def test_both_maintenance_paths_keep_ssh_workers_after_failed_reload(
         loop.call_soon_threadsafe(stop_event.set)
         return WorkerMaintenanceResult((), ())
 
-    monkeypatch.setattr(workers_api, "maintain_workers", maintain)
+    monkeypatch.setattr(in_use, "maintain_workers", maintain)
     for module in (workers_api, api_main):
-        monkeypatch.setattr(module, "lease_configured_primary_worker_manager", lambda _paths: nullcontext(manager))
-    monkeypatch.setattr(api_main, "worker_cleanup_interval_seconds", lambda _paths: 0.01)
+        monkeypatch.setattr(
+            module,
+            "lease_configured_primary_worker_manager",
+            lambda _paths, **_kwargs: nullcontext(manager),
+        )
+    monkeypatch.setattr(api_main, "worker_cleanup_interval_seconds", lambda _paths, **_kwargs: 0.01)
 
     await asyncio.wait_for(
         api_main._worker_cleanup_loop(stop_event, api_app, touch_live_workers=lambda _manager: None),

@@ -6,17 +6,18 @@ update (``Capabilities.system_updates``) is therefore sent the system prompt the
 to any of its leading system messages, such as an edited ``AGENTS.md`` or ``MEMORY.md``, as a system prompt update:
 a system message after the newest user message, which every later request sends again in the same place. So
 a line deleted from the prompt, such as a forgotten memory, stays quoted in the update until the hold starts over.
+This applies to eligible Claude Opus models on Anthropic's direct API and OpenRouter Chat.
 
 One rule decides it, here and nowhere else: a request is sent the held prompt and its updates only if the file was
 written for the same cache route, tools, and settings, was used within the cache lifetime, holds as many system
-messages as the request, and every anchor it stores (the digest of the first message, and of the messages before
-each update) matches the request's messages. Any other request is sent exactly as it was built, and the hold starts
+messages as the request, and every anchor it stores (the digest of the first replayed message, and of the replayed
+messages before each update) matches. Any other request is sent exactly as it was built, and the hold starts
 over from it if it can be fingerprinted.
 So a request whose conversation a compaction or a history limit rewrote sends its own prompt, and one that replays
 the same messages, such as a retry or a resumed run, sends the same held prompt and updates.
 
 Only a conversation's own turns write its file. A run that only reads it (``ModelRequest.prompt_hold_pin``), such
-as a skill review's fork or an approval resumed after its turn, is sent what the file held at its first request
+as an approval resumed after its turn, is sent what the file held at its first request
 when it continues that as it is and its newest answer records a request sent the same, and its own requests
 otherwise: every request of the run is sent the same prompt, the one the run it continues was sent.
 
@@ -41,12 +42,19 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.request_identity import message_digest, request_prefixes
+from mindroom.llm.request_identity import (
+    audio_omission_boundary,
+    matching_answer_indices,
+    message_digest,
+    request_prefixes,
+)
+from mindroom.native_compaction import native_replay
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.yaml_io import write_text_atomic
@@ -126,7 +134,7 @@ def _update_text(held: tuple[str, ...], fresh: tuple[str, ...]) -> str | None:
     return text if len(text) <= _MAX_UPDATE_CHARS else None
 
 
-def _anchors(messages: Sequence[Message], lengths: Sequence[int]) -> list[str | None]:
+def _anchors(messages: Sequence[Message], lengths: Sequence[int], *, audio_boundary: int) -> list[str | None]:
     """Return, for each of the ascending ``lengths``, the digest of what the first that many ``messages`` send.
 
     None for a length they do not reach, or one whose messages hold content unknown here (``message_digest``). A
@@ -137,7 +145,7 @@ def _anchors(messages: Sequence[Message], lengths: Sequence[int]) -> list[str | 
     done = 0
     for length in lengths:
         while done < min(length, len(messages)):
-            piece = message_digest(messages[done], count_queued_notices=True)
+            piece = message_digest(messages[done], count_queued_notices=True, omit_audio=done < audio_boundary)
             if piece is None:
                 break
             digest.update(piece)
@@ -171,7 +179,14 @@ def _read(inner: ModelProvider, request: ModelRequest, path: Path, now: float) -
     return None
 
 
-def _continued(state: _State, route: str, system: Sequence[Message], rest: Sequence[Message]) -> _Plan | None:
+def _continued(
+    state: _State,
+    route: str,
+    system: Sequence[Message],
+    rest: Sequence[Message],
+    *,
+    audio_boundary: int,
+) -> _Plan | None:
     """Return the plan of a request that continues the hold ``state``, or None when the hold must start over."""
     if state["route"] != route:
         return None
@@ -180,7 +195,7 @@ def _continued(state: _State, route: str, system: Sequence[Message], rest: Seque
     # A hold main wrote kept only the first text it was last told, and held the others as they were.
     current = [current, *held[1:]] if isinstance(current, str) else current
     lengths = [length for length, _, _ in updates]
-    first, *anchors = _anchors(rest, [1, *lengths])
+    first, *anchors = _anchors(rest, [1, *lengths], audio_boundary=audio_boundary)
     if (
         len(held) != len(system)
         # A route leaves an empty text out, where an update could not say its lines go.
@@ -197,7 +212,7 @@ def _continued(state: _State, route: str, system: Sequence[Message], rest: Seque
         # It is told after the newest user message, which no earlier update follows, or not at all.
         # `_holds` admits only text system messages.
         text = _update_text(tuple(held), cast("tuple[str, ...]", tuple(fresh)))
-        anchor = _anchors(rest, [len(rest)])[0]
+        anchor = _anchors(rest, [len(rest)], audio_boundary=audio_boundary)[0]
         if text is None or anchor is None or not _may_stand(rest, len(rest)) or len(rest) <= max(lengths, default=0):
             return None
         new_update: list[Any] = [len(rest), anchor, text]
@@ -221,11 +236,7 @@ def _split(messages: Sequence[Message]) -> tuple[Sequence[Message], Sequence[Mes
 
 
 def _holds(inner: ModelProvider, request: ModelRequest) -> bool:
-    """Return whether ``request`` may hold a prompt: whether ``inner`` caches its system prompt, which an update keeps.
-
-    Not a request to a route that takes no update, one whose own content turns the cache off, nor one without a
-    leading system text and a message after it.
-    """
+    """Return whether the route caches this request's leading system text and can send an update."""
     system, rest = _split(request.messages)
     takes = inner.capabilities.system_updates
     return (
@@ -247,19 +258,24 @@ def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> 
     route = inner.context_key(replace(request, messages=(), tool_choice=None))
     if route is None:
         return None
-    messages = request.messages
-    system, rest = _split(messages)
-    texts = [message.content for message in system]
+    system, rest = _split(request.messages)
+    # Native checkpoints replace the prefix on the wire, not in canonical history.
+    replay = request.native_compaction
+    boundary = max(0, native_replay(rest, replay.route).boundary) if replay is not None else 0
+    prefix, rest = rest[:boundary], rest[boundary:]
+    audio_boundary = audio_omission_boundary(inner, rest)
     if state is not None:
         with suppress(KeyError, TypeError, ValueError, IndexError):
-            continued = _continued(state, route, system, rest)
+            continued = _continued(state, route, system, rest, audio_boundary=audio_boundary)
             # A read-only request continues the hold only as it is, without an update it would have to add.
             if continued is not None and (continued[1] is state or request.prompt_hold_pin is None):
-                return continued
+                sent, recorded = continued
+                return (*sent[: len(system)], *prefix, *sent[len(system) :]), recorded
     if request.prompt_hold_pin is not None:
         return None
-    first = _anchors(rest, [1])[0]
-    return messages, {"route": route, "system": texts, "current": texts, "first": first, "updates": []}
+    texts = [message.content for message in system]
+    first = _anchors(rest, [1], audio_boundary=audio_boundary)[0]
+    return request.messages, {"route": route, "system": texts, "current": texts, "first": first, "updates": []}
 
 
 def _identities(inner: ModelProvider, request: ModelRequest, sent: ModelRequest) -> list[str | None]:
@@ -330,24 +346,57 @@ def _touch_completed_hold(path: Path, version: os.stat_result) -> None:
             os.utime(path, (now, now))
 
 
+def _with_cache_anchor(
+    inner: ModelProvider,
+    request: ModelRequest,
+    sent: ModelRequest,
+) -> tuple[ModelRequest, list[str | None]]:
+    """Identify the sent prefixes, leaving the default rungs when the newest answer still matches.
+
+    Use an older match only when at least one newer answer exists and they all record their requests.
+    """
+    prefixes = _identities(inner, request, sent)
+    replay = request.native_compaction
+    boundary = native_replay(
+        request.messages,
+        replay.route if replay else None,
+        reset_scope=inner.capabilities.replay_reset_scope,
+        stripped=request.strip_encrypted_replay,
+    ).boundary
+    index = next(matching_answer_indices(inner, request, prefixes, boundary), None)
+    if index is None:
+        return sent, prefixes
+    newer = [message for message in request.messages[index + 1 :] if message.role == "assistant"]
+    if newer and all(message.meta.request_identity is not None for message in newer):
+        sent = replace(sent, cache_anchor_id=request.messages[index].id)
+    return sent, prefixes
+
+
 async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` with its conversation's held system prompt, which only a request that may write it records."""
     sent = request
     path = request.prompt_hold
-    version = None
+    version = prefixes = None
     if path is not None:
         if request.prompt_hold_pin is None:
-            sent, version = await asyncio.to_thread(_commit, inner, request)
+            sent, version = await run_blocking_until_complete(_commit, inner, request)
         else:
             sent = await asyncio.to_thread(held_request, inner, request, pins=True)
+    policy = inner.capabilities.prompt_cache
+    if request.overrides.prompt_cache and policy is not None and policy.fixed_ttl:
+        sent, prefixes = await asyncio.to_thread(_with_cache_anchor, inner, request, sent)
     events = inner.stream(sent)
     async with closing_async_stream(events):
         async for event in events:
-            if sent is not request and isinstance(event, TurnCompleted) and not event.message.meta.attempt_rewritten:
+            if (
+                (path is not None or prefixes is not None)
+                and isinstance(event, TurnCompleted)
+                and not event.message.meta.attempt_rewritten
+            ):
                 if path is not None and version is not None:
-                    await asyncio.to_thread(_touch_completed_hold, path, version)
+                    await run_blocking_until_complete(_touch_completed_hold, path, version)
                 # The identity of the request as it was sent, which reading the hold again would not surely give.
-                identity = (await asyncio.to_thread(_identities, inner, request, sent))[-1]
+                identity = (prefixes or await asyncio.to_thread(_identities, inner, request, sent))[-1]
                 if identity is not None:
                     event.message.meta = replace(event.message.meta, request_identity=identity)
             yield event

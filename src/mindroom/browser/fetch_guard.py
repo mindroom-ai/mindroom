@@ -36,24 +36,33 @@ _WS_BLOCKED_CLOSE_REASON = "Destination blocked"
 # Playwright route handlers never see redirect hops, and service or shared workers fetch outside the page's
 # request interception. Guarded pages therefore get this script, which mirrors Playwright's own
 # ``service_workers="block"`` approach, plus a CDP-level paused request check. The properties stay
-# non-configurable so page scripts cannot restore them, and a second run on the same document is a no-op.
+# non-configurable so page scripts cannot restore them. Install once, before site scripts run.
 BROWSER_WORKER_BLOCK_SCRIPT = """(() => {
-  const define = (target, name, descriptor) => {
-    const locked = "value" in descriptor ? { ...descriptor, writable: false } : descriptor;
-    try { Object.defineProperty(target, name, { ...locked, configurable: false }); } catch {}
+  const lock = (target, name, value) => {
+    Object.defineProperty(target, name, { value, writable: false, configurable: false });
   };
-  const container = globalThis.ServiceWorkerContainer && ServiceWorkerContainer.prototype;
-  if (container) {
-    const blocked = () => Promise.reject(new DOMException("Service workers are blocked by the desktop browser policy.", "SecurityError"));
-    define(container, "register", { value: blocked });
-    define(container, "getRegistration", { value: () => Promise.resolve(undefined) });
-    define(container, "getRegistrations", { value: () => Promise.resolve([]) });
-    define(container, "ready", { get: () => new Promise(() => {}) });
-    define(container, "controller", { get: () => null });
+  if (typeof ServiceWorkerContainer !== "undefined") {
+    let container;
+    try {
+      container = navigator.serviceWorker;
+    } catch (error) {
+      // Chromium exposes the interface in secure sandboxed frames, but denies access to the container.
+      if (globalThis.origin !== "null" || error.name !== "SecurityError") throw error;
+    }
+    for (const [name, value] of Object.entries({
+      register: () => Promise.reject(new DOMException(
+        "Service workers are blocked by the desktop browser policy.", "SecurityError")),
+      getRegistration: () => Promise.resolve(undefined),
+      getRegistrations: () => Promise.resolve([]),
+      ready: new Promise(() => {}),
+      controller: null,
+    })) {
+      lock(ServiceWorkerContainer.prototype, name, value);
+      if (container) lock(container, name, value);
+    }
   }
-  if ("SharedWorker" in globalThis) {
-    define(globalThis, "SharedWorker", { value: undefined });
-  }
+  if ("SharedWorker" in globalThis) lock(globalThis, "SharedWorker", undefined);
+  return true;
 })();"""
 # A page can open many connections to hostnames whose nameservers never answer. Browser lookups therefore
 # run on their own threads, so they cannot exhaust the default executor the rest of the runtime shares, and each

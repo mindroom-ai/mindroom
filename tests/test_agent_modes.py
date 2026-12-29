@@ -11,7 +11,7 @@ import pytest
 
 from mindroom import agent_modes
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 
 def _paths(tmp_path: Path) -> tuple[RuntimePaths, Path]:

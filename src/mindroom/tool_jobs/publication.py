@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -27,6 +27,7 @@ __all__ = ["JobStatePublisher"]
 logger = get_logger(__name__)
 # Agents meet new rooms without limit, so once the set is full, rooms outside it warn on every refused write.
 _MAX_REFUSED_ROOMS = 4096
+_MAX_CONCURRENT_WRITES = 4
 # Tuwunel counts the replaced state's content toward the 65,535-byte event limit, so two contents share it with the rest
 # of the event. Allowing 10,240 bytes for that rest (the envelope reserve Tuwunel's admin responder uses for its own
 # messages), each write lists jobs in under half of what remains; a typical job takes about 300 bytes.
@@ -61,6 +62,8 @@ def _job_state(job: BackgroundJob, *, waiting_on: JobWaitingOn | None = None) ->
     }
     if job.status == "awaiting_approval" and waiting_on is not None:
         state["waiting_on"] = waiting_on
+    if job.is_service:
+        state["service"] = True
     if job.kind == "delegation":
         child = job.adapter["child"]
         join_keys = {"subagent": child.get("subagent_id"), "run": child.get("delegation_id")}
@@ -79,36 +82,50 @@ def _jobs_state_content(
     listed_before: Collection[str] = frozenset(),
     waiting_on: Mapping[str, JobWaitingOn] = MappingProxyType({}),
 ) -> dict[str, object]:
-    """Return the state content listing the newest live jobs among ``jobs`` that fit, oldest first, and their total.
+    """List live jobs that fit, favoring approvals over other work over passive services, newest in each group first.
 
-    A running job in ``awaited``, which a call still waits for, is left out until it has run ``_LISTED_AFTER``, unless
-    it is in ``listed_before``.
+    Display the selected jobs oldest first and include the totals before truncation. A running job in ``awaited``,
+    which a call still waits for, is left out until it has run ``_LISTED_AFTER``, unless it is in ``listed_before``.
     """
     started_before = datetime.now(UTC) - _LISTED_AFTER
-    live = sorted(
-        (
-            job
-            for job in jobs
-            if job.status not in TERMINAL_STATUSES
-            and not is_workflow_node_job(job)
-            and (
-                job.status != "running"
-                or job.job_id not in awaited
-                or job.job_id in listed_before
-                or datetime.fromisoformat(job.created_at) <= started_before
-            )
+    live = [
+        job
+        for job in jobs
+        if job.status not in TERMINAL_STATUSES
+        and job.depth == 0
+        and not is_workflow_node_job(job)
+        and (
+            job.status != "running"
+            or job.job_id not in awaited
+            or job.job_id in listed_before
+            or datetime.fromisoformat(job.created_at) <= started_before
+        )
+    ]
+    content: dict[str, object] = {"jobs": [], "total": len(live)}
+    if passive_total := sum(job.is_service and job.status != "awaiting_approval" for job in live):
+        content["passive_total"] = passive_total
+
+    # Use the wire encoding and count the wrapper (including the empty list) before adding rows and commas.
+    size = len(nio.Api.to_json(content).encode())
+    live.sort(
+        key=lambda job: (
+            2 if job.status == "awaiting_approval" else 0 if job.is_service else 1,
+            job.created_at,
+            job.job_id,
         ),
-        key=lambda job: (job.created_at, job.job_id),
+        reverse=True,
     )
-    listed: list[dict[str, object]] = []
-    size = 0
-    for job in reversed(live):
+    listed: list[tuple[BackgroundJob, dict[str, object]]] = []
+    for job in live:
         state = _job_state(job, waiting_on=waiting_on.get(job.job_id))
-        size += len(json.dumps(state, separators=(",", ":"))) + 1
-        if size > _MAX_LISTED_BYTES:
+        row_bytes = len(nio.Api.to_json(state).encode()) + (1 if listed else 0)
+        if size + row_bytes > _MAX_LISTED_BYTES:
             break
-        listed.append(state)
-    return {"jobs": listed[::-1], "total": len(live)}
+        size += row_bytes
+        listed.append((job, state))
+    listed.sort(key=lambda item: (item[0].created_at, item[0].job_id))
+    content["jobs"] = [state for _, state in listed]
+    return content
 
 
 @dataclass
@@ -139,42 +156,60 @@ class JobStatePublisher:
         ``awaited`` names the jobs a call still waits for; ``waiting_on`` names the reasons jobs wait for people.
         """
         groups, ended = self._group_jobs(jobs, ended_rooms)
-        for (agent, room_id), group in groups.items():
-            published = self._published.get((agent, room_id))
-            listed = [] if published is None else cast("list[dict[str, object]]", published["jobs"])
-            listed_before = {str(job["job_id"]) for job in listed}
-            content = _jobs_state_content(group, awaited=awaited, listed_before=listed_before, waiting_on=waiting_on)
-            # An earlier process's state can list only jobs it left, which are retained as ended, so a room with none
-            # holds no listing to clear.
-            if published is None and (agent, room_id) not in ended:
-                published = _EMPTY
-            if published == content:
-                continue
-            bot = bots(agent)
-            # A room the bot left can no longer show its jobs, and refuses its writes.
-            if bot is None or bot.client is None or room_id not in bot.client.rooms:
-                continue
-            try:
-                response = await bot.client.room_put_state(
-                    room_id=room_id,
-                    event_type=BACKGROUND_JOBS_EVENT_TYPE,
-                    content=content,
-                    state_key=bot.matrix_id.full_id,
+        pending = iter(groups.items())
+
+        async def publish_rooms() -> None:
+            for (agent, room_id), group in pending:
+                pair = (agent, room_id)
+                published = self._published.get(pair)
+                listed = [] if published is None else cast("list[dict[str, object]]", published["jobs"])
+                listed_before = {str(job["job_id"]) for job in listed}
+                content = _jobs_state_content(
+                    group,
+                    awaited=awaited,
+                    listed_before=listed_before,
+                    waiting_on=waiting_on,
                 )
-            except Exception:
-                logger.warning("Publishing background jobs state failed; retrying", room_id=room_id, exc_info=True)
-                continue
-            if isinstance(response, nio.RoomPutStateResponse):
-                self._record_published((agent, room_id), content)
-                self._refused.discard((agent, room_id))
-            elif isinstance(response, nio.RoomPutStateError) and (
-                state_failure(response) is StateFailure.REFUSED
-                or (response.status_code == "M_TOO_LARGE" and response.http_status in (None, 413))
-            ):
-                self._warn_refused(agent, room_id, response.status_code or f"HTTP {response.http_status}")
-                self._record_published((agent, room_id), content)
-            else:
-                logger.warning("Background jobs state was refused; retrying", room_id=room_id, response=str(response))
+                # Only rooms with retained ended jobs may have a stale listing from an earlier process.
+                if published == content or (published is None and content == _EMPTY and pair not in ended):
+                    continue
+                await self._publish_room(pair, bots(agent), content)
+
+        async with asyncio.TaskGroup() as tasks:
+            for _ in range(min(len(groups), _MAX_CONCURRENT_WRITES)):
+                tasks.create_task(publish_rooms())
+
+    async def _publish_room(
+        self,
+        pair: tuple[str, str],
+        bot: _PublishingBot | None,
+        content: dict[str, object],
+    ) -> None:
+        agent, room_id = pair
+        # A room the bot left can no longer show its jobs, and refuses its writes.
+        if bot is None or bot.client is None or room_id not in bot.client.rooms:
+            return
+        try:
+            response = await bot.client.room_put_state(
+                room_id=room_id,
+                event_type=BACKGROUND_JOBS_EVENT_TYPE,
+                content=content,
+                state_key=bot.matrix_id.full_id,
+            )
+        except Exception:
+            logger.warning("Publishing background jobs state failed; retrying", room_id=room_id, exc_info=True)
+            return
+        if isinstance(response, nio.RoomPutStateResponse):
+            self._record_published(pair, content)
+            self._refused.discard(pair)
+        elif isinstance(response, nio.RoomPutStateError) and (
+            state_failure(response) is StateFailure.REFUSED
+            or (response.status_code == "M_TOO_LARGE" and response.http_status in (None, 413))
+        ):
+            self._warn_refused(agent, room_id, response.status_code or f"HTTP {response.http_status}")
+            self._record_published(pair, content)
+        else:
+            logger.warning("Background jobs state was refused; retrying", room_id=room_id, response=str(response))
 
     def _record_published(self, pair: tuple[str, str], content: dict[str, object]) -> None:
         self._published[pair] = content

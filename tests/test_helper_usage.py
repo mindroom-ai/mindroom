@@ -17,6 +17,7 @@ import pytest
 from openai.types import CompletionUsage
 
 from mindroom.agent_cli.approval import CliApprovalCall
+from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.approval import ToolApprovalConfig
@@ -28,7 +29,6 @@ from mindroom.helper_usage import (
     get_helper_usage_owner,
     helper_usage_context,
     record_helper_usage,
-    record_run_usage,
 )
 from mindroom.history.session_context import (
     load_scope_session,
@@ -61,14 +61,9 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
 )
 from mindroom.usage.stats import collect_admin_usage, collect_self_usage
+from mindroom.usage.storage import carry_request_usage
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import (
-    install_model_providers,
-    make_turn_context,
-    seed_session_state,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.fakes.scripted_model import usage as owned_usage
 from tests.history_helpers import (
@@ -79,7 +74,11 @@ from tests.history_helpers import (
     _session,
 )
 from tests.identity_helpers import persist_entity_accounts
+from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401
 from tests.response_runner_helpers import _bot
+from tests.support.sessions import seed_session_state
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.team_turn_helpers import collect_team_reply
 
 if TYPE_CHECKING:
@@ -109,6 +108,7 @@ def _resumed_turn(outcome: str) -> list[ScriptStep]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize(
     "caller",
     [
@@ -157,6 +157,10 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             session_id="approval-session",
         ),
         agent_name="general",
+        membership_turn_id="$source" if is_cli else None,
+        orchestrator=SimpleNamespace(config=config, agent_cli_registry=TurnToolRegistry(), budgets=None)
+        if is_cli
+        else None,
     )
     identity = context.execution_identity
     turns = [calls(tool_call("calculate", "approved", action="add", a=2, b=3)), _resumed_turn(outcome)]
@@ -249,7 +253,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             scope_context.session.session_id,
             paused.run_id,
             {"agent_mode": "minimal"},
-            session=scope_context.session,
         )
     calls_ = (
         ApprovalCall(
@@ -274,15 +277,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             delegation_depth=0,
         ).to_dict()
 
-        async def recovered_response(*_args: object, **_kwargs: object) -> CompletedApprovalRun:
-            # The approved helper has already run; the old Bash is never replayed.
-            if outcome == "error":
-                msg = "Resumed provider failed"
-                raise RuntimeError(msg)
-            return CompletedApprovalRun(response_text="Finished.", metadata_content={})
-
-        monkeypatch.setattr("mindroom.approval.execution._stream_continuation_turn", recovered_response)
-
     async def resume() -> CompletedApprovalRun | PausedAttempt:
         if caller == "team":
             with tool_runtime_context(context):
@@ -305,7 +299,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
                     progress=None,
                     member_model_names=None,
                     show_tool_calls=True,
-                    tool_trace_collector=[],
                     system_enrichment_items=(),
                     quiet=False,
                 )
@@ -326,7 +319,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             ),
             paused_answer=PausedAnswer(),
             tool_context=context,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -337,9 +329,7 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
     if outcome == "completed":
         assert isinstance(await resume(), CompletedApprovalRun)
     else:
-        # A native resume raises the provider's failure; the CLI follow-up turn raises its reply's error.
-        failure = RuntimeError if is_cli else ProviderError
-        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else failure):
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else ProviderError):
             await resume()
     assert get_helper_usage_owner() is None
     assert helper_results == ["Sample helper output."]
@@ -568,7 +558,7 @@ async def test_returned_helper_usage_write_finishes_after_cancellation(tmp_path:
 
 @pytest.mark.asyncio
 async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_path: Path) -> None:
-    """A helper that ran as a whole run records its time and its model's own answers, not history or summed retries."""
+    """A helper keeps carried and retained requests once, not history or summed retries."""
     config, paths, storage, _scope, _context = _forced_compaction_context(tmp_path, session=_session("session"))
     provenance = ModelProvenance("helper-model", "test-provider")
 
@@ -580,7 +570,7 @@ async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_
         model="helper-model",
         model_provider="test-provider",
         created_at=1_700_000_000,
-        metrics=llm_usage.RunMetrics(tokens=TokenCounts(input_tokens=30, total_tokens=30)),
+        metrics=llm_usage.RunMetrics(tokens=TokenCounts(input_tokens=35, total_tokens=35)),
         messages=[
             # A reply the run's input carried from the thread, with the usage its own run counted.
             Message(
@@ -607,8 +597,15 @@ async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_
             ),
         ],
     )
+    carry_request_usage(
+        run,
+        [
+            Message(role="assistant", created_at=1_700_000_000, metrics=metrics(5), meta=MessageMeta(model=provenance)),
+            run.messages[2],  # Its request is carried but the message is still retained.
+        ],
+    )
 
-    await record_run_usage(
+    await record_helper_usage(
         run,
         owner=HelperUsageOwner(
             storage_factory=partial(create_session_storage, "test_agent", config, paths, execution_identity=None),
@@ -622,6 +619,12 @@ async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_
     row = json.loads(stored)
     assert row["created_at"] == 1_700_000_000
     assert row["requests"] == [
+        {
+            "created_at": 1_700_000_000,
+            "metrics": {"input_tokens": 5, "total_tokens": 5},
+            "model": "helper-model",
+            "model_provider": "test-provider",
+        },
         {
             "created_at": 1_700_000_001,
             "metrics": {"input_tokens": 10, "total_tokens": 10},

@@ -11,7 +11,7 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.conftest import orchestrator_runtime_paths, published_config_load
+from tests.support.config_reload import orchestrator_runtime_paths, published_config_load
 
 
 def _mock_running_bot(entity_name: str, agent_user: object, config: Config) -> MagicMock:

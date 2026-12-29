@@ -13,7 +13,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom import reply_lifecycle as rl
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal.approval_continuations import ApprovalFailure
@@ -24,7 +24,8 @@ from mindroom.history.types import HistoryScope
 from mindroom.journal_dispatch import JournalDispatcher
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind
@@ -36,18 +37,17 @@ from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_record import TurnRecord
 from mindroom.user_stop_reconciliation import UserStopReconciler, UserStopReconcilerDeps
 from tests.approval_continuation_helpers import claim_continuation, dispatch_approval
-from tests.conftest import (
+from tests.reply_span_helpers import reply_span, response_span, seed_finished_reply
+from tests.reply_turn_helpers import runner_for
+from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, streamed_answer
+from tests.support.approvals import handle_card_response_for_test, initialize_approval_store_for_test
+from tests.support.turn_deps import (
     finish_edit_regenerations,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    patch_response_runner_module,
     replace_response_runner_deps,
     unwrap_extracted_collaborator,
     update_turn_owner_deps,
 )
-from tests.reply_span_helpers import reply_span, response_span, seed_finished_reply
-from tests.reply_turn_helpers import runner_for
-from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, streamed_answer
+from tests.support.turn_mocks import patch_response_runner_module
 from tests.test_response_runner_focused import _admit_approval_source
 from tests.test_turn_store import _store
 
@@ -107,7 +107,7 @@ class _ApprovalCase:
             model = AsyncMock(side_effect=AssertionError("A held reply regenerates only once its approval ended"))
             await self.principal.admit(
                 _inbound_event(self.room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-                _projected_event(self.room.room_id, event, EventKind.MESSAGE, self_sender=self.bot.matrix_id.full_id),
+                projected_event(self.room.room_id, event),
             )
         with (
             patch.object(
@@ -140,7 +140,7 @@ class _ApprovalCase:
         )
         await self.principal.admit(
             _inbound_event(self.room.room_id, event, EventKind.REDACTION, EventClass.CONTEXT_ONLY),
-            _projected_event(self.room.room_id, event, EventKind.REDACTION, self_sender=self.bot.matrix_id.full_id),
+            projected_event(self.room.room_id, event),
         )
 
     async def stop(self) -> None:
@@ -286,7 +286,7 @@ async def _paused_case(  # noqa: PLR0915
     for inbound in (original, event):
         await principal.admit(
             _inbound_event(room_id, inbound, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(room_id, inbound, EventKind.MESSAGE, self_sender=bot.matrix_id.full_id),
+            projected_event(room_id, inbound),
         )
     await principal.settle_many((source_id,))
     gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
@@ -365,7 +365,6 @@ async def _paused_case(  # noqa: PLR0915
         resolve_approval_delivery=AsyncMock(return_value=None),
         cards=journal_store.principal("router@shared"),
         sender_bot=lambda _entity_name, _room_id: object(),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
     resolver = unwrap_extracted_collaborator(bot._conversation_resolver)
     model = AsyncMock(side_effect=ResponsePausedForApproval(pause))
@@ -448,7 +447,7 @@ class TestEditApprovalOwnership:
         failing = await case.principal.approvals.approval_continuation(case.approval.approval_id)
         assert failing is not None
         assert failing.state == "failing"
-        assert failing.failure == ApprovalFailure(ApprovalFailureKind.USER_STOP)
+        assert failing.failure == ApprovalFailure(ApprovalFailureKind.SUPERSEDED_BY_EDIT)
         # The regeneration waits for the approval's settlement, which the Stop woke.
         assert await case.principal.is_pending("$newer-edit")
         assert ("$newer-edit",) not in retried

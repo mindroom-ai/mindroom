@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import create_background_task
 from mindroom.logging_config import get_logger
-from mindroom.tool_system.tool_hooks import SyncToolCompletionTracker, track_sync_tool_completion
+from mindroom.tool_system.sync_entrypoint import SyncToolCompletionTracker, track_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect
 
 if TYPE_CHECKING:
@@ -138,16 +138,18 @@ class RetainedToolkitCleanups:
 
     failure_event: str
     adopt: Callable[[asyncio.Task[Any]], object] | None = None
-    tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False)
+    tasks: set[asyncio.Task[Any]] = field(default_factory=set, init=False)
 
-    def retain(self, task: asyncio.Task[None]) -> None:
+    def retain(self, task: asyncio.Task[Any]) -> None:
         """Hold ``task`` until it finishes."""
-        if self.adopt is not None:
-            self.adopt(task)
+        if task in self.tasks:
+            return
         self.tasks.add(task)
         task.add_done_callback(self._finished)
+        if self.adopt is not None:
+            self.adopt(task)
 
-    def _finished(self, task: asyncio.Task[None]) -> None:
+    def _finished(self, task: asyncio.Task[Any]) -> None:
         self.tasks.discard(task)
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.warning(self.failure_event, error_type=type(error).__name__)

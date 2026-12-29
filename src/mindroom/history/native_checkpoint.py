@@ -243,7 +243,11 @@ async def compact_native_scope(
         require_unmodified_tail=True,
     )
     if basis is None:
-        await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
+        await run_session_storage_operation(
+            lambda: storage,
+            lambda opened: opened.reload_log(session),
+            session_id=session.session_id,
+        )
         raise ConversationChangedError
     idle = warm_clock is not None
     request = compaction_fork_request(replace(fork.request, compact_on_demand=True), warm_only=idle)

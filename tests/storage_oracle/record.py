@@ -71,20 +71,24 @@ def decode(text: str) -> dict[str, Any]:
     return cast("dict[str, Any]", _resolve(data["recording"], data["objects"]))
 
 
-def with_defaults(observed: object) -> Any:  # noqa: ANN401 - a JSON value
+def with_defaults(observed: object, used: set[str] | None = None) -> Any:  # noqa: ANN401 - a JSON value
     """Return ``observed`` with each message and tool execution showing the keys its stored dict leaves at their defaults.
 
     The recordings show those keys, since the writers of their time stored every one. A reader reads an absent key as
     its default, so showing them again changes nothing a reader sees, and a key holding any other value still differs.
+    For historical digest comparisons (``used`` supplied), restore the recorded external-wait null and name its mask.
     """
     if isinstance(observed, list):
-        return [with_defaults(item) for item in observed]
+        return [with_defaults(item, used) for item in observed]
     if not isinstance(observed, dict):
         return observed
-    shown = {key: with_defaults(value) for key, value in observed.items()}
+    shown = {key: with_defaults(value, used) for key, value in observed.items()}
     if "role" in shown and "id" in shown:
         return {**MESSAGE_DEFAULTS, **shown}
     if "tool_call_id" in shown and "tool_name" in shown:
+        if used is not None:
+            shown.setdefault("external_execution_required", None)
+            used.add("external_wait_flag_not_read")
         return {**_RECORDED_TOOL_EXECUTION_DEFAULTS, **shown}
     return shown
 

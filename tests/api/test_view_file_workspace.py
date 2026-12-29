@@ -32,7 +32,7 @@ from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from tests.access_schema_support import with_current_room_member_access
 from tests.api.test_view_file import HEADERS, TOKEN, _png_bytes
-from tests.conftest import bind_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_attachments_tool import _tool_context
 
 

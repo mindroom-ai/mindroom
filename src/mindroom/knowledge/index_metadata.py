@@ -115,13 +115,13 @@ def new_publication(
     )
 
 
-def load_publication(storage_path: Path) -> Publication | None:
+def load_publication(storage_path: Path, *, strict_io: bool = False) -> Publication | None:
     """Return the base's publication, or None when it has none or its file does not parse.
 
     Callers that must tell the two apart check whether ``publication_path`` exists: an unreadable publication proves
     nothing about which collection is live.
     """
-    payload = load_json_object(publication_path(storage_path))
+    payload = load_json_object(publication_path(storage_path), strict_io=strict_io)
     if payload is None:
         return None
     settings = settings_from_json(payload.get("settings"))
@@ -208,12 +208,16 @@ def write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
         raise
 
 
-def load_json_object(path: Path) -> dict[str, object] | None:
-    """Return the JSON object stored at ``path``, or None when the file is missing, unreadable, or not an object."""
+def load_json_object(path: Path, *, strict_io: bool = False) -> dict[str, object] | None:
+    """Read a JSON object, or return None for missing or invalid data; strict mode raises other I/O errors."""
     # ``ValueError`` rather than ``JSONDecodeError``: invalid UTF-8 raises ``UnicodeDecodeError``, a ``ValueError``.
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
+        return None
+    except OSError:
+        if strict_io:
+            raise
         return None
     return payload if isinstance(payload, dict) else None
 

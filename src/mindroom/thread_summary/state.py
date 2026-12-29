@@ -11,13 +11,13 @@ from mindroom.authorization import (
     classify_responder_candidates_from_cached_room,
     is_sender_allowed_for_responder,
 )
-from mindroom.constants import NON_TURN_META_NOTICE_CONTENT_KEYS, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import complete_thread_history
+from mindroom.matrix_content_keys import NON_TURN_META_NOTICE_CONTENT_KEYS, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
 
     import nio
 
@@ -46,12 +46,12 @@ THREAD_SUMMARY_MAX_LENGTH = 300
 
 
 class TruncatedThreadHistoryError(RuntimeError):
-    """One thread is longer than a single projected page.
+    """The projection cannot certify the thread's complete history.
 
     Summaries record the number of messages they were given as the size of the
     thread, and every later pass compares against that number. A page of a
-    longer conversation is not that number, and no caller can tell by looking,
-    so the loader refuses rather than returning something countable-looking.
+    longer conversation or one with potentially missed redactions cannot
+    establish that number, so the loader refuses it.
     """
 
 
@@ -301,13 +301,12 @@ async def load_complete_thread_history(
 ) -> ThreadHistoryResult:
     """Load complete thread history from the conversation projection.
 
-    Raises ``TruncatedThreadHistoryError`` for a thread longer than one
-    projected page, because summaries write the count they are given down as
-    the size of the thread.
+    Raises ``TruncatedThreadHistoryError`` if the page is incomplete or room
+    recovery may have missed redactions, because summaries record the thread's size.
     """
     history = await complete_thread_history(conversation_reader, room_id, thread_id)
     if not history.is_full_history:
-        msg = f"Thread {room_id}/{thread_id} is longer than one projected page"
+        msg = f"Complete thread history is unavailable for {room_id}/{thread_id}"
         raise TruncatedThreadHistoryError(msg)
     return history
 
@@ -323,6 +322,7 @@ async def current_thread_summary(
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     trusted_sender_ids: Collection[str],
+    allows_history: Callable[[str, Sequence[ResolvedVisibleMessage]], Awaitable[bool]] | None = None,
 ) -> SummaryState | None:
     """Return a thread's summary state under the trust and pin rules summary writers use.
 
@@ -342,6 +342,8 @@ async def current_thread_summary(
             thread_id=thread_id,
             error=str(exc),
         )
+        return None
+    if allows_history is not None and not await allows_history(thread_id, thread_history):
         return None
     return current_thread_summary_from_history(
         client,

@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.storage_preflight import check_workers_absent_for_storage_upgrade
 
 if TYPE_CHECKING:

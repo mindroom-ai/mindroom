@@ -8,16 +8,22 @@ visible -- so no crash can leave one without the other.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
-from mindroom.constants import SILENT_SCHEDULE_RUN_EVENT_TYPE
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
-from .membership_state import claim_active_membership_epoch, claim_membership_epoch, current_membership_epoch
+from .membership_state import (
+    claim_active_membership_epoch,
+    claim_membership_epoch,
+    current_active_membership_epoch,
+    current_membership_epoch,
+)
 from .models import (
     DeliveryAcknowledgement,
     FinalAnswerEnqueue,
@@ -37,6 +43,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ReplyRowRefusedError",
     "acknowledge_delivery",
+    "acknowledged_response_outcomes",
     "enqueue_delivery",
     "enqueue_final_answer",
     "enqueue_reply_row",
@@ -65,7 +72,6 @@ def enqueue_delivery(
     response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
-    permanent_failure_reason: str | None = None,
     edit_target_pending: bool = False,
     reply_id: str | None = None,
     span_id: str | None = None,
@@ -86,10 +92,8 @@ def enqueue_delivery(
     An already-attempted row remains recoverable, and deliberately so. Its
     outcome is unknown -- the homeserver may be holding it -- and refusing the
     retry would strand it unacknowledged forever while leaving whatever it
-    sent visible. Same-device recovery can reuse the frozen transaction ID;
-    changed-device recovery first reconciles exact room history and then
-    follows the delivery type's explicit replay-or-retain policy.
-
+    sent visible. Recovery looks in the room for what an ended membership's
+    attempt left, adopts it, or retires the row.
     """
     admitted_owner = journal.admitted_membership_owner(transaction, principal_id, admitted_event_id)
     attempted = outbox.is_attempted(
@@ -142,7 +146,6 @@ def enqueue_delivery(
         result=result,
         edits_event_id=edits_event_id,
         edit_target_pending=edit_target_pending,
-        permanent_failure_reason=permanent_failure_reason,
         reply_id=reply_id,
         span_id=span_id,
         reply_sequence=reply_sequence,
@@ -162,7 +165,6 @@ def enqueue_final_answer(
     response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
-    permanent_failure_reason: str | None,
     turn_key: str | None,
 ) -> FinalAnswerEnqueue | None:
     """Record a FINAL answer and settle what its bound turn answers; a refusal settles nothing.
@@ -183,7 +185,6 @@ def enqueue_final_answer(
         response_intent=response_intent,
         result=result,
         edits_event_id=edits_event_id,
-        permanent_failure_reason=permanent_failure_reason,
     )
     if transaction_id is None:
         return None
@@ -224,10 +225,18 @@ def settle_silent_run(
             transition.applied
             and any(ended.outcome is rl.SpanOutcome.SUPPRESSED for ended in transition.spans)
             and any(isinstance(effect, rl.SettleSources) for effect in transition.effects)
-            and reply.event_id is None
             and transition.reply is not None
+            and transition.reply.state is rl.ReplyState.GONE
             and transition.reply.event_id is None
-            and not replies.has_unresolved_rows(transaction, principal_id, reply_id)
+            and (reply.event_id is None or reply.event_id in transition.reply.redaction_pending)
+            # An unacknowledged placeholder can still be redacted on recovery. Other writes may carry a report.
+            and all(
+                stage is DeliveryStage.INITIAL
+                and (row := outbox.load(transaction, principal_id, delivery_id=row_id, stage=stage)) is not None
+                and row.reply_row is not None
+                and row.reply_row.placeholder_only
+                for row_id, stage in outbox.unresolved_reply_rows(transaction, principal_id, reply_id)
+            )
         ):
             # The trigger authorizes the send. The audit is not a reply row and never binds a visible event.
             enqueued = (
@@ -338,6 +347,14 @@ def retire_delivery(
     )
     if delivery is None:
         return None
+    if delivery.retired and delivery.stage is DeliveryStage.FINAL and delivery.acknowledged_event_id is None:
+        replies.retired_final(
+            transaction,
+            principal_id,
+            delivery.reply_id,
+            delivery.span_id,
+            delivery.reply_sequence,
+        )
     if delivery.retired and delivery.edits_event_id is not None:
         discard_delivery_event(
             transaction,
@@ -345,6 +362,46 @@ def retire_delivery(
             event_id=delivery.edits_event_id,
         )
     return delivery.acknowledged_event_id
+
+
+def acknowledged_response_outcomes(
+    transaction: Transaction,
+    principal_id: str,
+    source_event_ids: tuple[str, ...],
+) -> dict[str, bool]:
+    """Read final run outcomes for the logical sources they actually answer.
+
+    The stored flag only describes generation. The ACK and completed span prove that
+    the answer reached delivery, as the live response path also requires.
+    """
+    outcomes: dict[str, bool] = {}
+    for event_id in source_event_ids:
+        for row in transaction.fetchall(
+            """
+            SELECT delivery.result_json, delivery.room_id, delivery.membership_epoch
+            FROM reply_span_sources AS source
+            JOIN reply_spans AS span
+              ON span.principal_id = source.principal_id AND span.span_id = source.span_id
+            JOIN matrix_delivery_outbox AS delivery
+              ON delivery.principal_id = span.principal_id AND delivery.delivery_id = span.delivery_id
+              AND delivery.span_id = span.span_id AND delivery.stage = 'final'
+            WHERE source.principal_id = ? AND source.event_id = ? AND source.role = 'logical'
+              AND span.outcome = 'completed' AND delivery.retired = 0
+              AND delivery.acknowledged_event_id IS NOT NULL AND delivery.result_json IS NOT NULL
+            ORDER BY delivery.created_at_ns, span.span_id
+            """,
+            (principal_id, event_id),
+        ):
+            succeeded = json.loads(row["result_json"]).get(outbox.RUN_SUCCEEDED_RESULT_KEY)
+            # Reconciliation can ACK a stale membership's send only to discard it, not to answer the prompt.
+            if type(succeeded) is bool and row["membership_epoch"] == current_active_membership_epoch(
+                transaction,
+                principal_id,
+                row["room_id"],
+            ):
+                outcomes[event_id] = succeeded
+                break
+    return outcomes
 
 
 def acknowledge_delivery(

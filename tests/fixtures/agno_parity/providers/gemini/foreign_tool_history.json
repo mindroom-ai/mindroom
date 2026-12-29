@@ -25,7 +25,7 @@
             }
           ],
           "mindroom_model": {
-            "id": "claude-sonnet-5-5",
+            "id": "claude-sonnet-5-6",
             "provider": "Anthropic"
           },
           "stop_reason": "tool_use"
@@ -63,7 +63,7 @@
             }
           ],
           "mindroom_model": {
-            "id": "claude-sonnet-5-5",
+            "id": "claude-sonnet-5-6",
             "provider": "Anthropic"
           },
           "stop_reason": "end_turn"
@@ -171,7 +171,8 @@
                   "unit": "celsius"
                 },
                 "name": "get_weather"
-              }
+              },
+              "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
             }
           ],
           "role": "model"

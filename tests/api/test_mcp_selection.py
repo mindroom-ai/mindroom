@@ -32,8 +32,8 @@ from tests.api.test_mcp_gateway_api import (
     gateway_client,  # noqa: F401
     signed_headers,  # noqa: F401
 )
-from tests.conftest import bind_runtime_paths
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable

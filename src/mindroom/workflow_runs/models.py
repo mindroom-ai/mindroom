@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from enum import StrEnum
-from typing import TYPE_CHECKING, Literal
+from enum import IntEnum, StrEnum
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from mindroom.script_runs.models import utc_timestamp
@@ -15,15 +15,21 @@ from mindroom.turn_restrictions import TurnRestrictions
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from mindroom.budgets.run_budget import BudgetStatus
+
 __all__ = [
     "ATTEMPT_DURABLE_WAITS",
     "LIVE_NODE_STATES",
     "LIVE_RUN_STATES",
+    "NESTED_CALLER_OWNER_PREFIX",
     "RECHECK_SECONDS",
     "SERVED_RUN_STATES",
     "TERMINAL_RUN_STATES",
     "UNSETTLED_NODE_STATES",
+    "Amendment",
+    "ControlDecision",
     "DispatchHandle",
+    "NodeProtection",
     "NodeReceipt",
     "NodeRequest",
     "WorkflowNode",
@@ -31,6 +37,7 @@ __all__ = [
     "WorkflowRun",
     "WorkflowRunState",
     "display_run_status",
+    "nested_owner_parent",
     "new_workflow_run_id",
     "validated_workflow_run_id",
 ]
@@ -57,6 +64,20 @@ _INDENTED_REPORT_BYTES = 64 * 1024
 RECHECK_SECONDS = 1.0
 
 
+NESTED_CALLER_OWNER_PREFIX = "nested-caller:"
+
+
+def nested_owner_parent(owner: str | None, parent_run_id: str | None) -> str | None:
+    """Return the enclosing workflow run ID for a nested or script-resumed owner, if any."""
+    if not owner:
+        return None
+    if owner.startswith(NESTED_CALLER_OWNER_PREFIX):
+        return owner.removeprefix(NESTED_CALLER_OWNER_PREFIX).partition(":")[0] or None
+    if owner.startswith("nested:"):
+        return parent_run_id
+    return None
+
+
 class WorkflowNodeState(StrEnum):
     """Durable states of one node; `indeterminate` is a dispatched call with no recorded end."""
 
@@ -67,6 +88,14 @@ class WorkflowNodeState(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     INDETERMINATE = "indeterminate"
+
+
+class NodeProtection(IntEnum):
+    """Replay without redispatch; only a joined cut seals a group's membership of calls."""
+
+    NONE = 0
+    SEALED = 1
+    RECOVERING = 2
 
 
 UNSETTLED_NODE_STATES = frozenset({WorkflowNodeState.QUEUED, WorkflowNodeState.RUNNING})
@@ -119,6 +148,7 @@ class WorkflowRun:
     """Working time left; `None` is no limit."""
     origin_job_id: str | None
     """The key the run is found again by: the job ID, or the key of an inline start."""
+    scratch_workers: bool = False
     parent_run_id: str | None = None
     parent_node_key: str | None = None
     state: WorkflowRunState = WorkflowRunState.STARTING
@@ -133,8 +163,8 @@ class WorkflowRun:
     """The invocation the run is now: its job's ID, or the key of the call that waits for it itself."""
     depth: int = 0
     """How deep in a chain of subagents the agent that started the run is; the agents the run runs are one deeper."""
-    claims: dict[str, str | None] = field(default_factory=dict)
-    """Each invocation that took the run when it had ended, with the report of a call that waited for it itself."""
+    claims: dict[str, str | dict[str, Any] | None] = field(default_factory=dict)
+    """Each invocation that took the run, with the bounded delivery of the previous inline owner."""
     card_event_id: str | None = None
     card_epoch: int | None = None
     """The epoch the run's final card was delivered for: the card of an ended run is final once this is its epoch."""
@@ -145,6 +175,17 @@ class WorkflowRun:
     created_at: str = field(default_factory=utc_timestamp)
     finished_at: str | None = None
     turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
+    description: str | None = None
+    status_text: str | None = None
+    revision: str | None = None
+    """The accepted continuation of this invocation, independent of its attempt epoch."""
+    budget_stop: BudgetStatus | None = None
+    """Binding decision facts for this managed invocation, never the receiving caller's headroom."""
+
+    @property
+    def budget_scope_key(self) -> str:
+        """Identify this epoch's live budget scope or, once terminal, its durable spend receipt."""
+        return f"workflow:{self.run_id}:{self.epoch}"
 
     @property
     def entry(self) -> Literal["workflow"]:
@@ -172,12 +213,16 @@ class WorkflowNode:
     run_id: str
     key: str
     seq: int = 0
-    """Order of first submission within the run, assigned by the store; the public ID is `n<seq>`."""
+    """Order of first submission within the run, assigned by the store; `public_id` is made from it."""
     kind: str
     lane: str
     idx: int
     digest: str
     request: dict[str, object]
+    wire_digest: str | None = None
+    protected: NodeProtection = NodeProtection.NONE
+    abandoned: bool = False
+    """Reconciliation proved this generation never made an observable call; keep its position, not its outcome."""
     generation: int = 1
     state: WorkflowNodeState = WorkflowNodeState.QUEUED
     waiting_on: str | None = None
@@ -195,10 +240,17 @@ class WorkflowNode:
     ended_at: str | None = None
     result: object | None = None
     result_file: str | None = None
-    """Set when the result was too large for the row: the file's path relative to the store's directory."""
+    """A spill identifier when the result was too large for the row (a relative file path on SQLite)."""
+    result_size_bytes: int | None = None
+    """Encoded size of a PostgreSQL spill, available without reading the chunks."""
     error: dict[str, object] | None = None
     links: dict[str, str] = field(default_factory=dict)
     """IDs of what the node made (`job_id`, `event_id`, etc.) or a sleep node's UTC `wake_at`."""
+
+    @property
+    def public_id(self) -> str:
+        """The ID the script, its owner and the views name this node by."""
+        return f"n{self.seq}"
 
 
 def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
@@ -214,6 +266,31 @@ def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
         if node.state is WorkflowNodeState.WAITING and node.waiting_on not in ("peer", "timer"):
             status = WorkflowRunState.WAITING
     return status.value
+
+
+@dataclass(frozen=True, slots=True)
+class Amendment:
+    """One proposal and its receipt; only a pending proposal retains candidate bytes."""
+
+    id: str
+    epoch: int
+    author: str
+    reason: str
+    from_digest: str
+    to_digest: str
+    status: str = "queued"
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlDecision:
+    """A settled live control awaiting reply-journal admission."""
+
+    run_id: str
+    op_id: str
+    outcome: str
+    node_seq: int | None = None
+    attempt: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +313,7 @@ class NodeReceipt:
     result: object | None
     error: dict[str, object] | None
     result_ref: str | None = None
+    stop_reason: str | None = None
 
 
 _WORKFLOW_RUN_ID_RE = re.compile(r"wf-[0-9a-f]{32}")

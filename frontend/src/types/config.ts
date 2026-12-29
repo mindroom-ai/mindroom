@@ -2,7 +2,7 @@ import type { PROVIDERS } from "@/lib/providers";
 import { toolNames, type ToolEntry } from "@/lib/toolEntry";
 
 export type ProviderType = keyof typeof PROVIDERS;
-export type MemoryBackend = "mem0" | "file" | "none";
+export type MemoryBackend = "mem0" | "file" | "none" | `plugin:${string}`;
 export type MemorySearchMode = "keyword" | "semantic";
 export type WorkerScope = "shared" | "user" | "user_agent";
 export type PrivateWorkerScope = Exclude<WorkerScope, "shared">;
@@ -17,6 +17,13 @@ export interface ModelPricing {
   output?: number; // USD per million output tokens (required by the backend)
   cache_read?: number | null; // Defaults to the input price
   cache_write?: number | null; // Defaults to the input price
+  tiers?: ModelPricingTier[];
+}
+
+export interface ModelPricingTier extends Omit<ModelPricing, "tiers"> {
+  above_input_tokens: number;
+  input: number;
+  output: number;
 }
 
 export interface BudgetsConfig {
@@ -142,7 +149,6 @@ export interface CompactionConfig {
   reserve_tokens?: number;
   timeout_seconds?: number | null;
   model?: string | null;
-  fallback_model?: string | null;
 }
 
 const DEFAULT_INHERITED_TOOLS = ["scheduler"] as const;
@@ -168,18 +174,14 @@ function hasAuthoredNonModelCompactionField(
 }
 
 function isPureCompactionModelClear(compaction: CompactionConfig): boolean {
-  const modelFields = [compaction.model, compaction.fallback_model];
   return (
-    modelFields.some((value) => value === null) &&
-    modelFields.every((value) => value === null || value === undefined) &&
-    !hasAuthoredNonModelCompactionField(compaction)
+    compaction.model === null && !hasAuthoredNonModelCompactionField(compaction)
   );
 }
 
 function isEmptyCompactionOverride(compaction: CompactionConfig): boolean {
   return (
     compaction.model === undefined &&
-    compaction.fallback_model === undefined &&
     !hasAuthoredNonModelCompactionField(compaction)
   );
 }
@@ -463,7 +465,6 @@ function normalizeCompactionConfig(
   const normalizedCompaction: CompactionConfig = {
     ...compaction,
     model: normalizeModelName(compaction.model),
-    fallback_model: normalizeModelName(compaction.fallback_model),
   };
 
   if (

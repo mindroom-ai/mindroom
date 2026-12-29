@@ -5,22 +5,38 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+import nio
 import pytest
 
 from mindroom.event_journal import membership_hooks
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_ROOM_MEMBER_JOINED
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from tests.test_durable_ingestion_runtime import ROOM, _consume_frame, _joined_frame, _owned_session
 from tests.test_room_member_hooks import _plugin, _room_member_event, _steward_bot
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import nio
-
     from mindroom.event_journal.backend import Transaction
     from mindroom.hooks.context import RoomMemberJoinedContext
+
+
+@pytest.fixture(autouse=True)
+def _room_settings_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The synthetic sync has no room settings; the separate state endpoint must say so too."""
+
+    async def get_state(
+        _client: nio.AsyncClient,
+        room_id: str,
+        event_type: str,
+        _key: str,
+    ) -> nio.RoomGetStateEventError:
+        assert (room_id, event_type) == (ROOM, ROOM_SETTINGS_EVENT_TYPE)
+        return nio.RoomGetStateEventError("Not found", "M_NOT_FOUND")
+
+    monkeypatch.setattr(nio.AsyncClient, "room_get_state_event", get_state)
 
 
 def _frame(

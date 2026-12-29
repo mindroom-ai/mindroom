@@ -13,8 +13,9 @@ from mindroom import reply_lifecycle as rl
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import patch_response_runner_module, unwrap_extracted_collaborator
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, streamed_answer
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import patch_response_runner_module
 from tests.test_reply_records_turns import (
     _regeneration,
     _reply,

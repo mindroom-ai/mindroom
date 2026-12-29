@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 from threading import current_thread
 from typing import TYPE_CHECKING
@@ -13,25 +14,31 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_cli.minimal_agent import minimal_turn, prepare_minimal_catalog, presented_build
-from mindroom.agent_loop.model_loop import LoopHooks
-from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, ContinueText, LoopHooks, PassText
+from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
+from mindroom.config.models import CompactionConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.compaction_status import report_compaction_status
 from mindroom.history.storage import remove_history_of_redacted_events, update_pruned_tool_outputs
 from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputReader, bind_tool_output_reader
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import HistoryScope, with_pruned_tool_outputs
+from mindroom.hooks.decorators import hook
 from mindroom.llm.media import Image
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import Capabilities
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.provider import Capabilities, NativeCompactionReplay, TurnCompleted
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.tool_search import portable_tool_search_request, resolve_call_tool_calls
 from mindroom.loop_hooks import offered_tool_output_version
+from mindroom.plugin_api import RequestMessage
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
@@ -43,10 +50,13 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workers.models import WorkerSandboxConfig
-from tests.conftest import install_model_providers, make_turn_context, record_store_threads, seed_session
+from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import TEST_AGENT_SCOPE, _make_config, _session, seed_folded_tool_output
 from tests.session_storage.test_store import _summary
+from tests.support.plugins import publish_hook_plugin
+from tests.support.sessions import record_store_threads, seed_session
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.team_turn_helpers import SESSION_ID, TEAM_SCOPE, squad_turn
 from tests.test_agent_cli_authority import _runtime_context as _cli_runtime
 from tests.test_dynamic_toolkits import _base_config_data, _build_prompt, _code_agent, _validated_config
@@ -64,7 +74,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.llm.runs import RunRecord
+    from mindroom.agent_loop.model_loop import LoopState
+    from mindroom.hooks.context import BeforeRequestContext
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -121,21 +132,18 @@ def _lookup(
     return ("ok", found[0]) if len(found) == 1 else ("ambiguous", None)
 
 
-def test_lookup_never_creates_or_follows_links(tmp_path: Path, store: ConversationStore) -> None:
-    """Only the existing database at the store's real sessions directory is eligible."""
+def test_lookup_never_creates_storage_and_refuses_non_regular_files(tmp_path: Path, store: ConversationStore) -> None:
+    """Lookup neither creates missing storage nor opens a directory as a database."""
     missing = tmp_path / "absent" / "sessions" / "code.db"
     assert _lookup(ConversationStore(missing), "call-a") == _MISS
     assert not missing.parent.parent.exists()
     assert _lookup(store, "call-a") == _MISS
     assert not store.has_session("s1")
 
-    link = store.path.with_name("link.db")
-    link.symlink_to(store.path)
-    sessions = tmp_path / "sessions-link"
-    sessions.symlink_to(store.path.parent, target_is_directory=True)
-    for path in (link, sessions / store.path.name):
-        with pytest.raises(ValueError, match="link"):
-            _lookup(ConversationStore(path), "call-a")
+    directory = store.path.with_name("directory.db")
+    directory.mkdir()
+    with pytest.raises(ValueError, match="non-regular conversation database"):
+        _lookup(ConversationStore(directory), "call-a")
 
 
 def test_lookup_respects_scope_and_summary_boundary(tmp_path: Path, store: ConversationStore) -> None:
@@ -258,11 +266,11 @@ def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: 
     with closing(sqlite3.connect(store.path)) as connection:
         assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
     _seed(store, _run("a", _result("a")), marks={"a": 2})
-    real_connect = store_module._connect_read_only_by_name
+    real_connect = store_module.connect_read_only_conversation_database
     commits: list[int] = []
 
-    def connect(path: Path) -> sqlite3.Connection | None:
-        connection = real_connect(path)
+    def connect(path: Path, *, timeout: float = store_module.BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
+        connection = real_connect(path, timeout=timeout)
         assert connection is not None
 
         def before_query(action: int, table: str | None, *_details: str | None) -> int:
@@ -273,7 +281,7 @@ def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: 
         connection.set_authorizer(before_query)
         return connection
 
-    monkeypatch.setattr(store_module, "_connect_read_only_by_name", connect)
+    monkeypatch.setattr(store_module, "connect_read_only_conversation_database", connect)
     assert _lookup(store, "call-a")[0] == "ok"
     assert commits
     assert _lookup(store, "call-a") == _MISS
@@ -608,11 +616,169 @@ async def test_lookup_is_discoverable_without_prompt_hint(
     )
 
 
-def test_team_and_not_voice_get_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True], ids=["checkpoint", "reset"])
+async def test_live_lookup_follows_the_answering_replay(reset: bool) -> None:
+    """An encrypted retry delivers the source that the original checkpoint request omits."""
+    route = "synthetic-openrouter"
+
+    def read_sample() -> str:
+        return "ordinary sample"
+
+    checkpoint = answer("Checkpoint created")
+    anchor = checkpoint[-1]
+    assert isinstance(anchor, TurnCompleted)
+    anchor.message.meta = MessageMeta(
+        native_compaction={"route": route, "items": [{"type": "compaction", "encrypted_content": "opaque"}]},
+    )
+    lookup = calls(tool_call(_NAME, "lookup", tool_call_id="source"))
+    answered = lookup[-1]
+    assert isinstance(answered, TurnCompleted)
+    if reset:
+        answered.message.meta = MessageMeta(encrypted_replay_reset=route)
+    model = ScriptedModel(
+        [calls(tool_call("read_sample", "source")), checkpoint, lookup, answer("done")],
+        capabilities=Capabilities(replay_reset_scope=route),
+    )
+
+    async def continue_at_checkpoint(_state: LoopState, turn: TurnCompleted) -> ContinueText | PassText:
+        return ContinueText() if turn is anchor else PassText()
+
+    agent = spec(model, toolkit(read_sample), tool_output_offer().project())
+    native = NativeCompactionReplay(route=route, threshold=None)
+    _, record = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="Read the sample")],
+            ctx=replace(context(), tool_output_reader=bind_tool_output_reader(None)),
+            persist=None,
+            request_template=replace(EMPTY_REQUEST, native_compaction=native),
+            hooks=LoopHooks(continue_after_text=(continue_at_checkpoint,)),
+        ),
+    )
+    assert not model.requests[2].strip_encrypted_replay
+    result = next(message.get_content_string() for message in record.messages if message.tool_call_id == "lookup")
+    assert result.startswith("[tool_output " if reset else "No retained tool output")
+    assert ("ordinary sample" in result) is reset
+
+
+@pytest.mark.asyncio
+async def test_live_lookup_does_not_adopt_paused_input(tmp_path: Path, store: ConversationStore) -> None:
+    """An approved call's newly dispatched result qualifies; pre-pause inline text does not."""
+
+    def before_pause() -> str:
+        return "paused sample"
+
+    def after_approval() -> str:
+        return "approved sample"
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("before_pause", "old"), tool_call("after_approval", "new")),
+            calls(tool_call(_NAME, "find", query="sample")),
+            answer("done"),
+        ],
+    )
+    reader = bind_tool_output_reader(None)
+    ctx = replace(context(), tool_output_reader=reader)
+    agent = spec(model, toolkit(before_pause), gated(after_approval), tool_output_offer().project())
+    _, paused = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="Collect samples")],
+            ctx=ctx,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert paused.status is RunStatus.paused
+    (requirement,) = paused.requirements
+    execution = requirement.tool_execution
+    approval = ApprovalCall(
+        tool_call_id=execution.tool_call_id,
+        tool_name=execution.tool_name,
+        invoking_agent=agent.id,
+        toolkit_name="gated",
+        arguments_digest=approval_arguments_digest(execution.tool_args),
+        expires_at_ns=0,
+    )
+    config, _paths = _make_config(tmp_path)
+    request, recovery_context = resume_inputs(
+        deepcopy(paused),
+        RunStorage(store, _seed(store, paused, marks={}), _SCOPE),
+        config.resolve_scope("test_agent").history_settings,
+        None,
+        user_id=None,
+        model_name="default",
+        history_scope=_SCOPE,
+    )
+    _, finished = await collect(
+        resume_agent(
+            agent,
+            paused,
+            request,
+            approved=[approval],
+            denied={},
+            context=recovery_context,
+            hooks=LoopHooks(),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert finished.status is RunStatus.completed
+    assert any(message.tool_call_id == "old" and not message.from_history for message in model.requests[1].messages)
+    lookup = next(message.get_content_string() for message in finished.messages if message.tool_call_id == "find")
+    assert "approved sample" in lookup
+    assert "paused sample" not in lookup
+
+
+@pytest.mark.asyncio
+async def test_live_lookup_uses_only_text_under_a_current_strict_notice() -> None:
+    """Stacked notices preserve exact source; edits and serialized copies cannot recover it."""
+    source = _result("source", "approved sample")
+    reader = bind_tool_output_reader(None)
+    reader.remember_direct_output(source)
+    shown = deepcopy(source)
+    record = _run("run")
+    for note in ("first notice", "second notice"):
+        report_compaction_status([shown], record, set(), note, strict=True)
+    assert shown.content == "approved sample\n\nfirst notice\n\nsecond notice"
+    with reader.expose_live([shown]):
+        assert (await reader("call-source", source.id)).content == source.content
+    for edited in (replace(shown, content="replacement"), Message.from_dict(shown.to_dict())):
+        with reader.expose_live([edited]):
+            assert (await reader("call-source", source.id)).status == "not_found"
+        report_compaction_status([edited], record, set(), "new notice", strict=True)
+        with reader.expose_live([edited]):
+            assert (await reader("call-source", source.id)).status == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_live_lookup_prefers_live_then_folds_and_refuses_ambiguous_call_ids(store: ConversationStore) -> None:
+    """Copies of one message count once, but a reused call ID stays ambiguous across sources."""
+    stored = _result("stored", "copper marker " * 300)
+    session = _seed(store, _run("stored", stored), marks={stored.id: 2})
+    reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE))
+    live = replace(stored, id="live", content="live copper marker")
+    folded = _result("folded", "folded copper marker")
+    reader.remember_folded([live, folded])
+
+    reader.remember_direct_output(live)
+    with reader.expose_live([deepcopy(live)]):
+        matches = await reader.search(re.compile("copper marker"), 0, None, 4)
+        assert [message.id for message, _span in matches] == [live.id, folded.id, stored.id]
+        assert (await reader("call-stored", None)).status == "ambiguous"
+        assert (await reader("call-stored", live.id)).content == live.content
+        reader.clear_run_local()
+        assert (await reader("call-stored", None)).content == stored.content
+
+
+@pytest.mark.asyncio
+async def test_team_and_not_voice_get_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Team members can recall their own folds; calls do not offer the tool."""
     config, paths = _pair_config(tmp_path)
     config.agents["alpha"].tools = ["calculator"]
-    team = _build_pair(config, paths, monkeypatch, configured_team_name=None)
+    team = await _build_pair(config, paths, monkeypatch, configured_team_name=None)
     assert _NAME in team.spec.leader.functions
     member = next(member for member in team.spec.members if member.id == "alpha").build()
     assert "calculate" in member.spec.functions
@@ -722,3 +888,51 @@ async def test_sandbox_lookup_is_scoped_to_its_session(
             guard.setattr(open_function, forbid_file_open)
         for call_id in ("../sessions/code.db", "/etc/passwd", "../../secret"):
             assert await read(call_id) == not_found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_scheduled_replay_cap_is_not_widened_for_plugins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oversized: bool,
+) -> None:
+    """A plugin appends to the scheduled slice, even when the window guard had to drop it entirely."""
+    config, paths = _make_config(tmp_path)
+    config.memory.backend = "none"
+    config.defaults.compaction = CompactionConfig(enabled=False, reserve_tokens=512)
+    config.models["default"].context_window = 4096
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    runs = [
+        RunRecord(
+            run_id=f"prior-{i}",
+            agent_id="test_agent",
+            session_id=SESSION_ID,
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content=f"Question {i}"),
+                Message(role="assistant", content=f"Answer {i}" + (" large" * 6000 if oversized and i == 9 else "")),
+            ],
+        )
+        for i in range(10)
+    ]
+    store = create_session_storage("test_agent", config, paths, execution_identity=None)
+    seed_session(store, _session(SESSION_ID, agent_id="test_agent", runs=runs))
+
+    @hook("turn:before_request")
+    async def append(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        return (*ctx.messages, RequestMessage(role="user", text="Plugin tail"))
+
+    publish_hook_plugin(config, paths, "scheduled-input", [append])
+    ctx = make_turn_context(
+        "test_agent",
+        session_id=SESSION_ID,
+        scheduled_history_budget=ScheduledHistoryBudget(limit=2, source_event_id="$scheduled"),
+    )
+    result = await ai_response(replace(ctx, prompt="Scheduled check"), paths, config)
+    assert result.text.endswith("Done.")
+    assert [m.authored_text() for m in model.requests[0].messages if m.from_history] == (
+        [] if oversized else ["Question 9", "Answer 9"]
+    )
+    assert [m.authored_text() for m in model.requests[0].messages[-2:]] == ["Scheduled check", "Plugin tail"]

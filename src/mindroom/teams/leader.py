@@ -6,14 +6,13 @@ resume continues a paused one, so both run the leader the same way.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.spec import RunContext
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.resume import resume_inputs
 from mindroom.history.native import rebase_resumed_native_history
-from mindroom.llm.usage import team_run_usage
+from mindroom.llm.runs import EMPTY_PROVIDER_CALLS
 from mindroom.run_storage import persist_into
 from mindroom.teams.runtime import continue_team, run_team
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
@@ -25,10 +24,11 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.delegation.cost import SubagentCost
     from mindroom.history.tool_output_lookup import ToolOutputReader
-    from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
+    from mindroom.history.types import PreparedHistoryState, ResolvedReplayPlan
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
-    from mindroom.llm.runs import RunRecord, TeamRunRecord
+    from mindroom.llm.runs import ProviderCalls, TeamRunRecord
+    from mindroom.llm.usage import Decoded
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage, TerminalRecord
     from mindroom.teams.members import BuiltTeam
@@ -39,9 +39,7 @@ if TYPE_CHECKING:
 class LeaderRun:
     """How the leader of ``built`` runs: where its run stores, its hooks, its request settings, and its model.
 
-    ``model_name`` is the configured model the team run uses, which its tool calls carry. Every run shares the
-    stored session's ``session_state`` with its tools, which the store writes back, and ``compaction_requests``
-    across ``start`` and ``resume`` so a member's mid-turn compaction request survives a delegation pause.
+    The run's tools use the configured ``model_name`` and share the stored session's state with the leader.
     """
 
     built: BuiltTeam
@@ -50,10 +48,7 @@ class LeaderRun:
     request_template: ModelRequest
     model_name: str
     tool_output_reader: ToolOutputReader
-    compaction_requests: dict[HistoryScope, str | None] = field(default_factory=dict)
     on_usage_updated: TeamUsageHook | None = None
-    # Shared by start and same-turn resumes only; approval recovery constructs a new LeaderRun.
-    _member_tool_output_readers: dict[str, ToolOutputReader] = field(default_factory=dict, init=False, repr=False)
 
     def start(
         self,
@@ -63,6 +58,7 @@ class LeaderRun:
         user_id: str | None,
         metadata: dict[str, Any] | None,
         records: TerminalRecord[TeamRunRecord] | None,
+        prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS,
     ) -> AsyncIterator[TeamRunEvent]:
         """Start the leader's run over ``run_input``."""
         return run_team(
@@ -75,14 +71,13 @@ class LeaderRun:
                 metadata=metadata,
                 history_scope=self.storage.scope,
                 model_name=self.model_name,
-                compaction_requests=self.compaction_requests,
                 tool_output_reader=self.tool_output_reader,
             ),
             hooks=self.hooks,
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
             request_template=self.request_template,
             on_usage_updated=self.on_usage_updated,
-            member_tool_output_readers=self._member_tool_output_readers,
+            prior_provider_calls=prior_provider_calls,
         )
 
     def resume(
@@ -103,7 +98,6 @@ class LeaderRun:
             user_id=user_id,
             model_name=self.model_name,
             history_scope=self.storage.scope,
-            compaction_requests=self.compaction_requests,
             tool_output_reader=self.tool_output_reader,
         )
         template = rebase_resumed_native_history(
@@ -124,32 +118,7 @@ class LeaderRun:
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
             request_template=template,
             on_usage_updated=self.on_usage_updated,
-            member_tool_output_readers=self._member_tool_output_readers,
         )
-
-
-def _update_team_ai_run_progress(
-    live_ai_run: ReplyAiRunProgress,
-    *,
-    config: Config,
-    model_name: str,
-    leader_record: TeamRunRecord,
-    leader_messages: Sequence[Message],
-    member_runs: Sequence[RunRecord],
-    prepared_history: PreparedHistoryState | None,
-) -> None:
-    """Refresh ``live_ai_run`` from leader + deduplicated member runs, keeping leader-only model and context."""
-    members = tuple({member.run_id: member for member in member_runs}.values())
-    live_ai_run.update_from_run(
-        config,
-        model_name=model_name,
-        record=leader_record,
-        messages=leader_messages,
-        prior_usage=tuple(prior_usage_by_run(leader_record.metadata).values()),
-        prepared_history=prepared_history,
-        metrics_override=team_run_usage(leader_record.metrics, (member.metrics for member in members)),
-        tool_count_override=len(leader_record.tools or ()) + sum(len(member.tools or ()) for member in members),
-    )
 
 
 def team_usage_progress_hook(
@@ -164,15 +133,12 @@ def team_usage_progress_hook(
     def _note_team_usage(
         leader_record: TeamRunRecord,
         leader_messages: Sequence[Message],
-        live_members: Sequence[RunRecord],
     ) -> None:
-        _update_team_ai_run_progress(
-            live_ai_run,
-            config=config,
+        live_ai_run.update_from_run(
+            config,
             model_name=model_name,
-            leader_record=leader_record,
-            leader_messages=leader_messages,
-            member_runs=live_members,
+            record=leader_record,
+            messages=leader_messages,
             prepared_history=prepared_history,
         )
 
@@ -191,14 +157,11 @@ def seed_team_resume_ai_run(
     if live_ai_run is None:
         return None
     live_ai_run.bind_subagent_cost(subagent_cost)
-    _update_team_ai_run_progress(
-        live_ai_run,
-        config=config,
+    live_ai_run.update_from_run(
+        config,
         model_name=model_name,
-        leader_record=persisted,
-        leader_messages=persisted.messages,
-        member_runs=(*persisted.ended_member_runs, *persisted.member_responses),
-        prepared_history=None,
+        record=replace(persisted, active_member_runs={member.run_id: member for member in persisted.member_responses}),
+        messages=persisted.messages,
     )
     return team_usage_progress_hook(
         live_ai_run,

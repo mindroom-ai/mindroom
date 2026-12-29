@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING, Literal
 
 import httpx
 import idna
-from httpx._utils import get_environment_proxies
 
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport, ServerFetchUrlError, validate_server_fetch_url
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    import ssl
+    from collections.abc import Callable, Coroutine
 
 __all__ = [
     "CONNECT_TIMEOUT_SECONDS",
@@ -22,6 +22,7 @@ __all__ = [
     "PublicFetchResult",
     "fetch_public_url",
     "fetch_public_url_sync",
+    "fetch_public_url_with_tls_context",
     "run_fetch_sync",
 ]
 
@@ -63,19 +64,48 @@ class PublicFetchError(ValueError):
 class _ProxyTransport(httpx.AsyncHTTPTransport):
     """Refuse each destination before the proxy, which resolves the hostname itself, receives it."""
 
+    def __init__(self, proxy: str, ssl_context: ssl.SSLContext | None) -> None:
+        proxy_url = httpx.URL(proxy)
+        proxy_context = ssl_context if proxy_url.scheme == "https" else None
+        super().__init__(proxy=httpx.Proxy(proxy_url, ssl_context=proxy_context), verify=ssl_context or True)
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Check every hop, redirects included, against the resolved addresses."""
         await asyncio.to_thread(validate_server_fetch_url, str(request.url))
         return await super().handle_async_request(request)
 
 
-def _proxy_mounts() -> dict[str, httpx.AsyncBaseTransport | None]:
-    # HTTPX ignores the proxy environment once a transport is given, so its own routing map is reused here:
-    # scheme selection and NO_PROXY keep their meaning, and a bypassed host keeps the guarded direct dial.
-    return {
-        pattern: None if proxy is None else _ProxyTransport(proxy=proxy)
-        for pattern, proxy in get_environment_proxies().items()
-    }
+class _ProxyRoutingTransport(httpx.AsyncBaseTransport):
+    """Use the model clients' httpx2 proxy matcher, while keeping both routes guarded."""
+
+    def __init__(self, direct: httpx.AsyncBaseTransport, ssl_context: ssl.SSLContext | None) -> None:
+        # Keep httpx2 out of the built-in tool and sandbox runner import graphs.
+        from httpx2 import _utils as httpx2_utils  # noqa: PLC0415
+
+        self._direct = direct
+        mounts = {
+            httpx2_utils.URLPattern(pattern): None if proxy is None else _ProxyTransport(proxy, ssl_context)
+            for pattern, proxy in httpx2_utils.get_environment_proxies().items()
+        }
+        self._mounts = dict(sorted(mounts.items()))
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """Select the most specific route for this hop, including any NO_PROXY bypass."""
+        import httpx2  # noqa: PLC0415 - Proxy routing is opt-in.
+
+        try:
+            url = httpx2.URL(str(request.url))
+        except httpx2.InvalidURL:
+            raise ServerFetchUrlError(reason="invalid_url") from None
+        proxy = next((proxy for pattern, proxy in self._mounts.items() if pattern.matches(url)), None)
+        return await (proxy or self._direct).handle_async_request(request)
+
+    async def aclose(self) -> None:
+        """Close the direct and proxy connection pools."""
+        await self._direct.aclose()
+        for proxy in self._mounts.values():
+            if proxy is not None:
+                await proxy.aclose()
 
 
 async def _read_final_response(response: httpx.Response, max_bytes: int) -> PublicFetchResult:
@@ -94,14 +124,20 @@ async def _read_final_response(response: httpx.Response, max_bytes: int) -> Publ
     return PublicFetchResult(url=str(response.url), content_type=response.headers.get("content-type"), content=content)
 
 
-async def _fetch(url: str, max_bytes: int, use_env_proxy: bool, user_agent: str | None) -> PublicFetchResult:
+async def _fetch(
+    url: str,
+    max_bytes: int,
+    use_env_proxy: bool,
+    user_agent: str | None,
+    ssl_context: ssl.SSLContext | None,
+) -> PublicFetchResult:
     headers = {"Accept-Encoding": "identity"}
     if user_agent is not None:
         headers["User-Agent"] = user_agent
+    direct = ServerFetchAsyncHTTPTransport(verify=ssl_context or True)
     async with (
         httpx.AsyncClient(
-            transport=ServerFetchAsyncHTTPTransport(),
-            mounts=_proxy_mounts() if use_env_proxy else None,
+            transport=_ProxyRoutingTransport(direct, ssl_context) if use_env_proxy else direct,
             headers=headers,
             timeout=httpx.Timeout(None, connect=CONNECT_TIMEOUT_SECONDS),
         ) as client,
@@ -141,8 +177,27 @@ async def fetch_public_url(
     `user_agent` replaces HTTPX's `User-Agent` header on every hop.
     Every failure raises `PublicFetchError`.
     """
+    return await fetch_public_url_with_tls_context(
+        url,
+        max_bytes=max_bytes,
+        ssl_context_factory=None,
+        use_env_proxy=use_env_proxy,
+        user_agent=user_agent,
+    )
+
+
+async def fetch_public_url_with_tls_context(
+    url: str,
+    *,
+    max_bytes: int,
+    ssl_context_factory: Callable[[], ssl.SSLContext] | None,
+    use_env_proxy: bool = False,
+    user_agent: str | None = None,
+) -> PublicFetchResult:
+    """Apply the public-fetch rules with optional custom TLS trust for the destination and any HTTPS proxy."""
     try:
-        return await _fetch(url, max_bytes, use_env_proxy, user_agent)
+        ssl_context = ssl_context_factory() if ssl_context_factory is not None else None
+        return await _fetch(url, max_bytes, use_env_proxy, user_agent, ssl_context)
     except TimeoutError:
         msg = f"The fetch did not finish within {_DEADLINE_SECONDS:g} seconds."
         raise PublicFetchError(msg, code="timeout") from None
@@ -156,7 +211,7 @@ async def fetch_public_url(
     except (httpx.InvalidURL, idna.IDNAError):
         msg = "The URL is not allowed for a public fetch (invalid_url)."
         raise PublicFetchError(msg, code="url_not_allowed") from None
-    except httpx.HTTPError as error:
+    except (httpx.HTTPError, OSError) as error:
         msg = f"The request failed ({error.__class__.__name__})."
         raise PublicFetchError(msg, code="request_failed") from None
 

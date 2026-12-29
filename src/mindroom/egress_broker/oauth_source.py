@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.config.worker_backend import worker_backend_kind
 from mindroom.egress_broker.oauth_reuse import oauth_reuse_access
 from mindroom.egress_broker.rules import read_only_allows
 from mindroom.egress_broker.secrets import (
@@ -46,7 +47,6 @@ from mindroom.oauth.service import (
     oauth_provider_service_account_configured,
 )
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.workers.backend_kinds import worker_backend_kind
 
 if TYPE_CHECKING:
     from mindroom.config.egress_broker import EgressReadOnly
@@ -423,7 +423,7 @@ def _connect_url(context: OAuthCredentialContext, reason: str | None = None) -> 
             del _connect_urls[old]
         if (cached := _connect_urls.get(key)) is not None:
             return cached[1]
-    url = oauth_connection_required(context, reason=reason).connect_url
+    url = oauth_connection_required(context, reason=reason, egress_flow=True).connect_url
     with _connect_urls_lock:
         _connect_urls[key] = (now, url)
     return url

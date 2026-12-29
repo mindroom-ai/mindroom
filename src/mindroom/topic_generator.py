@@ -97,7 +97,7 @@ Examples:
 Generate the topic:"""
 
     try:
-        provider = provider_registry.build_model_provider(config, runtime_paths, "default", purpose="summary")
+        provider = await provider_registry.abuild_model_provider(config, runtime_paths, "default", purpose="summary")
     except AIPolicyError:
         return None
 

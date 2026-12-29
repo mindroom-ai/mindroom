@@ -11,16 +11,17 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
-import nio
+import httpx
 import pytest
 from structlog.testing import capture_logs
 
 from mindroom import ai, loop_hooks, response_turn
-from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, _EMPTY_OUTPUT_LIMIT_NOTICE
 from mindroom.agent_loop.run import run_agent
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response, stream_agent_response
@@ -30,14 +31,14 @@ from mindroom.budgets.pricing import format_cost_usd
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
+from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, is_recovered_run
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import CompactionOutcome, HistoryScope
@@ -50,7 +51,14 @@ from mindroom.hooks.context import (
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
-from mindroom.llm.errors import _MODEL_SAFEGUARD_REFUSAL_MESSAGE, ModelSafeguardRefusal, RateLimited
+from mindroom.llm.errors import (
+    _MODEL_SAFEGUARD_REFUSAL_MESSAGE,
+    QUOTA_EXHAUSTED,
+    ModelOutputLimitError,
+    ModelSafeguardRefusal,
+    ProviderError,
+    RateLimited,
+)
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, is_queued_notice_message, system_text
 from mindroom.llm.provider import (
@@ -69,12 +77,14 @@ from mindroom.native_compaction import replay_basis
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.participation import ParticipationGate
 from mindroom.providers.identity import model_identity
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import ResponsePausedForApproval, ResponseTurnContext, TurnSinks
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
@@ -87,39 +97,42 @@ from mindroom.tool_system.runtime_context import member_tool_scope, require_tool
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
 from tests.access_schema_support import with_current_room_member_access
-from tests.agent_tool_helpers import UnansweredCallTools, tool_policy
+from tests.agent_tool_helpers import tool_policy
 from tests.approval_continuation_helpers import RECEIPT_CALLS, RECEIPT_TEXT
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    make_turn_context,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    publish_hook_plugin,
-    seed_session,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import RecordingCompactionLifecycle, SummaryCalls
 from tests.identity_helpers import entity_ids
+from tests.providers.golden_support import pipeline_provider
+from tests.providers.openai_family_support import openai_family_adapter
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
 from tests.scripted_agent_helpers import (
     ProcessCrash,
     crash_after_first_terminal_store,
     registered_toolkit,
     streamed_text,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.plugins import publish_hook_plugin
+from tests.support.sessions import seed_session
+from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
+from tests.support.turn_mocks import (
+    install_model_providers,
+    make_turn_context,
+    make_visible_message,
+    patch_response_runner_module,
 )
 from tests.tool_job_helpers import tool_job_runtime
 from tests.usage_helpers import assert_counted_usage, counted_total, counted_usage, usage_rows
@@ -176,20 +189,11 @@ class _ProbeToolkit(Toolkit):
         return "remembered"
 
 
-class _ExternalProbeToolkit(UnansweredCallTools):
-    """The probe whose ``touch`` pauses for an answer from outside the loop, which nothing gives."""
-
-    unanswered = frozenset({"touch"})
-
-    def __init__(self) -> None:
-        super().__init__(name="probe", tools=[_ProbeToolkit().touch])
-
-
 @pytest.fixture
 def probe() -> Iterator[type[_ProbeToolkit]]:
     """Register the probe toolkits for the test and restore the built-in tools afterwards."""
     _ProbeToolkit.calls.clear()
-    with registered_toolkit(PROBE_TOOL, _ProbeToolkit), registered_toolkit(EXTERNAL_PROBE_TOOL, _ExternalProbeToolkit):
+    with registered_toolkit(PROBE_TOOL, _ProbeToolkit):
         yield _ProbeToolkit
 
 
@@ -510,43 +514,6 @@ async def test_an_approval_gated_call_pauses_the_run_before_it_executes(
     assert record.status is RunStatus.paused
     assert [requirement.needs_confirmation for requirement in record.requirements or []] == [True]
     assert reply.recorder.outcome == "suspended"
-
-
-@pytest.mark.asyncio
-async def test_a_pause_with_no_approval_to_ask_for_fails_the_reply(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    probe: type[_ProbeToolkit],
-) -> None:
-    """A run paused on an externally executed call that is not a delegation has nothing to resume it, so the reply fails.
-
-    The loop stores the ``PAUSED`` row; the turn driver records the failure on the turn recorder as an error and
-    writes it over the row, so the row no longer waits for an approval that never comes. The reply says why.
-    """
-    reply = _reply(
-        tmp_path,
-        monkeypatch,
-        [calls(tool_call("touch", "call_1", label="outside"))],
-        tools=(EXTERNAL_PROBE_TOOL,),
-    )
-    replaced = _runs_under_interrupted_records(monkeypatch, reply.storage)
-
-    text = await _respond(reply)
-
-    # Below the call it had shown, the reply ends with the failure's own paragraph.
-    assert text.split("\n\n")[-2:] == [
-        "🔧 `touch` [1] ⏳",
-        "⚠️ agent run 'run-1' paused on ['touch'] without an approval to ask for",
-    ]
-    assert probe.calls == []
-    [paused] = replaced
-    assert paused.status is RunStatus.paused
-    assert [requirement.needs_external_execution for requirement in paused.requirements or []] == [True]
-    record = _stored(reply)
-    assert is_interrupted_replay_run(record)
-    assert not record.requirements
-    assert reply.recorder.outcome == "interrupted"
-    assert reply.recorder.original_status is RunStatus.error
 
 
 @pytest.mark.asyncio
@@ -966,10 +933,14 @@ async def test_an_empty_reply_is_left_out_of_history_and_retried_once_under_a_ru
     reply = _reply(tmp_path, monkeypatch, [answer("", usage(100, 5)), answer("Second try.", usage(120, 9))])
     run_metadata: dict[str, Any] = {}
     started: list[str] = []
+
+    async def note_attempt(run_id: str, _model_name: str) -> None:
+        started.append(run_id)
+
     sinks = TurnSinks(
         turn_recorder=reply.recorder,
         run_metadata_collector=run_metadata,
-        on_attempt_start=lambda run_id, _model_name: started.append(run_id),
+        on_attempt_start=note_attempt,
     )
 
     with tool_runtime_context(reply.runtime):
@@ -1005,6 +976,68 @@ async def test_a_queued_message_is_announced_after_a_tool_batch(
     notice = reply.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
     assert reply.model.requests[1].messages[-1].content == notice
     assert all(message.content != notice for message in reply.model.requests[0].messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("probe")
+@pytest.mark.parametrize("reasoning", [None, "Thinking..."], ids=["empty", "reasoning-only"])
+async def test_a_queued_message_prevents_retry_after_a_cut_off_wrap_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reasoning: str | None,
+) -> None:
+    """A cut-off wrap-up ends the turn without another request or a corrective notice."""
+    reply = _reply(
+        tmp_path,
+        monkeypatch,
+        [
+            calls(tool_call("touch", "call_1", label="a")),
+            [
+                TurnCompleted(
+                    message=Message(role="assistant", reasoning_content=reasoning),
+                    stop_reason="output_limit",
+                ),
+            ],
+            answer("Unexpected retry."),
+        ],
+    )
+
+    with queued_message_signal_context(_QueuedState(pending=True)):
+        chunks = await _stream(reply)
+
+    assert len(reply.model.requests) == 2
+    first, wrap_up = reply.model.requests
+    assert is_queued_notice_message(wrap_up.messages[-1])
+    [failure] = [chunk for chunk in chunks if isinstance(chunk, FailedReply)]
+    assert isinstance(failure.error, ModelOutputLimitError)
+    assert all(
+        message.content != _EMPTY_OUTPUT_LIMIT_NOTICE
+        for message in (*first.messages, *wrap_up.messages, *_stored(reply).messages)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_queued_message_ends_a_truncated_tool_batch_at_the_model_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[_ProbeToolkit],
+) -> None:
+    """Truncated calls after a pause notice need neither tool dispatch nor another request."""
+    reply = _reply(
+        tmp_path,
+        monkeypatch,
+        [calls(tool_call("touch", "first", label="a")), _cut_off(tool_call("touch", "wrap-up", label="b"))],
+    )
+    reply.config.agents["assistant"].max_model_calls_per_turn = 2
+
+    with queued_message_signal_context(_QueuedState(pending=True)):
+        chunks = await _stream(reply)
+
+    assert len(reply.model.requests) == 2
+    assert is_queued_notice_message(reply.model.requests[-1].messages[-1])
+    assert probe.calls == ["a"]
+    assert not any(isinstance(chunk, FailedReply) for chunk in chunks)
+    assert _stored(reply).status is RunStatus.completed
 
 
 def _notice_markers(messages: Sequence[Message]) -> list[object]:
@@ -1079,12 +1112,19 @@ async def test_a_model_switch_continuation_keeps_the_one_notice_the_run_it_conti
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("probe")
-async def test_a_failed_reply_stores_no_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The failed run the loop stored with its notice is replaced by the turn's interrupted record, which holds none."""
+@pytest.mark.parametrize("native", [True, False], ids=["rate-limited", "unknown-error"])
+async def test_a_failed_reply_keeps_its_sent_queue_notice_only_in_native_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    native: bool,
+) -> None:
+    """A notice in the sent prefix stays in native replay but does not become prose in the fallback snapshot."""
+    error = RateLimited("slow down", provider="openai") if native else RuntimeError("unknown error")
     reply = _reply(
         tmp_path,
         monkeypatch,
-        [calls(tool_call("touch", "call_1", label="a")), [_raising(RateLimited("slow down", provider="openai"))]],
+        [calls(tool_call("touch", "call_1", label="a")), [_raising(error)]],
     )
 
     replaced = _runs_under_interrupted_records(monkeypatch, reply.storage)
@@ -1092,10 +1132,13 @@ async def test_a_failed_reply_stores_no_notice(tmp_path: Path, monkeypatch: pyte
     with queued_message_signal_context(_QueuedState(pending=True)):
         await _respond(reply)
 
-    [failed] = replaced
-    assert failed.status == RunStatus.error
-    assert _notice_markers(failed.messages) == [True]
-    assert _notice_markers(_stored(reply).messages) == []
+    stored = _stored(reply)
+    assert is_recovered_run(stored) is native
+    assert _notice_markers(stored.messages) == ([True] if native else [])
+    if not native:
+        [failed] = replaced
+        assert failed.status is RunStatus.error
+        assert _notice_markers(failed.messages) == [True]
 
 
 @pytest.mark.asyncio
@@ -1612,7 +1655,7 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
 
     monkeypatch.setattr(ai, "run_agent", capturing)
 
-    await _stream(reply, participation=ParticipationGate(), skill_review_capture=SkillReviewCapture())
+    await _stream(reply, participation=ParticipationGate())
 
     hooks = captured["hooks"]
     assert [function.__qualname__.split(".")[0] for function in hooks.before_request] == [
@@ -1631,7 +1674,6 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
     assert [middleware.__name__ for middleware in hooks.tool_middleware] == ["middleware"]
     assert len(hooks.after_tool_batch) == 1
     assert len(hooks.on_resume_entry) == 1
-    assert hooks.on_loop_end is not None
     assert captured["request_template"].native_compaction is None
 
 
@@ -1869,16 +1911,21 @@ async def test_a_third_cut_off_response_fails_the_run(
         monkeypatch,
         [_cut_off(tool_call("touch", f"call_{index}", label="huge")) for index in range(3)],
     )
-    replaced = _runs_under_interrupted_records(monkeypatch, reply.storage)
-
     chunks = await _stream(reply)
 
     assert probe.calls == []
     assert len(reply.model.requests) == 3
-    assert streamed_text(chunks)
-    [failed] = replaced
-    assert failed.status is RunStatus.error
-    assert "output limit" in str(failed.error)
+    [failed] = [chunk for chunk in chunks if isinstance(chunk, FailedReply)]
+    assert isinstance(failed.error, ModelOutputLimitError)
+    assert "output limit" in failed.text
+    run = _stored(reply)
+    assert is_recovered_run(run)
+    assert [(message.tool_call_id, message.content) for message in run.messages if message.role == "tool"] == [
+        ("call_0", _CUT_OFF_TOOL_CALL_RESULT),
+        ("call_1", _CUT_OFF_TOOL_CALL_RESULT),
+        ("call_2", _CUT_OFF_TOOL_CALL_RESULT),
+    ]
+    assert run.messages[-1].content == FAILED_TURN_NOTE
 
 
 @pytest.mark.asyncio
@@ -1905,6 +1952,76 @@ async def test_a_safeguard_refusal_is_stored_and_reported_as_an_error(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("probe")
+async def test_zero_token_fallback_refusal_names_the_refusing_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An HTTP refusal before output belongs to the selected fallback, not the quota-blocked primary."""
+    quota = ProviderError("Quota exhausted", provider="OpenAI", code=QUOTA_EXHAUSTED, status_code=429)
+    reply = _reply(tmp_path, monkeypatch, [[_raising(quota)]])
+    reply.config.models["default"].display_name = "Primary model"
+    reply.model.identity = model_identity(reply.config.models["default"])
+    settings = ModelConfig(
+        provider="openai",
+        id="backup-id",
+        display_name="Backup model",
+        api="chat_completions",
+        api_key="test-key",
+    )
+    reply.config.models["backup"] = settings
+    adapter_root = tmp_path / "backup-wire"
+    adapter_root.mkdir()
+    backup = pipeline_provider(
+        openai_family_adapter(
+            settings.model_dump(exclude_none=True),
+            adapter_root,
+            lambda _: httpx.Response(400, json={"error": {"code": "content_policy_violation", "message": "Blocked"}}),
+        ),
+    )
+    primary = WrappedProvider(
+        reply.model,
+        partial(
+            fallback_stream,
+            model_name="default",
+            chain=(ChainModel("backup", None, lambda: backup, "refusal-test-backup"),),
+            cooldown_key="refusal-test-primary",
+        ),
+    )
+    install_model_providers(monkeypatch, {"default": primary})
+    replaced = _runs_under_interrupted_records(monkeypatch, reply.storage)
+
+    with tool_runtime_context(reply.runtime):
+        result = await ai_response(
+            _ctx(reply),
+            reply.runtime_paths,
+            reply.config,
+            sinks=TurnSinks(turn_recorder=reply.recorder),
+        )
+
+    assert "Backup model's safeguards blocked this request (content_policy_violation)" in result.text
+    assert "Primary model" not in result.text
+    published = result.run_metadata[AI_RUN_METADATA_KEY]
+    assert published["model"] == {
+        "config": "backup",
+        "display_name": "Backup model",
+        "fallback_from": "default",
+        "id": backup.identity.id,
+        "provider": backup.identity.provider,
+    }
+    [failed] = replaced
+    assert failed.status is RunStatus.error
+    assert (failed.model_name, failed.model, failed.model_provider) == (
+        "backup",
+        backup.identity.id,
+        backup.identity.provider,
+    )
+    assert failed.metrics is not None
+    assert not failed.metrics.reported
+    assert all(message.role != "assistant" for message in failed.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("probe")
 async def test_session_state_a_tool_changes_is_saved_with_the_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1917,25 +2034,6 @@ async def test_session_state_a_tool_changes_is_saved_with_the_run(
     session = reply.storage.load_session(SESSION_ID)
     assert session is not None
     assert session.session_state == {"remembered": "blue"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("probe")
-async def test_the_skill_review_capture_keeps_the_final_request(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A response that counts toward skill learning leaves its final request, ending in the model's answer."""
-    reply = _reply(tmp_path, monkeypatch, [calls(tool_call("touch", "call_1", label="a")), answer("Final answer.")])
-    capture = SkillReviewCapture()
-
-    await _stream(reply, skill_review_capture=capture)
-
-    assert capture.latest is not None
-    assert (capture.latest.run_id, capture.latest.model_name) == ("run-1", "default")
-    final = capture.latest.request.messages[-1]
-    assert (final.role, final.content) == ("assistant", "Final answer.")
-    assert {"remember", "touch"} <= {tool.name for tool in capture.latest.request.tools}
 
 
 def _runner(reply: _Reply) -> ResponseRunner:
@@ -2113,48 +2211,6 @@ async def test_the_runner_leaves_a_paused_run_as_the_loop_stored_it(
     assert row["metrics"]["input_tokens"] == 7
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [True, False])
-async def test_the_runner_records_the_failure_over_a_pause_with_no_approval_to_ask_for(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    probe: type[_ProbeToolkit],
-    streaming: bool,
-) -> None:
-    """Through ``ResponseRunner``, a pause nothing can resume fails the reply, and the failure lands over the ``PAUSED`` row.
-
-    The loop stores the pause; the lifecycle owner then records the failure over the row as its interrupted-turn
-    record, so it no longer waits for an approval that never comes. The reply says why, streamed or delivered whole.
-    """
-    reply = _reply(
-        tmp_path,
-        monkeypatch,
-        [calls(tool_call("touch", "call_1", label="outside"), metrics=usage(7, 1))],
-        tools=(EXTERNAL_PROBE_TOOL,),
-    )
-    runner = _runner(reply)
-    presence = MagicMock(spec=nio.PresenceGetResponse)
-    presence.presence = "online" if streaming else "offline"
-    presence.last_active_ago = 0
-    runner.deps.runtime.client.get_presence = AsyncMock(return_value=presence)
-
-    await runner.generate_response(_request())
-
-    content = runner.deps.runtime.client.room_send.await_args.kwargs["content"]
-    body = content.get("m.new_content", content)["body"]
-    assert body.startswith("⚠️ agent run ")
-    assert body.endswith(" paused on ['touch'] without an approval to ask for")
-    assert probe.calls == []
-    session = reply.storage.load_session(SESSION_ID)
-    assert session is not None
-    [record] = session.runs
-    assert record.status is RunStatus.completed
-    assert record.metadata is not None
-    assert record.metadata["mindroom_original_status"] == "error"
-    assert record.metadata["mindroom_replay_state"] == "interrupted"
-    assert not record.requirements
-
-
 def _call_mirror(seen: list[tuple[str, bool, str | None]]) -> list[object]:
     """Return before-call and after-call hooks that record whether each call's reply shows it, and its preview."""
 
@@ -2170,14 +2226,23 @@ def _call_mirror(seen: list[tuple[str, bool, str | None]]) -> list[object]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [True, False])
-@pytest.mark.parametrize("show_tool_calls", [True, False])
+@pytest.mark.parametrize(
+    ("streaming", "show_tool_calls", "source_kind"),
+    [
+        (True, True, "message"),
+        (True, False, "message"),
+        (False, True, "message"),
+        (False, False, "message"),
+        pytest.param(False, True, SILENT_SCHEDULE_SOURCE_KIND, id="collected-silent-schedule"),
+    ],
+)
 @pytest.mark.usefixtures("probe")
 async def test_the_runner_tells_a_call_s_hooks_what_its_reply_shows_of_the_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
     show_tool_calls: bool,
+    source_kind: str,
 ) -> None:
     """Through ``ResponseRunner``, a call's hooks read whether its reply shows it, and the preview its tool trace shows."""
     seen: list[tuple[str, bool, str | None]] = []
@@ -2186,7 +2251,7 @@ async def test_the_runner_tells_a_call_s_hooks_what_its_reply_shows_of_the_call(
     publish_hook_plugin(reply.config, reply.runtime_paths, "call-mirror", _call_mirror(seen))
     runner = _runner(reply)
 
-    await _respond_through_runner(runner, _request(), streaming=streaming)
+    await _respond_through_runner(runner, _request(source_kind=source_kind), streaming=streaming)
 
     content = runner.deps.runtime.client.room_send.await_args.kwargs["content"]
     trace = content.get("m.new_content", content).get("io.mindroom.tool_trace")
@@ -2197,32 +2262,15 @@ async def test_the_runner_tells_a_call_s_hooks_what_its_reply_shows_of_the_call(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("probe")
-async def test_the_runner_tells_a_silent_scheduled_task_s_calls_hooks_that_they_are_hidden(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A silent scheduled task shows no progress and may post no answer, so its calls read as hidden."""
-    seen: list[tuple[str, bool, str | None]] = []
-    reply = _reply(tmp_path, monkeypatch, [calls(tool_call("touch", "call-1", label="a")), answer("Touched.")])
-    publish_hook_plugin(reply.config, reply.runtime_paths, "call-mirror", _call_mirror(seen))
-
-    await _respond_through_runner(_runner(reply), _request(source_kind=SILENT_SCHEDULE_SOURCE_KIND), streaming=False)
-
-    assert seen == [("before", False, None), ("after", False, None)]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("show_tool_calls", "source_kind", "shown"),
-    [(True, "message", True), (False, "message", False), (True, SILENT_SCHEDULE_SOURCE_KIND, False)],
+    ("show_tool_calls", "source_kind"),
+    [(True, "message"), (False, "message"), (True, SILENT_SCHEDULE_SOURCE_KIND)],
 )
 async def test_the_runner_tells_a_team_reply_s_calls_hooks_whether_the_reply_shows_them(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     show_tool_calls: bool,
     source_kind: str,
-    shown: bool,
 ) -> None:
     """A member's call in a team's reply tells its hooks whether that reply shows it, as the turn's own calls do."""
     seen: list[tuple[str, bool, str | None]] = []
@@ -2252,8 +2300,8 @@ async def test_the_runner_tells_a_team_reply_s_calls_hooks_whether_the_reply_sho
             team_mode="coordinate",
         )
 
-    preview = "label=a" if shown else None
-    assert seen == [("before", shown, preview), ("after", shown, preview)]
+    preview = "label=a" if show_tool_calls else None
+    assert seen == [("before", show_tool_calls, preview), ("after", show_tool_calls, preview)]
 
 
 @pytest.mark.asyncio
@@ -2311,6 +2359,41 @@ async def test_the_next_reply_anchors_on_the_tools_job_starts_offer(
     stored = _stored(reply, "run-2").metadata or {}
     compaction = stored[AI_RUN_METADATA_KEY]["compaction"]
     assert 50_000 < compaction["request_tokens"] < 50_500
+
+
+@pytest.mark.asyncio
+async def test_goal_receipt_prices_the_predecessors_tier_after_a_model_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An uncapped goal receipt includes exact tiered spend from the predecessor model."""
+    switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
+    reply = _reply(tmp_path, monkeypatch, [calls(switch, metrics=usage(120_000, 0))], tools=("thread_model",))
+    with_current_room_member_access(reply.config)
+    reply.config.models["default"].pricing = ModelPricing(
+        input=2,
+        output=1,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=10, output=5)],
+    )
+    reply.model.identity = model_identity(reply.config.models["default"])
+    reply.config.models["large"] = ModelConfig(
+        provider="openai",
+        id="large-model",
+        pricing=ModelPricing(input=3, output=1),
+    )
+    large = ScriptedModel(
+        [calls(tool_call("complete_goal", "finish"), metrics=usage(10_000, 0)), answer("Done.")],
+        identity=model_identity(reply.config.models["large"]),
+    )
+    install_model_providers(monkeypatch, {"default": pipeline_provider(reply.model), "large": pipeline_provider(large)})
+
+    await _stream(reply, owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
+
+    _, final = large.requests
+    receipt = next(message.get_content_string() for message in final.messages if message.tool_call_id == "finish")
+    # No run cost cap: complete_goal obtains the full turn's spend from the live run record.
+    assert "Goal closed at " in receipt
+    assert receipt.endswith(", $1.23")  # $1.20 tiered input before the switch, then $0.03.
 
 
 @pytest.mark.asyncio

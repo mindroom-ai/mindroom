@@ -151,13 +151,14 @@ def acquire_shared_file_lock(lock_path: Path) -> TextIO:
     return lock_file
 
 
-def try_exclusive_file_lock(lock_path: Path) -> TextIO | None:
+def try_exclusive_file_lock(lock_path: Path, *, create: bool = True) -> TextIO | None:
     """Take an exclusive advisory lock without waiting; return the handle that holds it, or ``None`` when it is held.
 
     Like :func:`acquire_shared_file_lock`, for claims that outlive a block; the
     operating system withdraws the claim if the process dies.
+    With ``create=False``, a missing lock raises ``FileNotFoundError``.
     """
-    lock_file = _open_lock_file(lock_path)
+    lock_file = _open_lock_file(lock_path) if create else lock_path.open("r+", encoding="utf-8")
     try:
         if _try_lock_exclusive(lock_file.fileno()):
             return lock_file

@@ -28,8 +28,9 @@ from tests.api.conftest import (
     trusted_upstream_jwt_key,
 )
 from tests.api.test_oauth_api import _runtime_paths
-from tests.conftest import make_conversation_reader_mock, make_latest_thread_event_id_mock, make_matrix_client_mock
 from tests.runtime_fakes import bind_test_embedded_runtime, ready_runtime
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
+from tests.support.delivery import make_latest_thread_event_id_mock
 from tests.test_generated_agents import _personal
 
 if TYPE_CHECKING:

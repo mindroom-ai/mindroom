@@ -126,12 +126,15 @@ async def admitted_response_decision(
     gate: ResponseAdmissionGate,
     wait_for_admission_or_shutdown: Callable[[], Awaitable[bool]],
     *,
+    wait: bool = True,
     on_deferred: Callable[[], None] | None = None,
     on_refused: Callable[[], None] | None = None,
 ) -> AsyncIterator[None]:
     """Reserve replacement admission around one final authorization decision and its effects."""
     deferred = False
     while not gate.admit():
+        if not wait:
+            raise ResponseAdmissionRefusedError
         if not deferred and on_deferred is not None:
             on_deferred()
         deferred = True

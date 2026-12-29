@@ -4,16 +4,24 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Mapping  # noqa: TC003 - public tool call annotation
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime  # noqa: TC003 - public approval payload annotations are resolved at runtime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
+from mindroom.interactive_models import InteractivePrompt  # noqa: TC001 - resolve public hook annotations at runtime
 from mindroom.logging_config import get_logger
-from mindroom.requester_identity import mindroom_user_id
+from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.requester_identity import (
+    is_access_checked_requester_id,
+    is_historical_managed_entity_id,
+    is_managed_entity_id,
+    mindroom_user_id,
+)
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_protocols import SupportsClientConfigOrchestrator  # noqa: TC001
 from mindroom.tool_system.events import tool_args_chat_preview
@@ -24,10 +32,14 @@ from mindroom.turn_restrictions import restamp_derived_turn_restrictions
 from .registry import HookRegistry
 from .sender import send_hook_message
 from .state import (
+    build_hook_room_state_events_querier,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
+    build_hook_room_state_snapshot_querier,
+    chain_hook_room_state_events_queriers,
     chain_hook_room_state_putters,
     chain_hook_room_state_queriers,
+    chain_hook_room_state_snapshot_queriers,
 )
 from .types import (
     EVENT_CONTACT_BEFORE_SEND,
@@ -36,16 +48,19 @@ from .types import (
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
+    EVENT_TURN_AFTER_ANSWER,
+    EVENT_TURN_BEFORE_REQUEST,
     ApprovalOutcome,
     EnrichmentCachePolicy,
     EnrichmentItem,
+    RoomStateEvent,
     TurnOutcome,
     TurnRerunResult,
     format_hook_source,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
     from typing import Protocol
 
@@ -62,6 +77,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.provenance import OutboundProvenance
+    from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.runtime_protocols import OrchestratorRuntime
@@ -73,8 +89,10 @@ if TYPE_CHECKING:
     from .types import (
         BoundTurnRerunner,
         HookMatrixAdmin,
+        HookRoomStateEventsQuerier,
         HookRoomStatePutter,
         HookRoomStateQuerier,
+        HookRoomStateSnapshotQuerier,
         ModelSelectionSource,
         TurnAgentMode,
     )
@@ -92,12 +110,14 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "AfterAnswerContext",
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalDecidedContext",
     "ApprovalDecisionInfo",
     "ApprovalRequestInfo",
     "ApprovalRequestedContext",
+    "BeforeRequestContext",
     "BeforeResponseContext",
     "CallHookContext",
     "CancelledResponseContext",
@@ -116,6 +136,8 @@ __all__ = [
     "MessageEnvelope",
     "MessageReceivedContext",
     "ReactionReceivedContext",
+    "RequestMessage",
+    "RequestToolCall",
     "ResponseDraft",
     "ResponseResult",
     "RoomMemberJoinedContext",
@@ -161,6 +183,8 @@ class HookBindings:
     room_state_putter: HookRoomStatePutter | None = None
     agent_message_snapshot_reader: HookAgentMessageSnapshotReader | None = None
     runtime_started_at: float | None = None
+    room_state_events_querier: HookRoomStateEventsQuerier | None = field(default=None, kw_only=True)
+    room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = field(default=None, kw_only=True)
 
     def context_kwargs(
         self,
@@ -181,6 +205,8 @@ class HookBindings:
             "agent_message_snapshot_reader": self.agent_message_snapshot_reader,
             "matrix_admin": self.matrix_admin,
             "room_state_querier": self.room_state_querier,
+            "room_state_events_querier": self.room_state_events_querier,
+            "room_state_snapshot_querier": self.room_state_snapshot_querier,
             "room_state_putter": self.room_state_putter,
             "_hook_registry_state": self.registry_state,
         }
@@ -272,6 +298,18 @@ class HookContextSupport:
             return steward
         return chain_hook_room_state_queriers(client, steward)
 
+    def _room_state_events_querier(self) -> HookRoomStateEventsQuerier:
+        """Read state events as this bot first, then as the room's steward if needed."""
+        client = self.runtime.client
+        steward = _steward_state_events_querier(self.runtime.orchestrator)
+        return steward if client is None else chain_hook_room_state_events_queriers(client, steward)
+
+    def _room_state_snapshot_querier(self) -> HookRoomStateSnapshotQuerier:
+        """Read a state snapshot as this bot first, then as the room's steward if needed."""
+        client = self.runtime.client
+        steward = _steward_state_snapshot_querier(self.runtime.orchestrator)
+        return steward if client is None else chain_hook_room_state_snapshot_queriers(client, steward)
+
     def _room_state_putter(self) -> HookRoomStatePutter:
         """Return the room-state putter bound into hook contexts: this bot's own client, else the room's steward."""
         client = self.runtime.client
@@ -300,6 +338,8 @@ class HookContextSupport:
             message_sender=self._message_sender(),
             matrix_admin=self.matrix_admin(),
             room_state_querier=self._room_state_querier(),
+            room_state_events_querier=self._room_state_events_querier(),
+            room_state_snapshot_querier=self._room_state_snapshot_querier(),
             room_state_putter=self._room_state_putter(),
             agent_message_snapshot_reader=self._agent_message_snapshot,
             runtime_started_at=self.runtime.runtime_started_at,
@@ -351,6 +391,22 @@ def _steward_state_querier(orchestrator: OrchestratorRuntime) -> HookRoomStateQu
     return _as_room_bot(orchestrator.room_steward, lambda _bot, client: build_hook_room_state_querier(client), None)
 
 
+def _steward_state_events_querier(orchestrator: OrchestratorRuntime) -> HookRoomStateEventsQuerier:
+    return _as_room_bot(
+        orchestrator.room_steward,
+        lambda _bot, client: build_hook_room_state_events_querier(client),
+        None,
+    )
+
+
+def _steward_state_snapshot_querier(orchestrator: OrchestratorRuntime) -> HookRoomStateSnapshotQuerier:
+    return _as_room_bot(
+        orchestrator.room_steward,
+        lambda _bot, client: build_hook_room_state_snapshot_querier(client),
+        None,
+    )
+
+
 def _steward_state_putter(orchestrator: OrchestratorRuntime) -> HookRoomStatePutter:
     return _as_room_bot(orchestrator.room_steward, lambda _bot, client: build_hook_room_state_putter(client), False)
 
@@ -370,6 +426,8 @@ def service_hook_bindings(orchestrator: OrchestratorRuntime, registry_state: Hoo
         message_sender=_room_poster_sender(orchestrator),
         matrix_admin=_owner_matrix_admin(orchestrator),
         room_state_querier=_steward_state_querier(orchestrator),
+        room_state_events_querier=_steward_state_events_querier(orchestrator),
+        room_state_snapshot_querier=_steward_state_snapshot_querier(orchestrator),
         room_state_putter=_steward_state_putter(orchestrator),
         runtime_started_at=min(started, default=time.time()),
     )
@@ -447,6 +505,8 @@ class ResponseResult:
     delivery_kind: str
     response_kind: str
     envelope: MessageEnvelope
+    interactive_prompt: InteractivePrompt | None = field(default=None, kw_only=True)
+    revision_event_id: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(slots=True)
@@ -475,6 +535,8 @@ class HookContext:
     # The agent turn this hook runs in, and in a delegated child's turn the turn that delegated it; None outside a turn.
     turn_id: str | None = field(default=None, kw_only=True)
     parent_turn_id: str | None = field(default=None, kw_only=True)
+    room_state_events_querier: HookRoomStateEventsQuerier | None = field(default=None, kw_only=True)
+    room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = field(default=None, kw_only=True)
 
     def is_active(self) -> bool:
         """Return whether this hook still belongs to the live registry snapshot."""
@@ -499,6 +561,7 @@ class HookContext:
         trigger_dispatch: bool = False,
         mentions: list[str] | None = None,
         wake_mentioned: bool = True,
+        requester_id: str | None = None,
     ) -> str | None:
         """Send a Matrix message from a hook and return the event ID when available.
 
@@ -517,6 +580,7 @@ class HookContext:
         False keeps every agent it mentions from being activated by that
         mention.
         """
+        effective_requester_id = _requester_id_for_hook_send(self, requester_id)
         if self.message_sender is None:
             self.logger.warning("send_message called but no sender registered")
             return None
@@ -524,9 +588,17 @@ class HookContext:
         envelope = message_envelope_for_hook_context(self)
         if envelope is not None and envelope.origin.restrictions.is_restricted:
             restamp_derived_turn_restrictions(resolved_extra_content, envelope.origin.restrictions)
-        requester_id = _requester_id_for_hook_send(self, trigger_dispatch=trigger_dispatch)
-        if requester_id:
-            resolved_extra_content.setdefault(ORIGINAL_SENDER_KEY, requester_id)
+        if effective_requester_id is None and trigger_dispatch:
+            effective_requester_id = mindroom_user_id(self.config, self.runtime_paths)
+        # A Matrix edit's replacement content becomes the visible message after applying the edit.
+        layers = [resolved_extra_content]
+        if isinstance(replacement := resolved_extra_content.get("m.new_content"), Mapping):
+            resolved_extra_content["m.new_content"] = inner = dict(replacement)
+            layers.append(inner)
+        for layer in layers:
+            layer.pop(ORIGINAL_SENDER_KEY, None)
+            if effective_requester_id:
+                layer[ORIGINAL_SENDER_KEY] = effective_requester_id
         resolved_extra_content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = _message_received_depth_for_hook_send(self)
         return await self.message_sender(
             room_id,
@@ -550,6 +622,23 @@ class HookContext:
             self.logger.warning("No room state querier available")
             return None
         return await self.room_state_querier(room_id, event_type, state_key)
+
+    async def query_room_state_events(self, room_id: str, event_type: str) -> dict[str, RoomStateEvent] | None:
+        """Read the current state events of this type by state key, including their Matrix senders."""
+        if self.room_state_events_querier is None:
+            self.logger.warning("No room state events querier available")
+            return None
+        return await self.room_state_events_querier(room_id, event_type)
+
+    async def query_room_state_snapshot(
+        self,
+        room_id: str,
+        event_types: Sequence[str],
+    ) -> dict[str, dict[str, RoomStateEvent]] | None:
+        """Read current events grouped by type and state key from one complete room-state response."""
+        if self.room_state_snapshot_querier is None:
+            return None
+        return await self.room_state_snapshot_querier(room_id, tuple(event_types))
 
     async def get_latest_agent_message_snapshot(
         self,
@@ -630,7 +719,7 @@ class SystemEnrichContext(HookContext):
         *,
         cache_policy: EnrichmentCachePolicy = "volatile",
     ) -> None:
-        """Append one system-prompt enrichment item."""
+        """Append one instruction to this turn."""
         self._items.append(EnrichmentItem(key=key, text=text, cache_policy=cache_policy))
 
 
@@ -639,6 +728,7 @@ class BeforeResponseContext(HookContext):
     """Context for message:before_response hooks."""
 
     draft: ResponseDraft
+    memory_exposures: tuple[MemoryExposure, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(slots=True)
@@ -646,6 +736,7 @@ class FinalResponseTransformContext(HookContext):
     """Context for message:final_response_transform hooks."""
 
     draft: FinalResponseDraft
+    memory_exposures: tuple[MemoryExposure, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(slots=True)
@@ -654,6 +745,7 @@ class AfterResponseContext(HookContext):
 
     result: ResponseResult
     run: RunTelemetry | None = field(default=None, kw_only=True)
+    memory_exposures: tuple[MemoryExposure, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -857,6 +949,7 @@ class ScheduleFiredContext(HookContext):
         trigger_dispatch: bool = False,
         mentions: list[str] | None = None,
         wake_mentioned: bool = True,
+        requester_id: str | None = None,
     ) -> str | None:
         """Send a Matrix message from a schedule hook and return the event ID when available."""
         # Named base call: zero-argument super() breaks in slots dataclasses.
@@ -869,6 +962,7 @@ class ScheduleFiredContext(HookContext):
             trigger_dispatch=trigger_dispatch,
             mentions=mentions,
             wake_mentioned=wake_mentioned,
+            requester_id=requester_id,
         )
 
 
@@ -958,6 +1052,75 @@ class CustomEventContext(HookContext):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class RequestToolCall:
+    """A tool call in a model request, with arguments as JSON text."""
+
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RequestMessage:
+    """An immutable view of a request message, or a new message for a request rewrite."""
+
+    role: Literal["system", "user", "assistant", "tool"]
+    text: str = ""
+    id: str = field(default_factory=lambda: str(uuid4()))
+    tool_calls: tuple[RequestToolCall, ...] = ()
+    tool_call_id: str | None = None
+    tool_name: str | None = None
+    has_media: bool = False
+    is_context: bool = False
+
+
+@dataclass(slots=True, kw_only=True)
+class _LoopHookContext(HookContext):
+    agent_name: str
+    room_id: str | None
+    thread_id: str | None
+    requester_id: str | None
+    session_id: str | None
+    messages: tuple[RequestMessage, ...]
+    message_received_depth: int = 0
+
+
+@dataclass(slots=True, kw_only=True)
+class BeforeRequestContext(_LoopHookContext):
+    """The input of one model request, before a plugin chooses what to send."""
+
+    event_name: str = EVENT_TURN_BEFORE_REQUEST
+    model_name: str
+    token_limit: int | None
+    _count_tokens: Callable[[Sequence[RequestMessage]], Awaitable[int]] = field(repr=False)
+
+    async def count_tokens(self, messages: Sequence[RequestMessage] | None = None) -> int:
+        """Estimate the size of the request with these messages and the offered tools."""
+        return await self._count_tokens(self.messages if messages is None else messages)
+
+
+@dataclass(slots=True, kw_only=True)
+class AfterAnswerContext(_LoopHookContext):
+    """An accepted text answer and the decision whether to request more work."""
+
+    event_name: str = EVENT_TURN_AFTER_ANSWER
+    answer: str
+    continuations: int
+    _decision: str | Literal[False] | None = field(default=None, init=False, repr=False)
+
+    def continue_with(self, text: str) -> None:
+        """Continue the reply with an instruction to the model."""
+        if not isinstance(text, str) or not text.strip():
+            msg = "A continuation needs non-empty text"
+            raise ValueError(msg)
+        self._decision = text
+
+    def stop(self) -> None:
+        """End the reply here unless newer input is waiting."""
+        self._decision = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ToolBatchCall:
     """An admitted tool call at its original batch index, with a detached snapshot of its arguments."""
 
@@ -1027,6 +1190,7 @@ class ToolBeforeCallContext(HookContext):
             return None
         return tool_args_chat_preview(
             self.arguments,
+            tool_name=self.tool_name,
             preview_limits=self.config.defaults.tool_trace_preview.to_limits(),
         )
 
@@ -1062,6 +1226,7 @@ class ToolAfterCallContext(HookContext):
             return None
         return tool_args_chat_preview(
             self.arguments,
+            tool_name=self.tool_name,
             preview_limits=self.config.defaults.tool_trace_preview.to_limits(),
         )
 
@@ -1175,9 +1340,10 @@ class ContactBeforeSendContext(HookContext):
         self.feedback = reason
 
 
-# The contexts of hooks that run during one of an agent's tool calls, which name its agent, room, and requester.
+# Contexts that carry their agent, room, and requester outside a message envelope.
 CallHookContext = (
-    ToolBeforeBatchContext
+    _LoopHookContext
+    | ToolBeforeBatchContext
     | ToolBeforeCallContext
     | ToolAfterCallContext
     | ToolResultTransformContext
@@ -1192,24 +1358,45 @@ def _check_env_name(name: str) -> None:
         raise ValueError(msg)
 
 
-def _requester_id_for_hook_send(context: HookContext, *, trigger_dispatch: bool) -> str | None:
-    """Return the requester identity to preserve on hook-originated sends."""
+def _intrinsic_hook_requester_id(context: HookContext) -> str | None:
+    """Read the requester carried by the hook's triggering event, if any."""
     envelope = message_envelope_for_hook_context(context)
     if envelope is not None:
-        requester_id = envelope.requester_id
-    elif isinstance(context, ScheduleFiredContext):
-        requester_id = context.created_by
-    elif isinstance(context, ReactionReceivedContext | CustomEventContext):
-        requester_id = context.sender_id
-    elif isinstance(context, CallHookContext):
-        requester_id = context.requester_id
-    else:
-        requester_id = None
-    if requester_id is not None:
-        return requester_id
-    if trigger_dispatch:
-        return mindroom_user_id(context.config, context.runtime_paths)
-    return None
+        return envelope.requester_id
+    if isinstance(context, ScheduleFiredContext):
+        return context.created_by
+    if isinstance(context, ReactionReceivedContext | CustomEventContext):
+        return context.sender_id
+    if isinstance(context, CallHookContext | CompactionHookContext):
+        return context.requester_id
+    if isinstance(context, ApprovalRequestedContext):
+        return context.approval.requester_id
+    return context.decision.decided_by if isinstance(context, ApprovalDecidedContext) else None
+
+
+def _requester_id_for_hook_send(context: HookContext, requester_id: str | None) -> str | None:
+    """Preserve the intrinsic requester or validate an explicit requester on a context without one."""
+    context_requester = _intrinsic_hook_requester_id(context)
+    if context_requester is not None:
+        if requester_id is not None and requester_id != context_requester:
+            msg = "Cannot override hook context requester_id"
+            raise ValueError(msg)
+        return context_requester
+    if requester_id is None:
+        return None
+    parsed = try_parse_historical_matrix_user_id(requester_id) if isinstance(requester_id, str) else None
+    if parsed is None or parsed.startswith("@:"):
+        msg = "Hook requester_id must be a valid Matrix user ID with a nonempty localpart"
+        raise ValueError(msg)
+    if (
+        not is_access_checked_requester_id(parsed, context.config, context.runtime_paths)
+        or is_managed_entity_id(parsed, context.config, context.runtime_paths)
+        or is_historical_managed_entity_id(parsed, context.config, context.runtime_paths)
+        or parsed == mindroom_user_id(context.config, context.runtime_paths)
+    ):
+        msg = "Hook requester_id must identify a human or configured bot account, not a managed MindRoom account"
+        raise ValueError(msg)
+    return parsed
 
 
 def _message_received_depth_for_hook_send(context: HookContext) -> int:

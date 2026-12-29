@@ -15,7 +15,7 @@ import pytest
 
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.execution_preparation import _prepared_history_with_scheduled_limit
+from mindroom.execution_preparation import prepared_history_with_scheduled_limit
 from mindroom.history.replay import (
     estimate_prompt_visible_history_tokens,
     plan_replay_that_fits,
@@ -38,10 +38,10 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import _completed_team_run, _team_session, replay_settings, seed_summary
 from tests.session_storage.layout_4 import upgrade_from_layout_4
+from tests.support.sessions import seed_session
 from tests.team_turn_helpers import (
     EVENT_ID,
     SESSION_ID,
@@ -165,11 +165,11 @@ def test_scheduled_history_limits_keep_or_drop_the_summary() -> None:
         native_history=None,
     )
 
-    assert _prepared_history_with_scheduled_limit(summary_only, 3) == replace(
+    assert prepared_history_with_scheduled_limit(summary_only, 3) == replace(
         summary_only,
         allow_tool_output_pruning=False,
     )
-    no_history = _prepared_history_with_scheduled_limit(summary_only, 0).replay_plan
+    no_history = prepared_history_with_scheduled_limit(summary_only, 0).replay_plan
     assert no_history is not None
     assert no_history.add_history_to_context is False
 

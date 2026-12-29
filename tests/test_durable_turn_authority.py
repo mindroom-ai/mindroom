@@ -56,15 +56,15 @@ from mindroom.workflow_runs.models import WorkflowRun
 from mindroom.workflow_runs.store import WorkflowRunStore
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
-    make_latest_thread_event_id_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.delivery import make_latest_thread_event_id_mock
 from tests.tool_job_helpers import saved_jobs, start_job, tool_job_runtime
 
 if TYPE_CHECKING:
@@ -176,6 +176,9 @@ async def test_tool_job_authority(tmp_path: Path, context: ToolRuntimeContext) -
         wildcard_only = TurnRestrictions(frozenset({ALL_CAPABILITIES}))
         with tool_runtime_context(replace(context, turn_restrictions=wildcard_only)):
             assert job_visible_to_current_follow_up(job)
+            assert not job_visible_to_current_follow_up(denied_job)
+        with tool_runtime_context(replace(context, turn_restrictions=replace(wildcard_only, no_tools=True))):
+            assert job_visible_to_current_follow_up(job)
             assert job_visible_to_current_follow_up(denied_job)
     finally:
         await runtime.shutdown()
@@ -245,6 +248,18 @@ def test_rehydration_cannot_infer_owner(context: ToolRuntimeContext, field: str,
     """A missing requester must never become the transport bot's full-power identity."""
     with pytest.raises(ValueError, match="requires a room, session, and requester"):
         _support(context).context_for_identity(replace(context.execution_identity, **{field: value}))
+
+
+def test_background_gateway_keeps_the_normal_worker_in_a_thread(context: ToolRuntimeContext) -> None:
+    """Rebuilding a script's Matrix owner does not move calls to a reply's worker."""
+    context.config.agents[context.agent_name].thread_workers = True
+    paths = replace(context.runtime_paths, process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
+    context = replace(context, runtime_paths=paths)
+    rebuilt = _support(context).context_for_identity(context.execution_identity)
+    assert rebuilt is not None
+    assert rebuilt.execution_identity == context.execution_identity
+    assert context.worker_target().thread_worker_key is not None
+    assert rebuilt.worker_target().thread_worker_key is None
 
 
 def _workflow(context: ToolRuntimeContext, restrictions: TurnRestrictions) -> WorkflowRun:
@@ -390,7 +405,8 @@ def test_tool_runtime_context_field_classification() -> None:
         ),  # source journal and run/approval records
         "turn_local": (
             "active_model_name attachment_ids runtime_attachment_ids runtime_media_attachments "
-            "tool_function_filter tool_output_paths tool_calls_shown _matrix_reply_available _resolved_thread_ids"
+            "tool_function_filter tool_output_paths tool_calls_shown _resumed_team_reply _matrix_reply_available "
+            "_resolved_thread_ids _memory_exposures _memory_exposure_turn_id _background_worker"
         ),
     }
     classification = {name: kind for kind, names in by_kind.items() for name in names.split()}

@@ -13,8 +13,8 @@ import pytest
 from mindroom.knowledge import registry, utils
 from mindroom.knowledge.collection_lifetime import collection_lifetime_lock
 from mindroom.knowledge.vector_store import KnowledgeCollection
-from tests.conftest import runtime_paths_for
 from tests.knowledge_test_support import _config, publish, seed_collection
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable

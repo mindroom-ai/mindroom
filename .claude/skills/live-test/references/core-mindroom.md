@@ -134,7 +134,7 @@ For a real-model exploratory pass using an existing Codex login, replace the mod
 models:
   default:
     provider: codex
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
 ```
 
 This route uses the existing login; do not add a Codex token to the run's `.env`.
@@ -320,7 +320,9 @@ If `matty threads` looks empty or flaky, use `matty messages --format json` to d
 - Replies stream only while the requester's Matrix presence is online; check the `Streaming decision ... is_online=` log line.
   A raw-API tester stays offline unless something keeps calling `/sync?set_presence=online`, so run a small keepalive loop for streaming scenarios and set presence `offline` to test the non-streaming path.
 - Stop is a `🛑` reaction on the agent reply.
-  Approve is a `✅` reaction on the router's `🔒 Approval required` card; deny is a text reply whose `m.in_reply_to` is the card (with `is_falling_back` false in a thread).
+  React with `✅` to approve the agent's `🔒 … wants to run …` notice or `❌` to deny it.
+  To deny with a reason, send a text reply whose `m.in_reply_to` targets the card (with `is_falling_back` false in a thread).
+  In Element X, a reply only denies from inside the thread view, so use `❌` to deny reliably.
 - When a follow-up should go to another agent, put that agent in `m.mentions`; the body text alone does not route it.
 - Sync tools such as `sleep` run in threads that cannot be preempted: a cancelled job stays `cancel_requested` until the call returns, and the process lingers on SIGTERM until it does.
 - Stop backends by exact PID, and wait for the old process to exit before restarting it; otherwise the new backend stops with "Another MindRoom is already running with the storage at …" while the old one keeps serving.
@@ -333,7 +335,8 @@ If `matty threads` looks empty or flaky, use `matty messages --format json` to d
 The scripts in `scripts/` run from the repo root as `uv run python .claude/skills/live-test/scripts/<name>.py`; `--help` shows their options.
 
 - `approval_cards.py list|wait|approve "$room_id"` lists a room's tool-approval cards with their current status, waits for a pending one, or approves one with `✅`, as the account whose token is in `LIVE_TEST_ACCESS_TOKEN`; only the card's approver can approve it.
-  A card is an `io.mindroom.tool_approval` event from the router, not an `m.room.message`, with `tool_name`, `arguments`, `agent_name`, `approver_user_id`, `thread_id`, and `status: pending`; each status change is an `m.replace` edit of the same type whose `m.new_content.status` is `approved`, `denied`, or `expired`.
+  A new card is an `m.room.message` with `msgtype: m.notice`, `io.mindroom.tool_approval: true`, readable plain text and HTML, and card fields such as `tool_name`, `arguments`, `agent_name`, `approver_user_id`, `thread_id`, and `status` at the top level.
+  A status change is an `m.replace` edit with those fields and the marker in `m.new_content`; legacy cards and their edits retain the `io.mindroom.tool_approval` event type.
 - `llm_requests.py` summarizes the request log that `debug.log_llm_requests: true` writes: each request's time, agent, room, thread, requester, and offered tools, with `--grep` and `--show` to search the bodies.
 - `wait_for.py` polls a URL, or a log regex after a byte offset, instead of a guessed `sleep`; anchor `--fail-regex` on the level, such as `\[error`, because a bare `invalid` also matches `agent_reply_memberships_invalidated`.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 from typing import TYPE_CHECKING
@@ -10,19 +11,16 @@ from mindroom.monty_runtime import drive_monty, resolve_monty_binary
 from mindroom.reactive_triggers.script_check import (
     MAX_SCRIPT_CHECK_RESULT_BYTES,
     MAX_SCRIPT_CHECK_STATE_BYTES,
-    SCRIPT_CHECK_AGENT_ERROR,
-    SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR,
     SCRIPT_CHECK_STATE_PRELUDE,
     check_script_check_access,
     parse_script_check_tool_target,
     validate_script_check_source,
 )
+from mindroom.reactive_triggers.script_check_health import SCRIPT_CHECK_AGENT_ERROR, SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR
+from mindroom.script_runs.broker import script_check_receipt_error_code
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
-from mindroom.script_runs.manager import script_execution_uses_worker
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from mindroom.script_sdk import json_wire_arguments
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import worker_backend_kind
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -47,6 +45,8 @@ type _ToolCall = Callable[[str, ScriptToolGrant, dict[str, object]], Awaitable[o
 _TOOL_REQUEST_ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"))
 _MONTY_INSTALL_HINT = "Install the MindRoom python-sandbox extra to use Monty script checks."
 _BINDINGS = """\
+import json
+
 state = _CheckState(_initial_state)
 
 def tool(*args, **kwargs):
@@ -67,6 +67,10 @@ _encoded_state = _encode_json(state.snapshot(), "state", _MAX_STATE_BYTES)
 
 class MontyScriptCheckError(ValueError):
     """A Monty check failed without a usable result."""
+
+    def __init__(self, message: str, *, tool_error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.tool_error_code = tool_error_code
 
 
 class MontyScriptCheckUnavailableError(MontyScriptCheckError):
@@ -169,25 +173,54 @@ async def _probe_monty_script_check_source(source: str, *, timeout_seconds: int)
         raise MontyScriptCheckError(msg) from exc
 
 
+async def _prefer_worker_in_auto(source: str, *, timeout_seconds: int) -> bool:
+    tree = ast.parse(source)
+    state_loads: set[ast.Name] = set()
+    supported_state_uses: set[ast.expr] = set()
+    nested_imports: list[str] = []
+    module_statements = set(tree.body)
+    for node in ast.walk(tree):
+        match node:
+            case ast.Name(id="state", ctx=ast.Load()):
+                state_loads.add(node)
+            case ast.Attribute(value=value) | ast.Subscript(value=value):
+                supported_state_uses.add(value)
+            case ast.Compare(ops=ops, comparators=comparators):
+                supported_state_uses.update(
+                    right for op, right in zip(ops, comparators, strict=True) if isinstance(op, (ast.In, ast.NotIn))
+                )
+            case ast.Import() | ast.ImportFrom() if node not in module_statements:
+                nested_imports.append(ast.unparse(node))
+    if state_loads - supported_state_uses:
+        return True
+    if nested_imports:
+        # Probe imports separately so their bindings do not change module loading.
+        try:
+            await _probe_monty_script_check_source("\n".join(nested_imports), timeout_seconds=timeout_seconds)
+        except MontyScriptCheckError:
+            return True
+    return False
+
+
 async def resolve_script_check_source(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_name: str,
     read_source: Callable[[], Awaitable[bytes]],
 ) -> tuple[str, str, ScriptCheckRuntime]:
-    """Resolve and validate authoring source, preserving a dedicated worker by default."""
+    """Resolve and validate authoring source, trying Monty first in auto mode."""
     policy = config.triggers
     selected = policy.script_check_runtime
-    try:
-        use_monty = selected != "worker"
-        if selected == "auto" and worker_backend_kind(runtime_paths).dedicated:
-            use_monty = not script_execution_uses_worker(runtime_paths, worker_backend_configured=True)
-    except WorkerBackendError as exc:
-        raise ValueError(str(exc)) from exc
-    if not use_monty and (failure := check_script_check_access(config, runtime_paths, agent_name)):
+    if selected == "worker" and (failure := check_script_check_access(config, runtime_paths, agent_name)):
         raise ValueError(failure.message)
     source, digest = validate_script_check_source(await read_source())
-    if not use_monty:
+    if selected == "worker":
+        return source, digest, "worker"
+    if (
+        selected == "auto"
+        and check_script_check_access(config, runtime_paths, agent_name) is None
+        and await _prefer_worker_in_auto(source, timeout_seconds=policy.script_check_timeout_seconds)
+    ):
         return source, digest, "worker"
     try:
         await _probe_monty_script_check_source(source, timeout_seconds=policy.script_check_timeout_seconds)
@@ -221,8 +254,12 @@ async def run_monty_script_check(
     broker: ScriptToolBroker,
 ) -> dict[str, object]:
     """Run one check and await its tools through the existing broker."""
+    # Monty transports builtin exceptions by type and message; keep receipt classification on the host.
+    last_tool_error: tuple[str, str] | None = None
 
     async def call(call_id: str, grant: ScriptToolGrant, arguments: dict[str, object]) -> object:
+        nonlocal last_tool_error
+        last_tool_error = None
         request = {
             "run_id": run.run_id,
             "call_id": call_id,
@@ -242,9 +279,19 @@ async def run_monty_script_check(
         if receipt.state is ScriptCallState.COMPLETED:
             return receipt.result
         detail = receipt.error.get("message") if isinstance(receipt.error, dict) else receipt.error
-        raise RuntimeError(str(detail or "Script check tool call failed."))
+        message = str(detail or "Script check tool call failed.")
+        if error_code := script_check_receipt_error_code(receipt):
+            last_tool_error = (message, error_code)
+        raise RuntimeError(message)
 
-    output = await _run_monty(source, initial_state, timeout_seconds=run.max_runtime_seconds, call=call)
+    try:
+        output = await _run_monty(source, initial_state, timeout_seconds=run.max_runtime_seconds, call=call)
+    except MontyScriptCheckError as exc:
+        if last_tool_error is not None:
+            message, error_code = last_tool_error
+            if str(exc) == f"RuntimeError: {message}":
+                raise MontyScriptCheckError(message, tool_error_code=error_code) from None
+        raise
     assert isinstance(output, dict)
     return {
         "result": _decode_guest_json(output["result"], label="result", limit=MAX_SCRIPT_CHECK_RESULT_BYTES),

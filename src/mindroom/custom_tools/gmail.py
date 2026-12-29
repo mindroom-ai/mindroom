@@ -32,7 +32,7 @@ from mindroom.file_access import resolve_agent_file
 from mindroom.logging_config import get_logger
 from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE, google_oauth_provider
 from mindroom.tool_system.tool_function import ToolGate
-from mindroom.tools.native_helpers import restrict_actions
+from mindroom.tools.native_helpers import require_non_empty, restrict_actions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
@@ -786,13 +786,13 @@ class GmailTools(GoogleApiToolkit):
                 result["attachments"] = attachments
         return result
 
-    def _resolve_label_ids(self, service: Any, label_names: list[str]) -> list[str]:  # noqa: ANN401
+    def _label_id(self, service: Any, label_name: str) -> str | None:  # noqa: ANN401
+        """Return the ID of a label by its name in any case, asking Gmail only when the labels aren't cached."""
         label_cache = self._label_cache
         if label_cache is None:
-            labels = service.users().labels().list(userId="me").execute().get("labels", [])
-            label_cache = {label["name"].lower(): label["id"] for label in labels}
+            label_cache = {label["name"].lower(): label["id"] for label in self._labels(service)}
             self._label_cache = label_cache
-        return [label_cache.get(name.lower(), name) for name in label_names]
+        return label_cache.get(label_name.lower())
 
     def _download_attachment_file(
         self,
@@ -1020,7 +1020,7 @@ class GmailTools(GoogleApiToolkit):
     def _list_custom_labels(self) -> str:
         try:
             service = self._google_api_service()
-            labels = service.users().labels().list(userId="me").execute().get("labels", [])
+            labels = self._labels(service)
         except Exception as exc:
             return self._text_error("gmail_list_labels", "Error fetching labels", exc)
 
@@ -1039,9 +1039,7 @@ class GmailTools(GoogleApiToolkit):
             if not messages:
                 return f"No emails found matching: '{query}'"
 
-            self._resolve_label_ids(service, [label_name])
-            assert self._label_cache is not None
-            label_id = self._label_cache.get(label_name.lower())
+            label_id = self._label_id(service, label_name)
             if not label_id:
                 label_id = self._create_label(service, label_name)
 
@@ -1154,9 +1152,7 @@ class GmailTools(GoogleApiToolkit):
     def _remove_label(self, query: str, label_name: str, count: int) -> str:
         try:
             service = self._google_api_service()
-            self._resolve_label_ids(service, [label_name])
-            assert self._label_cache is not None
-            label_id = self._label_cache.get(label_name.lower())
+            label_id = self._label_id(service, label_name)
             if not label_id:
                 return f"Label '{label_name}' not found."
 
@@ -1188,7 +1184,7 @@ class GmailTools(GoogleApiToolkit):
             )
         try:
             service = self._google_api_service()
-            labels = service.users().labels().list(userId="me").execute().get("labels", [])
+            labels = self._labels(service)
             target = next((label for label in labels if label["name"].lower() == label_name.lower()), None)
             if not target:
                 return f"Label '{label_name}' not found."
@@ -1389,6 +1385,11 @@ class GmailTools(GoogleApiToolkit):
                 error_verb="sending email",
             )
         if action == "reply":
+            try:
+                thread_id = require_non_empty(thread_id, "thread_id")
+                message_id = require_non_empty(message_id, "message_id")
+            except ValueError as exc:
+                return json.dumps({"error": str(exc)})
             if bcc and bcc.strip():
                 return json.dumps(
                     {
@@ -1404,8 +1405,8 @@ class GmailTools(GoogleApiToolkit):
                 body=body,
                 cc=cc,
                 attachments=attachments,
-                thread_id=thread_id or "",
-                message_id=message_id or "",
+                thread_id=thread_id,
+                message_id=message_id,
                 is_reply=True,
                 error_verb="sending reply",
             )

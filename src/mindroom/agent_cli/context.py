@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -23,6 +23,26 @@ def _prompt_lines(parts: Sequence[str]) -> str:
     return "\n".join(line for part in parts if (line := part.strip()))
 
 
+def _skill_index(names: Sequence[str]) -> str:
+    prefix = "Skills: "
+    read_hint = "; read one with `mindroom-agent context read skill:<name>`."
+    displayed = [f"`{name}`" for name in names]
+    full_index = prefix + ", ".join(displayed) + read_hint
+    if len(full_index) <= 2000:
+        return full_index
+    length = len(prefix) + len(read_hint)
+    best = 0
+    for count, name in enumerate(displayed, start=1):
+        length += len(name) + (2 if count > 1 else 0)
+        more = f"... (+{len(names) - count} more; use `mindroom-agent context list`)"
+        if length + 2 + len(more) <= 2000:
+            best = count
+        elif length >= 2000:
+            break
+    more = f"... (+{len(names) - best} more; use `mindroom-agent context list`)"
+    return prefix + ", ".join([*displayed[:best], more]) + read_hint
+
+
 def minimal_system_message(
     *,
     agent_name: str,
@@ -34,14 +54,14 @@ def minimal_system_message(
     skill_names: Sequence[str] = (),
     memory_root: Path | None = None,
     runtime_context: str = "",
-    named_workers: bool = False,
+    named_worker_mode: Literal["workspace", "scratch"] | None = None,
     sandbox_note: str | None = None,
     subagent_context: str = "",
 ) -> str:
     """Identify the same agent's workspace, memory, and discoverable CLI tools.
 
-    An authored subagent's ``identity`` replaces the agent's own identity line. ``named_workers`` says the agent's
-    shell commands may run in workers it names, which Bash reaches only through the CLI. When ``sandbox_note`` is
+    An authored subagent's ``identity`` replaces the agent's own identity line. ``named_worker_mode`` describes the
+    workers the agent can name, which Bash reaches only through the CLI. When ``sandbox_note`` is
     set, only the identity (or neutral sandbox role) and ``sandbox_note`` are rendered.
     """
     if identity is None and subagent_context:
@@ -65,23 +85,22 @@ def minimal_system_message(
             files = f"{len(context_files)} context files available; use mindroom-agent context list."
         guidance.append(files)
     if skill_names:
-        skills = (
-            "Skills: "
-            + ", ".join(f"`{name}`" for name in skill_names)
-            + "; read one with `mindroom-agent context read skill:<name>`."
-        )
-        if len(skills) > 2000:
-            skills = f"{len(skill_names)} skills available; use mindroom-agent context list."
-        guidance.append(skills)
+        guidance.append(_skill_index(skill_names))
     if memory_root is not None:
         guidance.append(
             f"File memory: `{(memory_root / 'MEMORY.md').as_posix()}`, `{(memory_root / 'memory').as_posix()}/`.",
         )
-    if named_workers:
+    if named_worker_mode == "scratch":
+        guidance.append(
+            "Named workers: `mindroom-agent workers run NAME -- COMMAND` runs a command in empty Kubernetes scratch "
+            "on first use; ordinary Bash commands stay local. Reuse the name in this run. "
+            "Use `--input` for files and `--env` for exported variables. Mounts are unavailable.",
+        )
+    elif named_worker_mode == "workspace":
         guidance.append(
             "Named workers: `mindroom-agent workers run NAME -- COMMAND` runs a command in a separate worker of its "
             "own on the same workspace (add `--sandbox` or `--mount-dir DIR [--mount-read-only]` to isolate it); "
-            "`mindroom-agent tools describe shell.run_shell_command` explains them.",
+            "`mindroom-agent tools describe shell.run_worker_command` explains them.",
         )
     return _prompt_lines(
         [

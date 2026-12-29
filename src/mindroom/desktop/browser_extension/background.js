@@ -1,3 +1,5 @@
+import { TAB_OWNERSHIP_STORAGE_KEY, INSTANCE_ID_STORAGE_KEY, RELOAD_HANDOFF_STORAGE_KEY, storedReloadState } from "./reload_handoff.js";
+
 const HOST_NAME = "chat.mindroom.browser";
 const DEBUGGER_VERSION = "1.3";
 const KEEPALIVE_ALARM = "mindroom-keepalive";
@@ -12,10 +14,7 @@ const MINDROOM_GROUP_TITLE = "MindRoom";
 const MINDROOM_GROUP_COLOR = "blue";
 const TAB_EDIT_RETRY_MS = 150;
 const TAB_GROUP_ID_NONE = chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
-const TAB_OWNERSHIP_STORAGE_KEY = "mindroomTabOwnership";
-const INSTANCE_ID_STORAGE_KEY = "mindroomInstanceId";
 const PAUSED_STORAGE_KEY = "mindroomPaused";
-const RELOAD_HANDOFF_STORAGE_KEY = "mindroomReloadHandoff";
 const localStorageArea = chrome.storage?.local;
 const sessionStorageArea = chrome.storage?.session;
 const BLOCKED_PREFIXES = [
@@ -38,7 +37,6 @@ let port = null;
 let instanceId;
 let relayConnected = false;
 let hubBundledVersion = null;
-let hubOutdated = false;
 let isActivePeer = false;
 let paused = false;
 let browserName = "Chromium";
@@ -98,7 +96,14 @@ function tabSummary(tab) {
     tabId: tab.id, windowId: tab.windowId, active: Boolean(tab.active),
     url, title: tab.title || "", attachable: isAttachableUrl(url), attached: attachedTabs.has(tab.id),
     agentCreated: agentCreatedTabs.has(tab.id),
+    agentPopup: agentCreatedTabs.get(tab.id)?.popup === true,
   };
+}
+
+function requireExplicitlyAttachableTab(tab) {
+  if (agentCreatedTabs.get(tab.id)?.popup) throw new Error("MindRoom cannot attach to a refused popup.");
+  const url = tab.url || tab.pendingUrl || "";
+  if (!isAttachableUrl(url)) throw new Error(`Cannot attach to restricted browser URL: ${url || "(empty)"}`);
 }
 
 function isAgentOwnedTab(tabId) {
@@ -108,6 +113,7 @@ function isAgentOwnedTab(tabId) {
 function tabOwnershipSnapshot() {
   return {
     agentCreatedTabs: Array.from(agentCreatedTabs.keys()),
+    agentPopupTabs: Array.from(agentCreatedTabs, ([id, owner]) => owner.popup ? id : null).filter((id) => id !== null),
     userKeptTabs: Array.from(userKeptTabs),
     agentTabGroupIds: Array.from(agentTabGroupIds.entries()),
   };
@@ -138,7 +144,7 @@ function ensureOwnershipLoaded() {
     if (paused) updateBadge();
     const stored = session.status === "fulfilled" ? session.value : undefined;
     const handoff = local.status === "fulfilled" ? local.value?.[RELOAD_HANDOFF_STORAGE_KEY] : undefined;
-    const savedId = stored?.[INSTANCE_ID_STORAGE_KEY] ?? handoff?.instanceId;
+    const { ownership: saved, instanceId: savedId } = storedReloadState(stored, handoff);
     instanceId = typeof savedId === "string" && savedId ? savedId : crypto.randomUUID();
     if (handoff) {
       try { await localStorageArea.remove(RELOAD_HANDOFF_STORAGE_KEY); } catch { /* best-effort */ }
@@ -147,26 +153,32 @@ function ensureOwnershipLoaded() {
       if (instanceId !== stored?.[INSTANCE_ID_STORAGE_KEY]) {
         await sessionStorageArea?.set({ [INSTANCE_ID_STORAGE_KEY]: instanceId });
       }
-      const sessionSaved = stored?.[TAB_OWNERSHIP_STORAGE_KEY];
-      const saved = sessionSaved && typeof sessionSaved === "object" ? sessionSaved : handoff;
       if (!saved || typeof saved !== "object") return;
       const liveTabs = await chrome.tabs.query({});
-      const liveIds = new Set(
-        (Array.isArray(liveTabs) ? liveTabs : []).map((tab) => tab?.id).filter((id) => typeof id === "number"),
+      const liveGroupIds = new Map(
+        (Array.isArray(liveTabs) ? liveTabs : []).filter((tab) => typeof tab?.id === "number").map((tab) => [tab.id, tab.groupId]),
       );
       let pruned = false;
       for (const id of Array.isArray(saved.userKeptTabs) ? saved.userKeptTabs : []) {
-        if (typeof id !== "number" || !liveIds.has(id)) pruned = true;
+        if (typeof id !== "number" || !liveGroupIds.has(id)) pruned = true;
         else if (!agentCreatedTabs.has(id)) userKeptTabs.add(id);
       }
+      const popupIds = new Set(Array.isArray(saved.agentPopupTabs) ? saved.agentPopupTabs : []);
       for (const id of Array.isArray(saved.agentCreatedTabs) ? saved.agentCreatedTabs : []) {
-        if (typeof id !== "number" || !liveIds.has(id)) pruned = true;
-        else if (!userKeptTabs.has(id)) agentCreatedTabs.set(id, Symbol());
+        if (typeof id !== "number" || !liveGroupIds.has(id)) pruned = true;
+        else if (!userKeptTabs.has(id)) agentCreatedTabs.set(id, { popup: popupIds.has(id) });
       }
       for (const entry of Array.isArray(saved.agentTabGroupIds) ? saved.agentTabGroupIds : []) {
         const [id, gid] = Array.isArray(entry) ? entry : [];
-        if (typeof id !== "number" || typeof gid !== "number" || !liveIds.has(id) || !isAgentOwnedTab(id)) pruned = true;
-        else if (!agentTabGroupIds.has(id)) agentTabGroupIds.set(id, gid);
+        const liveGroupId = liveGroupIds.get(id);
+        if (typeof id !== "number" || typeof gid !== "number" || !liveGroupIds.has(id) || !isAgentOwnedTab(id)) pruned = true;
+        else if (!agentTabGroupIds.has(id)) {
+          // The worker may have missed tabs.onUpdated when the tab left its group.
+          if (gid !== TAB_GROUP_ID_NONE && typeof liveGroupId === "number" && liveGroupId !== gid) {
+            promoteAgentTab(id, { persist: false });
+            pruned = true;
+          } else agentTabGroupIds.set(id, gid);
+        }
       }
       if (pruned || handoff) await persistTabOwnership();
     } catch { /* best-effort */ }
@@ -273,11 +285,11 @@ function groupAgentTab(tabId, windowId) {
   return next;
 }
 
-function promoteAgentTab(tabId) {
+function promoteAgentTab(tabId, { persist = true } = {}) {
   if (!agentCreatedTabs.delete(tabId)) return false;
   agentTabGroupIds.delete(tabId);
   userKeptTabs.add(tabId);
-  persistTabOwnership();
+  if (persist) persistTabOwnership();
   return true;
 }
 
@@ -469,7 +481,7 @@ function requireAttachmentEpoch(epoch, work) {
 async function attachTabDebugger(tabId, epoch = attachmentEpoch) {
   requireAttachmentEpoch(epoch);
   // A subsequent attachment supersedes any predecessor's removal candidate, even if it detaches again.
-  if (agentCreatedTabs.has(tabId)) agentCreatedTabs.set(tabId, Symbol());
+  if (agentCreatedTabs.has(tabId)) agentCreatedTabs.set(tabId, { ...agentCreatedTabs.get(tabId) });
   const pending = pendingAttachments.get(tabId);
   if (pending) {
     if (!pending.retired) return pending.result;
@@ -563,7 +575,7 @@ async function handleRpc(method, params = {}) {
       if (!isAttachableUrl(url)) throw new Error(`Cannot create a tab with restricted browser URL: ${url}`);
       const tab = await chrome.tabs.create({ url, active: params.active === true });
       if (typeof tab.id !== "number") throw new Error("Failed to create browser tab.");
-      agentCreatedTabs.set(tab.id, Symbol());
+      agentCreatedTabs.set(tab.id, { popup: false });
       agentTabGroupIds.delete(tab.id);
       userKeptTabs.delete(tab.id);
       persistTabOwnership();
@@ -574,8 +586,7 @@ async function handleRpc(method, params = {}) {
     }
     case "tabs.attach": {
       const tab = await chrome.tabs.get(params.tabId);
-      const url = tab.url || tab.pendingUrl || "";
-      if (!isAttachableUrl(url)) throw new Error(`Cannot attach to restricted browser URL: ${url || "(empty)"}`);
+      requireExplicitlyAttachableTab(tab);
       const targetInfo = await attachTabDebugger(params.tabId, epoch);
       return { tabId: params.tabId, targetInfo, agentCreated: agentCreatedTabs.has(params.tabId) };
     }
@@ -616,7 +627,6 @@ async function handleRpc(method, params = {}) {
 
 function updateHubInfo(message = {}) {
   hubBundledVersion = typeof message.bundledExtensionVersion === "string" ? message.bundledExtensionVersion : null;
-  hubOutdated = message.outdated === true;
   isActivePeer = message.activePeer === true;
   chrome.runtime.sendMessage?.({ t: "hubInfoChanged" })?.catch(() => {});
 }
@@ -710,9 +720,10 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   const url = tab.url || tab.pendingUrl || "";
   const attachableOpener = epoch === attachmentEpoch && !paused && typeof tab.openerTabId === "number" && attachedTabs.has(tab.openerTabId);
   const canAttachPopup = attachableOpener && (!url || isAttachableUrl(url));
-  const fromAgentTab = canAttachPopup && agentCreatedTabs.has(tab.openerTabId);
+  // Ownership is independent of permissions to attach, group, or close the popup right now.
+  const fromAgentTab = isAgentOwnedTab(tab.openerTabId);
   if (fromAgentTab) {
-    agentCreatedTabs.set(tab.id, Symbol());
+    agentCreatedTabs.set(tab.id, { popup: true });
     agentTabGroupIds.delete(tab.id);
     userKeptTabs.delete(tab.id);
     persistTabOwnership();
@@ -765,6 +776,35 @@ chrome.tabGroups?.onRemoved?.addListener(async (group) => {
   if (changed) persistTabOwnership();
 });
 
+function isNewerVersion(candidate, current) {
+  if (typeof candidate !== "string" || !/^(0|[1-9]\d{0,4})(\.(0|[1-9]\d{0,4})){0,3}$/.test(candidate)) return false;
+  const next = candidate.split(".").map(Number);
+  if (next.some((part) => part > 65535)) return false;
+  const running = current.split(".").map(Number);
+  for (let i = 0; i < 4; i++) {
+    const diff = (next[i] ?? 0) - (running[i] ?? 0);
+    if (diff) return diff > 0;
+  }
+  return false;
+}
+
+async function availableReloadVersion() {
+  const running = chrome.runtime.getManifest();
+  if (!running.key) return null;
+  try {
+    // getSelf needs no management permission. Store installs update through the browser.
+    if ((await chrome.management.getSelf()).installType !== "development") return null;
+    // Chat and the CLI can each replace this file while Chromium still runs the cached manifest.
+    const response = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    if (!response.ok) return null;
+    const staged = await response.json();
+    if (staged?.manifest_version === 3 && staged.key === running.key && isNewerVersion(staged.version, running.version)) {
+      return staged.version;
+    }
+  } catch { /* The staged manifest may be absent or incomplete during installation. */ }
+  return null;
+}
+
 async function buildPopupStatus() {
   await ensureOwnershipLoaded();
   const allTabs = await chrome.tabs.query({});
@@ -774,7 +814,7 @@ async function buildPopupStatus() {
   return {
     connected: port !== null, relayConnected, paused, browserName,
     extensionVersion, bundledExtensionVersion: hubBundledVersion,
-    outdated: hubOutdated, isActivePeer,
+    reloadVersion: await availableReloadVersion(), isActivePeer,
     attachedTabs: attachedList,
     agentCreatedCount: agentCreatedTabs.size,
     activeTab: activeTab && typeof activeTab.id === "number" ? tabSummary(activeTab) : null,
@@ -787,7 +827,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     await ensureOwnershipLoaded();
     switch (message?.action) {
       case "getStatus":
+        updateBadge(); // Restore the badge if the popup cleared it while the worker was unreachable.
         return await buildPopupStatus();
+      case "checkReload":
+        return { reloadVersion: await availableReloadVersion() };
       case "togglePause": {
         paused = !paused;
         try { await (localStorageArea ?? sessionStorageArea)?.set({ [PAUSED_STORAGE_KEY]: paused }); } catch { /* best-effort */ }
@@ -801,9 +844,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (paused) throw new Error("Resume MindRoom Browser Control before attaching a tab.");
         const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (!activeTab || typeof activeTab.id !== "number") throw new Error("No active tab found.");
-        if (!isAttachableUrl(activeTab.url || activeTab.pendingUrl || "")) {
-          throw new Error("This page cannot be attached.");
-        }
+        requireExplicitlyAttachableTab(activeTab);
         const targetInfo = await attachTabDebugger(activeTab.id, epoch);
         requireAttachmentEpoch(epoch);
         sendMessage({
@@ -833,6 +874,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendMessage({ t: "event", method: "extension.activatePeer", params: [] });
         return await buildPopupStatus();
       case "reloadExtension":
+        if (!await availableReloadVersion()) throw new Error("No update is staged for this extension.");
         if (!localStorageArea) throw new Error("Cannot safely reload without local extension storage.");
         await localStorageArea.set({
           [PAUSED_STORAGE_KEY]: paused,

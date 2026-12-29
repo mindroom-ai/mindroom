@@ -12,7 +12,7 @@ from mindroom.config.main import Config
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.registry import builtin_tool_registry
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.test_plugins import (
     _bind_runtime_paths,
     _forgetting_modules,

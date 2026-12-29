@@ -1,0 +1,25 @@
+# Exceptions match complete declarations. sha256: pins the exact text after reconciling registry fields.
+[pypi]
+cycler = "sha256:9201a04257e56d989471f6ed0d816a48d1299cb82443361bf484168fd8646630" # BSD-3-Clause
+dataclass-wizard = "sha256:5b66302caf603150c5f3fdf3e37ef780d4c0f57ce6fbe5d8eedb8bd6dd60db4e" # Apache-2.0
+docutils = "(BSD) AND (GPL) AND (Public-Domain)" # GPL covers the rst.el editor mode.
+h2 = "sha256:28717dc889835d4c2782527ebf42e27500b9c0b4578dad5c44c97f3bd847449a" # MIT
+hpack = "sha256:26a182e82c85df3bd82bffbf13796bddd5029a6e051567610dfd2aef71ac416a" # MIT
+hyperframe = "sha256:26a182e82c85df3bd82bffbf13796bddd5029a6e051567610dfd2aef71ac416a" # MIT
+kiwisolver = "sha256:a28f80f6ec36577a237a10742bebafd0d886479c7723cbbfffd9aa6baa0b42d0" # BSD-3-Clause
+# PSF-derived license terms and bundled component notices as published on PyPI.
+matplotlib = "sha256:d03fa16d8dbdc7a4c2629ed247cd4cda0f52b6768de2676f9cb12a65deefc320"
+mindroom-nio = "sha256:7a3eb5ace255134ca7a1360330d5018e3e0d4c56d432c1c2c40a96b8fbc13608" # ISC
+mmh3 = "sha256:e1846c1d1ee37895a02154ba79301c9e5c5a800dbeb7452a0030799a57bc3bc3" # MIT
+praw = "sha256:a9d74a63643973704f0500e4c310a7e3aa9043584244faebcdc35be292ce0228" # BSD-2-Clause
+prawcore = "sha256:a9d74a63643973704f0500e4c310a7e3aa9043584244faebcdc35be292ce0228" # BSD-2-Clause
+pyinstaller = "GPLv2-or-later with a special exception which allows to use PyInstaller to build and distribute non-free programs (including commercial ones)"
+# The runtime hooks shipped in executables are Apache-2.0; GPL covers the build-time collection.
+pyinstaller-hooks-contrib = "(Apache-2.0) AND (GPL-2.0)"
+replicate = "sha256:06f69fe1ed4d00e66dc0cbc567d6e48dcd1b398a754929f89b8485a98dab6259" # Apache-2.0
+reportlab = "sha256:36cea4570f32fe81ac9806b9ab2e327c9d5d5c22447c0e529cfa02a20d656810" # BSD notice
+# SciPy is BSD; its bundled GCC runtime libraries carry the GCC runtime exception.
+scipy = "sha256:af7a9fd6e3f089be4ec19933dfe56da2f79019ac5274e8d083a397ee75b36928"
+tiktoken = "sha256:b60b772b20073e46fc4fa068c862e551fabc0662d70049da9aa7cddd1e7bbe29" # MIT
+trimesh = "sha256:a68c091a384862f028e3d27451748710be434551fcac40bb38d12c757032774f" # MIT
+vulture = "sha256:83fc769d6895f97eb0ac6af3115682b685075d31b948f0349eaaa261372b6648" # MIT

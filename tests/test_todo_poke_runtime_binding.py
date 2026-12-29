@@ -25,7 +25,6 @@ from mindroom.constants import (
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
-    TODO_POKE_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.custom_tools.todo import TodoTools
@@ -46,8 +45,10 @@ from mindroom.hooks.sender import send_hook_message
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.provenance import stamped
+from mindroom.matrix_content_keys import TODO_POKE_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -65,16 +66,21 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context, make_test_turn_policy_deps
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
-from tests.runtime_fakes import ready_runtime
-from tests.scheduling_helpers import schedule_runtime_paths, scheduled_task_state_event, serve_full_room_state
+from tests.scheduling_helpers import (
+    SCHEDULE_WRITER_ID,
+    schedule_runtime_paths,
+    scheduled_task_state_event,
+    serve_full_room_state,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -678,8 +684,14 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
         room_id,
         [
             scheduled_task_state_event(
-                "next",
-                {"workflow": workflow.model_dump_json(), "status": "pending"},
+                "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO",
+                {
+                    "task_id": "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO",
+                    "workflow": workflow.model_dump_json(),
+                    "status": "pending",
+                    "owner": SCHEDULE_WRITER_ID,
+                    "revision": "r",
+                },
                 room_id=room_id,
             ),
             tag("$active", SNOOZED_THREAD_TAG, until=now + timedelta(hours=1)),
@@ -702,15 +714,22 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
         {"code": _bot(client=unjoined_client), "reviewer": _bot(client=joined_client)},
     )
 
-    assert await coordinator._suppressed_threads_query(room_id, ("code", "reviewer")) == frozenset(
-        {
-            "$scheduled",
-            "$active",
-            "$resolved",
-            "$pinned",
-        },
+    full_state = joined_client.room_get_state.return_value
+
+    async def select(_client: nio.AsyncClient, room_id: str, event_types: tuple[str, ...]) -> nio.RoomGetStateResponse:
+        return nio.RoomGetStateResponse([event for event in full_state.events if event["type"] in event_types], room_id)
+
+    filtered_state = AsyncMock(side_effect=select)
+    with patch.object(type(joined_client), "room_get_filtered_state", filtered_state, create=True):
+        assert await coordinator._suppressed_threads_query(room_id, ("code", "reviewer")) == frozenset(
+            {"$scheduled", "$active", "$resolved", "$pinned"},
+        )
+    filtered_state.assert_awaited_once_with(
+        joined_client,
+        room_id,
+        ("com.mindroom.scheduled.task", "com.mindroom.scheduled.slot", THREAD_TAGS_EVENT_TYPE),
     )
-    joined_client.room_get_state.assert_awaited_once_with(room_id)
+    joined_client.room_get_state.assert_not_awaited()
     unjoined_client.room_get_state.assert_not_awaited()
 
 
@@ -931,7 +950,13 @@ async def test_thread_activity_uses_only_admitted_human_messages(tmp_path: Path)
     assert await coordinator._thread_activity_query("secret", "!room:localhost", "$thread", "$poke", 0) == (
         ThreadHumanActivity((3, "$human"), (2, "$poke"))
     )
-    reader.read.assert_awaited_once_with(room_id="!room:localhost", thread_id="$thread", limit=50, before=None)
+    reader.read.assert_awaited_once_with(
+        room_id="!room:localhost",
+        thread_id="$thread",
+        limit=50,
+        before=None,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
     reader.read_strict.assert_not_awaited()
     agent_bot.client.joined_rooms.assert_not_awaited()
     agent_bot.client.room_get_state.assert_not_awaited()
@@ -975,7 +1000,7 @@ async def test_thread_activity_pages_past_bots_to_the_delivery_boundary(tmp_path
         ThreadHumanActivity((human.created_ts, "$human"), (poke.created_ts, "$poke"))
     )
     assert reader.read.await_args_list == [
-        call(room_id=room, thread_id=thread, limit=50, before=before)
+        call(room_id=room, thread_id=thread, limit=50, before=before, exclude_event_types=POLL_START_EVENT_TYPES)
         for before in (None, newest.next_cursor, refresh_only.next_cursor, middle.next_cursor, human_page.next_cursor)
     ]
     reader.read_strict.assert_not_awaited()
@@ -1030,7 +1055,8 @@ async def test_first_poke_waits_for_human_reply_behind_bot_messages(tmp_path: Pa
 
     assert await _scan_todo_pokes(policy, deps) == 0
     assert reader.read.await_args_list == [
-        call(room_id=room_id, thread_id=thread_id, limit=50, before=cursor) for cursor in (None, before)
+        call(room_id=room_id, thread_id=thread_id, limit=50, before=cursor, exclude_event_types=POLL_START_EVENT_TYPES)
+        for cursor in (None, before)
     ]
     sender.assert_not_awaited()
     now = human_at + timedelta(seconds=policy.quiet_seconds)

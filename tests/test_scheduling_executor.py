@@ -12,23 +12,20 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import (
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
-    SKIP_MENTIONS_KEY,
-    SOURCE_KIND_KEY,
-    SUPPRESS_PUSH_KEY,
-)
+from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
+from mindroom.matrix_content_keys import (
+    SCHEDULED_HISTORY_LIMIT_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.executor import (
     execute_scheduled_workflow,
@@ -36,13 +33,9 @@ from mindroom.scheduling.executor import (
 )
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from tests.bot_helpers import _hook_plugin as _plugin
-from tests.conftest import (
-    bind_runtime_paths,
-    delivered_matrix_side_effect,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.delivery import delivered_matrix_side_effect
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -132,6 +125,9 @@ async def test_fire_task_with_valid_agent_delivers_in_thread(tmp_path: Path) -> 
     assert content[ORIGINAL_SENDER_KEY] == "@user:localhost"
     assert content[SOURCE_KIND_KEY] == SCHEDULED_SOURCE_KIND
     assert SCHEDULED_HISTORY_LIMIT_KEY not in content
+    assert content["io.mindroom.scheduled_task_id"] == "task-1"
+    assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
+    assert SILENT_SCHEDULE_RUN_CONTENT_KEY not in content
 
 
 @pytest.mark.asyncio

@@ -35,7 +35,9 @@ from mindroom.credentials.manager import (
     load_scoped_credentials,
     save_scoped_credentials,
 )
-from mindroom.desktop.credentials import delete_desktop_credentials, load_desktop_credentials, save_desktop_credentials
+from mindroom.desktop.credentials import load_desktop_credentials, mutate_desktop_computer, pair_desktop_computer
+from mindroom.desktop.pairing import claim_desktop_pairing, create_desktop_pairing
+from mindroom.desktop.protocol import desktop_pairing_verification
 from mindroom.egress_broker.secrets import delete_egress_document, load_egress_document, save_egress_document
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 
@@ -594,10 +596,37 @@ def test_desktop_credentials_use_the_requester_agent_store(tmp_path: Path) -> No
     identity = {"requester_id": REQUESTER, "agent_name": AGENT}
     stores = _stores(tmp_path / "read", target)
     read = _read(stores, service, partial(load_desktop_credentials, stores["base"], **identity))
-    stores = _stores(tmp_path / "write", target)
-    save = partial(save_desktop_credentials, stores["base"], {"device_id": "D"}, **identity)
-    write = _write_then_delete(stores, service, save, partial(delete_desktop_credentials, stores["base"], **identity))
-    assert (read, write) == (("requester_agent",), "requester_agent")
+    paths = constants_mod.resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "write",
+        process_env={},
+    )
+    stores = _stores(paths.storage_root, target)
+    pairing = create_desktop_pairing(paths, **identity)
+    claim_desktop_pairing(
+        paths,
+        token=pairing.token,
+        agent_name=AGENT,
+        device_user_id=REQUESTER,
+        device_id="D",
+        device_ed25519="key",
+    )
+    row = pair_desktop_computer(
+        paths,
+        token=pairing.token,
+        verification=desktop_pairing_verification(pairing.token, "key"),
+        **identity,
+    )
+    roster_path = stores["requester_agent"].get_credentials_path(service)
+    assert list(paths.storage_root.rglob(roster_path.name)) == [roster_path]
+    assert roster_path.with_suffix(".lock").is_file()
+    mutate_desktop_computer(stores["base"], target=(row.pin.device_id, row.summary.pairing_ref), **identity)
+    assert load_desktop_credentials(stores["base"], **identity) == {
+        "v": 2,
+        "legacy_untargeted_ok": False,
+        "devices": [],
+    }
+    assert read == ("requester_agent",)
 
 
 @pytest.mark.parametrize("scope", list(DASHBOARD_LISTING))

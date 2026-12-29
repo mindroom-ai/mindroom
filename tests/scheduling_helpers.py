@@ -10,14 +10,17 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import nio
 
 from mindroom.bot import AgentBot
-from mindroom.constants import ROUTER_AGENT_NAME, SCHEDULED_TASK_EVENT_TYPE, resolve_runtime_paths
+from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.recurring_schedule import complete_recurring_occurrence
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner
+from mindroom.scheduling.slots import schedule_address
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -31,6 +34,7 @@ if TYPE_CHECKING:
     from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow
 
 SCHEDULE_WRITER_ID = "@mindroom_router:server"
+NATIVE_SLOT_ID = "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"
 _STATE_EVENT_PATH_PREFIX = "/_matrix/client/v3/rooms/"
 
 
@@ -66,9 +70,10 @@ def scheduled_task_state_event(
     sender: str = SCHEDULE_WRITER_ID,
 ) -> dict[str, Any]:
     """Return one scheduled-task state event as full room-state reads report it."""
+    event_type, state_key = schedule_address(task_id)
     return {
-        "type": SCHEDULED_TASK_EVENT_TYPE,
-        "state_key": task_id,
+        "type": event_type,
+        "state_key": state_key,
         "content": content,
         "sender": sender,
         "event_id": f"$state_{task_id}",
@@ -110,11 +115,13 @@ def serve_room_schedule_state(
 ) -> None:
     """Answer the room-state snapshot and each task's own state read from the same events, as a homeserver would."""
     serve_full_room_state(client, room_id, events)
-    tasks = {event["state_key"]: event["content"] for event in events if event["type"] == SCHEDULED_TASK_EVENT_TYPE}
+    tasks = {(event["type"], event["state_key"]): event["content"] for event in events}
 
     async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> object:
-        assert event_type == SCHEDULED_TASK_EVENT_TYPE
-        return nio.RoomGetStateEventResponse(dict(tasks[state_key]), event_type, state_key, room_id)
+        content = tasks.get((event_type, state_key))
+        if content is None:
+            return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
+        return nio.RoomGetStateEventResponse(dict(content), event_type, state_key, room_id)
 
     client.room_get_state_event = AsyncMock(side_effect=get_state_event)
     serve_task_state_events(client, sender=sender)
@@ -125,7 +132,7 @@ def serve_stored_task(client: Any, room_id: str, task_id: str, content: dict[str
     client.room_get_state_event = AsyncMock(
         return_value=nio.RoomGetStateEventError(message="not found", status_code="M_NOT_FOUND")
         if content is None
-        else nio.RoomGetStateEventResponse(content, SCHEDULED_TASK_EVENT_TYPE, task_id, room_id),
+        else nio.RoomGetStateEventResponse(content, *schedule_address(task_id), room_id),
     )
     serve_task_state_events(client)
 
@@ -139,7 +146,7 @@ def joined_member_state(room_id: str, event_type: str, state_key: str = "") -> n
 def serve_task_state_events(
     client: Any,  # noqa: ANN401
     *,
-    sender: str | Callable[[str], str] = SCHEDULE_WRITER_ID,
+    sender: str | Callable[[str, str], str] = SCHEDULE_WRITER_ID,
 ) -> AsyncMock:
     """Answer the scheduler's ``format=event`` task reads from the client's ``room_get_state_event`` mock.
 
@@ -167,12 +174,88 @@ def serve_task_state_events(
         response = await client.room_get_state_event(room_id=room_id, event_type=event_type, state_key=state_key)
         if not isinstance(response, nio.RoomGetStateEventResponse):
             return response
-        writer = sender if isinstance(sender, str) else sender(state_key)
+        writer = sender if isinstance(sender, str) else sender(event_type, state_key)
         event = scheduled_task_state_event(state_key, response.content, room_id=room_id, sender=writer)
+        event.update(type=event_type, state_key=state_key)
         return nio.RoomGetStateEventResponse(event, event_type, state_key, room_id)
 
     client._send = AsyncMock(side_effect=send)
     return client._send
+
+
+def serve_empty_schedule_slots(client: AsyncMock) -> None:
+    """Report candidate slots unoccupied without changing the mock's other room reads."""
+    fallback = client._send
+
+    async def send(response_class: type, method: str, path: str, *args: object, **kwargs: object) -> object:
+        if method == "GET" and f"/state/{SCHEDULED_SLOT_EVENT_TYPE}/" in path:
+            return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
+        return await fallback(response_class, method, path, *args, **kwargs)
+
+    client._send = AsyncMock(side_effect=send)
+
+
+class SharedScheduleRoom:
+    """One room's full state, read and written by every bot's client the way a homeserver would."""
+
+    def __init__(self, members: dict[str, int], *, room_id: str = "!room:localhost") -> None:
+        self.room_id = room_id
+        self.members = members
+        self.events: dict[tuple[str, str], dict[str, Any]] = {}
+        self._server_ts = 0
+        self._put("m.room.power_levels", "", {"users": members, "state_default": 50}, next(iter(members)))
+        for member in members:
+            self._put("m.room.member", member, {"membership": "join"}, member)
+
+    def _put(self, event_type: str, state_key: str, content: dict[str, Any], sender: str) -> None:
+        self._server_ts += 1
+        self.events[event_type, state_key] = {
+            "type": event_type,
+            "state_key": state_key,
+            "content": content,
+            "sender": sender,
+            "event_id": f"${event_type}:{state_key}:{len(self.events)}",
+            "origin_server_ts": self._server_ts,
+            "room_id": self.room_id,
+        }
+
+    def task(self, task_id: str = "task1") -> dict[str, Any]:
+        """Return the event occupying the task's physical address."""
+        return self.events[schedule_address(task_id)]
+
+    def client(self, user_id: str) -> AsyncMock:
+        """Return a client whose synced view of the room has its power levels and, as lazy loading leaves it, no members."""
+        client = make_matrix_client_mock(user_id=user_id)
+        client.rooms = {self.room_id: nio.MatrixRoom(self.room_id, user_id)}
+        client.rooms[self.room_id].power_levels.users.update(self.members)
+
+        async def get_state(room_id: str) -> nio.RoomGetStateResponse:
+            return nio.RoomGetStateResponse.from_dict(list(self.events.values()), room_id=room_id)
+
+        async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.Response:
+            if event_type == "m.room.member":
+                return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, state_key, room_id)
+            event = self.events.get((event_type, state_key))
+            if event is None:
+                return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
+            return nio.RoomGetStateEventResponse(dict(event["content"]), event_type, state_key, room_id)
+
+        async def put_state(*, room_id: str, event_type: str, content: dict[str, Any], state_key: str) -> object:
+            levels = self.events["m.room.power_levels", ""]["content"]
+            required = levels.get("events", {}).get(event_type, levels.get("state_default", 50))
+            if self.members[user_id] < required:
+                return nio.RoomPutStateError("forbidden", "M_FORBIDDEN")
+            self._put(event_type, state_key, dict(content), user_id)
+            return nio.RoomPutStateResponse(f"${state_key}", room_id)
+
+        client.room_get_state.side_effect = get_state
+        client.room_get_state_event.side_effect = get_state_event
+        client.room_put_state.side_effect = put_state
+        serve_task_state_events(
+            client,
+            sender=lambda event_type, state_key: self.events[event_type, state_key]["sender"],
+        )
+        return client
 
 
 def scheduling_bot(
@@ -188,6 +271,8 @@ def scheduling_bot(
     bot.client = client
     bot.running = True
     bot.first_sync_complete = True
+    bot.has_initial_room_state.return_value = True
+    bot.is_room_retained.return_value = False
     bot.conversation_reader = conversation_reader if conversation_reader is not None else AsyncMock()
     bot.hook_context.matrix_admin.return_value = matrix_admin
     return bot

@@ -10,7 +10,7 @@ replicaCount: 1
 image:
   repository: ghcr.io/mindroom-ai/mindroom-chat
   # A MindRoom Chat release (vYYYY.M.N), from https://github.com/mindroom-ai/mindroom-chat/releases.
-  tag: v2026.11.0
+  tag: v2026.12.254
   digest: ""
   pullPolicy: IfNotPresent
 

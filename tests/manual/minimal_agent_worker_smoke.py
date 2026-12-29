@@ -50,9 +50,9 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workers.backends.docker import _DockerWorkerBackend
 from mindroom.workers.runtime import bind_worker_launch_config_source, shutdown_primary_worker_manager
 from tests.approval_continuation_helpers import answered_calls
-from tests.conftest import bind_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import PLUGIN, ScriptedProvider, offered_tools
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 
 
@@ -466,7 +466,7 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
                 "CLI discovery",
                 "main-only credential integration",
                 "exact approval",
-                "native delegated child",
+                "delegated child",
                 "image/file result",
                 "workspace note",
             ],
@@ -492,8 +492,8 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
         assert "parent after minimal child" in str(result), result
         parent_request, child_first, child_second, parent_final = provider.requests[-4:]
         run_subagent = next(tool for tool in parent_request.tools if tool.name == "run_subagent")
-        assert "Subagents that support minimal mode: helper." in str(run_subagent.description)
-        assert "minimal" in run_subagent.parameters["properties"]
+        minimal_description = run_subagent.parameters["properties"]["minimal"]["description"]
+        assert minimal_description.startswith("Supported targets: helper: short prompt + one Bash tool")
         assert all(offered_tools(request) == ["bash"] for request in (child_first, child_second))
         listing = next(message.get_content_string() for message in child_second.messages if message.role == "tool")
         assert "integration" in listing, listing

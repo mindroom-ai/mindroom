@@ -73,7 +73,7 @@ def test_oversized_transparent_image_does_not_reveal_hidden_pixels(monkeypatch: 
     source.putalpha(0)
     buffer = io.BytesIO()
     source.save(buffer, format="PNG")
-    monkeypatch.setattr(media_delivery, "_MAX_IMAGE_BYTES", 20_000)
+    monkeypatch.setattr(media_delivery, "MAX_INLINE_IMAGE_BYTES", 20_000)
 
     result = media_delivery.image_result(buffer.getvalue(), metadata={"path": "transparent.png"})
 

@@ -7,11 +7,13 @@ from dataclasses import replace
 import pytest
 
 from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
     STATE_TTL_SECONDS,
     AccessibilityElement,
     AccessibilityState,
     DesktopRect,
     DesktopWindowInfo,
+    InputDestination,
     state_fingerprint,
 )
 from mindroom.desktop.observations import DesktopObservations, ResolvedBatchStep, redact_accessibility_state
@@ -164,7 +166,11 @@ def test_screenshot_backed_observation_allows_fallback_while_screenshotless_reje
     cache = DesktopObservations()
     degraded = replace(STATE, **state_updates)
     cache.remember(degraded, COMMAND, screenshot_captured=True, tree_captured=tree_captured)
-    assert cache.allows_window_fallback("snapshot-1") is True
+    assert cache.input_destination("snapshot-1") == InputDestination(
+        STATE.app_id,
+        "snapshot-1",
+        validation="same_window",
+    )
     for action, params in (
         ("click", {"x": 100, "y": 100, "button": "left"}),
         ("type_text", {"text": "hello"}),
@@ -179,7 +185,7 @@ def test_screenshot_backed_observation_allows_fallback_while_screenshotless_reje
 
     no_shot = replace(degraded, state_id="snapshot-no-shot")
     cache.remember(no_shot, COMMAND, screenshot_captured=False, tree_captured=tree_captured)
-    assert cache.allows_window_fallback("snapshot-no-shot") is False
+    assert cache.input_destination("snapshot-no-shot") == InputDestination(STATE.app_id, "snapshot-no-shot")
     rejected = replace(
         COMMAND,
         action="click",
@@ -190,7 +196,23 @@ def test_screenshot_backed_observation_allows_fallback_while_screenshotless_reje
 
     complete = replace(STATE, state_id="snapshot-complete", truncated=False, stability="stable")
     cache.remember(complete, COMMAND, screenshot_captured=True, tree_captured=True)
-    assert cache.allows_window_fallback("snapshot-complete") is False
+    assert cache.input_destination("snapshot-complete") == InputDestination(STATE.app_id, "snapshot-complete")
+
+
+def test_screen_destination_keeps_geometry_validation_for_screenshot_only_observations() -> None:
+    """A screen observation is not an unnumbered application window and cannot relax validation."""
+    cache = DesktopObservations()
+    for app_id in (PRIMARY_SCREEN_APP_ID, STATE.app_id):
+        state = replace(STATE, app_id=app_id, state_id=app_id, elements=())
+        command = replace(COMMAND, parameters={"app": app_id})
+        cache.remember(state, command, screenshot_captured=True, tree_captured=False)
+
+    screen = cache.input_destination(PRIMARY_SCREEN_APP_ID)
+    window = cache.input_destination(STATE.app_id)
+    assert screen == InputDestination(PRIMARY_SCREEN_APP_ID, PRIMARY_SCREEN_APP_ID)
+    assert screen.is_screen
+    assert window == InputDestination(STATE.app_id, STATE.app_id, validation="same_window")
+    assert not window.is_screen
 
 
 def test_filtered_observations_disallow_window_fallback_but_allow_returned_element_actions() -> None:
@@ -207,7 +229,7 @@ def test_filtered_observations_disallow_window_fallback_but_allow_returned_eleme
     )
     cache.remember(filtered_state, COMMAND, screenshot_captured=True, tree_captured=True)
 
-    assert cache.allows_window_fallback("filtered-1") is False
+    assert cache.input_destination("filtered-1") == InputDestination(STATE.app_id, "filtered-1")
     for action, params in (
         ("click", {"x": 100, "y": 100, "button": "left"}),
         ("keypress", {"keys": ["enter"]}),
@@ -451,27 +473,23 @@ def test_batch_resolution_maps_refs_per_step_state_ids_and_window_fallback_flags
         ResolvedBatchStep(
             action="set_value",
             parameters={"element_index": 0, "value": "hello"},
-            state_id="snapshot-1",
-            allow_window_fallback=False,
+            destination=InputDestination(STATE.app_id, "snapshot-1"),
         ),
-        ResolvedBatchStep(action="wait", parameters={"ms": 200}, state_id=None, allow_window_fallback=False),
+        ResolvedBatchStep(action="wait", parameters={"ms": 200}),
         ResolvedBatchStep(
             action="keypress",
             parameters={"element_index": 0, "keys": ["return"]},
-            state_id="snapshot-1",
-            allow_window_fallback=False,
+            destination=InputDestination(STATE.app_id, "snapshot-1"),
         ),
         ResolvedBatchStep(
             action="click",
             parameters={"x": 100, "y": 200, "button": "left"},
-            state_id="snapshot-2",
-            allow_window_fallback=True,
+            destination=InputDestination(STATE.app_id, "snapshot-2", validation="same_window"),
         ),
         ResolvedBatchStep(
             action="click_element",
             parameters={"element_index": 0},
-            state_id="snapshot-2",
-            allow_window_fallback=True,
+            destination=InputDestination(STATE.app_id, "snapshot-2", validation="same_window"),
         ),
     )
 
@@ -580,26 +598,17 @@ def test_batch_resolution_with_delta_filtered_and_pinned_observations() -> None:
         ResolvedBatchStep(
             action="set_value",
             parameters={"element_index": 1, "value": "query"},
-            state_id="snapshot-delta",
-            allow_window_fallback=False,
-            pinned_window_id=202,
-            window_id=202,
+            destination=InputDestination(STATE.app_id, "snapshot-delta", window_id=202, pinned_window_id=202),
         ),
         ResolvedBatchStep(
             action="keypress",
             parameters={"element_index": 1, "keys": ["return"]},
-            state_id="snapshot-delta",
-            allow_window_fallback=False,
-            pinned_window_id=202,
-            window_id=202,
+            destination=InputDestination(STATE.app_id, "snapshot-delta", window_id=202, pinned_window_id=202),
         ),
         ResolvedBatchStep(
             action="click_element",
             parameters={"element_index": 0},
-            state_id="snapshot-base",
-            allow_window_fallback=False,
-            pinned_window_id=202,
-            window_id=202,
+            destination=InputDestination(STATE.app_id, "snapshot-base", window_id=202, pinned_window_id=202),
         ),
     )
 
@@ -623,7 +632,12 @@ def test_batch_resolution_with_delta_filtered_and_pinned_observations() -> None:
         ),
     )
     assert filtered_resolved[0].parameters == {"element_index": 1, "keys": ["return"]}
-    assert (filtered_resolved[0].pinned_window_id, filtered_resolved[0].window_id) == (202, 202)
+    assert filtered_resolved[0].destination == InputDestination(
+        STATE.app_id,
+        "snapshot-filtered",
+        window_id=202,
+        pinned_window_id=202,
+    )
 
     with pytest.raises(DesktopProtocolError, match="unfiltered observation"):
         observations.resolve_batch(

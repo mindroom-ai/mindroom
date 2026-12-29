@@ -21,6 +21,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 from unittest.mock import patch
 
+import httpx2
 import mcp.types as mcp_types
 import pytest
 from authlib.integrations.base_client.errors import OAuthError
@@ -68,6 +69,7 @@ from mindroom.oauth.credential_lifecycle import (
 from mindroom.oauth.credential_store import _oauth_credential_database_path, oauth_credential_transaction
 from mindroom.oauth.providers import (
     OAuthClientConfig,
+    OAuthClientConfigResolution,
     OAuthConnectionRequired,
     OAuthProviderError,
     OAuthRefreshRejectedError,
@@ -79,10 +81,10 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.agent_loop.helpers import run_loop, spec
-from tests.conftest import loop_runs_while_blocked
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.oauth_test_utils import corrupt_oauth_credential_payload, publish_oauth_credentials
+from tests.support.common import loop_runs_while_blocked
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -340,7 +342,7 @@ def _patch_manager(monkeypatch: pytest.MonkeyPatch) -> None:
             authorization_rejected=lambda: _FakeClientSession.authorization_rejected,
         )
 
-    monkeypatch.setattr("mindroom.mcp.manager.ClientSession", _FakeClientSession)
+    monkeypatch.setattr("mindroom.mcp.manager._AnnotationSafeClientSession", _FakeClientSession)
     monkeypatch.setattr(
         "mindroom.mcp.manager.build_transport_handle",
         _build_fake_handle,
@@ -520,11 +522,17 @@ class _FakeMcpOAuthProvider:
     def __init__(self, refresh: Callable[[Mapping[str, Any]], Awaitable[dict[str, Any] | None]]) -> None:
         self._refresh = refresh
 
-    def client_config(self, _runtime_paths: RuntimePaths) -> OAuthClientConfig:
-        return OAuthClientConfig(
-            client_id="public-client",
-            client_secret=None,
-            redirect_uri="http://localhost/callback",
+    def client_config(self, runtime_paths: RuntimePaths) -> OAuthClientConfig:
+        return self.client_config_resolution(runtime_paths).config
+
+    def client_config_resolution(self, _runtime_paths: RuntimePaths) -> OAuthClientConfigResolution:
+        return OAuthClientConfigResolution(
+            config=OAuthClientConfig(
+                client_id="public-client",
+                client_secret=None,
+                redirect_uri="http://localhost/callback",
+            ),
+            service="mcp_demo_oauth_client",
         )
 
     def resolved_allowed_email_domains(self, _runtime_paths: RuntimePaths) -> tuple[str, ...]:
@@ -962,7 +970,6 @@ async def test_mcp_manager_rejects_stale_oauth_session_publication_and_retries_c
         arguments: dict[str, object],
         *,
         timeout_seconds: float,
-        auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
         include_tools: Collection[str] | None = None,
         exclude_tools: Collection[str] | None = None,
@@ -975,7 +982,6 @@ async def test_mcp_manager_rejects_stale_oauth_session_publication_and_retries_c
             remote_tool_name,
             arguments,
             timeout_seconds=timeout_seconds,
-            auth_headers=auth_headers,
             authorization_lease=authorization_lease,
             include_tools=include_tools,
             exclude_tools=exclude_tools,
@@ -1038,8 +1044,8 @@ async def test_mcp_manager_does_not_replay_ambiguous_call_after_authorization_ch
         *,
         notify: bool,
         expected_refresh_revision: int | None = None,
-        auth_headers: Mapping[str, str] | None = None,
         authorization_lease: _MCPAuthorizationLease | None = None,
+        request_refresh_stale: bool | None = None,
     ) -> bool:
         nonlocal replaced
         if expected_refresh_revision is not None and not replaced:
@@ -1058,8 +1064,8 @@ async def test_mcp_manager_does_not_replay_ambiguous_call_after_authorization_ch
             state,
             notify=notify,
             expected_refresh_revision=expected_refresh_revision,
-            auth_headers=auth_headers,
             authorization_lease=authorization_lease,
+            request_refresh_stale=request_refresh_stale,
         )
 
     monkeypatch.setattr(manager, "_refresh_server_catalog", replace_before_reconnect)
@@ -1543,14 +1549,20 @@ async def test_terminal_oauth_refresh_rejection_disconnects_and_evicts_cached_se
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dispatch_error",
+    [BrokenPipeError("Connection closed"), SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out")],
+    ids=["connection-closed", "request-timeout"],
+)
 async def test_mcp_http_401_disconnects_without_replaying_ambiguous_tool_call(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    dispatch_error: Exception,
 ) -> None:
-    """A structured bearer rejection becomes reconnect-required without dispatch replay."""
+    """A structured bearer rejection takes precedence even when only the request timed out."""
     _patch_manager(monkeypatch)
     _FakeClientSession.tool_list = [_tool("echo")]
-    _FakeClientSession.planned_tool_results = [BrokenPipeError("Connection closed")]
+    _FakeClientSession.planned_tool_results = [dispatch_error]
     runtime_paths = _runtime_paths(tmp_path)
     worker_target = _worker_target("@alice:example.test")
     _save_mcp_oauth_credentials(runtime_paths, worker_target, "rejected-token")
@@ -1575,9 +1587,69 @@ async def test_mcp_http_401_disconnects_without_replaying_ambiguous_tool_call(
         )
 
     assert exc_info.value.reason == "access_rejected"
+    expected_cause = MCPTimeoutError if isinstance(dispatch_error, SdkMCPError) else MCPConnectionError
+    assert isinstance(exc_info.value.__cause__, expected_cause)
+    assert exc_info.value.__cause__.__cause__ is dispatch_error
     assert _FakeClientSession.call_tool_invocation_count == 1
     assert cached_session.closed is True
     assert manager._scoped_states == {}
+
+
+@pytest.mark.asyncio
+async def test_mcp_catalog_retires_live_streamable_http_session_after_late_401(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A cancellation POST can reject the bearer after the timeout without closing the writer."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    _FakeClientSession.planned_tool_results = [SdkMCPError(mcp_types.REQUEST_TIMEOUT, "tool request timed out")]
+    runtime_paths = _runtime_paths(tmp_path)
+    worker_target = _worker_target("@alice:example.test")
+    _save_mcp_oauth_credentials(runtime_paths, worker_target, "first-token")
+    credentials_manager = get_runtime_credentials_manager(runtime_paths)
+    manager = MCPServerManager(runtime_paths)
+
+    async def request_catalog() -> MCPServerCatalog:
+        return await manager.get_request_catalog(
+            "demo",
+            credentials_manager=credentials_manager,
+            worker_target=worker_target,
+        )
+
+    try:
+        await manager.sync_servers(_ConfigStub({"demo": _oauth_mcp_config()}))
+        catalog = await request_catalog()
+        rejected_state = next(iter(manager._scoped_states.values()))
+        first_session = _FakeClientSession.sessions[0]
+        with pytest.raises(MCPTimeoutError):
+            await manager.call_tool(
+                "demo",
+                "echo",
+                {},
+                credentials_manager=credentials_manager,
+                worker_target=worker_target,
+            )
+
+        _FakeClientSession.authorization_rejected = True
+        assert mcp_manager_module._session_is_alive(rejected_state)
+        with pytest.raises(OAuthConnectionRequired) as exc:
+            await request_catalog()
+        assert exc.value.reason == "access_rejected"
+        assert first_session.closed
+        assert rejected_state.retired
+        assert manager._scoped_states == {}
+        assert _FakeClientSession.sessions == [first_session]
+
+        _save_mcp_oauth_credentials(runtime_paths, worker_target, "rotated-token")
+        _FakeClientSession.authorization_rejected = False
+        assert await request_catalog() == catalog
+        assert _FakeClientSession.transport_extra_headers == [
+            {"Authorization": "Bearer first-token"},
+            {"Authorization": "Bearer rotated-token"},
+        ]
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -3040,7 +3112,6 @@ async def test_mcp_manager_retirement_fences_captured_state_and_new_requesters(
         credentials_manager=credentials_manager,
         worker_target=worker_target,
     )
-    captured_headers = {"Authorization": "Bearer alice-token"}
     credential_context = manager._oauth_credential_context(
         manager._states["demo"],
         worker_target=worker_target,
@@ -3050,12 +3121,7 @@ async def test_mcp_manager_retirement_fences_captured_state_and_new_requesters(
     async with manager.retire_oauth_scope_session(credential_context=credential_context):
         assert captured_state.retired is True
         with pytest.raises(_MCPAuthorizationChangedError):
-            await manager._refresh_server_catalog(
-                captured_state,
-                notify=False,
-                auth_headers=captured_headers,
-                authorization_lease=authorization_lease,
-            )
+            await manager._refresh_server_catalog(captured_state, notify=False, authorization_lease=authorization_lease)
         with pytest.raises(OAuthConnectionRequired):
             await manager.get_request_catalog(
                 "demo",
@@ -3410,6 +3476,8 @@ async def test_mcp_call_timings_preserve_cancellation(
     assert finished[0]["dispatched"] is after_dispatch
     assert _FakeClientSession.call_tool_invocation_count == int(after_dispatch)
     assert len(_FakeClientSession.sessions) == 1
+    assert state.session_owner_task is not None
+    assert not state.session_owner_task.done()
     await manager.shutdown()
 
 
@@ -3484,12 +3552,12 @@ async def test_mcp_call_timings_classify_unavailable_tools_as_protocol_errors(
     "dispatch_error",
     [
         BrokenPipeError("transport closed"),
+        httpx2.ReadTimeout("transport read timed out"),
         # The SDK raises these codes for transport failures too, so they stay ambiguous.
         SdkMCPError(mcp_types.CONNECTION_CLOSED, "Connection closed"),
         SdkMCPError(mcp_types.INTERNAL_ERROR, "Server returned an error response"),
-        SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out"),
     ],
-    ids=["transport", "connection-closed", "internal-error", "request-timeout"],
+    ids=["transport", "http-read-timeout", "connection-closed", "internal-error"],
 )
 async def test_mcp_manager_reconnects_for_future_calls_without_replaying_ambiguous_failure(
     monkeypatch: pytest.MonkeyPatch,
@@ -3512,6 +3580,85 @@ async def test_mcp_manager_reconnects_for_future_calls_without_replaying_ambiguo
     assert str(raised.value) == f"MCP server 'demo' remote call outcome is unknown; retry manually ({reason})"
     assert _FakeClientSession.call_tool_invocation_count == 1
     assert len(_FakeClientSession.sessions) == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_request_timeout_keeps_live_session_for_parallel_and_later_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An SDK timeout is an ambiguous outcome for one call, not a session failure."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    _FakeClientSession.parallel_call_gate = asyncio.Event()
+    _FakeClientSession.parallel_call_target_count = 2
+    sdk_timeout = SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out")
+    pong = CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")])
+    _FakeClientSession.planned_tool_results = [sdk_timeout, pong, pong]
+    manager = MCPServerManager(_runtime_paths(tmp_path))
+    server = MCPServerConfig(transport="stdio", command="npx", max_concurrent_calls=2)
+
+    try:
+        await manager.sync_servers(_ConfigStub({"demo": server}))
+        session = _FakeClientSession.sessions[0]
+        catalog = manager.get_catalog("demo")
+
+        async def timed_call() -> None:
+            message = r"'echo' timed out \(limit 2s\); remote call outcome is unknown"
+            with pytest.raises(MCPTimeoutError, match=message) as exc:
+                await manager.call_tool("demo", "echo", {}, timeout_seconds=2)
+            assert exc.value.__cause__ is sdk_timeout
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(timed_call())
+            sibling = group.create_task(manager.call_tool("demo", "echo", {}))
+        assert sibling.result().content == "pong"
+        assert (await manager.call_tool("demo", "echo", {})).content == "pong"
+        assert _FakeClientSession.sessions == [session]
+        assert not session.closed
+        assert manager.get_catalog("demo") is catalog
+        assert _FakeClientSession.call_tool_invocation_count == 3
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mcp_request_timeout_reconnects_if_session_owner_has_exited(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When a timeout and owner exit coincide, repair the session without replaying the call."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    pong = CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")])
+    _FakeClientSession.planned_tool_results = [pong]
+    manager = MCPServerManager(_runtime_paths(tmp_path))
+    server = MCPServerConfig(transport="stdio", command="npx")
+
+    try:
+        await manager.sync_servers(_ConfigStub({"demo": server}))
+        state = manager._states["demo"]
+        owner, close_request = state.session_owner_task, state.session_close_request
+        assert owner is not None
+        assert close_request is not None
+        sdk_timeout = SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out")
+
+        async def timeout_as_owner_exits(*_args: object, **_kwargs: object) -> CallToolResult:
+            _FakeClientSession.call_tool_invocation_count += 1
+            close_request.set_result(asyncio.get_running_loop().time() + server.close_timeout_seconds)
+            await owner
+            raise sdk_timeout
+
+        monkeypatch.setattr(_FakeClientSession.sessions[0], "call_tool", timeout_as_owner_exits)
+        with pytest.raises(MCPConnectionError, match="outcome is unknown; retry manually") as exc:
+            await manager.call_tool("demo", "echo", {})
+        assert isinstance(exc.value.__cause__, MCPTimeoutError)
+        assert exc.value.__cause__.__cause__ is sdk_timeout
+        assert _FakeClientSession.call_tool_invocation_count == 1
+        assert len(_FakeClientSession.sessions) == 2
+        assert (await manager.call_tool("demo", "echo", {})).content == "pong"
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -3549,6 +3696,14 @@ def test_mcp_manager_wraps_exception_group_with_inner_message(tmp_path: Path) ->
 
     assert "unhandled errors in a TaskGroup" in str(raised.value)
     assert "transport handshake failed" in str(raised.value)
+    assert raised.value.__cause__ is exc
+
+
+def test_mcp_manager_classifies_sdk_timeout_outside_tool_dispatch(tmp_path: Path) -> None:
+    """Non-tool requests use the same timeout category and retain the SDK cause."""
+    exc = SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/list' timed out")
+    with pytest.raises(MCPTimeoutError, match="MCP operation timed out:") as raised:
+        MCPServerManager(_runtime_paths(tmp_path))._raise_runtime_exception("demo", exc)
     assert raised.value.__cause__ is exc
 
 
@@ -3652,8 +3807,9 @@ async def test_mcp_manager_does_not_retry_explicit_tool_errors(
         (SdkMCPError(mcp_types.INVALID_PARAMS, "invalid arguments"), None),
         (BrokenPipeError("transport closed"), MCPConnectionError),
         (TimeoutError("no response"), MCPTimeoutError),
+        (SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out"), MCPTimeoutError),
     ],
-    ids=["application-error", "invalid-params", "connection-error", "timeout"],
+    ids=["application-error", "invalid-params", "connection-error", "timeout", "sdk-timeout"],
 )
 async def test_mcp_tool_failure_breaker_distinguishes_application_and_transport_errors(
     monkeypatch: pytest.MonkeyPatch,
@@ -5249,6 +5405,277 @@ def stuck_mcp_close(monkeypatch: pytest.MonkeyPatch) -> tuple[asyncio.Event, asy
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close_failure", ["error", "timeout", "oauth-timeout"])
+async def test_mcp_reconnect_survives_failed_teardown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stuck_mcp_close: tuple[asyncio.Event, asyncio.Event],
+    close_failure: str,
+) -> None:
+    """Reconnect without replaying the failed call or letting an abandoned OAuth owner escape retirement."""
+    cancelled, release = stuck_mcp_close
+    if close_failure == "error":
+        release.set()
+    paths = _runtime_paths(tmp_path)
+    oauth = close_failure == "oauth-timeout"
+    worker = _worker_target("@alice:example.test") if oauth else None
+    if worker is not None:
+        _save_mcp_oauth_credentials(paths, worker, ACCESS_0)
+    server = (
+        _oauth_mcp_config() if oauth else MCPServerConfig(transport="streamable-http", url="https://mcp.example.test")
+    )
+    server = server.model_copy(update={"close_timeout_seconds": 0.05})
+    logger = _CapturingLogger()
+    monkeypatch.setattr(mcp_manager_module, "logger", logger)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    _FakeClientSession.planned_tool_results = [
+        BrokenPipeError("transport closed"),
+        CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")]),
+    ]
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(_ConfigStub({"demo": server}))
+    await manager.get_request_catalog("demo", credentials_manager=None, worker_target=worker)
+    state = next(iter(manager._scoped_states.values())) if oauth else manager._states["demo"]
+    owner = state.session_owner_task
+    assert owner is not None
+    try:
+        with pytest.raises(MCPConnectionError, match="outcome is unknown; retry manually"):
+            await manager.call_tool("demo", "echo", {}, worker_target=worker)
+        assert state.last_error is None
+        assert state.connected
+        assert state.session is _FakeClientSession.sessions[1]
+        assert (
+            "MCP reconnect teardown failed; opening a new session",
+            {
+                "server_id": "demo",
+                "transport": "streamable-http",
+                "error_type": "RuntimeError" if close_failure == "error" else "MCPTimeoutError",
+            },
+        ) in logger.warning_calls
+        assert _FakeClientSession.call_tool_invocation_count == 1
+        assert (await manager.call_tool("demo", "echo", {}, worker_target=worker)).content == "pong"
+        assert len(_FakeClientSession.sessions) == 2
+        if oauth:
+            assert cancelled.is_set()
+            assert not owner.done()
+            context = manager._oauth_credential_context(manager._states["demo"], worker_target=worker)
+            with pytest.raises(MCPTimeoutError, match="still has a session owner"):
+                async with manager.retire_oauth_scope_session(credential_context=context):
+                    pytest.fail("retired OAuth credentials while the old owner was alive")
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(owner, return_exceptions=True), timeout=0.5)
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_call", [False, True], ids=["before-call", "mid-call"])
+async def test_mcp_call_recovers_when_session_owner_exits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    during_call: bool,
+) -> None:
+    """Detect a dead owner before dispatch or interrupt a blocked call without replaying it."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    pong = CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")])
+    manager = MCPServerManager(_runtime_paths(tmp_path))
+    server = MCPServerConfig(transport="streamable-http", url="https://mcp.example.test", call_timeout_seconds=30)
+    await manager.sync_servers(_ConfigStub({"demo": server}))
+    state = manager._states["demo"]
+    owner, close_request = state.session_owner_task, state.session_close_request
+    assert owner is not None
+    assert close_request is not None
+    started = asyncio.Event()
+    remote_task: asyncio.Task[CallToolResult] | None = None
+
+    async def call_tool(session: _FakeClientSession, *_args: object, **_kwargs: object) -> CallToolResult:
+        nonlocal remote_task
+        if session is _FakeClientSession.sessions[0]:
+            assert during_call, "dispatched to a dead session"
+            remote_task = asyncio.current_task()
+            started.set()
+            await asyncio.Future()
+        return pong
+
+    monkeypatch.setattr(_FakeClientSession, "call_tool", call_tool)
+    pending = None
+    try:
+        async with asyncio.timeout(0.5):
+            if during_call:
+                pending = asyncio.create_task(manager.call_tool("demo", "echo", {}))
+                await started.wait()
+            _FakeClientSession.close_exception = BrokenPipeError("transport closed")
+            close_request.set_result(asyncio.get_running_loop().time() + 0.5)
+            with pytest.raises(BrokenPipeError, match="transport closed"):
+                await asyncio.shield(owner)
+            _FakeClientSession.close_exception = None
+            if pending is None:
+                assert (await manager.call_tool("demo", "echo", {})).content == "pong"
+            else:
+                with pytest.raises(MCPConnectionError, match="outcome is unknown; retry manually"):
+                    await pending
+                assert remote_task is not None
+                assert remote_task.cancelled()
+        assert state.connected
+        assert state.last_error is None
+        assert state.session is _FakeClientSession.sessions[1]
+        assert (await manager.call_tool("demo", "echo", {})).content == "pong"
+    finally:
+        _FakeClientSession.close_exception = None
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mcp_oauth_detects_401_when_session_owner_exits_during_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 401 from the owner task alone must trigger OAuth reconnect without replaying the call."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    started = asyncio.Event()
+    _FakeClientSession.call_started_event = started
+    _FakeClientSession.call_continue_event = asyncio.Event()
+    paths = _runtime_paths(tmp_path)
+    worker = _worker_target("@alice:example.test")
+    _save_mcp_oauth_credentials(paths, worker, ACCESS_0)
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(_ConfigStub({"demo": _oauth_mcp_config()}))
+    await manager.get_request_catalog("demo", credentials_manager=None, worker_target=worker)
+    state = next(iter(manager._scoped_states.values()))
+    close_request = state.session_close_request
+    assert close_request is not None
+    request = httpx2.Request("GET", "https://mcp.example.test/mcp")
+    detail = "HTTP 401 from MCP transport"
+    unauthorized = httpx2.HTTPStatusError(detail, request=request, response=httpx2.Response(401, request=request))
+    owner_error = ExceptionGroup("MCP transport failed", [unauthorized])
+    pending = asyncio.create_task(manager.call_tool("demo", "echo", {}, worker_target=worker))
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+            close_request.set_exception(owner_error)
+            with pytest.raises(OAuthConnectionRequired) as exc_info:
+                await pending
+        assert exc_info.value.reason == "access_rejected"
+        dispatch_error = exc_info.value.__cause__
+        assert isinstance(dispatch_error, MCPConnectionError)
+        assert detail in str(dispatch_error)
+        assert dispatch_error.__cause__ is owner_error
+        assert _FakeClientSession.call_tool_invocation_count == 1
+        assert len(_FakeClientSession.sessions) == 1
+        assert manager._scoped_states == {}
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mcp_concurrent_calls_share_recovered_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A second caller waiting for recovery can dispatch without draining the first call."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    _FakeClientSession.parallel_call_gate = asyncio.Event()
+    _FakeClientSession.parallel_call_target_count = 2
+    pong = CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")])
+    _FakeClientSession.planned_tool_results = [pong, pong]
+    manager = MCPServerManager(_runtime_paths(tmp_path))
+    server = MCPServerConfig(transport="streamable-http", url="https://mcp.example.test", max_concurrent_calls=2)
+
+    try:
+        await manager.sync_servers(_ConfigStub({"demo": server}))
+        owner = manager._states["demo"].session_owner_task
+        assert owner is not None
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+
+        # The fake holds the first dispatch open until the second one starts.
+        async with asyncio.timeout(1):
+            results = await asyncio.gather(
+                manager.call_tool("demo", "echo", {}),
+                manager.call_tool("demo", "echo", {}),
+            )
+        assert [result.content for result in results] == ["pong", "pong"]
+        assert len(_FakeClientSession.sessions) == 2
+        assert not _FakeClientSession.sessions[1].closed
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["tool", "catalog"])
+@pytest.mark.parametrize("auto_reconnect", [False, True], ids=["disabled", "enabled"])
+async def test_mcp_request_after_owner_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    entrypoint: str,
+    *,
+    auto_reconnect: bool,
+) -> None:
+    """Both request paths honor the reconnect opt-out and notify dependents of recovered catalog changes."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    pong = CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")])
+    _FakeClientSession.planned_tool_results = [pong, pong]
+    catalog_changes: list[str] = []
+
+    async def on_catalog_change(server_id: str) -> None:
+        catalog_changes.append(server_id)
+
+    manager = MCPServerManager(_runtime_paths(tmp_path), on_catalog_change=on_catalog_change)
+    server = MCPServerConfig(transport="streamable-http", url="https://mcp.example.test", auto_reconnect=auto_reconnect)
+    config = _ConfigStub({"demo": server})
+
+    async def request() -> None:
+        if entrypoint == "catalog":
+            await manager.get_request_catalog("demo", credentials_manager=None, worker_target=None)
+        else:
+            assert (await manager.call_tool("demo", "echo", {})).content == "pong"
+
+    try:
+        await manager.sync_servers(config, discover=False)
+        await request()
+        assert len(_FakeClientSession.sessions) == 1
+        assert catalog_changes == []
+
+        state = manager._states["demo"]
+        owner, close_request = state.session_owner_task, state.session_close_request
+        assert owner is not None
+        assert close_request is not None
+        _FakeClientSession.close_exception = BrokenPipeError("transport closed")
+        close_request.set_result(asyncio.get_running_loop().time() + server.close_timeout_seconds)
+        with pytest.raises(BrokenPipeError, match="transport closed"):
+            await owner
+        _FakeClientSession.close_exception = None
+        _FakeClientSession.tool_list = [_tool("echo"), _tool("ping")]
+
+        if auto_reconnect:
+            await request()
+            assert catalog_changes == ["demo"]
+        else:
+            with pytest.raises(MCPConnectionError, match="not connected"):
+                await request()
+            assert len(_FakeClientSession.sessions) == 1
+            assert _FakeClientSession.call_tool_invocation_count == int(entrypoint == "tool")
+            assert await manager.sync_servers(config) == {"demo"}
+            assert catalog_changes == []
+        assert len(_FakeClientSession.sessions) == 2
+        assert [tool.remote_name for tool in manager.get_catalog("demo").tools] == ["echo", "ping"]
+    finally:
+        _FakeClientSession.close_exception = None
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_mcp_disconnect_bounds_stuck_close_and_fences_old_notifications(
     tmp_path: Path,
     stuck_mcp_close: tuple[asyncio.Event, asyncio.Event],
@@ -5348,6 +5775,61 @@ async def test_mcp_startup_preserves_original_failure_despite_stuck_teardown(
         assert owner is not None
         assert (await asyncio.wait((owner,), timeout=0.5))[0] == {owner}
     assert not manager._abandoned_session_owners
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["rotate", "reset"])
+async def test_mcp_oauth_cleans_up_already_failed_session_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """Rotation and retirement must not fail on an old exception after the owner has finished."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    paths = _runtime_paths(tmp_path)
+    worker = _worker_target("@alice:example.test")
+    _save_mcp_oauth_credentials(paths, worker, ACCESS_0)
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(_ConfigStub({"demo": _oauth_mcp_config()}))
+    try:
+        await manager.get_request_catalog("demo", credentials_manager=None, worker_target=worker)
+        state, previous_lease = await manager._request_state_and_headers(
+            "demo",
+            credentials_manager=None,
+            worker_target=worker,
+        )
+        owner, close_request = state.session_owner_task, state.session_close_request
+        assert owner is not None
+        assert close_request is not None
+        close_request.set_exception(BrokenPipeError("transport closed"))
+        # Establish that the owner is already done without consuming its exception.
+        assert (await asyncio.wait((owner,), timeout=2))[0] == {owner}
+        assert not owner.cancelled()
+        assert _FakeClientSession.sessions[0].closed
+
+        if operation == "rotate":
+            _save_mcp_oauth_credentials(paths, worker, ACCESS_1)
+            rotated_state, rotated_lease = await manager._request_state_and_headers(
+                "demo",
+                credentials_manager=None,
+                worker_target=worker,
+            )
+            assert rotated_state is state
+            assert state.catalog is None
+            assert state.oauth_lease_version == rotated_lease.version != previous_lease.version
+            assert rotated_lease.headers == {"Authorization": f"Bearer {ACCESS_1}"}
+        else:
+            async with manager.retire_oauth_scope_session(credential_context=previous_lease.credential_context):
+                assert state.retired
+                assert manager._scoped_states == {}
+                assert manager._retiring_states == {}
+            assert not manager._retired_scope_keys
+
+        assert state.session_owner_task is None
+        assert state.session is None
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio

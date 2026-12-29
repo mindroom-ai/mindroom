@@ -16,7 +16,7 @@ from mindroom.final_delivery import Cancelled
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.presence import is_user_online
 from mindroom.orchestration.runtime import log_cancelled_response
-from mindroom.streaming import StreamingLifecycleSuspensionError
+from mindroom.tool_system.events import StreamingLifecycleSuspensionError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine

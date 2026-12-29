@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -18,7 +18,7 @@ import yaml
 from mindroom.bot_room_lifecycle import BotRoomLifecycle, BotRoomLifecycleDeps
 from mindroom.constants import ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
 from mindroom.contacts import flow
-from mindroom.contacts.store import _contacts_path, contact_room_ids, update_contacts
+from mindroom.contacts.store import ContactParty, _contacts_path, contact_room_ids, update_contacts
 from mindroom.contacts.turns import _ContactAdmission, contact_admission, contact_room
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.entity_resolution import current_entity_id
@@ -27,10 +27,8 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_inv
 from mindroom.matrix.personal_room_store import personal_room_record_path
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from tests.conftest import TEST_PASSWORD, make_matrix_client_mock
 from tests.contacts.test_tools import (
     BOB_ROOM,
     CAROL,
@@ -49,6 +47,8 @@ from tests.contacts.test_tools import (
     _stored,
     _terms,
 )
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import TEST_PASSWORD
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal
 
 if TYPE_CHECKING:
@@ -161,7 +161,6 @@ def _room_lifecycle(
             ),
             runtime=SimpleNamespace(client=make_matrix_client_mock(user_id=user_id), config=config),
             runtime_paths=paths,
-            continuity_store=SyncContinuityStore(paths.storage_root, agent_name),
             get_logger=lambda: get_logger("tests.contacts"),
             get_configured_rooms=list,
             get_retained_room_ids=set,
@@ -566,7 +565,7 @@ async def test_a_retried_acceptance_keeps_the_room_it_replaces_as_a_removed_cont
         "mindroom.bot_room_lifecycle.get_joined_rooms",
         AsyncMock(return_value=[CONTACT_ROOM, FAILED_ROOM]),
     )
-    assert await _room_lifecycle(config, paths, "mind_alice")._rooms_to_leave() == [FAILED_ROOM]
+    assert (await _room_lifecycle(config, paths, "mind_alice")._room_cleanup_plan(None))[0] == [FAILED_ROOM]
 
 
 @pytest.mark.asyncio
@@ -644,10 +643,10 @@ async def test_room_cleanup_keeps_an_active_contact_room_for_its_agents_and_leav
         room_ids: list[str],
         *,
         leave_room_action: Callable[[str], Awaitable[bool]],
-    ) -> list[str]:
+    ) -> set[str]:
         del leave_room_action
         left.extend(room_ids)
-        return room_ids
+        return set()
 
     joined = [CONTACT_ROOM, REMOVED_ROOM, "!stale:localhost"]
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=joined))
@@ -687,16 +686,17 @@ async def test_removing_then_restoring_contacts_revives_none_of_the_agents_conta
         room_ids: list[str],
         *,
         leave_room_action: Callable[[str], Awaitable[bool]],
-    ) -> None:
+    ) -> set[str]:
         del leave_room_action
         left.extend(room_ids)
+        return set()
 
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=[CONTACT_ROOM]))
     monkeypatch.setattr("mindroom.bot_room_lifecycle.leave_non_dm_rooms", record_left)
     found = contact_room(without, paths, CONTACT_ROOM, "mind_alice")
     assert found is not None
     assert found[0].status == "removed"
-    assert await _room_lifecycle(config, paths, "mind_alice")._rooms_to_leave() == []
+    assert (await _room_lifecycle(config, paths, "mind_alice")._room_cleanup_plan(None))[0] == []
 
     await _room_lifecycle(without, paths, "mind_alice").leave_unconfigured_rooms()
 
@@ -794,8 +794,8 @@ async def test_room_cleanup_drops_a_non_partys_contact_membership(
         AsyncMock(return_value=[ADHOC_ROOM, CONTACT_ROOM]),
     )
 
-    assert await outsider._rooms_to_leave() == [CONTACT_ROOM]
-    assert CONTACT_ROOM not in await _room_lifecycle(config, paths, "mind_bob")._rooms_to_leave()
+    assert (await outsider._room_cleanup_plan(None))[0] == [CONTACT_ROOM]
+    assert CONTACT_ROOM not in (await _room_lifecycle(config, paths, "mind_bob")._room_cleanup_plan(None))[0]
 
 
 @pytest.mark.asyncio
@@ -809,9 +809,9 @@ async def test_room_cleanup_reads_the_contacts_store_only_for_a_personal_agent(
     _contacts_path(paths).write_text("not json", encoding="utf-8")
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=["!stale:localhost"]))
 
-    assert await _room_lifecycle(config, paths, "creator")._rooms_to_leave() == ["!stale:localhost"]
+    assert (await _room_lifecycle(config, paths, "creator")._room_cleanup_plan(None))[0] == ["!stale:localhost"]
     with pytest.raises(ValueError, match="Contacts file"):
-        await _room_lifecycle(config, paths, "mind_alice")._rooms_to_leave()
+        (await _room_lifecycle(config, paths, "mind_alice")._room_cleanup_plan(None))[0]
 
 
 @pytest.mark.asyncio
@@ -839,7 +839,48 @@ async def test_a_contact_room_is_never_kept_as_an_invited_room(
     await lifecycle.join_configured_rooms()
 
     assert lifecycle.invited_room_ids() == {ADHOC_ROOM}
-    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join")
+    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join", on_http_error=ANY)
+
+
+@pytest.mark.asyncio
+async def test_room_setup_publishes_only_joined_active_contact_rooms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restart refreshes discovery in a kept contact room without rejoining it or handling its schedules here."""
+    config, paths = _setup(tmp_path, accept_invites=False, remote_agents=("@mindroom_*:other.org",))
+    runtime = _runtime()
+    request = await _pending(config, paths, runtime)
+    with _matrix():
+        active = await _accept(config, paths, runtime, request.id)
+    pending = active.model_copy(
+        update={
+            "id": "pending",
+            "status": "pending",
+            "room_id": FAILED_ROOM,
+            "target": ContactParty(kind="remote_agent", id="@mindroom_agent:other.org", owner=None),
+        },
+    )
+    update_contacts(
+        paths,
+        lambda book: book.contacts.extend(
+            [
+                pending,
+                active.model_copy(update={"id": "removed", "status": "removed", "room_id": REMOVED_ROOM}),
+                active.model_copy(update={"id": "unjoined", "room_id": "!unjoined:localhost"}),
+            ],
+        ),
+    )
+    joined = [CONTACT_ROOM, FAILED_ROOM, REMOVED_ROOM, ADHOC_ROOM]
+    monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=joined))
+    lifecycle = _room_lifecycle(config, paths, "mind_alice")
+
+    assert await lifecycle.join_configured_rooms() == (set(joined), set())
+
+    lifecycle.deps.publish_server_state.assert_awaited_once_with(CONTACT_ROOM)
+    lifecycle.deps.change_membership.assert_not_awaited()
+    lifecycle.deps.on_room_joined.assert_not_awaited()
+    lifecycle.deps.on_configured_room_joined.assert_not_awaited()
 
 
 @pytest.mark.asyncio

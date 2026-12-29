@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import require_tags_allowed, restricted_ai_policy_scope, retained_destination
+from mindroom.ai_policy import (
+    refresh_active_ai_policy_scope,
+    require_tags_allowed,
+    restricted_ai_policy_scope,
+    retained_destination,
+)
 from mindroom.knowledge.collection_lifetime import read_collection
 from mindroom.knowledge.vector_store import KnowledgeCollection
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
@@ -49,12 +56,13 @@ class PublishedIndexReader:
         embedded_query = query[: int(self.settings.chunk_size)] if self.settings.chunk_size else query
         async with asyncio.timeout(_SEARCH_TIMEOUT_SECONDS):
             embedder = self.memory_config.embedder
-            live = live_runtime_config()
-            policy = live.ai_policy if live is not None else None
-            if live is not None and (policy is not None or restricted_ai_policy_scope() is not None):
-                embedder = retained_destination(embedder, live.memory.embedder)
-            require_tags_allowed(policy, purpose="embedding", destination="memory.embedder", tags=embedder.tags)
-            embedding = (await self.embedder.aembed([embedded_query], purpose="query"))[0]
+            active = live_runtime_config() or (context.config if (context := get_tool_runtime_context()) else None)
+            with refresh_active_ai_policy_scope(active) if active is not None else nullcontext():
+                policy = active.ai_policy if active is not None else None
+                if active is not None and (policy is not None or restricted_ai_policy_scope() is not None):
+                    embedder = retained_destination(embedder, active.memory.embedder)
+                require_tags_allowed(policy, purpose="embedding", destination="memory.embedder", tags=embedder.tags)
+                embedding = (await self.embedder.aembed([embedded_query], purpose="query"))[0]
             return await asyncio.get_running_loop().run_in_executor(
                 _search_threads,
                 self._search,

@@ -42,14 +42,11 @@ from tests.bot_helpers import (
     make_test_agent_bot,
     resolve_response_action_for_test,
 )
-from tests.conftest import (
-    TEST_PASSWORD,
-    make_matrix_client_mock,
-    message_origin,
-    runtime_paths_for,
-)
 from tests.identity_helpers import entity_ids
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -6,7 +6,6 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -29,13 +28,13 @@ from mindroom.oauth.credential_lifecycle import refresh_oauth_credentials_with_r
 from mindroom.oauth.providers import OAuthRefreshRejectedError
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.pipeline import retry
-from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.session_storage.agent_storage import prepare_conversation_database
 from mindroom.session_storage.schema import TableNames
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.agent_tool_helpers import tool_policy
 from tests.fakes.scripted_model import ScriptedModel, calls, tool_call
 from tests.providers.bare_adapter import drain
+from tests.providers.golden_support import pipeline_provider
 from tests.providers.test_provider_pipeline import _ScriptedProvider, _transient, _turn
 from tests.session_storage.agno_layout import recorded_owner
 from tests.test_decrypt_failure import _megolm_event, _mock_client, _mock_room
@@ -290,7 +289,7 @@ async def test_provider_request_retried_keeps_its_name_and_fields_for_either_rea
     """A transient failure and a stream silent past its idle limit log the same pinned warning, told apart by reason."""
     monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
     inner = _ScriptedProvider([[failure, _turn()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retry.retrying_stream, idle_timeout_seconds=0.05))
+    provider = pipeline_provider(inner, idle_timeout_seconds=0.05)
 
     with capture_logs() as logs:
         await drain(provider, ModelRequest(messages=[]))

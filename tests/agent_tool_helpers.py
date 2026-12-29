@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from dataclasses import replace
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -14,14 +15,14 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks.context import HookBindings
 from mindroom.tool_jobs.execution import agent_tool_middleware
-from mindroom.tool_system import authoring
+from mindroom.tool_system import progress
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_tool_call
-from mindroom.tool_system.tool_function import ToolFunction, ToolGate
+from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import toolkit_function
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.constants import RuntimePaths
@@ -37,17 +38,35 @@ _UNWRITTEN_RUNTIME_PATHS = resolve_runtime_paths(
 )
 
 
-class UnansweredCallTools(authoring.Toolkit):
-    """A toolkit whose ``unanswered`` functions pause for the delegation driver without being delegation functions.
+@contextmanager
+def pause_final_progress(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[], Awaitable[None]]]:
+    """Pause a real off-loop scan and wait until its caller seals the slot for final draining."""
+    loop = asyncio.get_running_loop()
+    scanning, sealed = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    seal = progress.LatestProgress.seal
 
-    No toolkit MindRoom accepts offers a call nothing answers, so a test reaches a run paused on one this way.
-    """
+    def block_scan(text: str, *, limit: int) -> str:
+        loop.call_soon_threadsafe(scanning.set)
+        assert release.wait(timeout=10)
+        return text[-limit:]
 
-    unanswered: ClassVar[frozenset[str]] = frozenset()
+    def note_seal(slot: progress.LatestProgress) -> None:
+        seal(slot)
+        sealed.set()
 
-    def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Give each unanswered function the delegation gate."""
-        return replace(function, gate=ToolGate.DELEGATION) if function.name in self.unanswered else function
+    async def wait_for_drain() -> None:
+        async with asyncio.timeout(5):
+            await sealed.wait()
+            await scanning.wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(progress, "shown_progress", block_scan)
+        patch.setattr(progress.LatestProgress, "seal", note_seal)
+        try:
+            yield wait_for_drain
+        finally:
+            release.set()
 
 
 def toolkit_offers(toolkit: Toolkit, name: str) -> ToolFunction:

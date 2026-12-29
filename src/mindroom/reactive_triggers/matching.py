@@ -11,6 +11,7 @@ from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.contacts.turns import is_active_remote_agent_in_room
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import EXTERNAL_TRIGGER_ID_KEY, REACTIVE_TRIGGER_ID_KEY, is_member_notification
 from mindroom.requester_identity import (
     equivalent_requester_ids,
     is_historical_managed_entity_id,
@@ -26,32 +27,36 @@ if TYPE_CHECKING:
         RoomMessageSourceSpec,
         TriggerEvent,
     )
+    from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [
+    "EVENT_SOURCE_NOTICE_KEY",
     "REACTIVE_TRIGGER_DEDUPE_KEY",
-    "REACTIVE_TRIGGER_ID_KEY",
     "is_human_room_trigger_actor",
     "is_reactive_trigger_event_content",
     "lookup_data_key",
     "matches_external_event",
     "matches_room_message",
+    "matches_room_message_pattern",
+    "matches_room_message_scope",
     "observed_room_message_denials",
 ]
 
 logger = get_logger(__name__)
 
-REACTIVE_TRIGGER_ID_KEY = "io.mindroom.reactive_trigger.id"
 REACTIVE_TRIGGER_DEDUPE_KEY = "io.mindroom.reactive_trigger.dedupe_key"
-_EXTERNAL_TRIGGER_ID_KEY = "io.mindroom.external_trigger.id"
+EVENT_SOURCE_NOTICE_KEY = "io.mindroom.event_source.notice"
 _MAX_PATTERN_SEARCH_CHARS = 4_096
 _PATTERN_SEARCH_TIMEOUT_SECONDS = 0.05
 
 
 def is_reactive_trigger_event_content(content: Mapping[str, object]) -> bool:
-    """Return whether Matrix event content originated from a reactive or external trigger."""
+    """Recognize trigger output, EventSource notices, and member notifications that room watches must ignore."""
     if content.get(SOURCE_KIND_KEY) in (REACTIVE_TRIGGER_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND):
         return True
-    return REACTIVE_TRIGGER_ID_KEY in content or _EXTERNAL_TRIGGER_ID_KEY in content
+    if content.get("msgtype") == "m.notice" and content.get(EVENT_SOURCE_NOTICE_KEY) is True:
+        return True  # Like the trigger markers, this opt-out grants no authority to its sender.
+    return is_member_notification(content) or REACTIVE_TRIGGER_ID_KEY in content or EXTERNAL_TRIGGER_ID_KEY in content
 
 
 def is_human_room_trigger_actor(
@@ -75,9 +80,9 @@ def observed_room_message_denials(
     config: Config,
     runtime_paths: RuntimePaths,
     room_id: str | None = None,
-) -> tuple[str, ...]:
-    """Authenticate denials from persisted bots and active federated counterparties, never scope or identity."""
-    policy = authenticated_content_denials(
+) -> TurnRestrictions:
+    """Authenticate restrictions from persisted bots and active federated counterparties, never scope or identity."""
+    return authenticated_content_denials(
         sender,
         content,
         lambda user_id: (
@@ -85,7 +90,6 @@ def observed_room_message_denials(
             or (room_id is not None and is_active_remote_agent_in_room(config, runtime_paths, room_id, user_id))
         ),
     )
-    return tuple(sorted(policy.denied))
 
 
 def matches_room_message(
@@ -96,20 +100,43 @@ def matches_room_message(
     runtime_paths: RuntimePaths,
 ) -> bool:
     """Return whether a normalized event matches a room_message source specification."""
-    if event.source_type != "room_message" or event.room_id != spec.room_id:
-        return False
-    if spec.thread_id is not None and event.thread_id != spec.thread_id:
-        return False
-    if spec.senders and not _matches_configured_senders(
-        spec.senders,
-        event.actor,
-        config=config,
-        runtime_paths=runtime_paths,
-    ):
-        return False
-    if spec.pattern is not None:
-        return _matches_bounded_pattern(spec.pattern, event.text or "", room_id=spec.room_id)
-    return True
+    return (
+        event.source_type == "room_message"
+        and matches_room_message_scope(
+            spec,
+            room_id=event.room_id,
+            thread_id=event.thread_id,
+            actor=event.actor,
+            config=config,
+            runtime_paths=runtime_paths,
+        )
+        and matches_room_message_pattern(spec, event.text)
+    )
+
+
+def matches_room_message_scope(
+    spec: RoomMessageSourceSpec,
+    *,
+    room_id: str | None,
+    thread_id: str | None,
+    actor: str | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> bool:
+    """Check room, thread, and sender without depending on the current body."""
+    return (
+        room_id == spec.room_id
+        and (spec.thread_id is None or thread_id == spec.thread_id)
+        and (
+            not spec.senders
+            or _matches_configured_senders(spec.senders, actor, config=config, runtime_paths=runtime_paths)
+        )
+    )
+
+
+def matches_room_message_pattern(spec: RoomMessageSourceSpec, text: str | None) -> bool:
+    """Check the optional body pattern once an eligible message is ready to process."""
+    return spec.pattern is None or _matches_bounded_pattern(spec.pattern, text or "", room_id=spec.room_id)
 
 
 def matches_external_event(spec: ExternalEventSourceSpec, event: TriggerEvent) -> bool:

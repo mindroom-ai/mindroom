@@ -161,6 +161,7 @@ async def serve_plugin_origins(
     api_port: int,
     api_app: FastAPI,
     log_level: str,
+    stop_event: asyncio.Event | None = None,
 ) -> AsyncIterator[None]:
     """Serve the plugins' origins on ``MINDROOM_PLUGIN_ORIGIN_PORT`` while the primary API runs; nothing while unset."""
     port = listener_port(runtime_paths, _PORT_ENV)
@@ -185,5 +186,6 @@ async def serve_plugin_origins(
         ws="websockets-sansio",
         # A path or query may carry a one-use link.
         access_log=False,
+        stop_event=stop_event,
     ):
         yield

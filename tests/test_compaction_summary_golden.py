@@ -14,6 +14,7 @@ import pytest
 
 from mindroom.config.resolution import entity_model_name
 from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.replay import estimate_summary_wrapper_tokens
 from mindroom.history.runtime import _compact_stored_scope
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import read_scope_state
@@ -24,8 +25,8 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from tests.agno_parity.golden_files import render
 from tests.agno_parity.prompt_scenarios import SCENARIOS, Recorder, call_dict, load_golden, normalize
-from tests.conftest import seed_session
 from tests.fakes.scripted_model import ScriptedModel
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -80,6 +81,11 @@ async def test_the_compaction_summary_request_equals_the_golden(tmp_path: Path) 
         active_model_name=entity_model_name(turn.config, turn.agent_name),
     )
     recorder = Recorder(responder=scenario.responder)
+    destination = ScriptedModel([])
+    wrapper_tokens = estimate_summary_wrapper_tokens(destination)
+    assert wrapper_tokens is not None
+    # The public golden scenario leaves 181,373 body tokens: 183,616 limit - 2,151 static - 92 replay wrapper.
+    max_summary_tokens = 181_373 + wrapper_tokens
 
     with recorder.installed():
         result = await _compact_stored_scope(
@@ -91,12 +97,12 @@ async def test_the_compaction_summary_request_equals_the_golden(tmp_path: Path) 
                 lambda: storage,
             ),
             inputs,
-            ScriptedModel([]),
+            destination,
             turn.config,
             turn.runtime_paths,
             state=read_scope_state(session),
             history_budget=None,
-            max_summary_tokens=None,
+            max_summary_tokens=max_summary_tokens,
             before_tokens=0,
             runs_before=1,
             lifecycle=None,

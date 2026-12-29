@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from bisect import bisect_right
 from contextlib import suppress
 from contextvars import Context
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.background_tasks import create_background_task
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.delegation.state import (
     TERMINAL_CHILD_STATUSES,
     caller_tool_call_id,
@@ -17,9 +20,14 @@ from mindroom.delegation.state import (
     display_title,
 )
 from mindroom.logging_config import get_logger
-from mindroom.redaction import redact_sensitive_text
-from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
-from mindroom.tool_system.progress import shown_progress
+from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
+from mindroom.tool_system.events import (
+    ToolTraceEntry,
+    escape_tool_marker_name,
+    format_tool_completed_event,
+    format_tool_started_event,
+)
+from mindroom.tool_system.progress import append_bounded_text, shown_progress
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -37,10 +45,14 @@ _MAX_TEXT_CHARACTERS = 6_000
 # carry it are appends.
 _CUT_TEXT_CHARACTERS = 5_000
 _MAX_TOOL_ITEMS = 20
-_MAX_TASK_CHARACTERS = 1_000
+# An encrypted snapshot has 44,687 plaintext bytes; reserve ~34 kB for the result, model, title, caller link,
+# tool rows with their markers, and the rest of the envelope after previews and transcript text are dropped.
+_MAX_TASK_JSON_BYTES = 10_000
 _MAX_RESULT_CHARACTERS = 1_000
+# The JSON string contents of a displayed tool name, including its Markdown marker escapes.
+_MAX_TOOL_NAME_JSON_BYTES = 64
 _MAX_PREVIEW_CHARACTERS = 300
-# The raw text a cap keeps past its limit, so redaction sees a secret whole before the limit cuts the redacted text.
+# Extra context in the bounded head scanned by _clip before it cuts the redacted text.
 _REDACTION_MARGIN = 4_000
 
 type _SubagentStatus = Literal["running", "awaiting_approval", "paused", "completed", "failed", "cancelled", "denied"]
@@ -82,7 +94,7 @@ class SubagentSnapshot:
     # The configured model key the child runs on, which a mid-run switch updates.
     model_name: str
     source: Literal["delegate", "workflow"]
-    # Redacted, at most 1,000 characters.
+    # Redacted once at the start, capped at 10,000 bytes as an ASCII-escaped JSON string, with a visible marker if cut.
     task: str
     thread_id: str | None
     status: _SubagentStatus
@@ -116,6 +128,21 @@ def _clip(text: str, limit: int) -> str:
     return redact_sensitive_text(text[: limit + _REDACTION_MARGIN])[:limit]
 
 
+def _clip_json(text: str, limit: int, *, suffix: str = "", encode: Callable[[str], str] = json.dumps) -> str:
+    """Fit a string to its serialized size limit without cutting partway through an escape."""
+    if len(encode(text)) <= limit:
+        return text
+    end = bisect_right(range(len(text)), limit, key=lambda n: len(encode(text[:n] + suffix)))
+    return text[: end - 1] + suffix
+
+
+def _clip_task(text: str) -> str:
+    """Redact a bounded head of the prompt, then fit its nio JSON string, including quotes and any ellipsis."""
+    # Leave room for the redactor's own truncation marker beyond the usual JSON cut.
+    redacted = redact_sensitive_text(text, max_length=2 * _MAX_TASK_JSON_BYTES)
+    return _clip_json(redacted, _MAX_TASK_JSON_BYTES, suffix="…")
+
+
 def _cut_preview(preview: str | None) -> tuple[str | None, bool]:
     """Return the redacted ``preview`` cut to the entry cap, and whether the cut removed anything."""
     if preview is None:
@@ -128,9 +155,8 @@ def _text_length(items: list[_SubagentItem]) -> int:
     return sum(len(item.text) for item in items if item.kind == "text")
 
 
-def _cut_oldest_text(items: list[_SubagentItem], limit: int) -> int:
-    """Cut the oldest text in place until the items' text totals at most ``limit``; return how many items it removed."""
-    excess = _text_length(items) - limit
+def _cut_oldest_text(items: list[_SubagentItem], excess: int) -> int:
+    """Remove ``excess`` characters from the oldest text in place; return how many items it removed."""
     removed = 0
     index = 0
     while excess > 0 and index < len(items):
@@ -148,12 +174,18 @@ def _cut_oldest_text(items: list[_SubagentItem], limit: int) -> int:
 
 
 def _public_entry(entry: ToolTraceEntry) -> ToolTraceEntry:
-    """Return a new entry with only the public fields a shown tool trace carries, with previews cut to 300 characters."""
-    args_preview, args_cut = _cut_preview(entry.args_preview)
-    result_preview, result_cut = _cut_preview(entry.result_preview)
+    """Project a sub-agent tool row with bounded public name and previews."""
+    args, result = entry.public_previews()
+    args_preview, args_cut = _cut_preview(args)
+    result_preview, result_cut = _cut_preview(result)
     return ToolTraceEntry(
         type=entry.type,
-        tool_name=entry.tool_name,
+        # Count the wider marker form, which neutralizes mentions and escapes backticks.
+        tool_name=_clip_json(
+            entry.tool_name[:_MAX_TOOL_NAME_JSON_BYTES],
+            _MAX_TOOL_NAME_JSON_BYTES + 2,  # JSON quotes
+            encode=lambda name: json.dumps(escape_tool_marker_name(name)),
+        ),
         args_preview=args_preview,
         result_preview=result_preview,
         truncated=entry.truncated or args_cut or result_cut,
@@ -189,11 +221,15 @@ class _SubagentActivity:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float | None = None
+    # Text runs stay raw and whole until the sender renders a snapshot.
     _items: list[_SubagentItem] = field(default_factory=list)
+    _withheld_open_text: bool = False
+    # Evicting or withholding a text run invalidates captured cut cursors.
+    _rebase: int = 0
     # The IDs of the calls that started and have not completed, whether or not the cap kept their rows.
     _running_calls: set[str] = field(default_factory=set)
-    # How many characters of the redacted text the cap hides, kept from one cut to the next; None after the raw text
-    # was cut, so the next snapshot cuts afresh.
+    # How many characters of redacted text the cap hides, kept from one cut to the next; None when the retained
+    # text was cut or withheld, so the next snapshot cuts afresh.
     _hidden: int | None = 0
 
     @classmethod
@@ -219,7 +255,7 @@ class _SubagentActivity:
             agent_name=child.child_agent_name,
             model_name=child.model_name,
             source="workflow" if is_workflow else "delegate",
-            task=_clip(child.task, _MAX_TASK_CHARACTERS),
+            task=_clip_task(child.task),
             # The child may come from stored metadata a worker could write, so its title is sanitized here.
             title=display_title(child.title),
             caller_tool_call_id=caller_tool_call_id(child.parent_tool_call_id),
@@ -228,19 +264,30 @@ class _SubagentActivity:
         )
 
     def add_text(self, text: str) -> None:
-        """Append the child's raw words, merging into the last item when that is text, keeping the newest raw text.
-
-        The raw text keeps a margin past the text cap, which snapshots apply to the redacted text.
-        """
-        if not text:
+        """Keep each raw text run whole for redaction within the shared scan budget."""
+        if not text or self._withheld_open_text:
             return
-        if self._items and self._items[-1].kind == "text":
-            self._items[-1] = replace(self._items[-1], text=self._items[-1].text + text)
-        else:
-            self._items.append(_SubagentItem(kind="text", text=text))
-        if _text_length(self._items) > _MAX_TEXT_CHARACTERS + _REDACTION_MARGIN:
-            self.items_dropped += _cut_oldest_text(self._items, _CUT_TEXT_CHARACTERS + _REDACTION_MARGIN)
+        previous = self._items.pop().text if self._items and self._items[-1].kind == "text" else ""
+        appended = append_bounded_text(previous, text)
+        self._withheld_open_text = appended is None
+        self._items.append(_SubagentItem(kind="text", text=REDACTION_FAILED if appended is None else appended))
+
+        total = _text_length(self._items)
+        index = dropped = 0
+        while total > _MAX_TEXT_CHARACTERS + _REDACTION_MARGIN and index < len(self._items) - 1:
+            if self._items[index].kind == "tool":
+                index += 1
+                continue
+            remaining = total - len(self._items[index].text)
+            if total <= REDACTION_MAX_TEXT_INPUT_CHARS and remaining < _MAX_TEXT_CHARACTERS:
+                break
+            del self._items[index]
+            total = remaining
+            dropped += 1
+        if dropped or self._withheld_open_text:
+            self.items_dropped += dropped
             self._hidden = None
+            self._rebase += dropped + self._withheld_open_text
 
     def tool_started(self, event: ToolStarted, *, now: float) -> None:
         """Add a running tool row started at ``now``; a call announced again as it resumes keeps its row and start.
@@ -311,6 +358,7 @@ class _SubagentActivity:
                 progress=item.progress if state == "running" and item.state == "running" else None,
             )
             return
+        self._withheld_open_text = False
         self._items.append(
             _SubagentItem(
                 kind="tool",
@@ -362,18 +410,18 @@ class _SubagentActivity:
         ]
 
     def snapshot(self) -> SubagentSnapshot:
-        """Build the redacted, capped snapshot: whole text items are redacted, then the text cap cuts.
+        """Render the activity synchronously for non-live reducers."""
+        return self._snapshot(self._items.copy())
 
-        Text past 6,000 characters is cut to its newest 5,000; until the next cut, the text keeps its start.
-        """
-        items = [
-            replace(item, text=redact_sensitive_text(item.text)) if item.kind == "text" else item
-            for item in self._items
-        ]
+    def _snapshot(self, items: list[_SubagentItem]) -> SubagentSnapshot:
+        """Render the captured text runs before applying the display cut."""
+        for index, item in enumerate(items):
+            if item.kind == "text" and item.text != REDACTION_FAILED:
+                items[index] = replace(item, text=redact_sensitive_text(item.text))
         total = _text_length(items)
-        if self._hidden is None or total - self._hidden > _MAX_TEXT_CHARACTERS:
+        if self._hidden is None or self._hidden > total or total - self._hidden > _MAX_TEXT_CHARACTERS:
             self._hidden = max(0, total - _CUT_TEXT_CHARACTERS)
-        dropped = _cut_oldest_text(items, total - self._hidden)
+        dropped = _cut_oldest_text(items, self._hidden)
         return SubagentSnapshot(
             delegation_id=self.delegation_id,
             subagent_id=self.subagent_id,
@@ -409,10 +457,10 @@ _OPEN: dict[str, ActivityFeed] = {}
 
 
 class ActivityFeed:
-    """Hand one child's snapshots to a sink without ever delaying or failing the child.
+    """Deliver one child's snapshots off its event path and contain feed failures.
 
-    Changes only update the activity and mark it dirty. One sender task per feed hands the sink the latest snapshot at
-    most once per 250 ms window, or at once after a status change. A child that pauses keeps its feed, so every attempt
+    Changes update the activity and mark it dirty. One sender task renders and publishes the latest snapshot at most
+    once per 250 ms window, or at once after a status change. A child that pauses keeps its feed, so every attempt
     of one delegation publishes through one sender, in order.
     """
 
@@ -460,8 +508,9 @@ class ActivityFeed:
 
     def text(self, text: str) -> None:
         """Add the child's words; they go out with the next window's snapshot."""
-        self._activity.add_text(text)
-        self._mark()
+        if text:
+            self._activity.add_text(text)
+            self._mark()
 
     def tool_started(self, event: ToolStarted, *, now: float) -> None:
         """Add a running tool row started at ``now``; it goes out with the next window's snapshot."""
@@ -528,6 +577,11 @@ class ActivityFeed:
             self._wake.clear()
             self._dirty = False
             try:
-                self._sink(self._activity.snapshot())
+                activity = self._activity
+                captured, items, sink = replace(activity), activity._items.copy(), self._sink
+                snapshot = await asyncio.to_thread(captured._snapshot, items)
+                if activity._rebase == captured._rebase:
+                    activity._hidden = captured._hidden
+                sink(snapshot)
             except Exception:
                 logger.exception("Sub-agent activity sink failed", delegation_id=self._activity.delegation_id)

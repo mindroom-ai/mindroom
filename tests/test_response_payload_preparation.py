@@ -15,11 +15,6 @@ import nio
 import pytest
 
 from mindroom.ai import _compose_current_turn_prompt
-from mindroom.constants import (
-    ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
-    UNREADABLE_EDIT_NOTICE,
-    UNREADABLE_SIDECAR_NOTICE,
-)
 from mindroom.conversation_resolver import MessageContext
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks.decorators import hook
@@ -28,7 +23,8 @@ from mindroom.hooks.types import EVENT_MESSAGE_ENRICH, EnrichmentItem
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
+from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
+from mindroom.reply_turn.enrichment import prepare_model_context
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_payload_preparation import (
@@ -38,13 +34,12 @@ from mindroom.response_payload_preparation import (
     _steered_follow_up_prompt,
 )
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import (
-    unwrap_extracted_collaborator,
-)
 from tests.response_runner_helpers import _envelope, _target, attempt_in_place
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.test_queued_message_notify import _bot
 
 if TYPE_CHECKING:
@@ -512,7 +507,7 @@ async def test_carry_on_line_follows_only_marked_model_prompt_after_enrichment(
     assert "Enriched note." in result.model_prompt
     assert ("The attachment is a photo." in result.model_prompt) is (model_prompt is not None)
     assert result.model_prompt.count(_STEER_CONTINUATION_LINE) == (1 if stopped_reply else 0)
-    memory_prompt, _history, model_prompt_text, _model_history = prepare_memory_and_model_context(
+    model_prompt_text, _model_history = prepare_model_context(
         result.prompt,
         [],
         config=bot.config,
@@ -520,9 +515,8 @@ async def test_carry_on_line_follows_only_marked_model_prompt_after_enrichment(
         timezone="UTC",
         model_prompt=result.model_prompt,
     )
-    assert memory_prompt == "raw prompt"
     # The model reads the person's message once, then the line after its enrichment.
-    current = _compose_current_turn_prompt(raw_prompt=memory_prompt, model_prompt=model_prompt_text)
+    current = _compose_current_turn_prompt(raw_prompt=result.prompt, model_prompt=model_prompt_text)
     assert current.count("raw prompt") == 1
     assert current.startswith("raw prompt\n\n")
     assert current.endswith(_STEER_CONTINUATION_LINE) is stopped_reply

@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
 
-__all__ = ["append_knowledge_availability_enrichment", "prepend_knowledge_availability_notice"]
+__all__ = ["append_knowledge_availability_enrichment"]
 
 
 def append_knowledge_availability_enrichment(
@@ -33,12 +33,3 @@ def append_knowledge_availability_enrichment(
             persist=False,
         ),
     )
-
-
-def prepend_knowledge_availability_notice(
-    prompt: str,
-    unavailable_bases: Mapping[str, KnowledgeAvailabilityDetail],
-) -> str:
-    """Prefix one user prompt with the degraded-knowledge notice when needed."""
-    notice = format_knowledge_availability_notice(unavailable_bases)
-    return f"{notice}\n\n{prompt}" if notice else prompt

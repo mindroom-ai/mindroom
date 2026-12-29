@@ -62,9 +62,10 @@ rooms:
 ```
 
 A message that mentions a joined agent or team is answered the same way in both modes, and mentions count as described in [Multi-Human Thread Protection](#multi-human-thread-protection).
-Editing a message that got no answer to add a mention does not get one; send a new message that mentions the agent or team. A message still waiting behind a reply in progress is read with its latest edit, so an edit there that adds a mention does count.
+Editing a message that got no answer to add a mention does not get one; send a new message that mentions the agent or team.
+A message still waiting behind a reply in progress is read with its latest edit, so an edit there that adds a mention does count.
 Scheduled tasks, hooks, and external triggers are not affected, and a direct-message room follows its reply mode like any other room.
-With `thread_mode: room`, every message is room-level, so each one needs a mention in a `mentions` room.
+With `thread_mode: room`, a message in a `mentions` room normally needs a mention, but a [Steer](#steer-queue-and-auto) can still get an answer.
 
 ### `!reply_mode`
 
@@ -130,7 +131,9 @@ Moving a fork to another room copies only the fork's own messages.
 
 ## Multi-Human Thread Protection
 
-When two or more people have posted in a thread, agents answer only when explicitly mentioned, so they do not interrupt a human conversation.
+When two or more people have contributed to a thread, agents normally wait for a mention so they do not interrupt the conversation.
+MindRoom commands and bare `/goal` or `!goal` usage do not count as conversation.
+A goal with a task does count.
 Nothing is routed in such threads, and they never automatically form ad hoc teams.
 Agents that already replied there can opt into [Adaptive Participation](#adaptive-participation) to judge untagged messages.
 
@@ -138,8 +141,9 @@ The rules are:
 
 1. **Mentioned eligible agents or teams respond**: an explicit `@agent` or `@team` bypasses AI routing, but room configuration and reply permissions still apply.
 2. **Non-thread messages**: a single eligible agent or team can auto-respond, regardless of how many humans are present.
-3. **Threads with one human**: a single eligible participant continues directly. If several eligible responders have replied, the [room steward chooses](router.md#how-routing-works) who should answer the follow-up.
-4. **Threads with two or more humans**: explicit targeting is required, except for agents using adaptive participation.
+3. **Threads with one human**: a single eligible participant continues directly.
+   If several eligible responders have replied, the [room steward chooses](router.md#how-routing-works) who should answer the follow-up.
+4. **Threads with two or more humans**: explicit targeting is required except for adaptive participation and [Steer](#steer-queue-and-auto).
 5. **Mentioning another joined room participant**: if a message tags only joined users who are neither agents, teams, nor configured bot accounts, agents and teams stay silent.
 
 MindRoom reads a message's mentions from `m.mentions.user_ids`, or when that is empty from HTML mention pills in `formatted_body`, or otherwise from plain `@name` text in the body, so bridged messages without mention metadata still count.
@@ -148,8 +152,9 @@ Mentioning someone who has not joined the room, even if invited, does not suppre
 An agent you can address outside the room may still count toward an explicit [ad hoc team request](teams.md#ad-hoc-teams); a command explicitly addressed to an absent agent is not run by another agent.
 If another agent answers, it receives a note when the message mentions an absent agent or team you can use.
 
-A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
-In a `mentions` room such a thread needs a mention even when the room has one possible responder.
+A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, usually needs a mention to continue when the room has more than one possible responder.
+In a `mentions` room, this applies even when the room has only one possible responder.
+An agent can still continue without a mention if it is already answering there or if your [Steer](#steer-queue-and-auto) stopped its reply.
 
 ### Bot accounts
 
@@ -186,7 +191,7 @@ agents:
 
 An agent judges a message only when all of these hold:
 
-- The message is text in a thread with at least two human participants, including the sender.
+- The message is text in a thread with at least two human participants, including the sender, under the [multi-human rules above](#multi-human-thread-protection).
 - The message mentions neither an agent nor another human; mentioned messages follow the normal rules.
 - This agent has already replied in the thread and may still reply to the sender.
 
@@ -206,23 +211,30 @@ After a judgment backend approves, the agent replies normally with its own model
 
 ### Participation Context and Fallback
 
-A participation judgment sends the agent's display name, its guidance, and up to eight recent messages, where one reply's consecutive agent messages count as one, with Matrix identities replaced by aliases that tell people (`speaker_1`) from agents (`agent_1`).
+An external participation judgment sends the agent's display name, its guidance, and up to eight recent messages, where one reply's consecutive agent messages count as one, with Matrix identities replaced by aliases that tell people (`speaker_1`) from agents (`agent_1`).
 The newest message is sent whole, while long earlier messages are shortened to their start and end and the oldest drop out first, so the request fits 16 KB.
 The agent's own tool calls appear as `[used tools: shell, web_search]` and a file or image as `[sent a file]` or `[sent an image]`, with its caption when it has one, so threads where agents use tools and people share files are judged too.
 MindRoom does not send tool inputs or results, file names or contents, media, conversation summaries, system prompts, memory, or tool definitions.
 Message text is sent as it appears in the thread, so it can still contain private information: a file name someone typed, tool output an agent quoted in its reply, or the closing line of a reply that ended because a tool kept failing, which names the tool and its last error, redacted (see `max_tool_calls_per_turn` in [Agent Configuration](agents.md#configuration-options)).
 When anything the judge would see looks like a credential, including a tool name or sender, or the newest message alone exceeds 16 KB, the backend is skipped and the reply model decides instead.
-Missing credentials, a full limit, a timeout, a provider error, malformed output, or an abstention also fall back to the reply model's decision, and the agent stays quiet if that fails too.
-Each decision logs `Participation judged` with `judge=decisions` when the judgment backend decided, whichever `provider` it uses, or `judge=reply_model` with a `fallback` reason such as `essential_input_redacted`, `timeout`, or `abstained`.
+Missing credentials, a full limit, a timeout, a provider error, malformed output, or an abstention also fall back to the reply model's decision.
+If compaction hid the assistant's earlier replies and no assistant reply follows the summary, the reply model judges first.
+If that check fails, the configured backend may still judge readable messages after the summary, without seeing the summary itself.
+The agent stays quiet if neither check can decide.
+MindRoom logs `Participation judged` with `judge=decisions` or `judge=reply_model`.
+A `fallback` reason such as `essential_input_redacted`, `timeout`, `abstained`, or `compacted_history` explains why a different judge was tried.
 
 ## Mid-Turn Coalescing
 
-When another human message arrives while an agent is responding, MindRoom normally sends the agent a wrap-up notice after its current tool batch, asking it to stop making new tool calls and summarize its progress.
-A "thanks" or "is this still running?" can therefore cut a long task short.
-These messages send the agent no wrap-up notice and get no ⏳ reaction from it: one that mentions only other agents or people who have joined the room (unless it asks for a team the agent answers for), and one outside any thread that a `mentions` room leaves unanswered, because it mentions no joined agent or team (see [Reply Mode](#reply-mode)).
+A message from the person an agent is answering [steers the reply by default](#steer-queue-and-auto), except in contact rooms.
+In Auto, a message that cannot be judged can instead send a wrap-up notice asking the agent to stop making new tool calls and summarize its progress.
+A message addressing only other joined agents or people neither sends a wrap-up notice nor gets a ⏳ from this agent, unless the agent handles the requested team.
+Outside a thread in a `mentions` room, an unmentioned message gets neither notice nor ⏳ unless the person being answered uses it to Steer (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
-A running agent hears of a voice message only once it is transcribed, so a voice message for someone else sends no notice and gets no ⏳.
-Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether the queued messages can wait until the task finishes.
+A transcribed voice message for someone else sends no notice and gets no ⏳.
+A voice message without a transcript cannot directly Steer a reply.
+Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether messages sent as Auto and messages from other people can wait until the task finishes.
+Queue always bypasses the judge, whoever sends it.
 An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
 Set `mid_turn: {enabled: false}` on an agent to opt out.
 The setting applies in every room where the agent may reply and has no per-room override; teams do not inherit it from their members.
@@ -290,19 +302,27 @@ With `defer_reaction` set, each message that can wait gets that reaction once.
 ### Steer, Queue and Auto
 
 A client chooses what a message does when it arrives during a reply by adding `io.mindroom.mid_turn` to its content, with the value `steer`, `queue`, or `auto`.
-A message without the key or with an unknown value is `auto`, so Element and other clients behave as described above.
+If the mode is missing or unknown, a person's message defaults to Steer outside [contact rooms](../agent-contacts.md).
+Messages in contact rooms and messages from agents or automations default to Auto.
+When messages are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
 There is no config setting for this; the mode travels on each message.
 
 ```json
 {"msgtype": "m.text", "body": "Also print the date.", "io.mindroom.mid_turn": "steer"}
 ```
 
-**Steer** redirects the running reply, but only from the person that reply answers; a Steer from anyone else is handled as Auto.
-If the current model request has not yet emitted text, reasoning, a ready tool call, or committed provider work, it is interrupted immediately; otherwise the reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
-The steering message then gets its own new reply below it, which is answered without a participation check and told to carry on with the task, taking the message into account.
-The earlier tool calls and results reach it through normal [history](history.md), so your configured history limits apply to what it sees.
-That follow-up extends the cut-off reply's last model request, so provider prompt caching still applies.
-A Steer that arrives after the agent has already started emitting text, reasoning, or tool calls for its final response simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
+**Steer** redirects the running reply when the person it answers sends a message that does not address someone else.
+The person being answered can steer without a mention, even when several agents are present or new conversations require a mention.
+Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
+If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
+A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
+If you do not address anyone, the agent you stopped answers unless the room steward routes the message or the usual [reply rules](#reply-mode) give the thread to another agent or team.
+When one Steer stops replies from several agents, each answers it under the same rule so each cut-short reply can carry on.
+An agent with [adaptive participation](#adaptive-participation) can still join in.
+When routing a Steer, the room steward can prefer an eligible agent that stopped for it or is already answering you there, but only if exactly one eligible agent matches.
+If the same agent answers in the same conversation, it can carry on using earlier tool calls and results within your [history limits](history.md).
+If the running reply finishes before the Steer can stop it, the same reply rules apply after it ends.
+A Steer while the agent is idle is an ordinary message.
 A Steer also releases a tool call waiting to move to the background at once; see [When a call becomes a job](../tools/agent-orchestration.md#when-a-call-becomes-a-job).
 A steered reply that showed nothing, because it wrote no text and its tool calls are hidden, has its placeholder removed with no failure note.
 The exception is a steered reply resuming after a [tool approval](../tool-approval.md), which ends with the usual "Tool approval continuation completed" text.
@@ -311,8 +331,8 @@ The exception is a steered reply resuming after a [tool approval](../tool-approv
 It gets the agent's `defer_reaction`, if set, and is answered as its own turn after the reply finishes.
 
 **Auto** lets the mid-turn judge decide, as described above.
-When the judge explicitly says a message cannot wait, which includes a TypeSafe or OpenAI Decisions probability below `threshold`, the reply ends at the batch and the message continues the task in a new reply, exactly as for Steer, instead of getting the wrap-up notice.
-A skipped, failed, or timed-out judgment, or an agent with no `mid_turn` judge, still sends the wrap-up notice.
+When the judge explicitly says a message cannot wait, including when a probability backend scores continuation below `threshold`, the running reply ends as with Steer instead of getting a wrap-up notice.
+A skipped, failed, or timed-out judgment, or an agent with no `mid_turn` judge, uses the wrap-up behavior described above.
 
 ## Activity in Other Threads
 

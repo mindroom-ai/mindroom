@@ -7,11 +7,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from mindroom.budgets.pricing import cost_usd, model_prices
+from mindroom.budgets.pricing import model_prices
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
 from mindroom.providers.identity import model_identity
+from mindroom.providers.names import provider_route
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
-from mindroom.usage.legacy_usage_storage import current_provider_name
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -20,12 +20,11 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.llm.usage import TokenCounts
     from mindroom.usage.provider_accounts import AccountSpec
-    from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow
+    from mindroom.usage.stats import DailyUsageScan, UsageDailyBreakdownRow
 
 __all__ = [
     "AgentUsage7d",
     "DailyAccountUsage",
-    "DailyUsageScan",
     "ModelUsage7d",
     "TokenMix",
     "UsageAttribution",
@@ -35,8 +34,6 @@ __all__ = [
 ]
 
 type _DailyBreakdown = tuple[UsageDailyBreakdownRow, ...]
-type _DailyByEntity = dict[str, _DailyBreakdown]
-type DailyUsageScan = tuple[_DailyBreakdown, _DailyByEntity]
 
 _MAX_TOP_ITEMS = 12
 _RICH_TOP_LEVEL_KEYS = ("top_agents_7d", "top_models_7d", "token_mix_7d", "cache_savings_usd_7d")
@@ -213,14 +210,6 @@ class UsageAttribution:
     top_agents_7d: tuple[AgentUsage7d, ...] = ()
 
 
-def _row_cost(totals: TokenCounts, priced: PricedModel | None) -> float | None:
-    if priced is None or not any(
-        (totals.input_tokens, totals.output_tokens, totals.cache_read_tokens, totals.cache_write_tokens),
-    ):
-        return None
-    return cost_usd(totals, priced)
-
-
 def _add_opt(base: float | None, delta: float | None) -> float | None:
     return base if delta is None else (base or 0.0) + delta
 
@@ -256,45 +245,38 @@ def _token_mix_for_row(
     return TokenMix(uncached, totals.output_tokens, totals.cache_read_tokens, totals.cache_write_tokens)
 
 
-def _cache_savings(totals: TokenCounts, priced: PricedModel | None) -> float:
-    """Return net cache savings in USD (cache-read discount minus cache-write premium)."""
-    if priced is None or not (totals.cache_read_tokens or totals.cache_write_tokens):
-        return 0.0
-    pricing = priced.pricing
-    return (
-        totals.cache_read_tokens * (pricing.input - pricing.cache_read_price)
-        - totals.cache_write_tokens * (pricing.cache_write_price - pricing.input)
-    ) / 1_000_000
-
-
-def _evaluate_model_row(
-    mrow: UsageModelBreakdownRow,
-    prices: Mapping[tuple[str, str], PricedModel],
-    configured_providers: Mapping[tuple[str, str], str],
-) -> tuple[tuple[str, str], float | None, TokenMix, float]:
-    """Normalize provider identity and compute ``(usage_key, cost_usd, token_mix, net_cache_savings)``."""
-    ukey = (current_provider_name(mrow.model_provider), mrow.model)
-    priced = prices.get(ukey)
-    return (
-        ukey,
-        _row_cost(mrow.totals, priced),
-        _token_mix_for_row(mrow.totals, ukey, priced, configured_providers.get(ukey)),
-        _cache_savings(mrow.totals, priced),
-    )
-
-
 def _single_owner(owners_by_key: Mapping[tuple[str, str], set[str]], ukey: tuple[str, str]) -> str | None:
     owners = owners_by_key.get(ukey)
     return next(iter(owners)) if owners and len(owners) == 1 else None
 
 
-def _account_lookups(accounts: list[AccountSpec]) -> tuple[dict[tuple[str, str], set[str]], dict[tuple[str, str], str]]:
+def _account_lookups(
+    accounts: list[AccountSpec],
+    config: Config,
+    daily_breakdown: _DailyBreakdown,
+    valid_days: set[str],
+) -> tuple[dict[tuple[str, str], set[str]], dict[tuple[str, str], str]]:
     owners_by_key: dict[tuple[str, str], set[str]] = defaultdict(set)
     configured_providers: dict[tuple[str, str], str] = {}
+    # With explicit profiles configured, a sole current alias is not evidence of past ownership.
+    has_explicit_claude = any(
+        provider_route(model.provider) == "claude_code" and "config_dir" in (model.extra_kwargs or {})
+        for model in config.models.values()
+    )
     for account in accounts:
         for usage_key in account.usage_keys:
-            owners_by_key[usage_key].add(account.id)
             configured_providers.setdefault(usage_key, account.provider)
+            if not (has_explicit_claude and account.provider == "claude_code"):
+                owners_by_key[usage_key].add(account.id)
+    # An upstream model key can be shared by current aliases or retained personal attempts.
+    for model in config.models.values():
+        if is_user_scoped_codex_model(model):
+            identity = model_identity(model)
+            owners_by_key.pop((identity.provider, identity.id), None)
+    for day in daily_breakdown:
+        if day.date in valid_days:
+            for key in day.ambiguous_account_keys:
+                owners_by_key.pop(key, None)
     return owners_by_key, configured_providers
 
 
@@ -364,12 +346,7 @@ def attribute_7d_usage(
     """Attribute 7-day UTC daily usage across accounts, daily costs, token mix, net cache savings, and top rollups."""
     daily_breakdown, daily_by_entity = usage_scan
     valid_days = {(now.astimezone(UTC).date() - timedelta(days=offset)).isoformat() for offset in range(7)}
-    owners_by_key, configured_providers = _account_lookups(accounts)
-    # A journal usage row names the upstream model, not which scope's credential it used.
-    for model in config.models.values():
-        if is_user_scoped_codex_model(model):
-            identity = model_identity(model)
-            owners_by_key.pop((identity.provider, identity.id), None)
+    owners_by_key, configured_providers = _account_lookups(accounts, config, daily_breakdown, valid_days)
     prices = model_prices(config)
     tokens_by_account: dict[str, int] = defaultdict(int)
     cost_by_account: dict[str, float | None] = dict.fromkeys((a.id for a in accounts), None)
@@ -378,6 +355,7 @@ def attribute_7d_usage(
     agent_buckets: dict[str, _RollupBucket] = defaultdict(_RollupBucket)
     days_by_date: dict[str, _DayAccumulator] = {}
     total_mix, cache_savings, unattributed_tokens, unattributed_cost = TokenMix(), 0.0, 0, None
+    cache_savings_incomplete = False
 
     # Evaluate each (entity, date, provider, model) row once when entity rows are present so non-additive
     # clamps (such as max(0, input - cache_read - cache_write)) agree identically across accounts, models, and agents.
@@ -392,11 +370,14 @@ def attribute_7d_usage(
         day_acc = days_by_date.setdefault(row.date, _DayAccumulator())
         row_entity_cost, row_entity_mix = None, TokenMix()
         for mrow in row.model_breakdown:
+            ukey = (mrow.model_provider, mrow.model)
+            row_cost = mrow.cost_usd
+            row_mix = _token_mix_for_row(mrow.totals, ukey, prices.get(ukey), configured_providers.get(ukey))
             tokens = mrow.totals.total_tokens
             day_acc.accounted_tokens += tokens
-            ukey, row_cost, row_mix, row_savings = _evaluate_model_row(mrow, prices, configured_providers)
             total_mix = total_mix.add(row_mix)
-            cache_savings += row_savings
+            cache_savings += mrow.cache_savings_usd or 0.0
+            cache_savings_incomplete |= mrow.cache_savings_incomplete
             row_entity_cost = _add_opt(row_entity_cost, row_cost)
             row_entity_mix = row_entity_mix.add(row_mix)
             model_buckets[ukey].record(row.date, tokens, row_cost, mrow.run_count, row_mix)
@@ -423,18 +404,17 @@ def attribute_7d_usage(
             )
 
     unattributed_tokens += _apply_daily_remainders(daily_breakdown, valid_days, days_by_date)
-    daily_rows = tuple(days_by_date[day].to_daily_usage(day) for day in sorted(days_by_date))
-    day_order = tuple(row.day for row in daily_rows)
+    day_order = tuple(sorted(days_by_date))
     rounded_savings = round(cache_savings, 4)
     return UsageAttribution(
         tokens_by_account=dict(tokens_by_account),
         cost_by_account={k: _round_opt(v) for k, v in cost_by_account.items()},
         mix_by_account={k: mix for k, v in mix_by_account.items() if (mix := _non_zero_mix(v)) is not None},
-        daily_7d=daily_rows,
+        daily_7d=tuple(days_by_date[day].to_daily_usage(day) for day in day_order),
         unattributed_tokens_7d=unattributed_tokens,
         unattributed_cost_usd_7d=_round_opt(unattributed_cost),
         token_mix_7d=_non_zero_mix(total_mix),
-        cache_savings_usd_7d=rounded_savings if rounded_savings > 0.0 else None,
+        cache_savings_usd_7d=rounded_savings if not cache_savings_incomplete and rounded_savings > 0.0 else None,
         top_models_7d=_build_top_models(model_buckets, owners_by_key, day_order),
         top_agents_7d=_build_top_agents(agent_buckets, day_order),
     )

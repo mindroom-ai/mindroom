@@ -19,6 +19,7 @@ from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.website import (
+    _MAX_LINKS,
     _MAX_PAGE_BYTES,
     WebsiteTools,
     _MindRoomWebsiteReader,
@@ -255,6 +256,53 @@ def test_website_reader_crawls_from_a_start_url_with_surrounding_whitespace(monk
 
     assert requested_urls == [root_url, docs_url]
     assert [document.meta_data["url"] for document in documents] == [root_url, docs_url]
+
+
+def test_website_reader_fetches_each_page_once_despite_fragment_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In-page navigation does not take crawl slots, and chunk names still identify the caller's URL."""
+    root_url = "https://example.test/"
+    start_url = f"{root_url}#main-content"
+    docs_url = f"{root_url}docs"
+    final_url = f"{root_url}guide#intro"
+    pages = {
+        root_url: (
+            '<nav><a href="#main-content">Skip to main</a><a href="#intro">Intro</a>'
+            '<a href="/docs#setup">Setup</a><a href="/docs#usage">Usage</a></nav><main>Home page.</main>'
+        ),
+        f"{root_url}guide": '<main>Setup instructions.</main><nav><a href="/guide#setup">Setup</a></nav>',
+    }
+    requested = _serve(
+        monkeypatch,
+        lambda url: _redirect(final_url) if url.partition("#")[0] == docs_url else _page(pages[url.partition("#")[0]]),
+    )
+
+    documents = _MindRoomWebsiteReader().read(start_url)
+
+    assert requested == [root_url, docs_url, final_url]
+    assert [(doc.name, doc.meta_data["url"]) for doc in documents] == [(start_url, root_url), (start_url, final_url)]
+
+
+def test_website_reader_caps_failed_and_empty_fetches_as_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing, oversized, and empty pages all use slots, without dropping already extracted content."""
+    root_url = "https://example.test/"
+    paths = [f"{kind}/{i}" for i in range(_MAX_LINKS) for kind in ("missing", "large", "empty")]
+    links = "".join(f'<a href="/{path}">{path}</a>' for path in paths)
+
+    def respond(url: str) -> httpx.Response:
+        if url == root_url:
+            return _page(f"<main>Home page.</main><nav>{links}</nav>")
+        if "/missing/" in url:
+            return httpx.Response(404)
+        if "/large/" in url:
+            return _page(b"a" * (_MAX_PAGE_BYTES + 1))
+        return _page("<nav>Menu only.</nav>")
+
+    requested = _serve(monkeypatch, respond)
+
+    documents = _MindRoomWebsiteReader().read(root_url)
+
+    assert requested == [root_url, *(root_url + path for path in paths[: _MAX_LINKS - 1])]
+    assert [doc.content for doc in documents] == ["Home page."]
 
 
 def test_website_reader_crawls_an_internationalized_domain(monkeypatch: pytest.MonkeyPatch) -> None:

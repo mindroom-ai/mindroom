@@ -10,31 +10,39 @@ import pytest
 
 import mindroom.tool_system.plugins as plugins_module
 import mindroom.tools  # noqa: F401
-from mindroom.approval.tool_approval import _matching_tool_approval_rule, tool_may_require_approval
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.approval.tool_approval import evaluate_tool_approval, tool_may_require_approval
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
+from mindroom.mcp.config import MCPServerConfig
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.message_target import MessageTarget
 from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.script_runs.policy import (
     resolve_current_script_tool,
     resolve_script_launch_grants,
     resolve_script_launch_toolkit_names,
+    resolve_workflow_function_key,
 )
 from mindroom.tool_system import toolkit_builder, toolkits
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.automation_approval import build_automation_approval_config
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, DetachedToolRuntime
+from mindroom.tool_system.tool_access import ToolKey
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    GENERATION_PROBE_TOOL,
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    publish_test_plugins,
     runtime_paths_for,
     test_runtime_paths,
-    write_generation_probe_plugin,
 )
+from tests.support.plugins import GENERATION_PROBE_TOOL, publish_test_plugins, write_generation_probe_plugin
 from tests.test_dynamic_toolkits import _egress_broker_env
 from tests.test_dynamic_toolkits import _runtime_paths as _toolkit_runtime_paths
 
@@ -69,6 +77,24 @@ def _context_for_config(
     )
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_script_and_workflow_candidates_require_available_worker_routes(tmp_path: Path, *, scratch: bool) -> None:
+    """Launch toolkit names and workflow bare names both hide an unavailable ordinary shell."""
+    paths = test_runtime_paths(tmp_path)
+    env = {**paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    config = Config(
+        agents={"general": AgentConfig(display_name="General", tools=["shell", "calculator"], worker_tools=["shell"])},
+    )
+    context = _context_for_config(tmp_path, config, replace(paths, process_env=env))
+
+    names = resolve_script_launch_toolkit_names(context)
+    shell = resolve_workflow_function_key(context, "run_shell_command", persona_tools=None)
+    assert "calculator" in names
+    assert ("shell" in names, shell) == ((False, None) if scratch else (True, ToolKey("shell", "run_shell_command")))
+
+
 def test_launch_grants_resolve_defaults_implied_tools_and_function_filter(tmp_path: Path) -> None:
     """The snapshot uses the ordinary resolved toolkit surface and its final function filter."""
     context = _context_for_config(
@@ -97,6 +123,58 @@ def test_launch_grants_resolve_defaults_implied_tools_and_function_filter(tmp_pa
         ScriptToolGrant("attachments", "attachment"),
     )
     assert all(grant.toolkit_name != "workflow" for grant in grants)
+
+
+@pytest.mark.asyncio
+async def test_detached_oauth_mcp_workflow_uses_requester_cached_catalog(tmp_path: Path) -> None:
+    """Resolve a published OAuth name with the detached invocation's worker target."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={"general": AgentConfig(display_name="General", tools=["mcp_echo"], worker_scope="user")},
+            defaults=DefaultsConfig(tools=[]),
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            mcp_servers={
+                "echo": MCPServerConfig(
+                    transport="streamable-http",
+                    url="https://catalog.example.test/mcp",
+                    auth={"type": "oauth"},
+                ),
+            },
+        ),
+        paths,
+    )
+    requester = "@alice:localhost"
+    authority = DetachedRequesterContext(
+        requester,
+        config,
+        paths,
+        AgentReplyMembershipIndex(),
+        lambda: config,
+        None,
+        plugins=config_plugins(config, paths),
+    )
+    identity = ToolExecutionIdentity("headless", "general", requester, None, None, None, "headless:" + "1" * 32)
+    context = DetachedToolRuntime(authority, identity)
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    state = manager._states["echo"]
+    provider_id = state.oauth_provider_id
+    assert provider_id is not None
+    key = manager._scope_session_key(state, context.worker_target(), provider_id=provider_id)
+    catalog = MCPServerCatalog(
+        server_id="echo",
+        tool_name="mcp_echo",
+        tool_prefix="echo",
+        tools=(MCPDiscoveredTool("echo", "echo_echo", "Echo text", {"type": "object"}, None),),
+        instructions=None,
+        catalog_hash="catalog",
+    )
+    with mcp_server_manager_scope(manager):
+        assert resolve_workflow_function_key(context, "echo_echo", persona_tools=None) is None
+        manager._scoped_states[key] = replace(state, catalog=catalog)
+        resolved = resolve_workflow_function_key(context, "echo_echo", persona_tools=None)
+        assert resolved == ToolKey("mcp_echo", "echo_echo")
 
 
 def echo(text: str) -> str:
@@ -147,7 +225,7 @@ def test_launch_and_call_filters_see_the_toolkit_each_function_is_granted_from(
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
     context = replace(
@@ -172,7 +250,7 @@ def test_script_filters_see_an_implied_tools_function_under_the_authored_toolkit
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["matrix_message"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
     context = replace(
@@ -283,7 +361,7 @@ def test_launch_grants_exclude_chat_only_tools(tmp_path: Path, restricted: str) 
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator", restricted])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 
@@ -300,7 +378,7 @@ def test_launch_grants_exclude_claude_agent(tmp_path: Path) -> None:
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator", "claude_agent"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 
@@ -317,7 +395,7 @@ def test_launch_grants_exclude_slack(tmp_path: Path) -> None:
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator", "slack"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 
@@ -336,7 +414,7 @@ def test_launch_grants_leave_out_a_function_that_can_stop_the_run(tmp_path: Path
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["thread_model"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 
@@ -431,7 +509,7 @@ def test_a_call_adapts_only_its_granted_function(tmp_path: Path, monkeypatch: py
         Config(
             agents={"general": AgentConfig(display_name="General Agent", tools=["calculator"])},
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 
@@ -468,7 +546,8 @@ def test_a_call_adapts_only_its_granted_function(tmp_path: Path, monkeypatch: py
     )
 
 
-def test_background_approval_overlay_never_preapproves_system_mutation() -> None:
+@pytest.mark.asyncio
+async def test_background_approval_overlay_never_preapproves_system_mutation(tmp_path: Path) -> None:
     """Wildcard automation preapproval excludes system-mutating toolkit owners."""
     config = Config.model_validate(
         {
@@ -489,12 +568,11 @@ def test_background_approval_overlay_never_preapproves_system_mutation() -> None
         never_preapprove_toolkits=frozenset({"claude_agent", "config_manager", "scheduler"}),
     )
 
-    read_rule = _matching_tool_approval_rule(resolved, "read_url")
-    update_rule = _matching_tool_approval_rule(resolved, "update_config")
-    assert read_rule is not None
-    assert update_rule is not None
-    assert read_rule.action == "auto_approve"
-    assert update_rule.action == "require_approval"
+    paths = test_runtime_paths(tmp_path)
+    read_requires_approval, _ = await evaluate_tool_approval(resolved, paths, "read_url", {}, "general", None)
+    update_requires_approval, _ = await evaluate_tool_approval(resolved, paths, "update_config", {}, "general", None)
+    assert not read_requires_approval
+    assert update_requires_approval
 
 
 def test_background_approval_overlay_keeps_colliding_owner_gated() -> None:

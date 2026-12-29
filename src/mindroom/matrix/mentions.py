@@ -80,7 +80,6 @@ def parse_mentions_in_text(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
-    allow_generated_agent_localparts: bool = True,
     allowed_entity_names: Collection[str] | None = None,
 ) -> tuple[str, list[str], str]:
     """Parse text for agent/team mentions and return processed text with user IDs.
@@ -89,7 +88,6 @@ def parse_mentions_in_text(
         text: Text that may contain @entity_name mentions
         config: Application configuration
         runtime_paths: Explicit runtime context for namespace-aware mention resolution
-        allow_generated_agent_localparts: Whether generated localparts like @mindroom_agent are aliases
         allowed_entity_names: Configured aliases eligible for expansion, or None for all
 
     Returns:
@@ -105,7 +103,7 @@ def parse_mentions_in_text(
         tokens,
         registry=registry,
         config=config,
-        allow_generated_agent_localparts=allow_generated_agent_localparts,
+        allow_generated_agent_localparts=True,
         allowed_entity_names=allowed_entity_names,
     )
 
@@ -445,18 +443,9 @@ def _find_matching_entity_name(
     return None
 
 
-def resolve_entity_name_for_mention_localpart(
-    localpart: str,
-    config: Config,
-    *,
-    allow_generated_agent_localparts: bool = True,
-) -> str | None:
-    """Return the configured agent or team name matched by one Matrix mention localpart."""
-    return _find_matching_entity_name_for_localpart(
-        localpart,
-        config,
-        allow_generated_agent_localparts=allow_generated_agent_localparts,
-    )
+def resolve_entity_name_for_mention_localpart(localpart: str, config: Config) -> str | None:
+    """Resolve a mention by configured agent or team name, without generated localpart aliases."""
+    return _find_matching_entity_name_for_localpart(localpart, config, allow_generated_agent_localparts=False)
 
 
 def _range_overlaps_existing(start: int, end: int, ranges: list[tuple[int, int]]) -> bool:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,6 +26,9 @@ from mindroom.oauth.credential_lifecycle import (
 )
 from mindroom.oauth.registry import _builtin_oauth_providers
 from mindroom.oauth.spotify import _SPOTIFY_SCOPES, migrate_legacy_spotify_credentials, spotify_oauth_provider
+from mindroom.orchestration.storage_preparation import prepare_configured_storage
+from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
+from mindroom.storage_format import finalize_storage_format
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
     build_requester_execution_identity,
@@ -222,6 +227,34 @@ async def test_startup_adopts_shared_tokens_and_removes_stale_copies_without_ove
     assert await migrate_legacy_spotify_credentials(paths, config) == 0
     assert (await load_oauth_credentials_status(primary)).credentials is None
     assert manager.load_credentials("spotify") == _LEGACY_DOCUMENT
+
+
+@pytest.mark.asyncio
+async def test_unreadable_legacy_spotify_credentials_withhold_the_stamp_until_key_is_restored(tmp_path: Path) -> None:
+    """Configured startup retains tokens it cannot decrypt and retries after the operator restores the key."""
+    restored_key = base64.urlsafe_b64encode(b"a" * 32).decode()
+    wrong_key = base64.urlsafe_b64encode(b"b" * 32).decode()
+    paths, manager = _runtime(
+        tmp_path,
+        env={"SPOTIFY_CLIENT_ID": "spotify-client", CREDENTIALS_ENCRYPTION_KEY_ENV: restored_key},
+    )
+    manager.save_credentials("spotify", _LEGACY_DOCUMENT)
+    legacy_file = manager.get_credentials_path("spotify")
+    original = legacy_file.read_bytes()
+    wrong_paths = replace(paths, process_env={**paths.process_env, CREDENTIALS_ENCRYPTION_KEY_ENV: wrong_key})
+
+    blockers = await prepare_configured_storage(wrong_paths, Config())
+    assert blockers == (f"spotify_credentials: could not read {legacy_file}",)
+    [volume] = finalize_storage_format(wrong_paths, blockers=blockers)
+    assert volume.status == "older_supported"
+    assert not volume.stamp_path.exists()
+    assert legacy_file.read_bytes() == original
+
+    blockers = await prepare_configured_storage(paths, Config())
+    assert not blockers
+    assert not legacy_file.exists()
+    assert load_oauth_credentials_snapshot_sync(_context(paths, manager, None)).credentials == _ADOPTED
+    assert finalize_storage_format(paths)[0].status == "current"
 
 
 def test_a_legacy_connection_without_a_known_client_needs_a_reconnect(tmp_path: Path) -> None:

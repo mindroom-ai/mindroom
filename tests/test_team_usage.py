@@ -22,7 +22,7 @@ from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage, collect_private_usage, collect_self_usage
-from tests.conftest import delete_runs, persist_runs, seed_session_row
+from tests.support.sessions import delete_runs, persist_runs, seed_session_row
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -191,7 +191,10 @@ class TestWebhookEndpoints:
         mock_supabase.table().select().eq().execute.return_value = Mock(data=[])
         mock_supabase.table.reset_mock()
 
-        response = client.post("/webhooks/stripe", content=body, headers=_signed_headers(body, signing_secret))
+        with patch(
+            "backend.routes.webhooks.stripe.Subscription.retrieve", return_value=json.loads(body)["data"]["object"]
+        ):
+            response = client.post("/webhooks/stripe", content=body, headers=_signed_headers(body, signing_secret))
 
         assert response.status_code == status_code
         if status_code == 200:

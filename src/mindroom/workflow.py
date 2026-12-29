@@ -16,22 +16,32 @@ import math
 import os
 import sys
 import threading
-import time
 import traceback
 import types
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Literal, Never, Self, TypedDict, Unpack, cast, overload
 
-from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
+from mindroom.script_runs.launch_contract import (
+    ENTRY_ENV,
+    RUN_ID_ENV,
+    WORKFLOW_FINISH_ACK_LOST_EXIT_CODE,
+    WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE,
+    WORKFLOW_INITIAL_CONTINUATION,
+    WORKFLOW_SUPERSEDED_EXIT_CODE,
+)
 from mindroom.script_runs.transport import (
     GatewayDecodeError,
     GatewayHTTPError,
+    GatewayRetryBudget,
     GatewayTransportError,
     ScriptGatewayTransport,
+    warn_gateway_retry,
 )
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
@@ -44,6 +54,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AgentError",
+    "AgentResult",
     "PartialFailure",
     "Session",
     "ShellResult",
@@ -70,23 +81,30 @@ __all__ = [
     "sleep_until",
     "spawn",
     "state",
+    "status",
     "tool",
 ]
 
 _CLI_TOKEN_ENV = "MINDROOM_AGENT_CLI_TOKEN"  # noqa: S105 - environment variable name
 _NODE_WAIT_SECONDS = 25
 _HTTP_TIMEOUT_SECONDS = 40.0
-_RETRY_SECONDS = 1.0
+_INITIAL_HANDSHAKE_GRACE_SECONDS = 40.0
+_INITIAL_HANDSHAKE_PROBE_TIMEOUT_SECONDS = 10.0
 _MAX_SERVER_FAULTS = 5
-_SUPERSEDED_EXIT_CODE = 3
 _ERROR_BYTES = 4096
 _SETTLED_STATES = frozenset({"completed", "failed", "cancelled", "indeterminate"})
-_OPTION_ALIASES = {"system_prompt": "system", "agent_name": "agent", "task": "prompt"}
+_OPTION_ALIASES = {
+    "prompt": "task",
+    "agent": "agent_name",
+    "system": "system_prompt",
+    "mindroom_output_path": "output_path",
+}
 _MODULE_LEVEL_CALL = "Call agent() inside main(args). MindRoom calls main; remove your own call."
 _RAW_THREAD_CALL = (
     "Call agent() from main or inside foreach()/parallel(). "
     "Raw threads are not tracked, so resume could not match their calls."
 )
+_ROOT_MODULE = "__workflow__"
 _NO_MAIN = "Define def main(args): and return the report. MindRoom calls it."
 _BAD_OPTIONS = "options must be a list of strings, such as ['Yes', 'No']."
 # How many lanes of one foreach() or parallel() run at once in the script; the run's own limit is the gateway's.
@@ -98,7 +116,7 @@ _NOT_FUNCTIONS = (
     "parallel() takes functions. Write parallel([lambda: agent(a), lambda: agent(b)]) or use foreach(items, fn)."
 )
 _NOT_FUNCTIONS_INLINE = (
-    "parallel() takes a list of zero-arg callables. "
+    "parallel() takes zero-arg callables. "
     "Write parallel([lambda: tool('a.x'), lambda: tool('b.y')]) or use foreach(items, fn)."
 )
 _SAME_LOOP_VARIABLE = (
@@ -109,15 +127,26 @@ _BAD_LIMIT = "max_concurrent must be a whole number of at least 1."
 
 
 class WorkflowError(RuntimeError):
-    """Base error; `kind` is a stable word and the message says what to do next."""
+    """Base error; `kind` governs replay safety and the message says what to do next.
 
-    def __init__(self, message: str, *, kind: str = "failed") -> None:
+    `cause` is optional diagnostic metadata: `"timeout"` on an indeterminate agent call explains why it stopped.
+    With `kind == "indeterminate"`, always check for side effects before retrying, regardless of `cause`.
+    """
+
+    def __init__(self, message: str, *, kind: str = "failed", cause: str | None = None) -> None:
         super().__init__(message)
         self.kind = kind
+        self.cause = cause
+
+
+class _SavedSourceMissingError(WorkflowError):
+    """A lookup missed without consuming a call key, even in validation."""
 
 
 class AgentError(WorkflowError):
-    """kind: failed | cancelled | denied | timeout | schema | refused | interrupted | indeterminate."""
+    """kind: failed | cancelled | skipped | denied | timeout | schema | refused | interrupted | indeterminate."""
+
+    _recorded_skip = False
 
 
 class ToolError(WorkflowError):
@@ -132,10 +161,11 @@ class ToolError(WorkflowError):
         message: str,
         *,
         kind: str = "failed",
+        cause: str | None = None,
         call_id: str | None = None,
         status: str | None = None,
     ) -> None:
-        super().__init__(message, kind=kind)
+        super().__init__(message, kind=kind, cause=cause)
         self.call_id = call_id
         self.status = status
 
@@ -143,10 +173,15 @@ class ToolError(WorkflowError):
 class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's author catches.
     """Some calls of a foreach() or parallel() failed.
 
-    ok: the results that succeeded, in order.
-    results: one entry per position; a failed position holds None, so check `errors`, since None can also be a real result.
-    errors: {position: exception}. items: the foreach items.
+    `ok` is a list of succeeded results in input order.
+    `results` is a list in input order with None at failed positions. None can also be a real result, so check
+    `i in e.errors`. `errors` is a `dict[int, BaseException]` keyed by 0-based position for failures only;
+    iterate `for i, exc in e.errors.items()`, not `zip(e.items, e.errors)`.
+    `items` is the original foreach() input list in input order, retaining the original items at failed positions,
+    or None for parallel().
     """
+
+    _skipped_group: str | None = None
 
     def __init__(self, results: list[object], errors: dict[int, BaseException], items: list[object] | None) -> None:
         named = [f"[{position}] {_describe(errors[position])}" for position in sorted(errors)[:_MAX_NAMED_FAILURES]]
@@ -163,8 +198,21 @@ def _describe(error: BaseException) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentResult:
+    """An agent answer and its persisted stop reason, if one was recorded for the call."""
+
+    answer: object
+    stop_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ShellResult:
-    """How a `shell()` command ended: `ok` is `exit_code == 0`, `output` its last lines."""
+    """How a `shell()` command ended: `ok` is `exit_code == 0`; `exit_code` is the integer exit status.
+
+    `output` is combined formatted text (last 50 KiB per stream, subject to tailing): stdout then `Stderr:` on
+    exit 0; `Exit code N` then `Output:`/`Stderr:` on non-zero exit; `Stopped after Ns.` followed by any output
+    sections on timeout. Empty streams are omitted and tail notices may appear.
+    """
 
     ok: bool
     exit_code: int
@@ -181,8 +229,39 @@ class _Lane:
     branch_label: str | None = None
 
 
+class _GatewayExit(SystemExit):
+    """The gateway stopped the entire attempt, not just an SDK lane or a candidate."""
+
+
+class _Rejected(SystemExit):
+    """Cancel the candidate's lanes and restore the parked original."""
+
+
+class _HandedOff(BaseException):
+    """Unwind the old continuation under its original, now fenced revision."""
+
+
+@dataclass(slots=True)
+class _Continuation:
+    revision: str | None
+    filename: str
+    args: object
+    decision: Future[bool] | None = None
+    successor: _Continuation | None = None
+    outcome: Future[None] = field(default_factory=Future)
+
+    @property
+    def validating(self) -> bool:
+        return self.decision is not None and not self.decision.done()
+
+    @property
+    def header(self) -> str:
+        return f"v:{self.revision}" if self.validating else self.revision or WORKFLOW_INITIAL_CONTINUATION
+
+
 class _Local(threading.local):
     lane: _Lane | None = None
+    continuation: _Continuation | None = None
     # The enclosing fan-out whose admission place this thread holds, given up while its call waits.
     lanes: _Lanes | None = None
     parked: bool = False
@@ -229,6 +308,12 @@ class _Gateway:
     def __init__(self) -> None:
         self._transport = ScriptGatewayTransport(timeout_seconds=_HTTP_TIMEOUT_SECONDS)
         self._prefix = f"workflow/{urllib.parse.quote(self._transport.run_id, safe='')}"
+        self._retry_lock = threading.Lock()
+        self.supports_skip_cut = False
+        self._stopped = threading.Event()
+        self._exit_code: int | None = None
+        # A successful reply in one lane needn't end another lane's failure streak.
+        self._next_warning_at = -math.inf
 
     def _request(
         self,
@@ -236,37 +321,137 @@ class _Gateway:
         route: str,
         body: dict[str, object] | None = None,
         *,
-        state: str | None = None,
+        headers: dict[str, str] | None = None,
+        wait: int | None = None,
+        initial_handshake: bool = False,
     ) -> object:
-        headers = None if state is None else {"X-Workflow-State": state}
+        headers = {} if headers is None else headers
+        continuation = _local.continuation
         faults = 0
+        diagnosis: str | None = None
+        retry = (
+            GatewayRetryBudget(grace_seconds=_INITIAL_HANDSHAKE_GRACE_SECONDS)
+            if initial_handshake
+            else GatewayRetryBudget()
+        )
+        probe_timeout = _INITIAL_HANDSHAKE_PROBE_TIMEOUT_SECONDS if initial_handshake else _HTTP_TIMEOUT_SECONDS
         while True:
+            with self._retry_lock:
+                self._raise_if_stopped()
+                if (remaining := retry.remaining) <= 0:
+                    self._stop(route, diagnosis or "reconnect deadline elapsed", initial_handshake=initial_handshake)
+            healthy = diagnosis is None and remaining >= _HTTP_TIMEOUT_SECONDS
+            poll = "" if wait is None else f"?wait={wait if healthy else 0}"
+            headers.update({} if continuation is None else {"X-Workflow-Continuation": continuation.header})
             try:
-                return self._transport.request_json(method, f"{self._prefix}/{route}", body, headers=headers)
+                result = self._transport.request_json(
+                    method,
+                    f"{self._prefix}/{route}{poll}",
+                    body,
+                    headers=headers,
+                    timeout_seconds=min(probe_timeout, remaining),
+                )
             except GatewayHTTPError as exc:
-                # A plain 500 that repeats is a fault of MindRoom, not a restart: any other 5xx says to try again.
+                if self._handoff(exc, continuation):
+                    # Time spent validating is working time, not a lost gateway connection.
+                    retry = GatewayRetryBudget()
+                    diagnosis = None
+                    faults = 0
+                    continue
+                # A disconnect can leave the status intact but lose the control reply. Repeat the boundary.
+                unreadable_control = exc.status == 412 and continuation is not None
+                # A plain 500 that repeats is a fault of MindRoom, not a restart; other 5xx are retryable.
                 faults = faults + 1 if exc.status == 500 else 0
-                if exc.status < 500 or faults > _MAX_SERVER_FAULTS:
-                    raise _refusal(exc, route=route) from None
-            except GatewayTransportError:
-                pass
+                if (exc.status < 500 and not unreadable_control) or faults > _MAX_SERVER_FAULTS:
+                    self._raise_refusal(_refusal(exc, route=route), route)
+                diagnosis = (
+                    "Unreadable workflow amendment response (HTTP 412)" if unreadable_control else f"HTTP {exc.status}"
+                )
+            except GatewayTransportError as exc:
+                faults = 0
+                diagnosis = str(exc)
             except GatewayDecodeError:
-                msg = "MindRoom returned an invalid JSON response."
-                raise WorkflowError(msg) from None
+                self._raise_refusal(WorkflowError("MindRoom returned an invalid JSON response."), route)
+            else:
+                with self._retry_lock:
+                    self._raise_if_stopped()
+                return result
             # A restarting gateway looks like this; the node's outcome is saved there, so asking again is safe.
-            time.sleep(_RETRY_SECONDS)
+            with self._retry_lock:
+                self._raise_if_stopped()
+                if retry.remaining <= 0:
+                    self._stop(route, diagnosis, initial_handshake=initial_handshake)
+                self._next_warning_at = warn_gateway_retry(diagnosis, self._next_warning_at)
+            retry.pause(self._stopped.wait)
 
-    def run_info(self) -> dict[str, object]:
-        return cast("dict[str, object]", self._request("GET", "run"))
+    def _raise_refusal(self, error: BaseException, route: str) -> Never:
+        if route != "finish" and isinstance(error, WorkflowError) and not isinstance(error, _SavedSourceMissingError):
+            self._reject_unreadable()
+        raise error from None
 
-    def source(self, name: str) -> tuple[bytes, str]:
-        payload = cast("dict[str, object]", self._request("GET", f"sources/{urllib.parse.quote(name, safe='')}"))
-        raw = base64.b64decode(str(payload["source_b64"]))
-        sha256 = str(payload["sha256"])
-        if hashlib.sha256(raw).hexdigest() != sha256:
-            msg = f"Saved workflow '{name}' failed digest check."
-            raise WorkflowError(msg)
-        return raw, sha256
+    def _reject_unreadable(self) -> None:
+        """Reject before user code can catch a final retrieval error; a recorded failure is not a read error."""
+        if (active := _local.continuation) is not None and active.validating:
+            with suppress(WorkflowError):
+                self.finish(error="Candidate could not read an original outcome.")
+            # No rejection acknowledgement: stop rather than letting the candidate proceed.
+            with self._retry_lock:
+                self._stop("finish", "could not acknowledge validation rejection", initial_handshake=False)
+
+    def _handoff(self, exc: GatewayHTTPError, continuation: _Continuation | None) -> bool:
+        if exc.status != 412 or continuation is None:
+            return False
+        match (exc.payload or {}).get("detail"):
+            case {"amendment": "offer", "revision": str(revision), "source": str(source)}:
+                _validate_amendment(self, continuation, revision, source)
+            case {"amendment": "applied"} if continuation.decision is not None:
+                continuation.decision.set_result(True)
+            case {"amendment": "rejected"}:
+                raise _Rejected
+            case _:
+                return False
+        return True
+
+    def _raise_if_stopped(self) -> None:
+        if (code := self._exit_code) is not None:
+            raise _GatewayExit(code)
+
+    def _stop(self, route: str, diagnosis: str, *, initial_handshake: bool) -> Never:
+        """Fence all lanes and report the terminal failure once, under the retry lock."""
+        self._exit_code = (
+            WORKFLOW_FINISH_ACK_LOST_EXIT_CODE if route == "finish" else WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE
+        )
+        self._stopped.set()
+        message = (
+            "Initial workflow gateway handshake timed out"
+            if initial_handshake
+            else "Script gateway reconnect deadline exhausted"
+        )
+        terminal = f"{message}: {diagnosis}"
+        print(terminal, file=sys.stderr, flush=True)
+        # Also end stdout with this diagnostic, even if user code left an unfinished line there.
+        print(f"\n{terminal}", flush=True)
+        raise _GatewayExit(self._exit_code)
+
+    def run_info(self, *, fresh_attempt: bool = False) -> dict[str, object]:
+        response = self._request("GET", "run", headers={"X-Workflow-Skip-Cut": "true"}, initial_handshake=fresh_attempt)
+        info = cast("dict[str, object]", response)
+        self.supports_skip_cut = info.get("skip_cut") is True
+        return info
+
+    def source(self, name: str, *, key: str) -> bytes:
+        route = f"sources/{urllib.parse.quote(name, safe='')}?{urllib.parse.urlencode({'key': key})}"
+        payload = cast("dict[str, object]", self._request("GET", route))
+        try:
+            raw = base64.b64decode(str(payload["source_b64"]), validate=True)
+            sha256 = str(payload["sha256"])
+            if hashlib.sha256(raw).hexdigest() == sha256:
+                return raw
+        except (KeyError, TypeError, ValueError):
+            pass
+        self._reject_unreadable()
+        msg = f"Saved workflow '{name}' failed digest check."
+        raise WorkflowError(msg)
 
     def submit(self, key: str, kind: str, args: dict[str, object], meta: dict[str, object]) -> dict[str, object]:
         body: dict[str, object] = {"key": key, "kind": kind, "args": args, "meta": meta}
@@ -274,8 +459,9 @@ class _Gateway:
 
     def poll(self, node_id: str, *, state: str | None = None) -> dict[str, object]:
         """Return the node's receipt, held by the gateway until the node changes or the wait is over."""
-        route = f"nodes/{urllib.parse.quote(node_id, safe='')}?wait={_NODE_WAIT_SECONDS}"
-        return cast("dict[str, object]", self._request("GET", route, state=state))
+        route = f"nodes/{urllib.parse.quote(node_id, safe='')}"
+        headers = None if state is None else {"X-Workflow-State": state}
+        return cast("dict[str, object]", self._request("GET", route, headers=headers, wait=_NODE_WAIT_SECONDS))
 
     def result(self, node_id: str) -> object:
         return self._request("GET", f"results/{urllib.parse.quote(node_id, safe='')}")
@@ -283,15 +469,25 @@ class _Gateway:
     def log(self, text: str) -> None:
         self._request("POST", "log", {"text": text})
 
-    def finish(self, *, result: object = None, error: str | None = None) -> None:
-        self._request("POST", "finish", {"result": result} if error is None else {"error": error})
+    def status(self, text: str | None) -> None:
+        self._request("POST", "status", {"text": text})
+
+    def finish(self, *, result: object = None, error: str | None = None, skipped_group: str | None = None) -> None:
+        body: dict[str, object] = {"result": result} if error is None else {"error": error}
+        if skipped_group is not None:
+            body["skipped_group"] = skipped_group
+        self._request("POST", "finish", body)
 
 
 def _refusal(exc: GatewayHTTPError, *, route: str) -> BaseException:
     """Turn a refusal into what the script should see; a superseded attempt must stop acting."""
     if exc.status == 409:
-        return SystemExit(_SUPERSEDED_EXIT_CODE)
+        return _GatewayExit(WORKFLOW_SUPERSEDED_EXIT_CODE)
     details = exc.payload or {}
+    if exc.status == 404 and (route == "nodes" or route.startswith("sources/")):
+        match details.get("detail"):
+            case {"source": "unpinned-missing", "message": str(message)}:
+                return _SavedSourceMissingError(message)
     if exc.status == 413:
         raw_size = details.get("bytes")
         size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else exc.sent_bytes
@@ -324,6 +520,7 @@ def _call(
     name: str | None = None,
     cached: bool = True,
     timeout: float | None = None,
+    include_stop_reason: bool = False,
 ) -> object:
     """Run one node: submit it under *key* or the lane's next key, wait until it settles, return its result or raise."""
     lane = _current_lane()
@@ -343,7 +540,13 @@ def _call(
         if receipt["state"] not in _SETTLED_STATES:
             receipt = gateway.poll(node_id, state=str(receipt["state"]))
     if receipt["state"] == "completed":
-        return gateway.result(node_id) if receipt.get("result_ref") else receipt.get("result")
+        result = gateway.result(node_id) if receipt.get("result_ref") else receipt.get("result")
+        if kind in {"agent", "turn"} and "schema" not in args:
+            result = str(result)
+        if include_stop_reason:
+            raw = receipt.get("stop_reason")
+            return AgentResult(answer=result, stop_reason=raw if isinstance(raw, str) and raw else None)
+        return result
     errs = {"agent": AgentError, "turn": AgentError, "session": AgentError, "tool": ToolError}
     raise _failure(receipt, errs.get(kind, WorkflowError))
 
@@ -352,7 +555,15 @@ def _failure(receipt: dict[str, object], error_type: type[WorkflowError]) -> Wor
     """Return what a call whose node ended without a result raises: its message, and its kind to branch on."""
     details = cast("dict[str, object]", receipt.get("error") or {})
     message = str(details.get("message") or f"The call ended {receipt['state']}.")
-    return error_type(message, kind=str(details.get("kind") or receipt["state"]))
+    raw_cause = details.get("cause")
+    error = error_type(
+        message,
+        kind=str(details.get("kind") or receipt["state"]),
+        cause=raw_cause if isinstance(raw_cause, str) and raw_cause else None,
+    )
+    if isinstance(error, AgentError) and error.kind == "skipped":
+        error._recorded_skip = True
+    return error
 
 
 def _check_options(function: str, given: Iterable[str], allowed: frozenset[str]) -> None:
@@ -367,59 +578,105 @@ def _check_options(function: str, given: Iterable[str], allowed: frozenset[str])
         raise WorkflowError(msg)
 
 
+def _check_include_stop_reason(include_stop_reason: bool) -> None:
+    """Reject non-bool flags before starting a node or consuming a session turn."""
+    if not isinstance(include_stop_reason, bool):
+        msg = "include_stop_reason must be a bool."
+        raise WorkflowError(msg)
+
+
+class _AgentCallOptions(TypedDict, total=False):
+    """Optional agent keywords shared by the overloads."""
+
+    agent_name: str | None
+    title: str | None
+    name: str | None
+    model: str | None
+    system_prompt: str | None
+    schema: object
+    tools: list[str] | None
+    skills: list[str] | None
+    knowledge: list[str] | None
+    profile: str | None
+    minimal: bool
+    timeout: float | None
+    max_cost_usd: float | None
+    output_path: str | None
+    dedicated_worker: bool | None
+    resource_profile: str | None
+    sandbox: bool | None
+    mount_dir: str | None
+    mount_read_only: bool | None
+
+
+@overload
+def agent(task: str, *, include_stop_reason: Literal[True], **options: Unpack[_AgentCallOptions]) -> AgentResult: ...
+
+
+@overload
+def agent(task: str, *, include_stop_reason: bool = False, **options: Unpack[_AgentCallOptions]) -> object: ...
+
+
 def agent(
-    prompt: str,
+    task: str,
     *,
-    schema: object = None,
+    agent_name: str | None = None,
+    title: str | None = None,
     name: str | None = None,
-    agent: str | None = None,
     model: str | None = None,
-    system: str | None = None,
+    system_prompt: str | None = None,
+    schema: object = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
     knowledge: list[str] | None = None,
     profile: str | None = None,
     minimal: bool = False,
     timeout: float | None = None,
+    max_cost_usd: float | None = None,
     output_path: str | None = None,
     dedicated_worker: bool | None = None,
     resource_profile: str | None = None,
     sandbox: bool | None = None,
     mount_dir: str | None = None,
     mount_read_only: bool | None = None,
+    include_stop_reason: bool = False,
     **unknown: object,
 ) -> object:
-    """Run one agent turn and return its answer.
+    """Give a fresh agent the `task` and return its answer.
 
     Returns text, or parsed JSON matching `schema` (a JSON Schema dict).
+    With `include_stop_reason=True`, returns an `AgentResult` containing the answer and persisted stop reason.
     With `schema` the agent is asked again, up to 5 turns, until its answer matches; then AgentError(kind="schema"),
     or kind "indeterminate" when one of its turns started a tool call. `schema` excludes `output_path`.
-    The agent is a fresh copy of the workflow's owner with all its tools, unless `agent` names another configured agent.
-    `system`, `tools`, `skills`, `knowledge` or `profile` (a `subagents/<profile>.md` file) shape a copy of the owner.
-    `model` is any configured model name, such as "haiku" or "opus@high".
-    `name` labels the node and is the address other agents message; it does not select an agent.
+    The agent is a fresh copy of the workflow's owner with its tools, unless `agent_name` selects another agent.
+    `system_prompt`, `tools`, `skills`, `knowledge` or `profile` (a `subagents/<profile>.md` file) shape the copy.
+    `model` is a configured model name, optionally with a reasoning level (`name@level`).
+    `max_cost_usd` limits known spend for the node, including schema retries and any subagents.
+    `title` labels the node; `name` is its peer address and fallback label. Neither selects an agent.
     `output_path` also writes the returned answer to that caller-workspace file on the primary;
     `dedicated_worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` match run_subagent.
     Raises AgentError when the turn fails, is cancelled, is denied, or times out after `timeout` seconds.
     """
+    _check_options("agent", unknown, _AGENT_OPTIONS)
     lane = _current_lane("agent")
-    given = _agent_options("agent", locals(), unknown, extra=frozenset({"name", "schema", "timeout"}))
-    call = {"prompt": str(prompt), **given}
-    label = lane.branch_label if name is None else None
-    if schema is None:
-        return str(_call("agent", call, label=label, name=name, timeout=timeout))
-    return _call("agent", {**call, "schema": schema}, label=label, name=name, timeout=timeout)
+    call = {"prompt": str(task), **_agent_options(locals(), named=True)}
+    label = (_clean_label(str(title)) if title is not None else None) or (lane.branch_label if name is None else None)
+    if schema is not None:
+        call["schema"] = schema
+    _check_include_stop_reason(include_stop_reason)
+    return _call("agent", call, label=label, name=name, timeout=timeout, include_stop_reason=include_stop_reason)
 
 
 _SHARED_OPTIONS = (
-    "agent",
+    "agent_name",
     "model",
-    "system",
+    "system_prompt",
     "tools",
     "skills",
     "knowledge",
     "profile",
     "minimal",
+    "max_cost_usd",
     "output_path",
     "dedicated_worker",
     "resource_profile",
@@ -428,37 +685,37 @@ _SHARED_OPTIONS = (
     "mount_read_only",
 )
 
+_SPAWN_OPTIONS = frozenset((*_SHARED_OPTIONS, "name"))
+_AGENT_OPTIONS = _SPAWN_OPTIONS | {"task", "title", "schema", "timeout", "include_stop_reason"}
+_WIRE_OPTION_NAMES = {"agent_name": "agent", "system_prompt": "system"}
+
 
 def _agent_options(
-    function: str,
     values: dict[str, object],
-    unknown: dict[str, object],
     *,
-    extra: frozenset[str] = frozenset(),
+    named: bool = False,
 ) -> dict[str, object]:
-    """Validate *unknown* and return the non-default agent options from *values*; empty lists are kept.
+    """Return the non-default wire options from *values*; empty lists are kept.
 
     Existing defaults (`minimal=False`, lone `dedicated_worker=False`, lone `sandbox=False`/`mount_read_only=False`)
     are omitted so replay digests stay unchanged, while contradictory combinations (such as
     `dedicated_worker=False, sandbox=True` or `sandbox=False, mount_dir="repo"`) travel to the engine and are refused.
     """
-    allowed = frozenset(_SHARED_OPTIONS) | extra
-    _check_options(function, unknown, allowed)
-    keys = (*_SHARED_OPTIONS, "name") if "name" in extra else _SHARED_OPTIONS
+    keys = (*_SHARED_OPTIONS, "name") if named else _SHARED_OPTIONS
     has_mount = values.get("mount_dir") is not None
     keep_false = {
         "minimal": False,
         "dedicated_worker": any(
             values.get(opt) is not None for opt in ("resource_profile", "sandbox", "mount_dir", "mount_read_only")
         ),
-        "sandbox": has_mount or values.get("mount_read_only") is True,
+        "sandbox": has_mount or values.get("mount_read_only") is True or values.get("dedicated_worker") is True,
         "mount_read_only": has_mount or values.get("sandbox") is True,
     }
     out: dict[str, object] = {}
     for key in keys:
         value = values[key]
         if value is not None and (value is not False or keep_false.get(key, True)):
-            out[key] = value
+            out[_WIRE_OPTION_NAMES.get(key, key)] = value
     return out
 
 
@@ -468,29 +725,67 @@ class Session:
     def __init__(self, key: str, name: str) -> None:
         self._key, self._name, self._turn, self._lock = key, name, 0, threading.Lock()
 
-    def ask(self, message: str, *, schema: object = None, timeout: float | None = None) -> object:
-        """Send the next message to this agent and return its answer; it remembers the earlier turns."""
+    def fork(self, name: str | None = None) -> Session:
+        """Branch at the current settled turn without running the agent or copying its output path."""
+        _current_lane("fork")
+        key = _next_key()
+        label = f"{self._name}-fork-{key}" if name is None else str(name)
+        with self._lock:
+            _call("session", {"fork": self._key, "turn": self._turn, "name": label}, key=key, name=label)
+        return Session(key, label)
+
+    @overload
+    def ask(
+        self,
+        message: str,
+        *,
+        schema: object = None,
+        timeout: float | None = None,
+        include_stop_reason: Literal[True],
+    ) -> AgentResult: ...
+
+    @overload
+    def ask(
+        self,
+        message: str,
+        *,
+        schema: object = None,
+        timeout: float | None = None,
+        include_stop_reason: bool = False,
+    ) -> object: ...
+
+    def ask(
+        self,
+        message: str,
+        *,
+        schema: object = None,
+        timeout: float | None = None,
+        include_stop_reason: bool = False,
+    ) -> object:
+        """Send the next message and return its answer, or an `AgentResult` with `include_stop_reason=True`."""
         _current_lane()
+        _check_include_stop_reason(include_stop_reason)
         with self._lock:
             self._turn += 1
             turn = self._turn
         call: dict[str, object] = {"session": self._key, "turn": turn, "message": str(message)}
-        if schema is None:
-            return str(_call("turn", call, name=self._name, timeout=timeout))
-        return _call("turn", {**call, "schema": schema}, name=self._name, timeout=timeout)
+        if schema is not None:
+            call["schema"] = schema
+        return _call("turn", call, name=self._name, timeout=timeout, include_stop_reason=include_stop_reason)
 
 
 def spawn(
     name: str,
     *,
-    agent: str | None = None,
+    agent_name: str | None = None,
     model: str | None = None,
-    system: str | None = None,
+    system_prompt: str | None = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
     knowledge: list[str] | None = None,
     profile: str | None = None,
     minimal: bool = False,
+    max_cost_usd: float | None = None,
     output_path: str | None = None,
     dedicated_worker: bool | None = None,
     resource_profile: str | None = None,
@@ -499,9 +794,14 @@ def spawn(
     mount_read_only: bool | None = None,
     **unknown: object,
 ) -> Session:
-    """Create an agent that keeps its conversation; takes the options of agent() except prompt, schema and timeout."""
+    """Create a session that remembers its conversation across `ask()` turns.
+
+    `name` is the session's peer address and label. The agent, persona, output and worker options
+    match `agent()`; `max_cost_usd` applies to each `ask()` node. Supply the message, schema and timeout to each turn.
+    """
+    _check_options("spawn", unknown, _SPAWN_OPTIONS)
     _current_lane("spawn")
-    given = _agent_options("spawn", locals(), unknown)
+    given = _agent_options(locals())
     label, key = str(name), _next_key()
     _call("session", {"name": label, **given}, key=key, name=label)
     return Session(key, label)
@@ -547,28 +847,19 @@ def foreach(
 
 
 def parallel(
-    fns: Iterable[Callable[[], object]],
-    *extra: object,
+    fns: Iterable[Callable[[], object]] | Callable[[], object],
+    *extra: Callable[[], object],
     max_concurrent: int | None = None,
     name: str | None = None,
 ) -> list[object]:
-    """Call each zero-arg function in parallel; return results in order or raise PartialFailure like foreach.
+    """Run zero-arg callables from an iterable or as separate arguments (`parallel(fn1, fn2)`).
 
-    `name` labels the group in the run view.
+    Returns results in order or raises PartialFailure like foreach. `name` labels the group in the run view.
     """
     durable = _durable_mode()
     if durable:
         _current_lane()
-    not_functions = _NOT_FUNCTIONS if durable else _NOT_FUNCTIONS_INLINE
-    if extra or isinstance(fns, (str, bytes, bytearray)):
-        raise WorkflowError(not_functions)
-    try:
-        iterator = iter(fns)
-    except TypeError:
-        raise WorkflowError(not_functions) from None
-    calls = list(iterator)
-    if not all(callable(call) for call in calls):
-        raise WorkflowError(not_functions)
+    calls = _parallel_calls(fns, extra, _NOT_FUNCTIONS if durable else _NOT_FUNCTIONS_INLINE)
     captured: dict[tuple[object, ...], object] = {}
     for call in calls:
         # Two functions with one body, the very same variables and no value bound to either differ in nothing.
@@ -581,6 +872,30 @@ def parallel(
     names = [f"p{position}" for position in range(len(calls))]
     labels = _parallel_branch_labels(calls)
     return _fan_out("parallel", calls, names, None, max_concurrent, name=name, branch_labels=labels)
+
+
+def _parallel_calls(
+    fns: Iterable[Callable[[], object]] | Callable[[], object],
+    extra: tuple[Callable[[], object], ...],
+    not_functions: str,
+) -> list[Callable[[], object]]:
+    if extra:
+        if not callable(fns):
+            raise WorkflowError(not_functions)
+        calls = [fns, *extra]
+    elif callable(fns):
+        calls = [fns]
+    elif isinstance(fns, (str, bytes, bytearray)):
+        raise WorkflowError(not_functions)
+    else:
+        try:
+            iterator = iter(fns)
+        except TypeError:
+            raise WorkflowError(not_functions) from None
+        calls = list(iterator)
+    if not all(callable(call) for call in calls):
+        raise WorkflowError(not_functions)
+    return calls
 
 
 def _clean_label(value: str) -> str | None:
@@ -660,11 +975,21 @@ def _fan_out(
     positional = items is not None and any(member.startswith("p") for member in names)
     args: dict[str, object] = {"op": op, "positional": True} if positional else {"op": op}
     group_label = str(name) if name is not None else lane.branch_label
-    _submit_group(key, args, lane, members, label=group_label or None)
+    evidence = _stable_inputs(items) if items is not None else {}
+    if max_concurrent is not None:
+        evidence["max_concurrent"] = max_concurrent
+    _submit_group(key, args, lane, members, label=group_label or None, evidence=evidence)
     if not calls:
         return []
     active = min(len(calls), max_concurrent or _MAX_ACTIVE_LANES, _MAX_ACTIVE_LANES)
-    lanes = _Lanes(threading.Semaphore(active), [None] * len(calls), _local.lanes, len(calls), len(calls))
+    lanes = _Lanes(
+        threading.Semaphore(active),
+        [None] * len(calls),
+        _local.lanes,
+        len(calls),
+        len(calls),
+        continuation=_local.continuation,
+    )
     threads: list[threading.Thread] = []
     try:
         for position, call in enumerate(calls):
@@ -686,8 +1011,17 @@ def _fan_out(
     if lanes.stopped:
         raise lanes.stopped[0]
     if lanes.errors:
-        raise PartialFailure(lanes.results, lanes.errors, items)
+        failure = PartialFailure(lanes.results, lanes.errors, items)
+        if all(_recorded_skip(error) for error in lanes.errors.values()):
+            failure._skipped_group = key
+        raise failure
     return lanes.results
+
+
+def _recorded_skip(error: BaseException) -> bool:
+    return (isinstance(error, AgentError) and error._recorded_skip) or (
+        isinstance(error, PartialFailure) and error._skipped_group is not None
+    )
 
 
 @dataclass(slots=True)
@@ -700,6 +1034,7 @@ class _Lanes:
     live: int = 0
     unstarted: int = 0
     working: int = 0
+    continuation: _Continuation | None = None
     parent_state: str = "held"
     errors: dict[int, BaseException] = field(default_factory=dict)
     stopped: list[BaseException] = field(default_factory=list)
@@ -741,7 +1076,7 @@ class _Lanes:
 
     def run(self, position: int, call: Callable[[], object], lane: _Lane) -> None:
         """Run one call in *lane* on this thread, and keep its result or its failure under its position."""
-        _local.lane, _local.lanes, _local.parked = lane, self, False
+        _local.lane, _local.lanes, _local.parked, _local.continuation = lane, self, False, self.continuation
         try:
             self.results[position] = call()
         except SystemExit as error:
@@ -752,7 +1087,10 @@ class _Lanes:
             if not isinstance(error, (AgentError, ToolError, PartialFailure)):
                 # No call of the lane shows this failure, so a node of its own does.
                 report: dict[str, object] = {"type": type(error).__name__, "message": str(error)[:_ERROR_BYTES]}
-                _gateway().submit(_next_key(), "error", report, {"phase": lane.phase} if lane.phase else {})
+                try:
+                    _gateway().submit(_next_key(), "error", report, {"phase": lane.phase} if lane.phase else {})
+                except SystemExit as stop:
+                    self.stopped.append(stop)
         finally:
             was_parked, _local.parked = _local.parked, False
             self.park(finished=True, was_parked=was_parked)
@@ -784,7 +1122,9 @@ def sleep(seconds: float) -> None:
 def sleep_until(when: str | datetime) -> None:
     """Pause this branch until an aware datetime or an ISO-8601 timestamp with a time zone.
 
-    Fixed timestamps replay cleanly; moving deadlines like `datetime.now() + ...` are recalculated on replay.
+    A moving deadline like `datetime.now(UTC) + ...` can rearm the timer on ordinary replay.
+    During protected recovery, even with only a queued amendment, changing that deadline can stop the original script.
+    Use `sleep(300)`, a fixed timestamp, or a deadline derived from the recorded workflow `now()`.
     """
     _require_durable("sleep_until")
     msg = "sleep_until() requires an ISO-8601 timestamp with a time zone."
@@ -814,10 +1154,11 @@ def shell(
 ) -> ShellResult:
     """Run a command with the owner's shell tool; returns ShellResult(ok, exit_code, output) and never raises on a non-zero exit.
 
-    `output` is the last `tail` lines. With cached=False the command runs again on every resume.
+    See ShellResult for the combined stdout/stderr layout. To keep stderr out of successful output, redirect it
+    in the command with `2>/tmp/err.log` or `2>/dev/null`. Redirect stdout to a file if you need more than the tail.
+    With cached=False the command runs again on every resume.
     `workdir` changes only this command's starting directory, not the workspace.
     `name` labels the command in the run view and is ignored outside durable workflows.
-    shell() returns at most the last 50 KiB of output; redirect to a file and read it for more.
     """
     extra = {
         key: value
@@ -838,7 +1179,22 @@ def shell(
         label = f"{branch_label} · shell" if branch_label else authored_name
         result = _tool_call("shell", "run_shell_command", arguments, cached=cached, label=label, name=authored_name)
     else:
-        result = tool("shell", "run_shell_command", cached=cached, **arguments)
+        # Attached code uses the explicit worker grant; detached scripts keep their existing shell wire format.
+        function = (
+            "run_worker_command" if worker is not None and not _has_script_entry("script") else "run_shell_command"
+        )
+        if worker is None:
+            if (
+                resource_profile is not None
+                or mount_dir is not None
+                or any(flag is not None and flag is not False for flag in (sandbox, mount_read_only))
+            ):
+                msg = "Shell placement options require a named worker; set worker too."
+                raise ToolError(msg, kind="failed")
+            # Explicit false defaults without a worker used to mean ordinary placement.
+            arguments.pop("sandbox", None)
+            arguments.pop("mount_read_only", None)
+        result = tool("shell", function, cached=cached, **arguments)
     if isinstance(result, dict) and type(exit_code := result.get("exit_code")) is int and "output" in result:
         return ShellResult(ok=exit_code == 0, exit_code=exit_code, output=str(result["output"]))
     msg = "The shell call did not report a final exit status; it may have started or continued in the background."
@@ -857,8 +1213,9 @@ def tool(
     cached: bool = True,
     **arguments: object,
 ) -> object:
-    """Call an owner's tool and return its JSON result. Inline only: TOOLKIT.FUNCTION or a single-function TOOLKIT.
+    """Call an owner's tool by `tool("fn", ...)`, `tool("kit.fn", ...)`, or `tool("kit", "fn", ...)`.
 
+    Inline Python accepts a single-function toolkit name only when it does not also name a different function.
     Keyword `cached` controls durable replay and is ignored inline and in background scripts.
     Use the optional third positional mapping for a tool argument named `cached` in any mode.
     Other keys cannot be repeated in both the mapping and tool keywords.
@@ -871,23 +1228,30 @@ def tool(
         arguments = {**tool_arguments, **arguments}
     if mode == "inline":
         return _inline_backend().tool(toolkit, function, arguments)
-    if function is None:
-        msg = "tool() requires separate toolkit and function arguments outside inline Python"
+    if not isinstance(toolkit, str):
+        msg = "tool() toolkit must be a string"
         raise TypeError(msg)
+    owner: str | None = toolkit
+    if function is None:
+        kit, dot, fn = toolkit.rpartition(".")
+        if not fn or (dot and not kit):
+            msg = "tool() requires a nonempty function name or valid qualification outside inline Python"
+            raise TypeError(msg)
+        owner, function = kit or None, fn
     if mode == "durable":
-        return _tool_call(toolkit, function, arguments, cached=cached)
+        return _tool_call(owner, function, arguments, cached=cached)
     try:
         client = MindRoomTools(structured_shell=True)
     except RuntimeError as exc:
         raise ToolError(str(exc), kind="unavailable") from exc
     try:
-        return client.call(toolkit, function, **arguments)
+        return client.call(owner, function, **arguments)
     except MindRoomToolCallError as exc:
         raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
 
 
 def _tool_call(
-    toolkit: str,
+    toolkit: str | None,
     function: str,
     arguments: dict[str, object],
     *,
@@ -895,7 +1259,9 @@ def _tool_call(
     label: str | None = None,
     name: str | None = None,
 ) -> object:
-    request: dict[str, object] = {"toolkit": toolkit, "function": function, "arguments": arguments}
+    # Keep the tool identity ahead of arguments in bounded request previews.
+    request: dict[str, object] = {} if toolkit is None else {"toolkit": toolkit}
+    request.update(function=function, arguments=arguments)
     return _call("tool", request, cached=cached, label=label, name=name)
 
 
@@ -946,7 +1312,8 @@ def search_tools(query: str, *, toolkit: str | None = None, limit: int = 20) -> 
 def describe_tool(toolkit: str, function: str | None = None) -> dict[str, object] | list[dict[str, object]]:
     """Read one tool's description and schema, or all descriptors for a multi-function toolkit.
 
-    Pass TOOLKIT.FUNCTION or TOOLKIT with a separate function for one descriptor; a single-function TOOLKIT can stand alone.
+    Pass an exact function name, TOOLKIT.FUNCTION, or TOOLKIT with a separate function for one descriptor.
+    A bare toolkit name takes precedence over a matching function name.
     """
     return _inline_backend(discovery=True).describe_tool(toolkit, function)
 
@@ -978,6 +1345,13 @@ def log(text: str) -> None:
     _gateway().log(str(text))
 
 
+def status(text: str | None) -> None:
+    """Replace the run's live progress text, or clear it with None or an empty string."""
+    _current_lane("status")
+    normalized = None if text is None else str(text).strip() or None
+    _gateway().status(normalized)
+
+
 def now() -> datetime:
     """Return the current UTC time, remembered across resume."""
     _require_durable("now")
@@ -1005,22 +1379,75 @@ def inbox(wait_seconds: float = 0) -> dict[str, object]:
     return cast("dict[str, object]", _call("inbox", {"wait_seconds": wait}))
 
 
-class state:  # noqa: N801 - public SDK namespace matching the spec (`state.get` / `state.set`).
+class _VersionedState(TypedDict):
+    found: bool
+    value: object
+    version: int
+
+
+class state:  # noqa: N801 - public SDK namespace.
     """The run's shared values, also readable and writable by its agents."""
 
     @staticmethod
     def get(key: str, default: object = None) -> object:
-        """Return the shared JSON value stored under *key* directly, or *default* when absent (unlike agent get_shared_state, which returns {key, found, value})."""
+        """Return the shared JSON value stored under *key* directly, or *default* when absent."""
         _current_lane("state")
         entry = cast("dict[str, object]", _call("state", {"op": "get", "key": str(key)}))
         return entry["value"] if entry.get("found") else default
 
     @staticmethod
-    def set(key: str, value: object) -> None:
-        """Store any JSON value (pass the value directly; don't json.dumps it) under *key* in shared state; last write wins, so pick one writer per key."""
+    def get_versioned(key: str) -> _VersionedState:
+        """Return {found, value, version}; an absent key has value None and version 0."""
+        _current_lane("state")
+        # A distinct call digest prevents replaying a historical state.get result that has no version.
+        return cast("_VersionedState", _call("state", {"op": "get_versioned", "key": str(key)}))
+
+    @staticmethod
+    @overload
+    def set(key: str, value: object, *, expected_version: None = None) -> None: ...
+
+    @staticmethod
+    @overload
+    def set(key: str, value: object, *, expected_version: int) -> dict[str, object]: ...
+
+    @staticmethod
+    def set(key: str, value: object, *, expected_version: int | None = None) -> dict[str, object] | None:
+        """Write a JSON value under *key* and return None when unconditional.
+
+        With *expected_version*, create only if absent (0) or update only on a match (>0).
+        Return {key, saved, version} on success or {key, saved: False, conflict: True, version} on conflict.
+        On conflict, call state.get_versioned(key) again before retrying.
+        """
         _current_lane("state")
         json.dumps(value, allow_nan=False)
-        _call("state", {"op": "set", "key": str(key), "value": value})
+        # A distinct operation makes older gateways reject CAS instead of writing unconditionally.
+        args = {"op": "set" if expected_version is None else "set_versioned", "key": str(key), "value": value}
+        if expected_version is not None:
+            args["expected_version"] = expected_version
+        result = _call("state", args)
+        return None if expected_version is None else cast("dict[str, object]", result)
+
+
+def _stable_inputs(value: object) -> dict[str, object]:
+    """Record stable group inputs without imposing JSON serialization on ordinary Python values."""
+    seen: set[int] = set()
+
+    def encode(item: object) -> object:
+        kind = type(item)
+        if item is None or kind is bool or kind is int or kind is float or kind is str:
+            return item
+        if not (kind is list or kind is tuple or kind is dict) or id(item) in seen:
+            raise TypeError
+        seen.add(id(item))
+        if type(item) is dict:
+            return ["dict", [[encode(key), encode(value)] for key, value in item.items()]]
+        return [kind.__name__, [encode(value) for value in cast("list[object] | tuple[object, ...]", item)]]
+
+    try:
+        stable = json.dumps(encode(value), separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode()
+    except (TypeError, ValueError, RecursionError):
+        return {"opaque_inputs": True, "inputs": "ordered:opaque"}
+    return {"inputs": "ordered:" + hashlib.sha256(stable).hexdigest()}
 
 
 def _submit_group(
@@ -1030,14 +1457,23 @@ def _submit_group(
     members: list[str],
     *,
     label: str | None = None,
+    evidence: dict[str, object],
 ) -> None:
-    meta: dict[str, object] = {"cached": True, "phase": lane.phase, "members": members, "label": label}
+    meta: dict[str, object] = {
+        "cached": True,
+        "phase": lane.phase,
+        "members": members,
+        "label": label,
+        **evidence,
+    }
     group = _gateway().submit(
         key,
         "group",
         args,
         {field_name: value for field_name, value in meta.items() if value is not None},
     )
+    if args.get("op") == "run":
+        lane.next_index += 1
     if group["state"] != "completed":
         # The key holds a call that may have run, which no lane of a group there may run again unasked.
         raise _failure(group, ToolError)
@@ -1067,10 +1503,16 @@ def run(name: str, args: object = None) -> object:
     if lane.path.count(":run") >= _MAX_RUN_DEPTH:
         msg = f"Nested run() depth limit ({_MAX_RUN_DEPTH}) exceeded."
         raise WorkflowError(msg)
-    raw, sha256 = _gateway().source(name)
-    key = _next_key()
+    key = f"{lane.path}@{lane.next_index}"
     child_path = f"{lane.path}/{key.rpartition('@')[2]}:run"
-    _submit_group(key, {"op": "run", "name": name, "source_sha256": sha256}, lane, [child_path])
+    _submit_group(
+        key,
+        {"op": "run", "name": name},
+        lane,
+        [child_path],
+        evidence=_stable_inputs(args),
+    )
+    raw = _gateway().source(name, key=key)
     module_name = f"__workflow_run_{name}_{child_path}__"
     saved_lane = _local.lane
     try:
@@ -1082,23 +1524,88 @@ def run(name: str, args: object = None) -> object:
         sys.modules.pop(module_name, None)
 
 
-def run_workflow(source_path: str) -> None:
-    """Load the script as the module `__workflow__`, call its `main(args)` and report what it returned or raised.
+def _execute_main(gateway: _Gateway, read_source: Callable[[], bytes], script: _Continuation) -> None:
+    """Load pristine arguments and a root lane bound to this continuation, including during cleanup."""
+    previous, _local.continuation = _local.continuation, script
+    try:
+        main = _load_main(read_source(), script.filename, _ROOT_MODULE)
+        _local.lane = _Lane("")
+        try:
+            result = main(deepcopy(script.args))
+        finally:
+            _local.lane = None
+        gateway.finish(result=result)
+    except (_GatewayExit, _HandedOff, _Rejected):
+        raise
+    except BaseException as error:
+        if script.validating:
+            gateway.finish(error="Candidate failed before validation completed.")
+        if not isinstance(error, Exception) or script.successor is not None:
+            raise
+        text = traceback.format_exc()
+        group = error._skipped_group if isinstance(error, PartialFailure) and gateway.supports_skip_cut else None
+        if group is None:
+            sys.stderr.write(text)
+        gateway.finish(error=text.encode()[-_ERROR_BYTES:].decode(errors="ignore"), skipped_group=group)
+        if group is not None:
+            sys.stderr.write(text)
+        raise SystemExit(1) from None
+    finally:
+        _local.continuation = previous
+
+
+def _validate_amendment(gateway: _Gateway, original: _Continuation, revision: str, source: str) -> None:
+    """Park the root while a candidate replays; no two continuations can dispatch SDK effects."""
+    decision: Future[bool] = Future()
+    script = _Continuation(revision, original.filename, original.args, decision)
+
+    def candidate() -> None:
+        try:
+            _execute_main(gateway, source.encode, script)
+        except _Rejected:
+            decision.set_result(False)
+        except BaseException as error:
+            if not decision.done():
+                decision.set_exception(error)
+            else:
+                script.outcome.set_exception(error)
+        else:
+            script.outcome.set_result(None)
+
+    module = sys.modules[_ROOT_MODULE]
+    try:
+        threading.Thread(target=candidate, name="workflow-amendment", daemon=True).start()
+        if decision.result():
+            original.successor = script
+            raise _HandedOff
+    finally:
+        if original.successor is None:
+            sys.modules[_ROOT_MODULE] = module
+
+
+def run_workflow(source_path: str, *, fresh_attempt: bool = False) -> None:
+    """Load the script, call its `main(args)` and report what it returned or raised.
 
     MindRoom's launcher calls this once per attempt; a script never does.
     """
     gateway = _gateway()
+    info = gateway.run_info(fresh_attempt=fresh_attempt)
+    revision = info.get("revision")
+    script = _Continuation(revision if isinstance(revision, str) else None, source_path, info["args"])
     try:
-        main = _load_main(Path(source_path).read_bytes(), source_path, "__workflow__")
-        args = gateway.run_info()["args"]
-        _local.lane = _Lane("")
+        _execute_main(gateway, Path(source_path).read_bytes, script)
+    except BaseException:
+        if script.successor is None:
+            raise
+    finally:
         try:
-            result = main(args)
+            # Join each retired continuation, without leaving a chain of parked candidate threads.
+            while script.successor is not None:
+                script = script.successor
+                try:
+                    script.outcome.result()
+                except BaseException:
+                    if script.successor is None:
+                        raise
         finally:
-            _local.lane = None
-        gateway.finish(result=result)
-    except Exception:
-        text = traceback.format_exc()
-        sys.stderr.write(text)
-        gateway.finish(error=text.encode()[-_ERROR_BYTES:].decode(errors="ignore"))
-        raise SystemExit(1) from None
+            sys.modules.pop(_ROOT_MODULE, None)

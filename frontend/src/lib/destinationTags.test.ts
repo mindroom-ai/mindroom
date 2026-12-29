@@ -46,6 +46,11 @@ const safeEdits = [
   [["display_name"], "Model", "Friendly name"],
   [["context_window"], 16384, 32768],
   [["pricing", "input"], 3, 4],
+  [
+    ["pricing", "tiers"],
+    [],
+    [{ above_input_tokens: 100000, input: 10, output: 50 }],
+  ],
   [["reasoning", "levels"], ["low"], ["low", "high"]],
   [["threshold"], 0.3, 0.7],
   [["timeout_seconds"], 3, 4],

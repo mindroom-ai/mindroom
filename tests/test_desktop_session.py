@@ -40,8 +40,8 @@ from mindroom.desktop.session import (
 )
 from mindroom.durable_write import write_json_file_durable
 from mindroom.matrix.client_session import olm_store_dir
-from tests.conftest import test_runtime_paths as make_runtime_paths
 from tests.desktop_helpers import fake_cloudflare_access
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 
 def _session() -> DesktopMatrixSession:

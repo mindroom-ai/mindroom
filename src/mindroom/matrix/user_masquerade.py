@@ -11,30 +11,23 @@ A membership change or a new room, which have endpoints of their own, goes out a
 
 from __future__ import annotations
 
-import json
-import re
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, quote
 
-import nio
 from yarl import URL
 
-from mindroom.constants import AGENT_AUTHORED_KEY, RuntimePaths, runtime_matrix_homeserver, secret_from_env_or_file
-from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config, maybe_ssl_context
+from mindroom.constants import RuntimePaths, runtime_matrix_homeserver, secret_from_env_or_file
+from mindroom.matrix.client_session import matrix_client_config, maybe_ssl_context
+from mindroom.matrix.marked_client import MarkedMatrixClient
 from mindroom.runtime_env_policy import MATRIX_USER_APPSERVICE_TOKEN_ENV, MATRIX_USER_APPSERVICE_TOKEN_FILE_ENV
 
 if TYPE_CHECKING:
+    import nio
     from aiohttp import ClientResponse
     from nio.client.async_client import AsyncDataT
 
 __all__ = ["create_user_masquerade_client", "user_appservice_token"]
-
-# The requests that send a message event, a redaction, or a state event: `send/<type>` and `redact/<event>`, each with
-# or without a transaction ID, and `state/<type>`, with or without a state key.
-# Homeservers route a path with an empty segment too.
-# Matched at the end of the requested path, which begins with the homeserver URL's own path, if it has one.
-_EVENT_CREATING_PATH = re.compile(r"/_matrix/client/[^/]*/rooms/[^/]*/(?:send|redact|state)/[^/]*(?:/[^/]*)?\Z")
 
 
 def user_appservice_token(runtime_paths: RuntimePaths) -> str | None:
@@ -51,20 +44,7 @@ def _named_user_count(query: str) -> int:
     return sum(name == "user_id" for name, _ in parse_qsl(query.replace(";", "&"), keep_blank_values=True))
 
 
-def _stamped_event_body(data: object, agent_user_id: str) -> str:
-    """Return an event body marked as the agent's, on the replacement content of an edit too."""
-    content = json.loads(data) if isinstance(data, str | bytes) else None
-    if not isinstance(content, dict):
-        msg = "A Matrix event body must be a JSON object"
-        raise ValueError(msg)  # noqa: TRY004 - the body is a value the caller serialized wrongly
-    content[AGENT_AUTHORED_KEY] = agent_user_id
-    new_content = content.get("m.new_content")
-    if isinstance(new_content, dict):
-        new_content[AGENT_AUTHORED_KEY] = agent_user_id
-    return nio.Api.to_json(content)
-
-
-class _UserMasqueradeClient(MindRoomAsyncClient):
+class _UserMasqueradeClient(MarkedMatrixClient):
     """Name the person in each request; mark each message event, redaction, and state event it sends as the agent's."""
 
     def __init__(
@@ -78,13 +58,13 @@ class _UserMasqueradeClient(MindRoomAsyncClient):
         super().__init__(
             homeserver,
             person_user_id,
+            agent_user_id=agent_user_id,
             store_path=None,
             config=replace(matrix_client_config(), encryption_enabled=False),
             ssl=maybe_ssl_context(homeserver, runtime_paths),
         )
         self.user_id = person_user_id
         self._person_query = f"user_id={quote(person_user_id, safe='')}"
-        self._agent_user_id = agent_user_id
 
     async def send(
         self,
@@ -113,8 +93,6 @@ class _UserMasqueradeClient(MindRoomAsyncClient):
             # The one allowed is the person's: a homeserver may act as the first user a request names.
             msg = "The Matrix request already names a user"
             raise ValueError(msg)
-        if method.upper() != "GET" and _EVENT_CREATING_PATH.search(url.raw_path):
-            data = _stamped_event_body(data, self._agent_user_id)
         return await super().send(method, person_path, data, headers, trace_context, timeout)
 
 

@@ -51,17 +51,15 @@ def test_continuation_decision_switches_model_after_tool_call() -> None:
     """Ignoring an immediate model-switch result would end the turn before the new model can continue."""
     decision = continuation_decision_from_tools(
         [_model_switch_execution("after-toolcall").call],
-        original_prompt="Solve the problem",
         continuation_count=0,
     )
 
     assert decision.continuation is not None
     assert decision.continuation.model_name == "large"
-    assert decision.continuation.prompt == (
-        "Solve the problem\n\n"
+    assert decision.continuation.notice == (
         "[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]\n"
         "The previous model step switched this thread to `large` with timing `after-toolcall`. "
-        "Continue the same task with `large` now. Do not repeat the model switch."
+        "You are `large`: continue the same task now. Do not repeat the model switch."
     )
 
 
@@ -82,7 +80,7 @@ def test_only_a_successful_switch_for_the_current_response_continues_the_turn(re
     execution = _model_switch_execution("after-toolcall")
     execution.result = result
 
-    decision = continuation_decision_from_tools([execution.call], original_prompt="Solve", continuation_count=0)
+    decision = continuation_decision_from_tools([execution.call], continuation_count=0)
 
     assert decision.continuation is None
     assert decision.limit_message is None
@@ -92,7 +90,6 @@ def test_latest_successful_model_switch_wins_over_later_rejection() -> None:
     """A rejected later call cannot undo an earlier switch that was already persisted."""
     decision = continuation_decision_from_tools(
         [_model_switch_execution("after-toolcall").call, _rejected_execution().call],
-        original_prompt="Solve the problem",
         continuation_count=0,
     )
 
@@ -107,7 +104,6 @@ def test_latest_successful_model_switch_wins_among_multiple_valid_calls() -> Non
             _model_switch_execution("after-toolcall").call,
             _model_switch_execution("after-toolcall", model_name="default").call,
         ],
-        original_prompt="Solve the problem",
         continuation_count=0,
     )
 
@@ -124,7 +120,7 @@ def test_tool_search_and_call_tool_results_never_continue() -> None:
         result=json.dumps({"status": "ok", "tool": "dynamic_tools", "matches": []}),
     )
 
-    decision = continuation_decision_from_tools([search.call], original_prompt="Nap", continuation_count=0)
+    decision = continuation_decision_from_tools([search.call], continuation_count=0)
 
     assert decision.continuation is None
     assert decision.limit_message is None
@@ -134,7 +130,6 @@ def test_model_switch_at_the_limit_returns_limit_message() -> None:
     """A model switch past the continuation limit answers with visible fallback text instead of continuing."""
     decision = continuation_decision_from_tools(
         [_model_switch_execution("after-toolcall").call],
-        original_prompt="Book the campsite",
         continuation_count=TURN_CONTINUATION_LIMIT,
     )
 

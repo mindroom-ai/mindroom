@@ -18,10 +18,7 @@ from mindroom.constants import (
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
     ROUTER_AGENT_NAME,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
 )
 from mindroom.contacts.turns import contact_admission, contact_room
 from mindroom.dispatch_handoff import dispatch_prompt_for_event
@@ -41,14 +38,15 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
 from mindroom.matrix.guarded_rooms import guarded_room
-from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY
 from mindroom.requester_identity import (
     is_access_checked_requester_id,
     is_historical_managed_entity_id,
     is_human_requester_id,
     resolve_human_requester_alias,
 )
-from mindroom.thread_utils import explicit_mentioned_user_ids, mentions_owner_alone
+from mindroom.thread_utils import command_mention_names, mentions_owner_alone
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_origin import requester_id_from_trusted_original_sender
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
@@ -187,10 +185,12 @@ class IngressValidator:
                 and not source_kind_allows_self_authored_ingress(resolved_source_kind)
             ),
         )
+        contact_owner_substituted = False
         if contact is not None and contact.requester_id is not None:
             # Every turn of an agent party in its contact room runs as its owner; anyone else stays the speaker.
             lane_requester_id = contact.requester_id
-            acting_requester_id = None if self._resolve_alias(sender) == contact.requester_id else contact.requester_id
+            contact_owner_substituted = self._resolve_alias(sender) != contact.requester_id
+            acting_requester_id = contact.requester_id if contact_owner_substituted else None
         original_sender_is_human = original_sender is not None and is_human_requester_id(
             original_sender,
             self.deps.runtime.config,
@@ -249,20 +249,18 @@ class IngressValidator:
             mention_names=self._mention_names(content),
             aimed_at_owner=mentions_owner_alone(content, self.deps.runtime.config, self.deps.runtime_paths),
             contact_refused=contact is not None and contact.requester_id is None,
+            contact_owner_substituted=contact_owner_substituted,
+            in_contact_room=contact is not None,
             restrictions=restrictions,
+            command_plugins=(
+                config_plugins(self.deps.runtime.config, self.deps.runtime_paths)
+                if resolved_source_kind == MESSAGE_SOURCE_KIND
+                else None
+            ),
         )
 
     def _mention_names(self, content: Mapping[str, object]) -> tuple[str, ...]:
-        """Return the display name, entity name and Matrix ID of each agent and team an event's pills mention."""
-        config = self.deps.runtime.config
-        user_ids = explicit_mentioned_user_ids(visible_content_from_content(content)) or ()
-        registry = entity_identity_registry(config, self.deps.runtime_paths)
-        return tuple(
-            name
-            for user_id in user_ids
-            if (entity := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
-            for name in (config.entity_display_name(entity), entity, user_id[1:], user_id[1:].partition(":")[0])
-        )
+        return command_mention_names(content, self.deps.runtime.config, self.deps.runtime_paths)
 
     def _is_access_checked(self, user_id: str) -> bool:
         return is_access_checked_requester_id(user_id, self.deps.runtime.config, self.deps.runtime_paths)

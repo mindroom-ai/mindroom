@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import socket
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -17,6 +18,8 @@ from livekit.plugins.openai.realtime import GPTLiveSession
 from structlog.testing import capture_logs
 
 from mindroom.matrix_rtc import live_voice_agent
+from mindroom.matrix_rtc.audio_child import _AudioChild
+from mindroom.matrix_rtc.audio_protocol import encode_frame, read_frame
 from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge
 from mindroom.matrix_rtc.voice_agent import (
     CallAgentResponse,
@@ -137,6 +140,100 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> _ProviderHTTP:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [True, False], ids=["close", "share-stop"])
+async def test_buffered_ordinary_result_obeys_the_child_shutdown_boundary(  # noqa: PLR0915 - one IPC exchange through final usage.
+    provider: _ProviderHTTP,
+    terminal: bool,
+) -> None:
+    """Only terminal Close retires ordinary work, even with the next result already buffered."""
+    screen_cleared = asyncio.Event()
+    screen_closing = asyncio.Event()
+    release_screen = asyncio.Event()
+
+    async def close_screen() -> None:
+        screen_closing.set()
+        await release_screen.wait()
+
+    def make_bridge(identity: str, encrypted: bool) -> LiveVoiceBridge:
+        bridge = LiveVoiceBridge(local_identity=identity, e2ee_enabled=encrypted)
+        bridge._room = SimpleNamespace(disconnect=AsyncMock())
+        bridge._screen = SimpleNamespace(clear=screen_cleared.set, aclose=close_screen)
+        return bridge
+
+    child_sock, parent_sock = socket.socketpair()
+    child_reader, child_writer = await asyncio.open_unix_connection(sock=child_sock)
+    reader, writer = await asyncio.open_unix_connection(sock=parent_sock)
+    child = asyncio.create_task(_AudioChild(child_reader, child_writer, bridge_factory=make_bridge).serve())
+    start = {"type": "Start", "local_identity": "@bot:x:DEV", "e2ee": False}
+    agent = {"type": "StartAgent", "id": 7, "model": "gpt-live-1", "voice": "marin", "api_key": "test"}
+
+    def delegate(identifier: str) -> None:
+        provider.socket.feed(
+            {"type": "session.delegation.created", "delegation": {"id": identifier, "target": "client"}},
+        )
+
+    provider.socket.final_usage_seconds = 31
+    late_requests = []
+    try:
+        async with asyncio.timeout(5):
+            writer.write(encode_frame(start) + encode_frame({**agent, "instructions": "Delegate requests."}))
+            assert await read_frame(reader) == {"type": "Ok", "id": 7}
+            delegate("ordinary")
+            request = await read_frame(reader)
+            assert request is not None
+            assert request["type"] == "RespondRequest"
+            assert "screen_frame" not in request
+            result = {
+                "type": "RespondResult",
+                "req": request["req"],
+                "text": "Done.",
+                "tool_names": [],
+                "turn_id": None,
+            }
+            writer.write(encode_frame(result) + encode_frame({"type": "Close" if terminal else "ClearScreen"}))
+            if terminal:
+                await screen_closing.wait()
+                delegate("late")
+                provider.socket.feed({"type": "session.usage.updated", "usage": {"seconds": 12}})
+                # Usage still traverses IPC on the same provider connection while screen teardown is blocked.
+                interim = await read_frame(reader)
+                while interim is not None and interim["type"] == "RespondRequest":
+                    late_requests.append(interim["req"])
+                    interim = await read_frame(reader)
+                assert interim is not None
+                assert (interim["type"], interim["duration_seconds"]) == ("Usage", 12)
+                release_screen.set()
+            else:
+                await screen_cleared.wait()
+                reply = await provider.socket.next_event("session.commentary.append")
+                assert reply["delegation_id"] == "ordinary"
+                assert not screen_closing.is_set()
+                release_screen.set()
+                writer.write(encode_frame({"type": "Close"}))
+            final = await read_frame(reader)
+            while final is not None and final["type"] == "RespondCancel":
+                final = await read_frame(reader)
+            assert final is not None
+            assert final["type"] == "Usage"
+            assert (final["duration_seconds"], final["finalized"]) == (31, True)
+            assert await read_frame(reader) == {"type": "Closed"}
+            assert len(provider.sockets) == 1
+            commentary = [
+                event["delegation_id"] for event in provider.socket.sent if event["type"] == "session.commentary.append"
+            ]
+            assert (commentary, late_requests) == (([] if terminal else ["ordinary"]), [])
+    finally:
+        release_screen.set()
+        try:
+            if not writer.is_closing():
+                writer.write_eof()
+            await asyncio.wait_for(child, 5)
+        finally:
+            writer.close()
+            child_writer.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("remote_close", [False, True])
 @pytest.mark.parametrize("cancel_close", [False, True])
 async def test_live_sdk_retains_cumulative_voice_usage_through_close(
@@ -210,6 +307,7 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _Provi
     prompts: list[str] = []
     transcript: list[tuple[str, str]] = []
     order: list[str] = []
+    speech_responder = MagicMock(return_value=None)
     second_started = asyncio.Event()
 
     async def respond(prompt: str, _on_tools: Callable[[list[str]], None] | None) -> CallAgentResponse:
@@ -232,6 +330,7 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _Provi
         model="gpt-live-1",
         api_key="test-api-key",
         voice="vesper",
+        speech_responder=speech_responder,
         respond=respond,
         close_responder=close_responder,
         on_conversation_turn=lambda speaker, text, _spoken_at: transcript.append((speaker, text)),
@@ -247,15 +346,15 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _Provi
         assert start["session"]["instructions"] == system_prompt
         assert start["session"]["delegation"] == {"type": "client"}
         assert provider.connection is not None
-        url, headers = provider.connection
-        assert url == "wss://api.openai.com/v1/live/sessions"
-        assert headers["Authorization"] == "Bearer test-api-key"
+        assert provider.connection[0] == "wss://api.openai.com/v1/live/sessions"
+        assert provider.connection[1]["Authorization"] == "Bearer test-api-key"
 
         provider.socket.feed(
             {"type": "session.input_transcript.delta", "delta": "Check status.", "start_ms": 0, "end_ms": 100},
         )
         provider.socket.feed({"type": "session.delegation.created", "delegation": {"id": "first", "target": "client"}})
         reply = await provider.socket.next_event("session.commentary.append")
+        speech_responder.assert_called_once()
         assert reply["delegation_id"] == "first"
         assert reply["content"] == "The task is complete."
         assert "Check status." in prompts[0]

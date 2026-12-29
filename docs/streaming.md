@@ -74,13 +74,29 @@ Raise `update_interval` to reduce load on the homeserver, or lower it for smooth
 Even when streaming is enabled, MindRoom streams a response only when the user who sent the message is `online` or `unavailable`; for an `offline` requester, the placeholder is replaced with the complete response.
 Everyone in the room sees the same edits.
 If the presence check fails, for example because the homeserver has presence disabled, MindRoom does not stream.
-A reply that continues after a restart keeps the part it already showed; the rest streams even when streaming is off or the requester is offline, except in a [silent schedule's](scheduling.md#silent-delivery) run.
-When no requester can be identified, MindRoom streams.
+A reply that continues after a restart keeps the part it already showed.
+The rest of an ordinary human reply streams even when streaming is off or the requester is offline.
+When no requester can be identified and streaming is enabled, MindRoom streams replies that aren't collected.
+
+### Automation Replies
+
+A visible [scheduled](scheduling.md) or [trigger](external-triggers.md) wake sent as a single, unbatched message directly to one agent or team shows progress when streaming is enabled, even if the creator is offline or presence is unavailable.
+It shows the usual placeholder and Stop control.
+This rule does not apply to relayed wakes.
+
+When a successful run has only the standalone `NO_REPLY` marker to report (in any case), it never shows the marker.
+Only provisional progress gives way to a collapsed audit.
+A reply that already showed findings keeps them across restarts or [tool approval](tool-approval.md) and finishes in place.
+An approval with no findings also finishes in place.
+
+Outside contact rooms, [explicitly silent wakes](scheduling.md#silent-delivery) use the same progress while their reply starts collapsed in MindRoom Chat.
+Silent wakes have their own no-report rule.
+See [Silent Delivery](scheduling.md#silent-delivery) for which no-report audits can show tool details.
 
 ## Presence
 
 Running agents appear `online` (or `unavailable` when idle) and `offline` when stopped or disconnected.
-Their presence status message shows the model, role, and tool count, for example `🤖 Model: anthropic/claude-sonnet-5-5 | 💼 Code assistant | 🔧 5 tools available`.
+Their presence status message shows the model, role, and tool count, for example `🤖 Model: anthropic/claude-sonnet-5-6 | 💼 Code assistant | 🔧 5 tools available`.
 
 ## Stream Status
 
@@ -152,7 +168,7 @@ The partial text stays in the message, followed by a note explaining how it ende
 |------|-------|
 | `**[Response cancelled by user]**` | The user stopped the response. |
 | `**[Response interrupted by service restart]**` | MindRoom restarted while the response was being generated; the reply continues below the note once MindRoom is back, or ends there if nothing is left to continue. |
-| `**[Response interrupted: agent restarted to apply a config change]**` | A `config.yaml` edit restarted this agent (for example, its tools changed) while the response was being generated; MindRoom itself kept running, and the reply continues below the note once the agent is back, or ends there if nothing is left to continue. |
+| `**[Response interrupted: agent restarted to apply a config change]**` | A [`config.yaml` edit](configuration/index.md#configuration-file) restarted this agent (for example, Desktop access was added or removed) while the response was being generated; MindRoom itself kept running, and the reply continues below the note once the agent is back, or ends there if nothing is left to continue. |
 | `**[Response interrupted]**` | The response was interrupted for another reason. |
 | `**[Response interrupted by an error: <error description>]**` | MindRoom could not finish the reply; the description says why. |
 | `Done.` | The agent finished without writing an answer of its own, for example after tool calls hidden by `show_tool_calls: false` or after a tool posted its answer; those tool calls still ran. |

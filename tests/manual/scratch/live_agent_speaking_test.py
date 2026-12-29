@@ -53,8 +53,8 @@ import nio
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 SRC = str(Path(__file__).resolve().parents[3] / "src")
 sys.path.insert(0, SRC)
@@ -527,7 +527,7 @@ async def main() -> int:  # noqa: C901, PLR0915
                         memory_backend="file",
                     ),
                 },
-                models={"default": ModelConfig(provider="openai", id="gpt-6.2-astra")},
+                models={"default": ModelConfig(provider="openai", id="gpt-6.3-astra")},
                 memory=MemoryConfig(backend="none"),
                 calls=call_config(openai_key),
             )

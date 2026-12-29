@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from contextvars import Context
 from dataclasses import dataclass, field
+from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from mindroom.background_tasks import create_background_task, wait_for_background_tasks
-from mindroom.llm.errors import ProviderUnavailable
+from mindroom.background_tasks import create_background_task, wait_for_background_tasks, wait_for_future_until_complete
+from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.runtime_shutdown import close_at_process_shutdown
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
+    from pathlib import Path
 
-__all__ = ["SWEEP_INTERVAL_SECONDS", "LiveProcess", "SessionRegistry"]
+__all__ = ["SWEEP_INTERVAL_SECONDS", "LiveProcess", "SessionRegistry", "temporary_storage_live_sessions"]
 
 SWEEP_INTERVAL_SECONDS = 60.0
 
@@ -29,6 +32,7 @@ class LiveProcess:
 
     rested_at: float = field(default=0.0, init=False)
     _closing: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _owner: _OwnedSessions | None = field(default=None, init=False, repr=False)
 
     @property
     def reusable(self) -> bool:
@@ -38,6 +42,26 @@ class LiveProcess:
     async def close(self) -> None:
         """Release the provider's process and its resources."""
         raise NotImplementedError
+
+
+type _OwnedSessions = dict[LiveProcess, Callable[[], asyncio.Future[None]]]
+_OWNED_BY_ROOT: dict[Path, _OwnedSessions] = {}
+
+
+@asynccontextmanager
+async def temporary_storage_live_sessions(storage_root: Path) -> AsyncIterator[None]:
+    """Drain live sessions opened in this scope before releasing the invocation's storage root."""
+    owned: _OwnedSessions = {}
+    _OWNED_BY_ROOT[storage_root] = owned
+    try:
+        yield
+    finally:
+        try:
+            await wait_for_future_until_complete(
+                asyncio.gather(*(retire() for retire in tuple(owned.values())), return_exceptions=True),
+            )
+        finally:
+            del _OWNED_BY_ROOT[storage_root]
 
 
 class SessionRegistry[Session: LiveProcess]:
@@ -61,22 +85,29 @@ class SessionRegistry[Session: LiveProcess]:
         provider: str,
         launch: Callable[[], Awaitable[Session | None]],
         *,
+        storage_root: Path,
         replaces: Session | None = None,
     ) -> Session | None:
         """Start in a reserved slot; a preflight returns None after closing its own process."""
+        owned = _OWNED_BY_ROOT.get(storage_root)
         freed = self._reserve(provider, replaces)
         task = create_background_task(
-            self._launch(provider, launch, freed),
+            self._launch(provider, launch, freed, owned),
             name=f"{self._route}_start",
             owner=self,
             context=Context(),
             log_exceptions=False,
         )
         try:
+            if owned is not None:
+                return await wait_for_future_until_complete(task)
             return await asyncio.shield(task)
         except asyncio.CancelledError:
             # Provider startup may allocate a process on a worker thread and cannot be interrupted safely.
-            task.add_done_callback(self._abandon, context=Context())
+            if owned is None:
+                task.add_done_callback(self._abandon, context=Context())
+            else:
+                self._abandon(task)  # Startup has finished; the storage owner will also await retirement.
             raise
 
     def _abandon(self, task: asyncio.Task[Session | None]) -> None:
@@ -88,6 +119,7 @@ class SessionRegistry[Session: LiveProcess]:
         provider: str,
         launch: Callable[[], Awaitable[Session | None]],
         freed: asyncio.Future[None] | None,
+        owned: _OwnedSessions | None,
     ) -> Session | None:
         session = None
         try:
@@ -99,6 +131,9 @@ class SessionRegistry[Session: LiveProcess]:
                     msg = f"MindRoom is shutting down its {self._label} processes."
                     raise ProviderUnavailable(msg, provider=provider)
                 self.live.add(session)
+                if owned is not None:
+                    session._owner = owned
+                    owned[session] = partial(self.retire, session)
             return session
         finally:
             if session not in self.live:
@@ -145,14 +180,25 @@ class SessionRegistry[Session: LiveProcess]:
         if self._sweep is None or self._sweep.done():
             self._sweep = create_background_task(self._sweep_expired(), name=f"{self._route}_sweep", context=Context())
 
-    def superseded(self, conversation: str, held: set[str]) -> list[Session]:
-        """Take idle sessions and sessions waiting on any held call from this conversation."""
-        keys = [key for key in self.resting if key[0] == conversation and (not key[2] or held.intersection(key[2]))]
-        return [self.resting.pop(key) for key in keys]
+    def supersede(self, conversation: str, held: set[str], session: Session | None) -> Session | None:
+        """Retire this conversation's idle sessions and those waiting on any held call.
 
-    def retire(self, session: Session) -> asyncio.Future[None]:
+        Return the session to replace: ``session`` if given, else the first of those, which stays open.
+        """
+        keys = [key for key in self.resting if key[0] == conversation and (not key[2] or held.intersection(key[2]))]
+        stale = [self.resting.pop(key) for key in keys]
+        if session is None and stale:
+            session = stale.pop(0)
+        for other in stale:
+            self.retire(other)
+        return session
+
+    def retire(self, session: Session, *, error: BaseException | None = None) -> asyncio.Future[None]:
         """Close a process once, even if the request waiting for teardown is cancelled."""
-        return self._retire(session, transfer=False)
+        retirement = self._retire(session, transfer=False)
+        if isinstance(error, ProviderError):
+            error.session_retirement = retirement
+        return retirement
 
     def _forget_rest(self, session: Session) -> None:
         for key in [key for key, resting in self.resting.items() if resting is session]:
@@ -167,6 +213,9 @@ class SessionRegistry[Session: LiveProcess]:
                 try:
                     await session.close()
                 finally:
+                    if session._owner is not None:
+                        del session._owner[session]
+                        session._owner = None
                     if not transfer:
                         self._slots -= 1
 

@@ -8,8 +8,9 @@ import time
 from contextvars import Context
 from dataclasses import asdict
 from functools import cached_property, partial
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import nio
 from nio import AuthenticatedToDeviceEvent
@@ -19,11 +20,10 @@ from mindroom.bot_room_lifecycle import BotRoomLifecycle, BotRoomLifecycleDeps
 from mindroom.bot_runtime_view import BotRuntimeState, RunPhase
 from mindroom.config.resolution import entity_timezone
 from mindroom.contacts.turns import contact_room
-from mindroom.desktop.pairing_receiver import register_desktop_pairing_receiver
-from mindroom.email_invites.receiver import register_email_invite_receiver, revoke_orphaned_sends
+from mindroom.email_invites.receiver import revoke_orphaned_sends
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_responses_file_path
-from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import AdmissionResult, DepartureSource, EventClass, EventKind, InboundEvent
 from mindroom.hooks.context import AgentLifecycleContext, HookContextSupport
 from mindroom.hooks.execution import emit
 from mindroom.hooks.ingress import IngressHookRunner
@@ -42,12 +42,16 @@ from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import resolve_room_aliases
-from mindroom.matrix.sync_continuity import SyncContinuityStore
-from mindroom.matrix.sync_loop import bot_ingestion_config, subscribe_sliding_rooms
+from mindroom.matrix.sync_loop import (
+    bot_ingestion_config,
+    has_received_sliding_input,
+    probe_initial_room_state,
+    subscribe_sliding_rooms,
+)
 from mindroom.matrix.users import AgentMatrixUser, login_agent_owned_session
 from mindroom.matrix_rtc.call_manager import CallManager, maybe_build_call_manager
-from mindroom.message_target import MessageTarget
-from mindroom.model_catalog_receiver import register_model_catalog_receiver
+from mindroom.message_target import MessageTarget, ResponseLifecycleKey
+from mindroom.orchestration.bot_receivers import register_bot_receivers
 from mindroom.orchestration.server_state import publish_server_state, server_state_content
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
 from mindroom.post_response_effects import PostResponseEffectsSupport
@@ -65,7 +69,6 @@ from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport
-from mindroom.usage.limits_receiver import register_provider_usage_receiver
 
 from . import constants
 from .active_runs import ActiveRunPublisher
@@ -132,19 +135,22 @@ from .voice.readiness import VoiceReadiness
 from .voice.visible_voice_echo import VisibleVoiceEchoLifecycle
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
     from pathlib import Path
 
     import structlog
     from nio.durable import DurableSync, SyncRecord
+    from nio.durable.transport import HttpError
 
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
+    from mindroom.event_journal.replies import AppliedTransition
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime
+    from mindroom.matrix.client_session import MindRoomAsyncClient
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.room_settings import RoomSetting
@@ -164,6 +170,9 @@ class _ProcessShutdownMatrixClient(Protocol):
 
 
 logger = get_logger(__name__)
+
+_ROOM_SETUP_INVITE_WAIT_SECONDS = 2
+_ROOM_SETUP_INVITE_POLL_SECONDS = 0.05
 
 __all__ = ["AgentBot", "create_bot_for_entity"]
 
@@ -259,6 +268,8 @@ class AgentBot:
     last_sync_time: datetime | None
     _last_sync_monotonic: float | None
     _first_sync_done: bool
+    _kept_rooms: set[str]
+    _sliding_room_demand: dict[str, Literal["requested", "observed"]]
     _bot_ready_hooks_task: asyncio.Task[None] | None = None
     _sync_shutdown_budget: ShutdownBudget | None
     _deferred_stop_required: bool
@@ -270,6 +281,7 @@ class AgentBot:
     _last_delivery_recovery_crashed: bool
     _delivery_projection_busy_prompt_rooms: frozenset[str]
     _delivery_recovery_task: asyncio.Task[None] | None
+    _initial_handled_turn_cleanup_done: bool
     _next_handled_turn_cleanup_at: float
     _ingestion_session: DurableSync | None
 
@@ -290,7 +302,7 @@ class AgentBot:
     _request_payload_preparer: ResponsePayloadPreparer
     _hook_context_support: HookContextSupport
     _knowledge_access_support: KnowledgeAccessSupport
-    _call_manager: CallManager | None
+    _call_manager: CallManager | None = None
     _calls_full_reconcile_pending: bool
     _call_rooms_reconcile_pending: set[str]
     steward_duties: StewardDuties
@@ -302,8 +314,8 @@ class AgentBot:
     _room_lifecycle: BotRoomLifecycle
     _decryption_diagnostics: DecryptionDiagnostics
     _local_membership_lock: asyncio.Lock
+    _server_state_locks: WeakValueDictionary[str, asyncio.Lock]
     _ingestion_admission_progress: asyncio.Event
-    _sync_continuity_store: SyncContinuityStore
     _active_runs: ActiveRunPublisher
 
     def __init__(
@@ -325,12 +337,9 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
+        self._kept_rooms = set()
+        self._sliding_room_demand = {}
         self._orchestrator_ready_handled = False
-        # The Matrix device this bot sends as, captured at login rather than
-        # read off the client per send. A transaction ID only deduplicates
-        # within the device that used it, so the outbox records this next to
-        # every claim; before login there is no answer, and `None` says so.
-        self._sending_device_id: str | None = None
         self._sync_shutdown_budget = None
         self._deferred_stop_required = False
         self._deferred_stop_phase = None
@@ -341,6 +350,8 @@ class AgentBot:
         self._last_delivery_recovery_crashed = False
         self._delivery_projection_busy_prompt_rooms = frozenset()
         self._delivery_recovery_task = None
+        self._startup_delivery_audit_reconciled = False
+        self._initial_handled_turn_cleanup_done = False
         # Jitter the first pass so bots started together do not all prune at once.
         self._next_handled_turn_cleanup_at = time.monotonic() + _HANDLED_TURN_CLEANUP_INTERVAL_SECONDS * (
             1.0 + random.random()  # noqa: S311
@@ -349,11 +360,11 @@ class AgentBot:
         # This generation's view of the runtime's hook registry; its stop ends it, so hooks it bound turn inactive.
         self._hook_registry_state = orchestrator.hook_registry_state.lifetime(self.agent_name)
         self._runtime_view = BotRuntimeState(orchestrator=orchestrator)
-        self._sync_continuity_store = SyncContinuityStore(self.storage_path, self.agent_name)
-        self._call_manager: CallManager | None = None
+        self._calls_shutting_down = False
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         self._local_membership_lock = asyncio.Lock()
+        self._server_state_locks = WeakValueDictionary()
         self._ingestion_admission_progress = asyncio.Event()
 
         async def send_room_lifecycle_response(
@@ -388,6 +399,8 @@ class AgentBot:
             lambda room_id: self.steward_duties.is_steward(room_id),
             lambda room, sender: None if (bot := orchestrator.room_poster(room, sender)) is None else bot.client,
             lambda: orchestrator.running_entity_client(ROUTER_AGENT_NAME),
+            lambda room: None if (bot := orchestrator.room_steward(room)) is None else bot._personal_room_lifecycle,
+            accepting_work=lambda: self.accepting_work,
         )
         self._room_lifecycle = BotRoomLifecycle(
             BotRoomLifecycleDeps(
@@ -395,7 +408,6 @@ class AgentBot:
                 agent_user=self.agent_user,
                 runtime=self._runtime_view,
                 runtime_paths=self.runtime_paths,
-                continuity_store=self._sync_continuity_store,
                 get_logger=lambda: self.logger,
                 get_configured_rooms=lambda: self.rooms,
                 get_retained_room_ids=self._personal_room_lifecycle.retained_room_ids,
@@ -473,6 +485,7 @@ class AgentBot:
                 store=principal,
                 runtime=self._runtime_view,
                 self_sender=runtime_matrix_id.full_id,
+                history_session=lambda: self._ingestion_session,
             ),
         )
         self._conversation_resolver = ConversationResolver(
@@ -484,6 +497,7 @@ class AgentBot:
                 matrix_id=runtime_matrix_id,
                 conversation_reader=self._conversation_reader,
                 relations=self._relations,
+                claimed_command_events=self._journal_store.command_events_among,
             ),
         )
         self._inbound_turn_normalizer = InboundTurnNormalizer(
@@ -583,7 +597,6 @@ class AgentBot:
                 legacy_responses_file=legacy_responses_file_path(self.storage_path, self.agent_name),
                 state_writer=self._conversation_state_writer,
                 tool_runtime=self._tool_runtime_support,
-                response_recovery_state=principal.response_recovery_state,
                 retry_dispatch_sources=self._journal_dispatcher.retry_turn_sources,
             ),
         )
@@ -631,10 +644,6 @@ class AgentBot:
                 ),
                 outbox=principal,
                 turn_handoff=self._journal_dispatcher.release_delivered_turn_sources,
-                # Read when each send is claimed: this gateway is built before
-                # the bot has logged in, and a re-login replaces the device
-                # that the frozen transaction IDs belong to.
-                sending_device_id=lambda: self._sending_device_id,
                 reply_effects=self._reply_runtime.run_effects,
                 reply_row_resolved=self._reply_row_resolved,
                 should_suppress_final_push=should_suppress_final_push,
@@ -696,7 +705,6 @@ class AgentBot:
             runtime_paths=self.runtime_paths,
             read_position=principal.ingestion_membership_position,
             admit_response=self._runtime_view.admission_fence,
-            notice_is_fenced=self._room_lifecycle.decrypt_notice_is_fenced,
             resolve_related_thread=self._conversation_resolver.resolve_related_event_thread_id_dispatch_snapshot_best_effort,
         )
         self._edit_regenerator = EditRegenerator(
@@ -713,6 +721,7 @@ class AgentBot:
                 stop_reply=lambda reply, receipt_order: self._delivery_gateway.stop_reply_by_id(
                     reply.reply_id,
                     receipt_order,
+                    superseded_by_edit=True,
                 ),
                 receipt_order=self._journal_dispatcher.receipt_order,
                 timestamp_formatter=format_local_timestamp,
@@ -739,9 +748,11 @@ class AgentBot:
         )
         self._command_turn_executor = CommandTurnExecutor(
             CommandTurnExecutorDeps(
+                receipt_order=self._journal_dispatcher.receipt_order,
                 runtime=self._runtime_view,
                 logger=self.logger,
                 runtime_paths=self.runtime_paths,
+                agent_name=self.agent_name,
                 normalizer=self._inbound_turn_normalizer,
                 turn_policy=self._turn_policy,
                 turn_store=self._turn_store,
@@ -767,7 +778,6 @@ class AgentBot:
                 runtime_paths=self.runtime_paths,
                 agent_name=self.agent_name,
                 resolver=self._conversation_resolver,
-                normalizer=self._inbound_turn_normalizer,
                 ingress=self._ingress_validator,
                 response_runner=self._response_runner,
                 delivery_gateway=self._delivery_gateway,
@@ -831,6 +841,8 @@ class AgentBot:
             wait_for_thread_response_idle=lifecycle.wait_for_thread_idle,
             room_scope_is_single_conversation=self._conversation_resolver.room_is_one_conversation,
             active_thread_ids_for_room=lifecycle.active_thread_ids_for_room,
+            is_preparing_replay=lifecycle.is_preparing_replay,
+            hold_interrupted_replay=lifecycle.hold_interrupted_replay,
             timestamp_formatter=format_local_timestamp,
             on_dispatch_failure=self._journal_dispatcher.retry_turn_sources,
             on_undelivered_source=self._journal_dispatcher.retry_turn_source,
@@ -996,9 +1008,9 @@ class AgentBot:
         """Protect this bot's client from replacement, including for work already draining."""
         return self._runtime_view.admission_fence()
 
-    def new_work_admission_fence(self) -> AbstractAsyncContextManager[None]:
+    def new_work_admission_fence(self, *, wait: bool = True) -> AbstractAsyncContextManager[None]:
         """Protect this bot's client from replacement and refuse work if it no longer accepts new work."""
-        return self._runtime_view.new_work_admission_fence()
+        return self._runtime_view.new_work_admission_fence(wait=wait)
 
     @property
     def _accepting_work(self) -> bool:
@@ -1075,6 +1087,12 @@ class AgentBot:
             return "team"
         return "agent"
 
+    def matches_steer(self, room_id: str, thread_id: str | None, requester: str, sources: set[str]) -> bool:
+        """Match a waiting stop or an answer already running for this requester here."""
+        lifecycle = self._response_runner.lifecycle_coordinator
+        key = ResponseLifecycleKey(room_id, thread_id)
+        return lifecycle.has_waiting_stop(room_id, sources) or lifecycle.is_answering_requester(key, requester)
+
     def has_active_response_for_target(self, target: MessageTarget) -> bool:
         """Return whether one canonical conversation target currently has an active turn."""
         return self._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
@@ -1149,21 +1167,28 @@ class AgentBot:
         follow_up_id: str,
         *,
         subagent_update: bool = False,
+        workflow_control: str | None = None,
         turn_restrictions: TurnRestrictions | None = None,
-    ) -> None:
-        """Admit a follow-up for ended jobs or subagent blockers, and wake the journal worker."""
+    ) -> AdmissionResult:
+        """Admit a follow-up, returning its durable admission result to the caller."""
         now_ms = int(time.time() * 1000)
-        await self.journal_principal().admit(
+        result = await self.journal_principal().admit(
             follow_up_event(
                 key,
                 follow_up_id,
                 sender_id=self.matrix_id.full_id,
                 now_ms=now_ms,
                 subagent_update=subagent_update,
+                workflow_control=workflow_control,
                 turn_restrictions=turn_restrictions,
             ),
         )
         self._journal_dispatcher.wake()
+        return result
+
+    async def after_goal_stop(self, stopped: AppliedTransition) -> None:
+        """Wake the local span or approval after the goal command committed its Stop."""
+        await self._delivery_gateway.after_reply_commit(stopped)
 
     async def admit_compaction(self, target: MessageTarget, requester_id: str) -> bool:
         """Give a joined target a durable fold, except in contact rooms, where the flag suffices."""
@@ -1267,9 +1292,17 @@ class AgentBot:
 
     async def _restore_joined_room(self, room_id: str) -> None:
         """Hand a joined room's schedules this bot owns and the room's thread snoozes to the runtime."""
-        await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
-        await self.orchestrator.thread_snooze.restore_room(self, room_id)
+        schedules = self.orchestrator.scheduled_tasks
+        full_state: nio.RoomGetStateResponse | None = None
+
+        def remember_full_state(snapshot: nio.RoomGetStateResponse) -> None:
+            nonlocal full_state
+            full_state = snapshot
+
+        await schedules.restore_room(self, room_id, on_full_state=remember_full_state)
+        tag_snapshot = await self.orchestrator.thread_snooze.restore_room(self, room_id)
         await self.orchestrator.reactive_triggers.restore_room(self, room_id)
+        schedules.queue_thread_tag_upgrade(self, room_id, snapshot=tag_snapshot or full_state)
 
     async def _in_room(self, room_id: str) -> bool:
         """Return whether this bot is in the room: its client lists the room and its journal has no leave of it.
@@ -1341,6 +1374,7 @@ class AgentBot:
         target_membership: str,
         *,
         is_authorized: Callable[[], bool] | None = None,
+        on_http_error: Callable[[HttpError], None] | None = None,
     ) -> bool:
         """Serialize one local membership command while ingestion keeps draining.
 
@@ -1359,38 +1393,52 @@ class AgentBot:
                 target_membership=target_membership,
                 read_position=self.journal_principal().ingestion_membership_position,
                 admission_progress=self._ingestion_admission_progress,
-                subscribe_awaited_rooms=lambda: subscribe_sliding_rooms(session, self.config, self.rooms),
+                subscribe_awaited_rooms=lambda: self._refresh_sliding_subscriptions(session),
                 is_authorized=is_authorized,
+                on_http_error=on_http_error,
             )
-        if changed and target_membership == "join":
-            await self._publish_server_state(room_id)
+        if changed:
+            if target_membership == "join":
+                await self._publish_server_state(room_id)
+            else:
+                self._kept_rooms.discard(room_id)
+                self._sliding_room_demand.pop(room_id, None)
         return changed
 
     async def _publish_server_state(self, room_id: str) -> None:
         if self.client is not None:
             if self.agent_name != ROUTER_AGENT_NAME:
                 self._active_runs.schedule_startup_sweep((room_id,))
-            await publish_server_state(self.client, room_id, self._server_state_content(self.config))
+            await self._write_current_server_state(room_id)
+
+    async def _write_current_server_state(self, room_id: str) -> None:
+        lock = self._server_state_locks.setdefault(room_id, asyncio.Lock())
+        async with lock:
+            if (client := self.client) is not None:
+                await publish_server_state(client, room_id, lambda: self._server_state_content(self.config))
 
     def _server_state_content(self, config: Config) -> dict[str, object]:
         """Return the server state this entity publishes under ``config``."""
+        client = self.client
         return server_state_content(
             self.agent_name,
             config,
             self.runtime_paths,
             api_enabled=self.orchestrator.api_enabled,
+            matrix_http_device_id=client.device_id if client is not None and client.olm is not None else None,
         )
 
     async def refresh_server_state(self, previous_config: Config) -> None:
         """Publish the server state again in every joined room when a reload changed it, as a role edit does live.
 
-        The rooms write at once, so a homeserver that does not answer holds the reload for one publish timeout.
+        Rooms write concurrently, but each write waits for any in-flight publication in that room.
         """
         client = self.client
-        content = self._server_state_content(self.config)
-        if client is None or content == self._server_state_content(previous_config):
+        if client is None or self._server_state_content(self.config) == self._server_state_content(previous_config):
             return
-        await asyncio.gather(*(publish_server_state(client, room_id, content) for room_id in sorted(client.rooms)))
+        # A join may be writing before sync projects its room.
+        rooms = client.rooms.keys() | self._server_state_locks.keys()
+        await asyncio.gather(*(self._write_current_server_state(room_id) for room_id in sorted(rooms)))
 
     async def refresh_presence(self) -> None:
         """Set presence status with model information."""
@@ -1418,19 +1466,53 @@ class AgentBot:
         self._sync_shutdown_budget = None
         self._deferred_stop_required = False
         self._deferred_stop_phase = None
-        self._request_call_reconciliation()
+        self._revoke_call_screens(None)
         self.orchestrator.agent_reply_membership_sync.observer_loop_started(self.config, self.matrix_id.full_id)
         mark_matrix_sync_loop_started(self.agent_name)
 
     def invalidate_agent_reply_memberships(self, *, reason: str) -> None:
         """End this account's observation of room members; the grants of the rooms it observed fail closed."""
+        self._revoke_call_screens(None)
         membership_sync = self.orchestrator.agent_reply_membership_sync
         membership_sync.observer_closed(self.config, self.matrix_id.full_id, reason=reason)
+
+    def _revoke_call_screens(self, room_id: str | None) -> None:
+        if (manager := self._call_manager) is not None:
+            self._request_call_reconciliation(room_id)
+            manager.revoke_screens(room_id)
+
+    def _on_sync_room_evidence(
+        self,
+        client: MindRoomAsyncClient,
+        room_id: str,
+        boundary: bool,
+        state: Iterable[object],
+        timeline: Iterable[object],
+    ) -> None:
+        if (
+            client is self.client
+            and self._ingestion_session is not None
+            and (manager := self._call_manager) is not None
+            and manager.sync_evidence_revokes_screen(room_id, boundary=boundary, state=state, timeline=timeline)
+        ):
+            self._revoke_call_screens(room_id)
+
+    def _observes_call_room(self, room_id: str) -> bool:
+        return (
+            self.observes_room_members
+            and not self._calls_full_reconcile_pending
+            and room_id not in self._call_rooms_reconcile_pending
+        )
 
     @property
     def observes_room_members(self) -> bool:
         """Return whether this bot's receive loop has caught up, so its account observes room members."""
         return self.orchestrator.agent_reply_membership_sync.observer_is_open(self.matrix_id.full_id)
+
+    @property
+    def can_receive_matrix_http(self) -> bool:
+        """Return whether this bot is eligible for room-scoped Matrix HTTP discovery."""
+        return self.running and self.accepting_work and self.observes_room_members
 
     @property
     def call_manager(self) -> CallManager | None:
@@ -1598,6 +1680,17 @@ class AgentBot:
                     self._delivery_projection_pass += 1
                     self._delivery_projection_busy_prompt_rooms = self._last_delivery_recovery_busy_prompt_rooms
                 self._delivery_projection_progress.set()
+                if not self._startup_delivery_audit_reconciled:
+                    try:
+                        await self.orchestrator.automations.reconcile_delivered_responses(
+                            self.agent_name,
+                            self._journal_principal.acknowledged_response_outcomes,
+                        )
+                    except Exception:
+                        # Audit is independent of the projection gate; re-reading an ACK does not resend it.
+                        self.logger.exception("Automation audit reconciliation failed")
+                        complete = False
+                    self._startup_delivery_audit_reconciled = complete
                 if complete:
                     retry_delay = _DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS
                     if not self._delivery_recovery_wake.is_set():
@@ -1679,6 +1772,7 @@ class AgentBot:
             admission,
             timeline_provenance,
             observer_user_id=self.matrix_id.full_id,
+            on_observer_uncertainty=self._revoke_call_screens,
         )
 
     async def _after_ingestion_admission(
@@ -1689,10 +1783,20 @@ class AgentBot:
     ) -> None:
         """Apply room effects after their source is durable, retrying unfinished effects."""
         if admission.membership is not None:
-            await self._apply_ingestion_membership(admission)
+            await self._apply_ingestion_membership(admission, receipt_new=facts.receipt_new)
         event = admission.event
         if event is None:
             return
+        if (
+            event.kind is EventKind.ROOM_LIFECYCLE
+            and timeline_provenance is None
+            and event.source.get("state_key") == self.matrix_id.full_id
+            and isinstance(content := event.source.get("content"), dict)
+            and content.get("membership") == "join"
+            and has_received_sliding_input(self._ingestion_session)
+        ):
+            # Nio requests $ME on initial Sliding state, even for an unchanged own join.
+            self._sliding_room_demand[event.room_id] = "observed"
         live_member = event.kind is EventKind.ROOM_LIFECYCLE and timeline_provenance is nio.TimelineEventProvenance.LIVE
         member_activity = event.kind is EventKind.ROOM_LIFECYCLE and timeline_provenance in {
             nio.TimelineEventProvenance.LIVE,
@@ -1710,7 +1814,7 @@ class AgentBot:
                 control_user_id=self.matrix_id.full_id,
             )
 
-    async def _apply_ingestion_membership(self, admission: IngestionRecordAdmission) -> None:
+    async def _apply_ingestion_membership(self, admission: IngestionRecordAdmission, *, receipt_new: bool) -> None:
         """Reconcile app state only while this admitted membership is still current."""
         room_id = admission.room_id
         assert room_id is not None
@@ -1728,9 +1832,23 @@ class AgentBot:
             )
             if joined:
                 self._request_call_reconciliation(room_id)
-        if joined != (admission.previous_membership == "join"):
+        was_joined = admission.previous_membership == "join"
+        if joined != was_joined:
             self.steward_duties.mark_joined_for_room_state(room_id)
-        if not joined and admission.previous_membership == "join":
+        if joined:
+            if (
+                not was_joined
+                and admission.source is DepartureSource.REPORTED
+                and (self.first_sync_complete or room_id in self._kept_rooms)
+            ):
+                self.orchestrator.scheduled_tasks.queue_room_recovery(self, {room_id}, epoch=position.membership_epoch)
+            return
+        if receipt_new and (
+            self.config.matrix_sync.mode != "sliding" or has_received_sliding_input(self._ingestion_session)
+        ):
+            self._kept_rooms.discard(room_id)
+            self._sliding_room_demand.pop(room_id, None)
+        if was_joined:
             await self._reply_runtime.departed(room_id)
             if (runtime := get_background_runtime(self.runtime_paths)) is not None:
                 # Nobody here can see or cancel the work this entity leaves behind.
@@ -1738,15 +1856,75 @@ class AgentBot:
             await self._room_lifecycle.forget_invited_room(room_id)
             await self._room_lifecycle.on_contact_room_left(room_id)
 
+    async def wait_for_room_setup_invites(self, room_ids: set[str]) -> None:
+        """Give sync a brief chance to record the inviter before joining."""
+        if (client := self.client) is None:
+            return
+        try:
+            async with asyncio.timeout(_ROOM_SETUP_INVITE_WAIT_SECONDS):
+                while missing := room_ids - client.invited_rooms.keys() - client.rooms.keys():  # noqa: ASYNC110 - do not clear membership admission progress.
+                    await asyncio.sleep(_ROOM_SETUP_INVITE_POLL_SECONDS)
+        except TimeoutError:
+            logger.info("room_setup_invite_sync_timed_out", agent=self.agent_name, room_ids=sorted(missing))
+
     async def ensure_rooms(self) -> None:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
-        await self._room_lifecycle.join_configured_rooms()
-        await self._room_lifecycle.leave_unconfigured_rooms()
+        joined_at_setup, handled = await self._room_lifecycle.join_configured_rooms()
+        kept = await self._room_lifecycle.leave_unconfigured_rooms(joined_at_setup=joined_at_setup, handled=handled)
+        self._kept_rooms = kept.copy()  # Observation must not consume a pending join's recovery eligibility.
+        self.orchestrator.scheduled_tasks.queue_room_recovery(self, kept)
         if self._ingestion_session is not None:
-            await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
+            await self._refresh_sliding_subscriptions(self._ingestion_session)
 
-    async def _register_call_manager_callbacks(self, client: nio.AsyncClient) -> None:
+    async def is_room_retained(self, room_id: str) -> bool:
+        """Check whether the room lifecycle has positive evidence this bot should stay in a room."""
+        return await self._room_lifecycle.is_room_retained(room_id)
+
+    async def has_initial_room_state(self, room_id: str) -> bool:
+        """Check the sending session's room readiness without waiting for a future sync."""
+        session = self._ingestion_session
+        return (
+            session is not None
+            and not self.matrix_session_poisoned
+            # A surviving runner can borrow this session before cleanup supplies any inventory.
+            and (self.config.matrix_sync.mode != "sliding" or self._sliding_room_demand.get(room_id) == "observed")
+            and await probe_initial_room_state(session, room_id) is True
+        )
+
+    async def ensure_kept_sliding_room_subscription(self, room_id: str) -> None:
+        """Request a kept room whose journal still reports a leave, unless already observed."""
+        if room_id in self._kept_rooms and self._sliding_room_demand.get(room_id) != "observed":
+            await self.ensure_sliding_room_subscription(room_id)
+
+    async def ensure_sliding_room_subscription(self, room_id: str) -> None:
+        """Request room state without dropping the running Sliding source's other demand."""
+        session = self._ingestion_session
+        if (
+            session is None
+            or getattr(session, "closing", False) is True
+            or getattr(session, "closed", False) is True
+            or self.matrix_session_poisoned
+            or self.config.matrix_sync.mode != "sliding"
+        ):
+            return
+        # An already-observed room can still need one transient refresh (encrypted reminder delivery).
+        demand = self._sliding_room_demand.setdefault(room_id, "requested")
+        await self._refresh_sliding_subscriptions(session, room_id if demand == "observed" else None)
+
+    async def _refresh_sliding_subscriptions(self, session: DurableSync, transient_room: str | None = None) -> None:
+        def current_rooms() -> tuple[str, ...] | None:
+            if session is not self._ingestion_session:
+                return None
+            requested = (room for room, demand in self._sliding_room_demand.items() if demand == "requested")
+            extra = (transient_room,) if transient_room is not None else ()
+            return (*self.rooms, *requested, *extra)
+
+        await subscribe_sliding_rooms(session, self.config, current_rooms)
+
+    async def _register_call_manager_callbacks(self, client: MindRoomAsyncClient) -> None:  # noqa: C901 - keep registration after the same reload checks
         """Build the optional call manager and wire its Matrix callbacks."""
+        if self._calls_shutting_down:
+            return
         initial_config = self.config
         call_manager = await maybe_build_call_manager(
             agent_name=self.agent_name,
@@ -1760,6 +1938,7 @@ class AgentBot:
             response_admission_gate=self._runtime_view.response_admission_gate,
             admission_fence=self._runtime_view.admission_fence,
             is_accepting_work=lambda: self.accepting_work,
+            observes_call_room=self._observes_call_room,
             policy_config_provider=self.orchestrator.effective_policy_config,
             retitle_thread=lambda room_id, thread_id, event_id, body: (
                 self._post_response_effects_support.retitle_thread(
@@ -1774,6 +1953,9 @@ class AgentBot:
 
         if call_manager is None:
             return
+        if self._calls_shutting_down:
+            await call_manager.shutdown()
+            return
 
         # Installing the call extra may have yielded while a new config was published.
         config = self.config
@@ -1781,15 +1963,26 @@ class AgentBot:
             if not config.calls.enabled or self.agent_name not in config.calls.agents:
                 await call_manager.shutdown()
                 return
+            profile = config.calls.resolve_agent_config(self.agent_name)
+            if profile.backend == "live" and profile.native_video:
+                initial_profile = initial_config.calls.resolve_agent_config(self.agent_name)
+                if initial_profile.backend != "live" or not initial_profile.native_video:
+                    # This build did not check the native transport's dependency.
+                    await call_manager.shutdown()
+                    return
             call_manager.update_config(config)
         self._call_manager = call_manager
-        client.add_to_device_callback(
-            _create_best_effort_task_wrapper(
-                call_manager.on_to_device_event,
-                owner=self._runtime_view,
-            ),
-            AuthenticatedToDeviceEvent,
-        )
+        if client is self.client and self._ingestion_session is not None:
+            client.on_sync_room_evidence = self._on_sync_room_evidence
+
+        async def on_call_to_device(event: AuthenticatedToDeviceEvent) -> None:
+            # Apply consent in the delivering frame; the manager already schedules any I/O.
+            try:
+                await call_manager.on_to_device_event(event)
+            except Exception:
+                self.logger.exception("call_to_device_callback_failed")
+
+        client.add_to_device_callback(on_call_to_device, AuthenticatedToDeviceEvent)
 
     def _invited_call_rooms_by_agent(self) -> dict[str, frozenset[str]]:
         """Return the accepted-invite rooms of each configured call agent the runtime runs."""
@@ -1804,7 +1997,7 @@ class AgentBot:
     async def _on_rtc_event(
         self,
         room: nio.MatrixRoom,
-        event: nio.UnknownEvent,
+        event: nio.UnknownEvent | nio.RoomJoinRulesEvent,
     ) -> None:
         """Apply an admitted RTC event through the current call runtime."""
         call_manager = self._call_manager
@@ -1817,19 +2010,18 @@ class AgentBot:
         self._mark_sync_progress()
         if not self._accepting_work:
             return
-        client = self.client
-        if client is not None:
-            await self._room_lifecycle.observe_trusted_sync_rooms(client.rooms)
         self._first_sync_done = self._first_sync_done or receipt_new
         await self._run_sync_response_side_effects(
             receipt_new=receipt_new,
             first_sync_response=first_sync_response,
         )
         call_manager = self._call_manager
-        # Draining can begin during the awaits above; pending call work then waits for the next accepting frame.
+        # Draining can begin during the await above; pending call work then waits for the next accepting frame.
         if (
             call_manager is None
             or not self._accepting_work
+            # A replay can settle without reopening the membership observer.
+            or (self._calls_full_reconcile_pending and not self.observes_room_members)
             or (not self._calls_full_reconcile_pending and not self._call_rooms_reconcile_pending)
         ):
             return
@@ -1856,7 +2048,7 @@ class AgentBot:
         elif not self._calls_full_reconcile_pending:
             self._call_rooms_reconcile_pending.add(room_id)
 
-    async def _open_owned_matrix_client(self) -> nio.AsyncClient:
+    async def _open_owned_matrix_client(self) -> MindRoomAsyncClient:
         """Acquire and retain the bot's exclusive ingestion/client ownership."""
         opened = await login_agent_owned_session(
             constants.runtime_matrix_homeserver(runtime_paths=self.runtime_paths),
@@ -1874,6 +2066,7 @@ class AgentBot:
         )
         self.client = opened.client
         self._ingestion_session = opened.session
+        self._sliding_room_demand.clear()
         return opened.client
 
     async def _close_owned_matrix_after_start_failure(self) -> None:
@@ -1901,7 +2094,7 @@ class AgentBot:
         """
         conversations = self._response_runner.lifecycle_coordinator
         # The sources of the replies an older instance left to continue: their replays are no news.
-        conversations.continued_sources = await self._reply_runtime.start()
+        conversations.continued_replies = await self._reply_runtime.start()
         conversations.follow_approval_holds(
             self._journal_store.approval_signals,
             self._journal_principal_id,
@@ -1915,21 +2108,14 @@ class AgentBot:
             if self.matrix_session_poisoned:
                 msg = f"Matrix durable sync session for {self.agent_name} was poisoned during startup"
                 raise RuntimeError(msg)  # noqa: TRY301 - release the poisoned session with the other startup failures.
-            # Captured the moment it becomes true. A restart that logs in as a new
-            # device must not resend under the old device's transaction IDs
-            # believing they still deduplicate.
-            self._sending_device_id = client.device_id or None
             self.orchestrator.validate_managed_entity_identities()
             self._active_runs.reopen()
             self._runtime_view.mark_runtime_started()
-            await self._room_lifecycle.restore_pending_join_decrypt_fences()
             await ensure_entity_avatar(client, self.agent_name, self.config, self.runtime_paths, logger=self.logger)
             # Keep durable tracking-state loading off the event loop at startup.
             await self._turn_store.warm()
             # This bot instance now owns its replies; spans of earlier instances can no longer write.
             await self._take_over_replies()
-            client = self.client
-            assert client is not None
 
             # Persist correctness-critical source events; keep ID-less auxiliary inputs best-effort.
             client.add_event_callback(
@@ -1949,35 +2135,9 @@ class AgentBot:
                 nio.PowerLevelsEvent,
             )
             await self._register_call_manager_callbacks(client)
-            register_desktop_pairing_receiver(
-                self.config,
-                client=client,
-                agent_name=self.agent_name,
-                runtime_paths=self.runtime_paths,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
-                config_getter=lambda: self.config,
-                membership_index=self._runtime_view.agent_reply_memberships,
-            )
-            register_model_catalog_receiver(
-                client=client,
-                runtime_paths=self.runtime_paths,
-                config_getter=lambda: self.config,
-                membership_index=self._runtime_view.agent_reply_memberships,
-                answers_in_room=lambda room_id: self.orchestrator.room_poster(room_id) is self,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
-            )
-            register_provider_usage_receiver(
-                client=client,
-                runtime_paths=self.runtime_paths,
-                config_getter=lambda: self.config,
-                answers_in_room=lambda room_id: self.orchestrator.room_poster(room_id) is self,
-                callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
-            )
-            await register_email_invite_receiver(
-                client=client,
-                agent_name=self.agent_name,
-                runtime_paths=self.runtime_paths,
-                config_getter=lambda: self.config,
+            await register_bot_receivers(
+                self,
+                client,
                 callback_wrapper=partial(_create_best_effort_task_wrapper, owner=self._runtime_view),
             )
             await self.refresh_presence()
@@ -1998,13 +2158,11 @@ class AgentBot:
         """Open only the original Matrix sender needed to recover a frozen FINAL."""
         if self.client is not None:
             return
-        client = await self._open_owned_matrix_client()
-        self._sending_device_id = client.device_id or None
+        await self._open_owned_matrix_client()
         try:
             self._runtime_view.mark_runtime_started()
             await self._turn_store.warm()
         except BaseException:
-            self._sending_device_id = None
             await self._close_owned_matrix_after_start_failure()
             raise
 
@@ -2034,7 +2192,6 @@ class AgentBot:
         client = self.client
         if client is not None:
             await wait_for_background_tasks(timeout=5.0, owner=self._runtime_view)
-        self._sending_device_id = None
         await self._close_owned_matrix_after_start_failure()
 
     def release_pending_turn_journal_replay(self) -> None:
@@ -2048,7 +2205,9 @@ class AgentBot:
         """Drain fleet-dependent turn replay after the responder startup pass."""
         self.release_pending_turn_journal_replay()
         await self._journal_dispatcher.drain_once()
-        await self._cleanup_handled_turns()
+        if not self._initial_handled_turn_cleanup_done:
+            await self._cleanup_handled_turns()
+            self._initial_handled_turn_cleanup_done = True
 
     async def _cleanup_handled_turns(self) -> None:
         """Apply handled-turn retention to every source dispatch no longer owns."""
@@ -2081,6 +2240,7 @@ class AgentBot:
         shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
     ) -> None:
         """Stop the agent bot."""
+        self.begin_call_shutdown()
         self.invalidate_agent_reply_memberships(reason="observer_stopping")
         if shutdown_intent.stop_reason == "shutdown":
             self.begin_process_shutdown()
@@ -2090,6 +2250,8 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
+        self._kept_rooms = set()
+        self._sliding_room_demand = {}
         self._orchestrator_ready_handled = False
         clear_matrix_sync_state(self.agent_name)
         await self._emit_agent_lifecycle_event(EVENT_AGENT_STOPPED, stop_reason=shutdown_intent.stop_reason)
@@ -2157,13 +2319,10 @@ class AgentBot:
             if not await self._journal_dispatcher.wait_stopped(timeout_seconds=shutdown_budget.remaining_seconds()):
                 msg = "journal callback cleanup exceeded bounded finalization"
                 raise ResponseShutdownTimeoutError(msg)
-            self._deferred_stop_phase = DeferredStopPhase.RECOVERY_PROOF
-            recoverable = await self._response_runner.inbox.finish_process_shutdown_recovery(
+            self._deferred_stop_phase = DeferredStopPhase.WAITING_FOR_REPLIES
+            await self._response_runner.inbox.finish_process_shutdown(
                 timeout_seconds=shutdown_budget.remaining_seconds(),
             )
-            if not recoverable:
-                msg = "deferred response cleanup lacks durable recovery proof"
-                raise ResponseShutdownTimeoutError(msg)
             failures: list[BaseException] = []
             await self._release_stopped_resources(failures, shutdown_intent=shutdown_intent)
             if failures:
@@ -2200,7 +2359,6 @@ class AgentBot:
                 await self._release("ingestion session", self._ingestion_session.close(), failures)
             if self.client is not None:
                 self._mark_deferred_stop_phase(DeferredStopPhase.MATRIX_CLIENT)
-                self.logger.warning("Client is not None in stop()")
                 await self._release("matrix client", self.client.close(), failures)
         finally:
             self._deferred_stop_phase = None
@@ -2237,8 +2395,15 @@ class AgentBot:
                 )
             failures.append(error)
 
+    def begin_call_shutdown(self) -> None:
+        """Signal terminal call shutdown and refuse late installation for this bot generation."""
+        self._calls_shutting_down = True
+        if self._call_manager is not None:
+            self._call_manager.begin_shutdown()
+
     def begin_process_shutdown(self) -> None:
         """Close response and callback admission, and this account's observation, before any teardown yields."""
+        self.begin_call_shutdown()
         self.invalidate_agent_reply_memberships(reason="observer_stopping")
         self._runtime_view.begin_process_shutdown()
         self._delivery_recovery_wake.set()
@@ -2309,7 +2474,6 @@ class AgentBot:
                 agent_name=self.agent_name,
                 active_response_count=self.in_flight_response_count,
                 pending_response_count=pending_response_count,
-                response_recovery_complete=self._response_runner.inbox.incomplete_inbox_responses_recoverable,
                 restart_reason_category=restart_reason_category_for(shutdown_intent),
             )
         post_drain_background_tasks_completed = await wait_for_background_tasks(
@@ -2331,7 +2495,6 @@ class AgentBot:
                 callbacks_drained=callbacks_drained,
                 coalescing_drain_completed=drain_result.completed,
                 responses_drained=responses_drained,
-                response_recovery_complete=self._response_runner.inbox.incomplete_inbox_responses_recoverable,
                 post_drain_background_tasks_completed=post_drain_background_tasks_completed,
                 released_reservation_count=drain_result.released_reservation_count,
                 cancelled_unready_count=drain_result.cancelled_unready_count,
@@ -2396,6 +2559,9 @@ class AgentBot:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
+                # Poison is terminal even while the other ingestion child is still unwinding.
+                if self.matrix_session_poisoned:
+                    self.begin_call_shutdown()
                 # A child ended or this loop was cancelled: its account stops observing before any cleanup is awaited.
                 self.invalidate_agent_reply_memberships(reason="receive_loop_ended")
             for task in pending:
@@ -2467,8 +2633,16 @@ class AgentBot:
         return PersonalRoomTarget(target.personal_rooms, target.first_sync_complete)
 
     def personal_room_target_ready(self) -> None:
-        """Onboard a user at once where this bot observes onboarding, because their own agent finished its first sync."""
+        """Revisit observed onboarding when its serving agent finishes its first sync."""
         self._personal_room_lifecycle.target_ready()
+
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Revisit onboarding once its pending reply authorization resolves."""
+        self._personal_room_lifecycle.reply_memberships_published(live_join)
+
+    def personal_room_root_space_ready(self) -> None:
+        """Revisit personal rooms now that their root Space is available."""
+        self._personal_room_lifecycle.root_space_ready()
 
     def _report_personal_room_membership_change(self, room_id: str, event_id: str) -> None:
         """Forward a room's membership event to every bot; the one that observes onboarding owns personal-room retries."""

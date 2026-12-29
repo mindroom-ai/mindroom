@@ -26,15 +26,14 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    persist_session,
     runtime_paths_for,
-    seed_session_metrics,
     test_runtime_paths,
 )
+from tests.support.sessions import persist_session, seed_session_metrics
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -108,7 +107,10 @@ async def test_usage_tool_optionally_returns_daily_tokens_from_storage(
     """Both tool entry points expose daily tokens only when explicitly requested."""
     context = _context(tmp_path, administrators=["@alice:example.test"])
     monkeypatch.setattr("mindroom.custom_tools.usage_stats.get_tool_runtime_context", lambda: context)
-    storage = create_agent_state_storage("usage", context.runtime_paths.storage_root / "agents" / "usage")
+    storage = create_agent_state_storage(
+        "usage",
+        context.runtime_paths.storage_root / "agent_state" / "agents" / "usage",
+    )
     persist_session(
         storage,
         ConversationSession(

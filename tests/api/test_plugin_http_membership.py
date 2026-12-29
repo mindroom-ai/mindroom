@@ -28,7 +28,7 @@ from mindroom.orchestration.plugin_http_runtime import bind_room_members, unbind
 from mindroom.orchestrator import _MultiAgentOrchestrator, _run_api_server
 from mindroom.plugin_http import ClientUser, require_room_member
 from tests.access_schema_support import joined_members_response
-from tests.conftest import install_bots
+from tests.support.config_reload import install_bots
 
 ROOM = "!room:example.org"
 OTHER_ROOM = "!other:example.org"
@@ -39,9 +39,9 @@ BOT = "@mindroom_bot:example.org"
 def main_app() -> Iterator[FastAPI]:
     """The global API app, with whatever room readers it had put back afterwards, even after a failure."""
     state = ensure_app_state(main.app)
-    previous = state.room_members, state.room_state, state.room_direct, state.room_history
+    previous = state.room_members, state.room_state, state.room_power_state, state.room_direct, state.room_history
     yield main.app
-    state.room_members, state.room_state, state.room_direct, state.room_history = previous
+    state.room_members, state.room_state, state.room_power_state, state.room_direct, state.room_history = previous
 
 
 def _request(app: FastAPI, user_id: str = "@alice:example.org") -> Request:
@@ -405,9 +405,23 @@ def test_bind_then_unbind_clears() -> None:
     """Unbinding removes every room reader."""
     app = _bound(_client())
     state = ensure_app_state(app)
-    assert None not in (state.room_members, state.room_state, state.room_direct, state.room_history)
+    assert None not in (
+        state.room_members,
+        state.room_members_for_listing,
+        state.room_state,
+        state.room_power_state,
+        state.room_direct,
+        state.room_history,
+    )
     unbind_room_members(app)
-    assert (state.room_members, state.room_state, state.room_direct, state.room_history) == (None, None, None, None)
+    assert state.room_members_for_listing is None
+    assert (state.room_members, state.room_state, state.room_power_state, state.room_direct, state.room_history) == (
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
 
 
 def _orchestrator_config(tmp_path: Path, *, role: str = "Write code") -> Config:

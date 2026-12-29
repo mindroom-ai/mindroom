@@ -1,22 +1,15 @@
 # MindRoom for macOS
 
-The native app and its desktop helper require macOS 14 or newer on Apple silicon.
+MindRoom.app (`chat.mindroom.menubar`) runs local agents and local inference, opens the local dashboard, and installs or launches MindRoom Chat.
+It requires macOS 14 or newer on Apple silicon.
 
 The app has Overview, Chat, Dashboard, Local agents, Computer access, and Settings sections, with a compact menu bar companion.
 Sidebar buttons support Tab and Space navigation; when you activate a section, keyboard focus follows that section instead of remaining on a previous button.
-The menu shows local-agent and computer-access status as clickable shortcuts to their sections, with start, stop, and revoke actions when available.
-Hover over Quit MindRoom for its effect on background work: computer access stops, while local agents keep running.
-Its Python desktop helper is bundled at:
+The menu shows local-agent status as a shortcut to its section, with start and stop actions when available.
+Closing the window keeps the menu bar available; quitting MindRoom leaves the local-agent and inference services running.
 
-```text
-MindRoom.app/Contents/Helpers/MindRoom Desktop Helper.app
-```
-
-The helper has the fixed bundle identifier `chat.mindroom.desktophelper`.
-It runs the existing Python Accessibility, screen capture, input, browser, read-only folder, shell, Matrix, and desktop bridge implementations.
-The menu app launches it as a foreground child and communicates only through inherited stdin, stdout, and stderr pipes.
-Quitting the app closes that channel, clears every control lease and shell auto-approval, and kills running shell commands.
-Closing only the main window keeps the helper and menu bar available.
+Computer Access belongs to the separate Electron app, MindRoom Chat.app (`chat.mindroom.app`).
+The Computer access section in MindRoom.app directs users there and offers to open or install it.
 
 ## Local inference
 
@@ -40,11 +33,9 @@ Set `APP_VERSION` to a published release when testing the pinned flow in a local
 Doctor's zero exit code can include warnings.
 Only a recognized summary with no failures or warnings completes the Check step; other results keep attention visible.
 Local-agent commands and the config-folder action use the configuration and storage paths saved in the launchd service, falling back to `~/.mindroom/config.yaml` for a new service.
-Computer access retains its independent configuration binding.
 Status refresh requests are coalesced and repeated when needed after an action, rather than dropping the newest request.
 Periodic polling skips an in-flight read so slow checks still finish.
 Existing services start using their saved configuration path even when the app's config file is absent.
-The step navigation is shared with Computer access and supports clicking the whole button area.
 
 ## Chat and dashboard
 
@@ -54,7 +45,7 @@ HTTPS sites and HTTP loopback development sites are supported.
 Sign in once in the app: existing browser cookies are not imported.
 Use **Open in Browser** when you prefer your browser or a sign-in provider requires it.
 
-Overview and the menu bar offer **Install MindRoom Chat**, the separate Mac Catalyst chat app (`chat.mindroom.app`).
+Overview and the menu bar offer **Install MindRoom Chat**, the separate Electron chat app (`chat.mindroom.app`).
 An existing copy from any source is found by bundle identifier through Launch Services, or as `MindRoom Chat.app` or the old name `MindRoom.app` with that identifier in `/Applications` and `~/Applications`.
 It is opened only when that bundle satisfies `ChatAppSignature.installedRequirement` (the app's designated requirement: the Mac App Store build, or the Developer ID build of team `DNA6966LGZ`); otherwise Overview says why it was not opened.
 Without a copy, the app takes the newest published `mindroom-ai/mindroom-chat` release that has `MindRoom-Chat.dmg` (older releases: `MindRoom.dmg`), following redirects only to GitHub's hosts, and mounts it read-only.
@@ -66,7 +57,9 @@ The image is detached by device and temporary files are removed on every path, a
 Set `MINDROOM_CHAT_INSTALL_E2E_DIR` to an empty folder to run the opt-in test that installs the real release there.
 
 With the local-agent service running, **Open Dashboard** opens its dashboard inside the app.
-The private native-helper action `dashboard_configuration` rereads `MINDROOM_URL` and `MINDROOM_API_KEY` from the config-adjacent `.env`, preserving explicit process-environment overrides.
+MindRoom.app bundles `Contents/Helpers/MindRoom Desktop Helper.app` solely to call `dashboard_configuration` over private pipes.
+Each lookup reads `MINDROOM_URL` and `MINDROOM_API_KEY` from the local-agent service's config-adjacent `.env`, honoring explicit process-environment overrides, without starting a bridge or browser relay.
+The helper provides the key only when the dashboard port belongs to the local MindRoom launchd service.
 The default dashboard URL is `http://127.0.0.1:8765`.
 Automatic sign-in supports HTTP loopback addresses with an explicit port; it never sends the key to a remote dashboard.
 The app exchanges the key through the existing `/api/auth/session` endpoint, refuses login redirects, and transfers only the validated HttpOnly cookie into a nonpersistent dashboard WebKit store.
@@ -112,78 +105,9 @@ The app artwork is reproducibly rendered from the shared vector logo by `assets/
 Regenerate its editable SVGs and bundled PNGs with `uv run assets/logo/generate.py` from the repository root.
 AI-generated concepts informed the material treatments; the shipped app icon pixels are rendered locally from SVG.
 
-## Runtime contract
-
-The helper entry point requires an explicit `--config` value.
-An optional `--storage-path` overrides normal runtime resolution; when omitted, configured process or adjacent `.env` storage is preserved.
-Stdout is reserved for protocol-version-1 NDJSON.
-Library diagnostics are redirected to stderr.
-Requests use UUID correlation IDs; input lines are limited to 65,536 bytes and output lines to 262,144 bytes.
-
-The Computer access section can import the structured setup descriptor copied from a direct agent chat.
-Import only fills transient form state.
-The one-time pairing code is not written to the native configuration.
-The person at the Mac must confirm the exact controller fingerprint, requester, and agent after edits or configuration revision changes.
-
-The Access step has separate Applications, Read-only folders, and Shell commands editors, each with its own saved or unsaved indicator.
-Allowed applications has searchable checkboxes and a separate Save App Access action.
-The list includes apps in standard installation folders and currently running apps; Add App can select an application elsewhere.
-Saved applications remain visible even when they are no longer installed.
-For an existing connection, saving apps preserves the controller, requester, browser, and capture settings without requiring pairing again.
-If computer access is active, Stop and Save asks for confirmation, stops observation and control, and leaves access stopped after saving.
-Resume explicitly with Start Observe Only, or with Start Access when folders or shell commands are saved.
-Saving an empty selection removes all app access; Start stays unavailable until at least one app, folder, or shell choice is saved.
-A saved browser setting alone does not make Start available.
-Read-only folders are chosen with a directory panel and saved as canonical paths; duplicates, including links to an already selected folder, are rejected.
-Folders and the Allow shell command requests switch save together with Save Folder and Shell Access, using the same revision check and stop-before-saving confirmation as app access.
-Choosing only folders or shell commands needs no app selection, and the Permissions step reports that Accessibility and Screen Recording are not needed.
-Setup presents one step at a time: Connect, Access, Permissions, Start.
-The top connection summary names the next required step.
-Save and Connect saves a disabled configuration and claims pairing using the reviewed revision and saved session. I’ve Confirmed in Chat enables that exact saved setup after the user confirms the agent's response.
-A failed claim or app restart before confirmation leaves the configuration disabled; fresh setup data can be imported without replacing the saved login. Pairing codes and confirmation commands remain transient.
-The Start step explains remaining blockers and links to the corresponding step. App selection save controls appear above the list.
-Search matches reordered partial or fuzzy display-name words and literal bundle-ID tokens.
-Paste setup data into the labeled, bordered field before selecting Import Setup.
-Primary-screen access is a separate advanced option because it can expose content outside selected apps.
-Settings shows the installed app version and build number.
-
-Permission status reflects what macOS grants the running copy, not whether an older MindRoom entry remains enabled in System Settings.
-The app provides Check Again and recovery guidance when access is unavailable.
-Local ad-hoc builds do not satisfy permissions saved for the Developer ID-signed release and can lose permission continuity on every rebuild.
-Use the signed release for stable permissions; when testing a local copy, approve that copy explicitly in System Settings.
-
-Computer access shows the saved local Matrix device without signing in again, including sessions created by the CLI while the app is open.
-Saved identity is read from the private session file; its presence does not prove server authentication or completed controller pairing.
-Unreadable or invalid sessions remain recoverable without exposing their contents.
-Use the existing device to finish pairing, or select **Replace Saved Login…** and confirm to sign in with a new device.
-Replacement requires pairing the new device again and is unavailable while the bridge is running.
-Organization sign-in and pairing accept the imported Cloudflare Access requirement, prepare headers without blocking the native loop, and persist that requirement with the saved session.
-
-While access runs with shell requests allowed, a pending shell command appears on an approval card above the steps, with escaped control and text-direction characters.
-Every decision sends only the reviewed request ID and choice, never the command text.
-Approve & Allow and Allow Without Asking first confirm the agents and requesters they cover for 5, 15, or 60 minutes or until stopped.
-The app sends a decision only while the helper still reports the exact request that was reviewed, and never sends an approval or grant on launch, reconnect, save, or status refresh.
-Revoke Shell Access and each running handle's Kill button stay available while other work is pending.
-The menu bar shows Command waiting with Review Command…, which opens the card without approving, and offers Revoke Shell Access while auto-approval or a shell command is active.
-Approvals and auto-approval are never saved.
-
-Ordinary setup mutations are serialized and the stdio server admits at most four concurrently queued regular requests.
-Stop has a separate single request lane; status, control and shell revoke, shell decisions and grants, and handle kills remain available while a login, pairing, browser, or stop request is pending.
-Excess requests receive an immediate retryable `busy` response.
-A durable transport or bridge worker failure fences admission and control before its peer is cancelled.
-
-Copied diagnostics exclude stderr, setup descriptors, pairing codes, Matrix identities, URLs, request parameters, and credentials.
-
 ## macOS release gates
 
-Portable tests cover protocol bounds, durable configuration, setup import, lifecycle transitions, urgent revoke, transport failure fencing, redaction, and EOF shutdown.
-A release still requires these checks on macOS:
-
-1. `swift test --package-path macos/MindRoom`.
+1. Run `swift test --package-path macos/MindRoom`.
 2. Build the app, verify both nested and parent signatures, and run `smoke-desktop-helper.py` against the helper.
-3. Confirm Accessibility and Screen Recording prompts name the packaged helper.
-4. Upgrade over a prior signed build and confirm permission continuity.
-5. Exercise keyboard and VoiceOver navigation in Computer access.
-6. With a disposable folder and a harmless command, check folder selection, a protected-folder prompt, the shell approval card, auto-approval confirmation, and Revoke Shell Access.
-7. Start and stop the installed-profile browser extension and verify existing tabs remain outside control.
-8. Notarize, staple, and launch the DMG build, then test a Sparkle update.
+3. Check dashboard sign-in with a running local-agent service, and check that Computer access opens or installs MindRoom Chat.
+4. Notarize, staple, and launch the DMG build, then test a Sparkle update.

@@ -99,6 +99,24 @@ def test_run_store_claims_one_logical_call_once(runtime_paths: RuntimePaths) -> 
     assert len(store.pending_calls(run.run_id)) == 1
 
 
+@pytest.mark.parametrize("bare_first", [True, False], ids=["bare-first", "qualified-first"])
+def test_run_store_keeps_bare_and_qualified_claims_distinct(runtime_paths: RuntimePaths, bare_first: bool) -> None:
+    """The durable claim is the caller's spelling, not an expansion of the launch grant."""
+    store = ScriptRunStore(runtime_paths)
+    run = store.create_run(_new_run())
+    bare = ScriptToolGrant("", _GRANT.function_name)
+    assert not run.launch_allows(bare)
+    original, other = (bare, _GRANT) if bare_first else (_GRANT, bare)
+    call_id = "call-1"
+    first = store.claim_call(run_id=run.run_id, call_id=call_id, arguments_digest="digest-a", grant=original)
+    reopened = ScriptRunStore(runtime_paths)
+    assert reopened.get_call(run.run_id, call_id).grant == original
+    duplicate = reopened.claim_call(run_id=run.run_id, call_id=call_id, arguments_digest="digest-a", grant=original)
+    assert duplicate == replace(first, created=False)
+    with pytest.raises(ScriptCallConflictError):
+        reopened.claim_call(run_id=run.run_id, call_id=call_id, arguments_digest="digest-a", grant=other)
+
+
 @pytest.mark.parametrize("legacy_hook", [None, "event_source:github:gh"], ids=["before-watch", "github-watch"])
 def test_run_store_migrates_turn_restrictions(runtime_paths: RuntimePaths, legacy_hook: str | None) -> None:
     """Legacy watch rows recover without a scope, and new policies round-trip through the upgraded database."""
@@ -362,13 +380,14 @@ def test_run_store_migrates_existing_table_without_workflow_run_id(runtime_paths
     assert (reopened.workflow_run_id, reopened.entry) == ("wf-" + "a" * 32, "workflow")
 
 
-def test_run_store_migrates_existing_call_table_without_effect_columns(runtime_paths: RuntimePaths) -> None:
-    """A database from before workflows gains both call columns; an old claim reads as never proven to have run."""
+def test_run_store_migrates_existing_run_and_call_columns_on_open(runtime_paths: RuntimePaths) -> None:
+    """The primary opens both legacy tables together; an old claim reads as never proven to have run."""
     store = ScriptRunStore(runtime_paths)
     store.create_run(_new_run())
     _claim(store)
-    connection = sqlite3.connect(runtime_paths.control_state_root / "script_runs" / "script_runs.sqlite3")
+    connection = sqlite3.connect(store.database_path)
     try:
+        connection.execute("ALTER TABLE script_runs DROP COLUMN workflow_run_id")
         connection.execute("ALTER TABLE script_calls DROP COLUMN effect_started_at")
         connection.execute("ALTER TABLE script_calls DROP COLUMN metadata_json")
         connection.commit()
@@ -376,6 +395,7 @@ def test_run_store_migrates_existing_call_table_without_effect_columns(runtime_p
         connection.close()
 
     store = ScriptRunStore(runtime_paths)
+    assert store.get_run("run-1").workflow_run_id is None
     old = store.get_call("run-1", "call-1")
     store.mark_call_effect_started("run-1", "call-1")
     store.publish_call_result(

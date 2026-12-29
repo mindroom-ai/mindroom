@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+EXPECTED_PROTOCOL_VERSION = 2
 EXPECTED_EXTENSION_ID = "jihdpbhkelcipolllkdcioljjlipmjfo"
 EXPECTED_CHROME_WEB_STORE_EXTENSION_ID = "fhemaejefdfpeohidegklmbpbnbbinij"
 
@@ -28,7 +29,7 @@ def _compute_extension_id(public_key_b64: str) -> str:
 def _run_status(executable: Path, state: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run one stdio status request against the packaged helper and return all parsed messages and the reply."""
     request_id = str(uuid4())
-    request = {"v": 1, "request_id": request_id, "action": "status", "parameters": {}}
+    request = {"v": EXPECTED_PROTOCOL_VERSION, "request_id": request_id, "action": "status", "parameters": {}}
     result = subprocess.run(
         [
             str(executable),
@@ -50,7 +51,7 @@ def _run_status(executable: Path, state: Path) -> tuple[list[dict[str, Any]], di
     messages = [json.loads(line) for line in result.stdout.splitlines()]
     assert messages, result.stdout
     assert messages[0]["type"] == "hello", result.stdout
-    assert messages[0]["protocol_version"] == 1, messages[0]
+    assert messages[0]["protocol_version"] == EXPECTED_PROTOCOL_VERSION, messages[0]
     response = next(message for message in messages if message.get("request_id") == request_id)
     return messages, response
 
@@ -125,7 +126,6 @@ def main() -> None:
                     "browser": {
                         "enabled": True,
                         "executable_path": None,
-                        "user_data_dir": None,
                         "timeout_seconds": 90,
                         "mode": "cdp",
                         "cdp_url": "http://127.0.0.1:9222",

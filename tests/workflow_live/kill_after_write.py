@@ -7,15 +7,16 @@ Usage, from the checkout, after `just live up --backend <checkout>` in `~/repos/
 The script gives the Helper the `workflow` toolkit, restarts the backend with `MINDROOM_WORKFLOW_FAULT_DIR` set, and
 asks the Helper to start a run whose only call appends one line to a file.
 It waits for the barrier's own `.reached` file, never for the line, so the write is certain to have happened.
-Then it kills the backend with SIGKILL, starts it again without the barrier, waits for the run to end, and prints
+While the barrier is held, it requires the Helper's exact starting source to settle with a confirmed handle reply
+and the run's job still running and unconsumed. Only then does it kill the backend with SIGKILL, start it again
+without the barrier, wait for the run to end, and print
 
     lines=<lines in the file> node=<state of the call> attempt=<attempts of the run> run=<how the run ended>
-    deliveries=<follow-up turns that delivered the run's job> reports=<replies that carry the run's result>
+    deliveries=<follow-up admissions for the run's job> reports=<replies that carry the run's result>
 
 Expected for before-receipt: `lines=1 node=indeterminate attempt=2 run=failed deliveries=1 reports=0`.
 Expected for after-receipt: `lines=1 node=cached attempt=2 run=completed deliveries=1 reports=1`.
-`attempt=2` shows that the run was replayed after the kill, and `deliveries` is counted from the journal's follow-up
-events for the run's job, not from the text of a reply.
+`attempt=2` shows that the run was replayed after the kill. `deliveries` counts journal admissions, not visible notices.
 It exits 0 when the line it printed is the expected one.
 Standard library only; Linux only, because it reads the backend's command and environment from /proc.
 """
@@ -268,14 +269,59 @@ class Deployment:
             nodes = connection.execute("SELECT * FROM workflow_nodes WHERE run_id = ? ORDER BY seq", (run["run_id"],))
             return dict(run), [dict(node) for node in nodes]
 
+    def _journal(self) -> sqlite3.Connection:
+        journal = self.directory / "storage" / "tracking" / "event_journal.db"
+        return sqlite3.connect(f"file:{journal}?mode=ro", uri=True, timeout=10)
+
+    def initial_reply_completed(self, principal: str, root: str, run_id: str, job_id: str) -> bool:
+        """Check the exact starting source, its confirmed final answer, and its still-unattended job together."""
+        # Settlement queues the final write. confirmed_seq tells us that possibly_shown_json was acknowledged.
+        with contextlib.closing(self._journal()) as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM journal_events AS source
+                JOIN reply_span_sources AS link ON link.principal_id = source.principal_id
+                    AND link.event_id = source.event_id AND link.role = 'pending'
+                JOIN reply_spans AS span ON span.principal_id = link.principal_id AND span.span_id = link.span_id
+                JOIN reply_messages AS reply ON reply.principal_id = span.principal_id
+                    AND reply.reply_id = span.reply_id AND reply.last_span_id = span.span_id
+                JOIN json_each(reply.possibly_shown_json, '$.segments') AS answer
+                JOIN tool_jobs AS job ON job.job_id = ?
+                WHERE source.principal_id = ? AND source.event_id = ? AND source.state = 'settled'
+                    AND span.outcome = 'completed' AND reply.state = 'completed' AND reply.current_span_id IS NULL
+                    AND reply.event_id IS NOT NULL AND reply.placeholder_only = 0
+                    AND reply.confirmed_seq >= reply.reply_sequence
+                    AND json_extract(answer.value, '$.kind') = 'answer'
+                    AND instr(json_extract(answer.value, '$.text'), ?) > 0
+                    AND json_extract(job.job_json, '$.kind') = 'workflow'
+                    AND json_extract(job.job_json, '$.source_event_id') = source.event_id
+                    AND json_extract(job.job_json, '$.adapter.workflow') = ?
+                    AND json_extract(job.job_json, '$.status') = 'running'
+                    AND json_type(job.job_json, '$.consumed') = 'false'
+                LIMIT 1
+                """,
+                (job_id, principal, root, run_id, run_id),
+            ).fetchone()
+        return row is not None
+
+    def job_diagnostic(self, job_id: str) -> str:
+        """Report only the job's durable status and first acknowledging run, if saved."""
+        with contextlib.closing(self._journal()) as connection:
+            row = connection.execute(
+                """SELECT json_extract(job_json, '$.status'), json_extract(job_json, '$.adapter.acknowledged_by_run')
+                   FROM tool_jobs WHERE job_id = ?""",
+                (job_id,),
+            ).fetchone()
+        status, acknowledged = row or ("missing", None)
+        return f"job={job_id} status={status}" + (f" acknowledged_by_run={acknowledged}" if acknowledged else "")
+
     def deliveries(self, job_id: str) -> int:
         """Count the follow-up turns the journal admitted to deliver *job_id* alone, one row per delivery.
 
         A follow-up's event ID is `job-follow-up:<conversation>:<digest of its jobs>:<how many in a row>`.
         """
         digest = hashlib.sha256(job_id.encode()).hexdigest()[:16]
-        journal = self.directory / "storage" / "tracking" / "event_journal.db"
-        with contextlib.closing(sqlite3.connect(f"file:{journal}?mode=ro", uri=True, timeout=10)) as connection:
+        with contextlib.closing(self._journal()) as connection:
             count = connection.execute(
                 "SELECT COUNT(DISTINCT event_id) FROM journal_events WHERE event_id LIKE ?",
                 (f"job-follow-up:%:{digest}:%",),
@@ -404,6 +450,24 @@ def outcome(deployment: Deployment, run: dict[str, Any]) -> str:
     return f"attempt={run['attempt']} run={run['state']} deliveries={deployment.deliveries(str(run['job_id']))}"
 
 
+def _wait_for_initial_reply(deployment: Deployment, token: str, root: str, barrier: str) -> None:
+    found = deployment.run(token)
+    helper = deployment.state.get("agents", {}).get("helper")
+    if found is None or not found[0]["job_id"] or not helper:
+        msg = f"cannot check the initial Helper reply for {root} at {barrier}: missing workflow job or Helper login"
+        raise LiveError(msg)
+    run_id, job_id = found[0]["run_id"], found[0]["job_id"]
+    try:
+        until(
+            f"the confirmed initial Helper reply for {root} and run {run_id} with a running, unconsumed job at {barrier}",
+            lambda: deployment.initial_reply_completed(f"helper@{helper}", root, run_id, job_id),
+            120,
+        )
+    except LiveError as error:
+        msg = f"{error}; {deployment.job_diagnostic(job_id)}"
+        raise LiveError(msg) from error
+
+
 def main() -> int:
     """Run the fault once and print its result line; exit 0 when it is the expected one."""
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0])
@@ -428,9 +492,19 @@ def main() -> int:
     say(f"slot {deployment.slot}: restarting the backend with the {barrier} barrier")
     deployment.give_workflow_toolkit()
     backend.stop()
-    backend.start(MINDROOM_WORKFLOW_FAULT_DIR=str(faults))
-    root = start_run(deployment, _WRITE_ONCE.format(counter=counter, report=report), token, dev)
-    until(f"the {barrier} barrier", (faults / f"{barrier}.reached").exists, 300)
+    try:
+        backend.start(MINDROOM_WORKFLOW_FAULT_DIR=str(faults))
+        root = start_run(deployment, _WRITE_ONCE.format(counter=counter, report=report), token, dev)
+        until(f"the {barrier} barrier", (faults / f"{barrier}.reached").exists, 300)
+        _wait_for_initial_reply(deployment, token, root, barrier)
+    except (Exception, KeyboardInterrupt):
+        try:
+            if backend.running:
+                backend.stop()
+        except (Exception, KeyboardInterrupt) as cleanup_error:
+            say(f"could not gracefully stop the fault backend: {cleanup_error}")
+        say(f"tear down slot {deployment.slot} before reuse")
+        raise
     say(f"the write stands at {barrier}; killing the backend (process {backend.pid})")
     killed = backend.pid
     backend.kill()
@@ -445,7 +519,10 @@ def main() -> int:
     )
     print(line, flush=True)
     say(f"run {run['run_id']} ended {run['state']} on attempt {run['attempt']}; expected `{_EXPECTED[args.barrier]}`")
-    return 0 if line == _EXPECTED[args.barrier] else 1
+    if line != _EXPECTED[args.barrier]:
+        say(deployment.job_diagnostic(str(run["job_id"])))
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

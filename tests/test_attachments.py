@@ -49,9 +49,11 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.logging_config import bound_log_context
 from mindroom.prompt_message_tags import parse_msg_tags
-from tests.conftest import FakeMediaResponse, loop_runs_while_blocked, make_matrix_client_mock, make_visible_message
 from tests.providers.anthropic_family_support import claude_turn, route_provider, sse_reply
 from tests.providers.golden_support import Wire
+from tests.runtime_fixture_helpers import FakeMediaResponse, make_matrix_client_mock
+from tests.support.common import loop_runs_while_blocked
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -797,11 +799,11 @@ def test_attachment_cleanup_does_not_retry_unadoptable_legacy_record(tmp_path: P
     else:
         source.write_bytes(b"edited")
 
-    with patch("mindroom.attachments.storage.logger.warning") as mock_warning:
+    with structlog.testing.capture_logs() as logs:
         attachments_module._cleanup_attachment_storage(storage)
         attachments_module._cleanup_attachment_storage(storage)
 
-    assert [call.args[0] for call in mock_warning.call_args_list] == [
+    assert [entry["event"] for entry in logs if entry["log_level"] == "warning"] == [
         "Legacy attachment cannot be adopted into retained media",
     ]
     assert not record_path.exists()
@@ -833,6 +835,81 @@ def test_load_attachment_keeps_legacy_record_after_retained_media_write_failure(
     record = load_attachment(storage, "att_legacy")
     assert record is not None
     assert record.local_path.read_bytes() == b"notes"
+
+
+def _move_registered_attachment(tmp_path: Path) -> tuple[Path, AttachmentRecord]:
+    original_root = tmp_path / "original"
+    source = tmp_path / "notes.txt"
+    source.write_bytes(b"registered contents")
+    record = register_local_attachment(
+        original_root,
+        source,
+        kind="file",
+        attachment_id="att_moved",
+        mime_type="text/plain",
+    )
+    assert record is not None
+    restored_root = original_root.rename(tmp_path / "restored")
+    assert not original_root.exists()
+    return restored_root, record
+
+
+def test_cleanup_repairs_moved_record_before_pruning_old_media(tmp_path: Path) -> None:
+    """A sweep through a storage alias must persist the verified new path and protect it from orphan cleanup."""
+    storage, record = _move_registered_attachment(tmp_path)
+    alias = tmp_path / "alias"
+    alias.symlink_to(storage, target_is_directory=True)
+    relocated = storage.resolve() / "incoming_media" / record.local_path.name
+    old = (datetime.now(UTC) - timedelta(days=45)).timestamp()
+    os.utime(relocated, (old, old))
+
+    attachments_module._claim_and_cleanup_attachment_storage(alias)
+
+    metadata = storage / "attachments" / f"{record.attachment_id}.json"
+    assert json.loads(metadata.read_bytes()) == {**record.to_payload(), "local_path": str(relocated)}
+    assert relocated.read_bytes() == b"registered contents"
+
+
+@pytest.mark.parametrize("change", ["wrong_digest", "linked_file", "linked_directory"])
+def test_load_attachment_does_not_relocate_unverified_media(tmp_path: Path, change: str) -> None:
+    """The filename at the new root does not authorize changed bytes or a symlink, even to matching bytes."""
+    storage, record = _move_registered_attachment(tmp_path)
+    media = storage / "incoming_media"
+    candidate = media / record.local_path.name
+    if change == "wrong_digest":
+        candidate.write_bytes(b"different contents")
+    elif change == "linked_file":
+        target = candidate.rename(tmp_path / "linked.txt")
+        candidate.symlink_to(target)
+    else:
+        target = media.rename(tmp_path / "linked_media")
+        media.symlink_to(target, target_is_directory=True)
+
+    assert load_attachment(storage, record.attachment_id) is None
+    assert not (storage / "attachments" / f"{record.attachment_id}.json").exists()
+    assert candidate.read_bytes() == (b"different contents" if change == "wrong_digest" else b"registered contents")
+
+
+def test_load_attachment_keeps_moved_record_when_persisting_its_relocation_fails(tmp_path: Path) -> None:
+    """A failed metadata write after verifying the retained bytes must not trigger legacy deletion."""
+    storage, record = _move_registered_attachment(tmp_path)
+    metadata = storage / "attachments" / f"{record.attachment_id}.json"
+    unchanged = metadata.read_bytes()
+    relocated = storage / "incoming_media" / record.local_path.name
+
+    with patch.object(attachments_module, "_persist_attachment_record", return_value=False) as persist:
+        assert load_attachment(storage, record.attachment_id) is None
+    persist.assert_called_once_with(
+        storage,
+        record.attachment_id,
+        {**record.to_payload(), "local_path": str(relocated)},
+    )
+    assert metadata.read_bytes() == unchanged
+
+    loaded = load_attachment(storage, record.attachment_id)
+    assert loaded is not None
+    assert loaded.local_path == relocated
+    assert relocated.read_bytes() == b"registered contents"
 
 
 def test_attachment_records_to_media_includes_images(tmp_path: Path) -> None:
@@ -1476,6 +1553,39 @@ async def test_media_registration_returns_before_cleanup_and_deduplicates_scans(
         assert await register("$third") is not None
         assert await attachments_module.wait_for_attachment_cleanup_tasks()
         assert cleanup_calls == 1
+
+
+def test_cleanup_reuses_claimed_root_and_keeps_referenced_old_media(tmp_path: Path) -> None:
+    """One due sweep resolves the storage root once, even with shared or aliased media."""
+    root = tmp_path.resolve()
+    media = root / "incoming_media"
+    records = root / "attachments"
+    media.mkdir()
+    records.mkdir()
+    old = datetime.now(UTC) - timedelta(days=45)
+    shared = media / "shared.bin"
+    shared.write_bytes(b"shared")
+    os.utime(shared, (old.timestamp(), old.timestamp()))
+    alias = media / "alias.bin"
+    alias.symlink_to(shared)
+    for name, path, created in [("expired", shared, old.isoformat()), ("live", alias, "bad date"), ("other", alias, 0)]:
+        payload = {"local_path": str(path), "kind": "file", "created_at": created}
+        (records / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    resolve = Path.resolve
+    roots: list[Path] = []
+
+    def track_resolve(path: Path, strict: bool = False) -> Path:
+        if path == root:
+            roots.append(path)
+        return resolve(path, strict=strict)
+
+    with patch.object(Path, "resolve", track_resolve):
+        attachments_module._claim_and_cleanup_attachment_storage(root)
+
+    assert {p.stem for p in records.iterdir()} == {"live", "other"}
+    assert alias.read_bytes() == shared.read_bytes() == b"shared"
+    assert roots == [root]
 
 
 def test_attachment_cleanup_logs_scan_and_deletion_counts(tmp_path: Path) -> None:

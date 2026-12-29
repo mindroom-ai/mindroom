@@ -28,12 +28,12 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.history.types import HistoryScope
 from mindroom.session_storage import legacy_session_columns, preflight
 from mindroom.session_storage.agent_storage import create_state_storage, prepare_conversation_database
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.session_storage.legacy_conversion_backup import ConversionSpaceError, leave_write_ahead_log
 from mindroom.session_storage.legacy_session_columns import _BACKUP_SUFFIX
 from mindroom.session_storage.preflight import session_storage_preflight
 from mindroom.session_storage.schema import LOG_VERSION, SESSION_COLUMNS, TableNames
-from mindroom.session_storage.store import decoded_mapping
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 from tests.session_storage.layout_3_readers import observe_database
 from tests.storage_oracle.determinism import deterministic
@@ -115,9 +115,13 @@ _RETIRED_USAGE_ROW_FIELDS = ("session_metrics", "session_model_metrics", "sessio
 def _recorded(name: str) -> dict[str, Any]:
     recorded = json.loads((_FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
     for entry in recorded["usage_rows"]:
+        row = entry["row"]
         for field in _RETIRED_USAGE_ROW_FIELDS:
-            entry["row"].pop(field)
-        entry["row"]["totals_available"] = True
+            row.pop(field)
+        row["totals_available"] = True
+        # These recordings predate attempt integrity reporting; an absent attempt list is not damaged.
+        for run in row["runs"]:
+            run.setdefault("provider_calls_complete", True)
     return recorded
 
 
@@ -145,7 +149,8 @@ def _canonical_usage_rows(snapshot: dict[str, Any]) -> dict[str, Any]:
 def _observed(name: str, root: Path) -> dict[str, Any]:
     with deterministic() as determinism:
         determinism.at(_STEPS[name])
-        return with_defaults(observe_database(_open(name, root), _OWNERS[name]))
+        # The recordings also show the external-wait null that tool rows no longer hold.
+        return with_defaults(observe_database(_open(name, root), _OWNERS[name]), used=set())
 
 
 # What every reader reads.
@@ -334,7 +339,7 @@ async def test_the_startup_sweep_converts_agent_team_and_system_databases(tmp_pa
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
     root = paths.storage_root
     databases = {
-        "agent_code": _restore("agent_code", root / "agents/code"),
+        "agent_code": _restore("agent_code", root / "agent_state/agents/code"),
         "team_crew": _restore("team_crew", root / "teams" / _storage_name("team_crew")),
         "system": _restore("system", root / SYSTEM_USAGE_STORAGE_NAME),
     }

@@ -32,10 +32,11 @@ from mindroom.teams.formation import (
 )
 from mindroom.teams.spec import TeamMode
 from mindroom.usage.stats import collect_admin_usage
-from tests.conftest import bind_runtime_paths, install_model_providers, runtime_paths_for, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.identity_helpers import actual_entity_usernames, entity_ids, entity_name_for_id, persist_entity_accounts
 from tests.judgment_helpers import install_judgment_post
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from mindroom.judgment.client import JudgmentClient
