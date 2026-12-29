@@ -80,7 +80,7 @@ Internal work with no requester (`system:internal`) and usage without a date or 
 A fresh agent or team reply's own cost counts at the budget's current prices as soon as the reply finishes if the full amount is known, in Matrix and on the [API](openai-api.md).
 If a scan already counted the turn, its finished cost replaces what the scan counted for that turn.
 This does not change the prices used for public quotes, which reflect the configuration used to generate the reply.
-Replies with only a subtotal and replies that finish after approval or restart recovery request a recount from recorded usage instead.
+Replies with only a subtotal, replies resumed after Matrix approval, and replies recovered after a restart request a recount from recorded usage instead.
 Stopped or failed replies can also request a recount when their spend is unknown.
 Composer edits (`composer_edit`) also count toward the requester's cap immediately when the provider reports usage, including on model refusals.
 Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.

@@ -468,8 +468,9 @@ class RunService:
                     break
         record = result.completed.record if result.completed and not attempt.paused else None
         await live.flush(record.content if record else None)
-        # A scan may already have counted spend saved before an approval or recovery.
-        return _ending(result, attempt, None if attempt.paused or row.restarts else result.budget_quote(config))
+        # A takeover recounts retained usage instead of relying on the resumed turn's own evidence.
+        budget = None if row.restarts or row.state == "waiting" else result.budget_quote(config)
+        return _ending(result, attempt, budget)
 
     async def _resume(  # noqa: C901, PLR0911, PLR0912 - ordered recovery outcomes
         self,
