@@ -30,7 +30,7 @@ from mindroom.history.summary_call import CompactionSummaryOutputLimitError, Sum
 from mindroom.history.types import (
     CompactionLifecycleProgress,
     CompactionOutcome,
-    HistoricalCheckpointPausedError,
+    HistoricalCheckpointBlockedError,
     HistoryScope,
     ScopeSummary,
     owner_scope,
@@ -685,9 +685,10 @@ async def compact_running_turn(
     on_commit: Callable[[], None],
     rewritten_request_tokens: Callable[[str], int],
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
+    checkpoint_run_limit: int,
+    checkpoint_allowed: Callable[[], bool],
     fork: SummaryFork | None = None,
     hook_mode: CompactionMode = "auto",
-    checkpoint_run_limit: int = 0,
 ) -> CompactionOutcome:
     """Checkpoint only from the frozen basis, then atomically fold the running turn."""
     scope = owner_scope(session)
@@ -705,12 +706,11 @@ async def compact_running_turn(
         after_tokens = rewritten_request_tokens(summary)
 
     def fits_checkpoint(summary: str, remaining: Sequence[AnyRunRecord]) -> bool:
-        if max_summary_tokens is not None and (
-            estimate_summary_text_tokens(summary, model, upper_bound=True) > max_summary_tokens
-        ):
-            return False
         # Compare in one pass: the tokenizer can warm between chunks.
-        return replay_tokens(summary, remaining) <= replay_tokens(basis.summary, basis.runs)
+        return (
+            max_summary_tokens is None
+            or estimate_summary_text_tokens(summary, model, upper_bound=True) <= max_summary_tokens
+        ) and replay_tokens(summary, remaining) <= replay_tokens(basis.summary, basis.runs)
 
     async def checkpoint(chunk: SummaryChunk) -> bool:
         nonlocal proof
@@ -723,7 +723,7 @@ async def compact_running_turn(
         ):
             return False
         remaining = basis.runs[end:]
-        if not await asyncio.to_thread(fits_checkpoint, chunk.summary, remaining):
+        if not await asyncio.to_thread(fits_checkpoint, chunk.summary, remaining) or not checkpoint_allowed():
             return False
         summarizer.check_request_allowed()
         await emit_compaction_hook(
@@ -748,10 +748,11 @@ async def compact_running_turn(
                     included_run_ids=tuple(run.run_id for run in chunk.included_runs),
                     summary=chunk.summary,
                     checkpoint_for=(fold.run.run_id, fold.run.parent_run_id),
+                    checkpoint_allowed=checkpoint_allowed,
                 ),
                 session_id=session.session_id,
             )
-        except HistoricalCheckpointPausedError:
+        except HistoricalCheckpointBlockedError:
             return False
         if row_id is None:
             raise ConversationChangedError

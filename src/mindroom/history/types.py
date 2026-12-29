@@ -33,7 +33,7 @@ __all__ = [
     "CompactionMode",
     "CompactionOutcome",
     "CompactionReplyOutcome",
-    "HistoricalCheckpointPausedError",
+    "HistoricalCheckpointBlockedError",
     "HistoryPolicy",
     "HistoryPreparationInputs",
     "HistoryScope",
@@ -82,8 +82,8 @@ CompactionAvailabilityReason = Literal[
 _ReplayPlanMode = Literal["configured", "limited", "disabled"]
 
 
-class HistoricalCheckpointPausedError(RuntimeError):
-    """An otherwise valid historical checkpoint would change history under a paused turn."""
+class HistoricalCheckpointBlockedError(RuntimeError):
+    """A pause or reload blocks the historical checkpoint without invalidating the final fold."""
 
 
 class _HistoryScopeMetadata(TypedDict):

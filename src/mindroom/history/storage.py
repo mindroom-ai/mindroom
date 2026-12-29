@@ -408,8 +408,9 @@ def append_compaction_chunk(
     summary: str,
     require_unmodified_tail: bool = False,
     checkpoint_for: tuple[str, str | None] | None = None,
+    checkpoint_allowed: Callable[[], bool] | None = None,
 ) -> int | None:
-    """Append a chunk if its proof and fence hold; raise on a pause-only mid-turn checkpoint conflict."""
+    """Append a chunk if its proof and fence hold; raise if a pause or reload blocks a mid-turn checkpoint."""
     if require_unmodified_tail and basis.tail is None:
         return None
     return summary_rows.append_summary(
@@ -420,6 +421,7 @@ def append_compaction_chunk(
         summary=summary,
         session=session,
         checkpoint_for=checkpoint_for,
+        checkpoint_allowed=checkpoint_allowed,
     )
 
 

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.types import (
-    HistoricalCheckpointPausedError,
+    HistoricalCheckpointBlockedError,
     HistoryScopeState,
     history_scope_state_from_metadata,
     owner_scope,
@@ -57,7 +57,7 @@ from mindroom.session_storage.store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.redaction import LogKey
@@ -394,8 +394,9 @@ def append_summary(
     session: ConversationSession | None = None,
     initial_session: ConversationSession | None = None,
     checkpoint_for: tuple[str, str | None] | None = None,
+    checkpoint_allowed: Callable[[], bool] | None = None,
 ) -> int | None:
-    """Append a summary unless its proof or fence failed; raise on a pause-only historical checkpoint conflict."""
+    """Append a summary unless its proof or fence failed; raise if a pause or reload blocks a historical checkpoint."""
     names = storage.names
 
     fence_run = (fold.run.run_id, fold.run.parent_run_id) if fold is not None else checkpoint_for
@@ -406,9 +407,6 @@ def append_summary(
         validated = _validate_prefix_proof(connection, names, session_id=session_id, scope_key=scope_key, proof=proof)
         if validated is None:
             return None, False
-        # A pause blocks historical checkpoints, but does not invalidate the final fold's proof.
-        if checkpoint_for is not None and _has_paused_run(connection, names, session_id):
-            raise HistoricalCheckpointPausedError
         _, through, run_metadata = validated
         empty = [] if isinstance(connection, PostgresSession) else None
         provenance = (None, empty, empty)
@@ -425,6 +423,12 @@ def append_summary(
         created = initial_session is not None and ensure_session_row(connection, names, initial_session) is not None
         column, value = stamp(connection)
         event_ids, seen = summary_event_sets(run_metadata)
+        # Recheck live config after the storage queue and transaction lock, without masking a stale proof.
+        if checkpoint_for is not None and (
+            _has_paused_run(connection, names, session_id)
+            or (checkpoint_allowed is not None and not checkpoint_allowed())
+        ):
+            raise HistoricalCheckpointBlockedError
         inserted = connection.execute(
             f"INSERT INTO {table(connection, names.log_summaries)} ({column}session_id, scope_key, through, summary, "  # noqa: S608
             "event_ids, seen_event_ids, created_at, fold_run_id, fold_event_ids, fold_seen_event_ids) "

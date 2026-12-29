@@ -2399,6 +2399,55 @@ async def test_failed_mid_turn_fold_resumes_from_a_durable_historical_prefix(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reload_at", ["before-fold", "xml", "before-hook"])
+async def test_mid_turn_checkpoint_is_not_published_after_reload(
+    chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
+    summary_calls: SummaryCalls,
+    monkeypatch: pytest.MonkeyPatch,
+    reload_at: str,
+) -> None:
+    config, paths, storage = chunked_scope
+    reloaded = config.model_copy(deep=True)
+    model = ToolLoopModel(tool_rounds=5)
+    # A reloaded but unbounded config is also unsafe: the reply route is still pinned to the old config.
+    if reload_at == "before-fold":
+        reloaded.models["default"].fallbacks = ["summary"]
+    else:
+        reloaded.agents["test_agent"].num_history_runs = 1
+    current = reloaded if reload_at == "before-fold" else config
+    hooks: list[str] = []
+
+    @hook(EVENT_COMPACTION_BEFORE)
+    async def reload_before_write(ctx: CompactionHookContext) -> None:
+        nonlocal current
+        hooks.append(ctx.transcript[0].text.split()[0])
+        if reload_at == "before-hook":
+            current = reloaded
+
+    async def summarize(**kwargs: Any) -> str:  # noqa: ANN401
+        nonlocal current
+        summary_calls.fail = bool(summary_calls.inputs)
+        if reload_at == "xml" and not summary_calls.fail:
+            current = reloaded
+        model.tool_rounds = len(model.requests)
+        return await summary_calls(**kwargs)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
+    registry = HookRegistry.from_plugins([_plugin("reload-hook", [reload_before_write])])
+    runtime = _hook_runtime_context(config=config, runtime_paths=paths, registry=registry, session_id="session-1")
+    with tool_runtime_context(replace(runtime, config_provider=lambda: current)):
+        await _run(_scoped_agent(model, config, paths, storage), "Do the task")
+
+    first, second = summary_calls.inputs
+    assert "FIRST-HISTORY" in first and "SECOND-HISTORY" not in first
+    assert "SUMMARY-1" in second and "SECOND-HISTORY" in second
+    assert hooks == (["FIRST-HISTORY"] if reload_at == "before-hook" else [])
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
+    assert folds_of(storage, TEST_AGENT_SCOPE.key) == []
+    assert stored_run_ids(storage)[:2] == ["FIRST-HISTORY", "SECOND-HISTORY"]
+
+
+@pytest.mark.asyncio
 async def test_failed_mid_turn_fold_leaves_excerpted_history_replayable(
     chunked_scope: tuple[Config, RuntimePaths, ConversationStore],
     summary_calls: SummaryCalls,

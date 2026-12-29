@@ -242,11 +242,7 @@ def build_request(
     never edits the prepared input a retried attempt reuses. Pass ``summary=None`` when the run replays no stored
     history; a run that replays the summary but no runs passes it with empty ``history``.
     """
-    return request_layout(
-        summary=summary.text if summary is not None else None,
-        history=deepcopy(history),
-        turn=with_media(deepcopy(turn), media),
-    )
+    return request_layout(summary=summary, history=deepcopy(history), turn=with_media(deepcopy(turn), media))
 
 
 def with_media(turn: TurnMessages, media: MediaInputs) -> TurnMessages:
@@ -263,7 +259,7 @@ def with_media(turn: TurnMessages, media: MediaInputs) -> TurnMessages:
 
 def request_layout(
     *,
-    summary: str | None,
+    summary: ScopeSummary | str | None,
     history: Sequence[Message],
     turn: TurnMessages | None = None,
 ) -> list[Message]:
@@ -305,16 +301,17 @@ def build_resume_request(
         *history,
         *(message for message in paused if message.role != "system" and not is_queued_notice_message(message)),
     ]
-    return _with_scope_summary(messages, summary.text if summary is not None else None)
+    return _with_scope_summary(messages, summary)
 
 
-def _with_scope_summary(messages: list[Message], summary: str | None) -> list[Message]:
+def _with_scope_summary(messages: list[Message], summary: ScopeSummary | str | None) -> list[Message]:
     """Insert the scope summary after the leading marked turn-start stem, or before history when none is marked.
 
     A mid-turn scope fold marks its kept prompt and standing context so replay puts the summary before any later
     runtime events. Older rows with only their prompt marked still replay the summary right after that prompt.
     """
-    text = (summary or "").strip()
+    text = summary if isinstance(summary, str) else summary.text if summary is not None else ""
+    text = text.strip()
     if not text or any(is_scope_summary(message) for message in messages):
         return messages
     index = next((i for i, message in enumerate(messages) if message.role != "system"), len(messages))

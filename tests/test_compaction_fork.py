@@ -26,7 +26,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import _resolve_history_execution_plan
-from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens, holds_fold_basis
+from mindroom.history.replay import _holds_fold_basis, configured_replay_plan, estimate_summary_text_tokens
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.request_size import RequestFrame, RequestSize, RequestSizer, request_sizer
 from mindroom.history.runtime import compact_scope_now, prepare_scope_history
@@ -696,9 +696,9 @@ def test_holds_fold_basis_checks_summary_runs_content_and_digests() -> None:
     smsg = compaction_summary_message("Prior facts", run_local=False)
     hist = [smsg, replace(r1.messages[0], from_history=True), replace(r1.messages[1], from_history=True)]
 
-    assert holds_fold_basis(hist, basis_summary="Prior facts", basis_runs=[r1], scope=TEST_AGENT_SCOPE)
-    assert holds_fold_basis(hist, basis_summary="  Prior facts \n", basis_runs=[r1], scope=TEST_AGENT_SCOPE)
-    assert holds_fold_basis(hist[1:], basis_summary=None, basis_runs=[r1], scope=TEST_AGENT_SCOPE)
+    assert _holds_fold_basis(hist, basis_summary="Prior facts", basis_runs=[r1], scope=TEST_AGENT_SCOPE)
+    assert _holds_fold_basis(hist, basis_summary="  Prior facts \n", basis_runs=[r1], scope=TEST_AGENT_SCOPE)
+    assert _holds_fold_basis(hist[1:], basis_summary=None, basis_runs=[r1], scope=TEST_AGENT_SCOPE)
 
     url_msg = Message(role="user", content="look", images=[Image(url="https://example.com/a.png")])
     url_run = replace(r1, messages=[url_msg, r1.messages[1]])
@@ -714,7 +714,7 @@ def test_holds_fold_basis_checks_summary_runs_content_and_digests() -> None:
         (edited, "Prior facts", [r1]),
         ([replace(url_msg, from_history=True), hist[2]], None, [url_run]),
     ]:
-        assert not holds_fold_basis(bad_h, basis_summary=bad_s, basis_runs=bad_r, scope=TEST_AGENT_SCOPE)
+        assert not _holds_fold_basis(bad_h, basis_summary=bad_s, basis_runs=bad_r, scope=TEST_AGENT_SCOPE)
 
 
 def test_fork_frame_lru_isolation_sanitization_and_eviction(tmp_path: Path) -> None:
@@ -782,7 +782,7 @@ def test_build_scope_fork_constructs_turnless_whole_history_request() -> None:
     assert stem == replace(run.messages[0], from_history=True)
     assert rendered.content == compaction_summary_message("Earlier", run_local=False).content
     assert answer == replace(run.messages[1], from_history=True)
-    assert holds_fold_basis(history, basis_summary="Earlier", basis_runs=[run], scope=TEST_AGENT_SCOPE)
+    assert _holds_fold_basis(history, basis_summary="Earlier", basis_runs=[run], scope=TEST_AGENT_SCOPE)
 
 
 # ---------------------------------------------------------------------------

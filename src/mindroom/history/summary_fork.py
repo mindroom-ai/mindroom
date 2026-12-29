@@ -59,10 +59,10 @@ def build_scope_fork(
 ) -> SummaryFork:
     """Build a turn-less whole-history fork candidate covering ``summary`` and ``runs``."""
     history = scope_history_messages(runs, scope=scope, pruned_tool_outputs=pruned_tool_outputs)
-    messages = request_layout(summary=summary.text if summary is not None else None, history=history)
+    messages = (*system_messages, *request_layout(summary=summary, history=history))
     return SummaryFork(
         sizer=sizer,
-        request=replace(template, messages=(*system_messages, *messages)),
+        request=replace(template, messages=messages),
         context_window=context_window,
         reserve_tokens=reserve_tokens,
         mid_turn=False,

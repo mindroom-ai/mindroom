@@ -1001,7 +1001,9 @@ async def _compact_scope(
         plan=compaction.replay_plan,
         model=compaction.model,
         request=live_request,
-        checkpoint_enabled=focus is None and compaction.initial_inputs.history_settings.replays_whole_history,
+        checkpoint_enabled=(
+            focus is None and not policy.reloaded and compaction.initial_inputs.history_settings.replays_whole_history
+        ),
         has_fallback=bool(active_model and active_model.fallbacks) or has_in_turn_fallback(messages),
     )
     fork = _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains) if basis_matches else None
@@ -1080,6 +1082,7 @@ async def _compact_scope(
                 fork=fork,
                 hook_mode=hook_mode,
                 checkpoint_run_limit=checkpoint_run_limit,
+                checkpoint_allowed=lambda: (live_runtime_config() or compaction.config) is compaction.config,
             )
         except ConversationChangedError:
             conversation_changed = True
@@ -1100,9 +1103,11 @@ async def _compact_scope(
     )
     if conversation_changed:
         raise ConversationChangedError
-    if result.outcome is None:
-        return result.failure_reason or "no summary was committed"
-    return _Fold(result.outcome.after_tokens)
+    return (
+        _Fold(result.outcome.after_tokens)
+        if result.outcome is not None
+        else result.failure_reason or "no summary was committed"
+    )
 
 
 async def _load_fold_summarizer(

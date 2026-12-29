@@ -46,7 +46,6 @@ __all__ = [
     "estimate_whole_history_tokens",
     "fold_replay_facts",
     "has_effective_persisted_replay",
-    "holds_fold_basis",
     "log_replay_plan",
     "plan_replay_that_fits",
     "prompt_visible_history",
@@ -80,7 +79,7 @@ def estimate_prompt_visible_history_tokens(
     it, optionally capped to the newest ``max_messages`` conversation messages.
     """
     history = prompt_visible_history(session, history_settings, max_messages=max_messages)
-    return _added_tokens(model, request_layout(summary=current_summary_text(session), history=history))
+    return _added_tokens(model, request_layout(summary=session.summary, history=history))
 
 
 def estimate_whole_history_tokens(
@@ -167,7 +166,7 @@ def current_summary_text(session: ConversationSession) -> str | None:
     return replayed_summary_text(session.summary.text) if session.summary is not None else None
 
 
-def holds_fold_basis(
+def _holds_fold_basis(
     history: Sequence[Message],
     *,
     basis_summary: str | None,
@@ -209,7 +208,7 @@ def fold_replay_facts(
     has_fallback: bool,
 ) -> tuple[bool, int]:
     """Return whether live history matches the fold basis and how many runs may be checkpointed."""
-    matches = holds_fold_basis(
+    matches = _holds_fold_basis(
         history,
         basis_summary=basis.summary,
         basis_runs=basis.runs,
