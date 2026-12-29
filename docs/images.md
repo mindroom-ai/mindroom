@@ -25,7 +25,8 @@ Other image formats are sent with the client's declared MIME type, and the provi
 When a provider rejects inline media (images, audio, video, or documents), MindRoom retries without the attachments or media kinds it can identify as rejected, keeping the rest.
 It narrows the request again if the provider identifies another rejection, and leaves out all remaining inline media only when it cannot tell what to remove.
 The retry adds `[Inline media unavailable for this model]` to the message that carried the media, so the agent can still open the originals through the [`attachments` tool](attachments.md#the-attachments-tool) or explain the limitation.
-When attachments were rejected individually, the note lists the omitted ones by file name, with the attachment ID of a stored attachment.
+When a retry keeps other inline media, the note identifies individually rejected attachments by file name and stored attachment ID when available.
+When a retry leaves out all inline media, the note may be generic.
 If the provider says the model does not support a kind of input at all, later requests on the same fixed model route leave out that kind until MindRoom restarts.
 Rejections of a specific attachment, format, or combination do not teach a media-kind limit, and routes with explicit upstream selection do not remember a route-wide limit.
 The same note replaces only that attachment when an attachment file no longer exists or cannot be read, or when MindRoom cannot download media a tool returned as a URL, including media larger than 20 MiB.
