@@ -236,7 +236,6 @@ class ChatUITools(Toolkit):
         if "find_ui" in enabled:
             lines.append(
                 "Use find_ui before answering how MindRoom Chat works or where something is. "
-                "When asked how to do something there, explain the steps instead of doing it with another tool. "
                 "Paste its links when helpful; if nothing fits, say you don't know rather than guessing buttons.",
             )
         if "show_canvas" in enabled:
