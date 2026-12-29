@@ -59,6 +59,7 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import _FALLBACK_MARKER
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.tool_function import ToolValue
+from mindroom.voice.openai_realtime_speech import pcm_to_wav
 from tests.agent_loop.helpers import run_loop, toolkit
 from tests.agent_loop.helpers import spec as agent_spec
 from tests.providers.family_support import (
@@ -70,8 +71,10 @@ from tests.providers.family_support import (
     user_parts,
 )
 from tests.providers.golden_support import (
+    FIXTURE_ROOT,
     Wire,
     hide_provider_environment,
+    load_golden,
     pipeline_provider,
     sse_response,
     streamed_reply,
@@ -95,7 +98,6 @@ _SCAN = Image(id="att_scan", content=b"PNG scan", mime_type="image/png")
 _REPORT = File(id="att_report", content=b"%PDF-1.4 report", filename="report.pdf", mime_type="application/pdf")
 _CLIP = Audio(id="att_clip", content=b"RIFF clip", format="wav", mime_type="audio/wav")
 _MMPROJ_HINT = " - hint: if this is unexpected, you may need to provide the mmproj"
-_LLAMA_CPP_NO_VIDEO = "video input is not supported" + _MMPROJ_HINT
 
 # Recorded rejections, each the ``error`` object of a 400 response.
 _CHAT_MARKDOWN_FILE = {
@@ -577,51 +579,102 @@ async def test_ollama_media_http_500_retries_with_tools(
 
 
 @pytest.mark.asyncio
+async def test_ollama_keeps_the_image_when_audio_is_rejected_by_item_and_then_by_kind(tmp_path: Path) -> None:
+    """An Ogg clip rejected by ID before sending and WAV rejected upstream by kind still leave the PNG on the wire."""
+    spec = FAMILIES["ollama"]
+    wire = Wire(httpx.Response(500, json={"error": "audio input is not supported" + _MMPROJ_HINT}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    wav = replace(_CLIP, content=b"RIFF\x00\x00\x00\x00WAVEdata")
+    ogg = replace(_CLIP, content=b"OggS-not-wave", id="att_ogg")
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[ogg, wav])
+
+    answer = await complete(provider, ModelRequest(messages=[message]))
+
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    assert [sends(wire.body(i), wav.content or b"") for i in range(2)] == [True, False]
+    assert all(sends(wire.body(i), b"PNG photo") and not sends(wire.body(i), b"OggS-not-wave") for i in range(2))
+    assert prompt_text(wire.body(1)) == _named("audio (att_ogg)", "audio (att_clip)")
+    assert message.audio == [ogg, wav]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "route",
+    ("route", "kind"),
     [
-        pytest.param({"provider": "llama_cpp"}, id="llama-cpp"),
-        pytest.param({"provider": "openai"}, id="compatible-default"),
-        pytest.param({"provider": "openai", "api": "chat_completions"}, id="compatible-chat"),
+        pytest.param({"provider": "llama_cpp"}, "video", id="llama-cpp-video"),
+        pytest.param({"provider": "openai"}, "video", id="compatible-default"),
+        pytest.param({"provider": "openai", "api": "chat_completions"}, "video", id="compatible-chat"),
+        pytest.param({"provider": "llama_cpp"}, "audio", id="llama-cpp-audio"),
     ],
 )
-async def test_llama_cpp_mmproj_500_omits_only_video_and_remembers_it(tmp_path: Path, route: dict[str, str]) -> None:
-    """llama.cpp reports unsupported video as 500; retry and later turns keep the image without resending video."""
+async def test_llama_cpp_mmproj_500_omits_only_the_rejected_kind_and_remembers_it(
+    tmp_path: Path,
+    route: dict[str, str],
+    kind: str,
+) -> None:
+    """A llama.cpp HTTP 500 for unsupported audio or video leaves the original PNG and tools on the wire."""
     spec = replace(
         FAMILIES["openai_chat"],
         config={
             **route,
-            "id": "no-video-mmproj",
+            "id": f"no-{kind}-mmproj",
             "api_key": "test-key",
             "extra_kwargs": {"base_url": "http://llama.test:8080/v1"},
         },
     )
-    error = {"code": 500, "message": _LLAMA_CPP_NO_VIDEO, "type": "server_error"}
+    # The llama.cpp b13792 server reports this media capability rejection as an HTTP 500.
+    error = {"code": 500, "message": f"{kind} input is not supported" + _MMPROJ_HINT, "type": "server_error"}
     wire = Wire(httpx.Response(500, json={"error": error}), spec.reply())
     provider = pipeline_provider(spec.adapter(tmp_path, wire))
-    message = Message(role="user", content=_PROMPT, images=[_PHOTO], videos=[Video(content=b"mp4 video")])
-    request = ModelRequest(messages=[message])
+    fixture = load_golden(FIXTURE_ROOT / "openai_chat" / "image_input.json")["input"]["messages"][-1]["images"][0]
+    photo = Image.from_dict({**fixture, "id": _PHOTO.id})
+    message = Message(role="user", content=_PROMPT, images=[photo])
+    wav = pcm_to_wav(b"\x00\x00")
+    if kind == "audio":
+        message.audio = [replace(_CLIP, content=wav)]
+        next_message = replace(message, audio=[replace(_CLIP, id="att_other", content=pcm_to_wav(b"\x01\x00"))])
+        part_type = "input_audio"
+    else:
+        message.videos = [Video(id="att_video", content=b"mp4 video")]
+        next_message = message
+        part_type = "video_url"
+    tool = ToolSpec(name="lookup", description="Look up a value.", parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=[message], tools=[tool])
+    next_request = replace(request, messages=[next_message])
+    originals = message.to_dict(), next_message.to_dict()
 
-    await complete(provider, request)
+    answer = await complete(provider, request)
 
-    assert len(wire.requests) == 2
-    assert [part["type"] for part in user_parts(wire.body(0))] == ["text", "image_url", "video_url"]
-    retry = wire.body(1)
-    assert prompt_text(retry) == f"{_PROMPT}\n\n{_NOTE}"
-    assert [part["type"] for part in user_parts(retry)] == ["text", "image_url"]
-    assert sends(retry, b"PNG photo")
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    first, retry = wire.body(0), wire.body(1)
+    assert [part["type"] for part in user_parts(first)] == ["text", "image_url", part_type]
+    if kind == "audio":
+        assert user_parts(first)[2]["input_audio"] == {"data": base64.b64encode(wav).decode(), "format": "wav"}
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{fixture['content']}"}}
+    assert user_parts(first)[1] == image
+    assert user_parts(retry) == [{"type": "text", "text": f"{_PROMPT}\n\n{_NOTE}"}, image]
 
-    await complete(provider, request)
+    next_answer = await complete(provider, next_request)
 
-    assert len(wire.requests) == 3
+    assert (next_answer.content, len(wire.requests)) == ("ok", 3)
     assert wire.body(2)["messages"] == retry["messages"]
+    assert spec.wire_tools(first) == {
+        tool.name: {"name": tool.name, "description": tool.description, "parameters": {"type": "object"}},
+    }
+    assert retry["tools"] == wire.body(2)["tools"] == first["tools"]
+    assert (request.messages[0].to_dict(), next_request.messages[0].to_dict()) == originals
 
 
 @pytest.mark.parametrize(
     ("provider", "message"),
-    [("LlamaCpp", "Video encoder failed unexpectedly"), ("OpenAI", "video input is not supported")],
+    [
+        ("LlamaCpp", "Video encoder failed unexpectedly"),
+        ("OpenAI", "video input is not supported"),
+        ("LlamaCpp", "Audio input is not supported in this format"),
+        ("OpenAI", "audio input is not supported"),
+    ],
 )
-def test_other_video_500s_are_still_transient(provider: str, message: str) -> None:
+def test_other_media_500s_are_still_transient(provider: str, message: str) -> None:
     """Neither a generic llama.cpp crash nor another backend's wording opts out of transient retry."""
     request = httpx2.Request("POST", "https://api.openai.test/v1/chat/completions")
     body = {"code": 500, "message": message, "type": "server_error"}
@@ -2093,7 +2146,7 @@ async def test_a_wrong_naming_still_ends_with_the_media_free_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A naming that points at an innocent attachment costs one request, and the media-free request answers."""
+    """A naming that points at an innocent attachment costs one request, and the media-free request names both."""
     module, rejection = _WRONG_NAMING_SITES[family]
     reader = "_rejected_media" if module is claude_messages else "rejected_media"
     monkeypatch.setattr(module, reader, lambda *_args, **_kwargs: frozenset({_REPORT.id}))
@@ -2106,7 +2159,7 @@ async def test_a_wrong_naming_still_ends_with_the_media_free_request(
     assert (turn.content, len(wire.requests)) == ("ok", 3)
     assert sends(wire.body(1), b"PNG photo")
     assert not sends(wire.body(1), b"%PDF-1.4 report")
-    assert user_parts(wire.body())[0]["text"] == f"{_PROMPT}\n\n{_NOTE}"
+    assert user_parts(wire.body())[0]["text"] == _named("image (att_photo)", "report.pdf (att_report)")
     assert not any(sends(wire.body(), data) for data in (b"PNG photo", b"%PDF-1.4 report"))
 
 

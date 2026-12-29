@@ -34,6 +34,7 @@ __all__ = [
     "MAX_SCANNED_ERROR_CHARS",
     "PAYLOAD_TOO_LARGE_STATUS",
     "MediaRoute",
+    "is_combination_rejection",
     "is_webp_transcode_candidate",
     "local_image_ids",
     "media_route",
@@ -56,6 +57,7 @@ _REJECTED_WEBP_ERROR = re.compile(
     rf"(?:unsupported|invalid|not supported|disallowed|unrecognized|got|received)[^.;\n]{{0,60}}{_WEBP_PATTERN}"
     rf"|{_WEBP_PATTERN}[^.;\n]{{0,40}}(?:is |are )?(?:not supported|unsupported|invalid|disallowed)",
 )
+_COMBINATION_QUALIFIER = re.compile(r"\b(?:with|together|in the same request)\b")
 _FORMAT_MARKERS = ("mime", "media_type", "media type", "format")
 _FORMAT_LIST_CONTEXT_MARKERS = (*_FORMAT_MARKERS, "supported", "only", "expected", "allowed")
 _IMAGE_FORMAT_ERROR_MARKERS = (
@@ -218,11 +220,16 @@ def is_webp_transcode_candidate(
     return implicates_image and any(marker in text for marker in _IMAGE_FORMAT_ERROR_MARKERS)
 
 
+def is_combination_rejection(text: str) -> bool:
+    """Treat combination qualifiers on either side of the claim as unsuitable for learning."""
+    return bool(_COMBINATION_QUALIFIER.search(text))
+
+
 def should_learn_webp_unsupported(error: ProviderError) -> bool:
     """Return whether ``error`` proves the route rejects WebP, rather than one image or media combination."""
     text = str(error).lower()[:MAX_SCANNED_ERROR_CHARS]
-    if rejection := _REJECTED_WEBP_ERROR.search(text):
-        return not text[rejection.end() :].lstrip().startswith("with ")
-    if "supported with " in text:
+    if is_combination_rejection(text):
         return False
-    return not _STANDALONE_WEBP_FORMAT.search(text) and _names_png_jpeg_allowlist(text)
+    return bool(_REJECTED_WEBP_ERROR.search(text)) or (
+        not _STANDALONE_WEBP_FORMAT.search(text) and _names_png_jpeg_allowlist(text)
+    )

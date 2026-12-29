@@ -183,6 +183,7 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
             classify_text,
             provider=provider,
             status_code=error.status_code,
+            media_http="openai",
             code=code,
             error_type=error_type,
             retry_after_seconds=retry_after if retry_after is not None else body_retry_after(error.body),
