@@ -41,7 +41,7 @@ from mindroom.llm.messages import Message, render_transient_context, wake_prompt
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
-from mindroom.logging_config import get_logger, text_shape
+from mindroom.logging_config import exception_log_fields, get_logger, text_shape
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.model_usage import context_input_tokens_from_counts
@@ -766,7 +766,7 @@ class _TeamTurn:
             logger.error(  # noqa: TRY400
                 "team_response_failed",
                 agents=attempt.members.display_names,
-                error_type=type(error).__name__,
+                **exception_log_fields(error),
             )
             text, error_info = self.failure_reply(error, attempt=attempt)
             yield AttemptResolved(

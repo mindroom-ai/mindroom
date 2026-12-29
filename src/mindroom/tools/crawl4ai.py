@@ -99,7 +99,11 @@ class _Crawl4aiTools(Toolkit):
 
                 config_params["markdown_generator"] = DefaultMarkdownGenerator(content_filter=content_filter)
             except ImportError as exc:
-                logger.warning("crawl4ai_content_filter_unavailable", error_type=type(exc).__name__)
+                logger.warning(
+                    "crawl4ai_content_filter_unavailable",
+                    error_type=type(exc).__name__,
+                    import_name=exc.name,
+                )
 
         return config_params
 

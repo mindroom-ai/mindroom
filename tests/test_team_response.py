@@ -278,7 +278,7 @@ async def test_a_member_that_fails_to_build_is_a_failed_delegation_the_leader_re
         members=("general", "research"),
     )
 
-    with patch("mindroom.teams.members.create_agent", side_effect=_research_fails_to_build):
+    with capture_logs() as logs, patch("mindroom.teams.members.create_agent", side_effect=_research_fails_to_build):
         text = await team.reply(stream=stream, show_tool_calls=False)
 
     reason = "research is misconfigured: api_key=***redacted***"
@@ -289,6 +289,11 @@ async def test_a_member_that_fails_to_build_is_a_failed_delegation_the_leader_re
     assert record.status is RunStatus.completed
     assert (failed.agent_id, failed.status) == ("research", RunStatus.error)
     assert (failed.content, failed.error) == (None, reason)
+    [warning] = [log for log in logs if log["event"] == "team_member_build_failed"]
+    assert warning["error_type"] == "RuntimeError"
+    assert any(frame.endswith("(_research_fails_to_build)") for frame in warning["error_frames"])
+    assert "exc_info" not in warning
+    assert "research is misconfigured" not in repr(warning)
 
 
 @pytest.mark.asyncio
@@ -1334,6 +1339,26 @@ async def test_a_failed_streamed_team_reply_ends_with_a_failed_reply_that_carrie
     chunks = await team.stream()
 
     assert chunks[-1] == FailedReply("[Team (GeneralAgent)] ⚠️ validation failed in team", error)
+
+
+@pytest.mark.asyncio
+async def test_team_stream_logs_frame_locations_without_a_failed_event_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    team = _team(tmp_path, monkeypatch, leader=[answer("Done.")])
+    error = KeyError("invented team event key")
+
+    with capture_logs() as logs, patch("mindroom.teams.attempt.TeamAttempt.apply", side_effect=error):
+        chunks = await team.stream()
+
+    assert isinstance(chunks[-1], FailedReply)
+    assert chunks[-1].error is error
+    [failure] = [log for log in logs if log["event"] == "team_response_failed"]
+    assert failure["error_type"] == "KeyError"
+    assert any(frame.startswith("envelope.py:") for frame in failure["error_frames"])
+    assert "exc_info" not in failure
+    assert "invented team event key" not in repr(logs)
 
 
 @pytest.mark.asyncio

@@ -27,12 +27,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
+import arxiv
 import certifi
 import httpx
 import pytest
+import requests
 from fastapi.testclient import TestClient
 from PIL import Image as PILImage
+from structlog.testing import capture_logs
 
 import mindroom.api.sandbox_exec as sandbox_exec_module
 import mindroom.api.sandbox_runner as sandbox_runner_module
@@ -156,7 +160,7 @@ from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.process_helpers import assert_linux_pid_not_running
-from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import flush_tool_call_logs, make_conversation_reader_mock, make_relation_lookup
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, requires_linux
 from tests.support.config_reload import FakeCredentialsManager
 from tests.support.plugins import register_test_tool, replace_test_tool_factory
@@ -6698,6 +6702,70 @@ _MIND_EXECUTION_IDENTITY = ToolExecutionIdentity(
     resolved_thread_id=None,
     session_id="session-1",
 )
+
+
+@pytest.mark.asyncio
+async def test_worker_arxiv_search_failure_logs_only_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A worker's arXiv HTTP error keeps its full answer and call record, but neither warning carries the query."""
+    query = "invented worker search 雪"
+    request_urls: list[str] = []
+
+    def rate_limit(
+        _session: requests.Session,
+        request: requests.PreparedRequest,
+        **_kwargs: object,
+    ) -> requests.Response:
+        assert request.url is not None
+        assert parse_qs(urlsplit(request.url).query)["search_query"] == [query]
+        request_urls.append(request.url)
+        response = requests.Response()
+        response.status_code = 429
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", rate_limit)
+    monkeypatch.setattr(arxiv, "time", SimpleNamespace(sleep=lambda _seconds: None))
+    paths, _, sent = _forward_proxy_to_seeded_runner(monkeypatch, tmp_path, proxy_tools=frozenset({"arxiv"}))
+    config = Config(agents={"mind": AgentConfig(display_name="Mind", tools=["arxiv"])})
+    toolkit = get_tool_by_name(
+        "arxiv",
+        paths,
+        runtime_config=config,
+        worker_target=_worker_target(paths, None, "mind", _MIND_EXECUTION_IDENTITY),
+        tools=builtin_tool_registry(),
+    )
+    function = toolkit_function(toolkit, "arxiv_search", registered="arxiv")
+    assert function is not None
+    context = _mind_tool_runtime_context(paths, config)
+    with capture_logs() as logs, tool_runtime_context(context):
+        result = await run_tool_call(
+            function,
+            {"query": query},
+            ToolCallContext(run_id="run", session_id="session", call_id="search", user_id=context.requester_id),
+            middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+        )
+
+    [payload] = sent
+    assert (payload["function_name"], payload["kwargs"]["query"]) == ("arxiv_search", query)
+    assert (result.status, result.value, type(result.error)) == ("failed", None, RuntimeError)
+    url = request_urls[-1]
+    expected_error = f"Sandbox tool execution failed: HTTPError: Page request resulted in HTTP 429 ({url})"
+    assert result.failure_text == expected_error
+    flush_tool_call_logs()
+    tracking = paths.storage_root / "tracking" / "tool_calls.jsonl"
+    record = json.loads(tracking.read_text(encoding="utf-8"))
+    assert (record["error_message"], record["arguments"]) == (expected_error, {"query": query})
+
+    [worker] = [log for log in logs if log["event"] == "sandbox_tool_execution_failed"]
+    assert worker["error_type"] == "HTTPError"
+    assert any(frame.startswith("sandbox_runner.py:") for frame in worker["error_frames"])
+    assert "exc_info" not in worker
+    [caller] = [log for log in logs if log["event"] == "tool_call_failed"]
+    assert (caller["error_type"], caller["error_message"]) == ("RuntimeError", "RuntimeError")
+    assert query not in repr(logs)
+    assert urlsplit(url).query not in repr(logs)
 
 
 @pytest.mark.asyncio

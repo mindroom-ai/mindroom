@@ -753,6 +753,13 @@ def _record_failure(
         )
         return
     error_label = None if summary_only else exception_log_label(error)
+    if (
+        not summary_only
+        and error_label is None
+        and any(isinstance(value, str) and value for value in (args.get("query"), args.get("search_query")))
+    ):
+        # Workers can return query-bearing errors as plain RuntimeErrors, without their original type.
+        error_label = type(error).__name__
     logger.warning(
         "tool_call_failed",
         tool_name=tool_name,

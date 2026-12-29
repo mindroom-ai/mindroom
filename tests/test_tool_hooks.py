@@ -524,8 +524,8 @@ async def test_tool_hook_middleware_logs_failure_type_in_summary_mode(tmp_path: 
     runtime_paths = test_runtime_paths(tmp_path)
     bridge = tool_policy(HookRegistry.empty(), runtime_paths=runtime_paths)
 
-    async def explode(text: str) -> str:
-        msg = f"private exception: {text}"
+    async def explode(search_query: str) -> str:
+        msg = f"private exception: {search_query}"
         raise ValueError(msg)
 
     with (
@@ -533,7 +533,7 @@ async def test_tool_hook_middleware_logs_failure_type_in_summary_mode(tmp_path: 
         capture_logs() as logs,
         pytest.raises(ValueError, match="private exception"),
     ):
-        await bridge("explode", explode, {"text": "private input"})
+        await bridge("explode", explode, {"search_query": "private input"})
 
     [warning] = [entry for entry in logs if entry["event"] == "tool_call_failed"]
     assert warning["error_type"] == "ValueError"
@@ -615,8 +615,14 @@ async def test_detached_authority_without_bindings_uses_the_runner_hooks(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "warning_message"),
+    [({}, "boom"), ({"query": ""}, "boom"), ({"query": 42}, "boom"), ({"search_query": "invented"}, "ValueError")],
+)
 async def test_a_call_outside_a_live_turn_reports_its_identity_s_room_resolved_thread_and_channel(
     tmp_path: Path,
+    arguments: dict[str, object],
+    warning_message: str,
 ) -> None:
     """Without a live turn, the hooks, the failure record, and its log line read the call's own identity."""
     seen: list[tuple[str | None, ...]] = []
@@ -641,7 +647,7 @@ async def test_a_call_outside_a_live_turn_reports_its_identity_s_room_resolved_t
         patch("mindroom.tool_system.tool_hooks.logger.warning") as warning,
         pytest.raises(ValueError, match="boom"),
     ):
-        await bridge("explode", explode, {})
+        await bridge("explode", explode, arguments)
 
     assert seen == [("!room:localhost", "$resolved-thread", "@user:localhost", _SESSION_ID)]
     flush_tool_call_logs()
@@ -653,6 +659,8 @@ async def test_a_call_outside_a_live_turn_reports_its_identity_s_room_resolved_t
         "$resolved-thread",
     )
     assert warning.call_args.kwargs["channel"] == "matrix"
+    assert warning.call_args.kwargs["error_message"] == warning_message
+    assert record["error_message"] == "boom"
 
 
 @pytest.mark.asyncio

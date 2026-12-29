@@ -254,13 +254,14 @@ A call stopped together with its turn logs `error_type` `CancelledError`.
 | `tool_name` | Name of the tool function |
 | `agent_name` | Agent that made the call, or `null` |
 | `error_type` | Class name of the error the tool raised |
-| `error_message` | The error's message with credentials redacted, or a summary such as the error class and any HTTP status for arXiv API errors and Requests failures on URLs with a query. |
+| `error_message` | The credential-redacted message, a Code Mode summary, a known safe label (such as `HTTPError (HTTP 429)` for a local arXiv API error), or just the exception class when an unlabeled failure has a nonempty `query` or `search_query` string. |
 | `duration_ms` | Milliseconds from the call's start until it failed |
 | `correlation_id` | ID shared by the tool calls that answer one message |
 | `channel` | `matrix`, `openai_compat`, `headless`, `mcp`, or `null` |
 
 Count it grouped by `tool_name` and alert when one tool fails far more often than usual.
 Failures that share a `correlation_id` came from a single turn, and `error_type` and `error_message` give the cause.
+If the primary reports a worker tool exception as `RuntimeError`, check the worker's `sandbox_tool_execution_failed` record for the original exception class, message shape, and stack locations without the exception text.
 For a tool that uses an OAuth connection, also check for [`oauth_credentials_refresh_failed`](#oauth_credentials_refresh_failed) records.
 
 ### `worker_cold_start`
