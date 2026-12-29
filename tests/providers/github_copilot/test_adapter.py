@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import traceback
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -29,7 +30,7 @@ from mindroom.llm.errors import (
     RateLimited,
     fails_over,
 )
-from mindroom.llm.media import Image
+from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -68,6 +69,8 @@ pytestmark = pytest.mark.asyncio
 
 _SYSTEM = Message(role="system", content="You are the test agent. Keep the answer concise.")
 _PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+_PDF = "application/pdf"
+_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _LOOKUP = ToolSpec(
     name="lookup",
     description="Look up a marker by key.",
@@ -402,6 +405,108 @@ async def test_prompt_image_is_an_inline_sdk_blob_and_one_call_follow_up_is_a_bi
     assert delivered["result"]["binaryResultsForLlm"] == [{"type": "image", "data": _PNG, "mimeType": "image/png"}]
 
 
+async def test_document_blobs_reach_fresh_idle_and_rebuilt_copilot_turns(tmp_path: Path) -> None:
+    cli = fake_cli(
+        tmp_path,
+        {"text": ["One."], "user_message": {"supportedNativeDocumentMimeTypes": [_PDF]}},
+        {"calls": [["call_a", "a"]], "user_message": {"supportedNativeDocumentMimeTypes": [_DOCX]}},
+        {"text": ["Rebuilt."], "user_message": {"supportedNativeDocumentMimeTypes": [_PDF, _DOCX]}},
+    )
+    provider = cli.provider(execution_identity=_CONVERSATION)
+    path = tmp_path / "private.pdf"
+    path.write_bytes(b"%PDF-1.4\nsynthetic")
+    pdf = File(filepath=str(path), filename="private.pdf", mime_type=_PDF)
+    docx = File(content=b"PK\x03\x04synthetic", mime_type=_DOCX)
+    messages = [replace(_user("Read this."), files=[pdf])]
+    one = await complete(provider, ModelRequest(messages=messages, tools=[_LOOKUP]))
+    messages += [one.message, replace(_user("And this?"), files=[docx])]
+    asked = await complete(provider, ModelRequest(messages=messages, tools=[_LOOKUP]))
+    made = replace(_result("call_a", "Captured."), files=[pdf])
+    follow_up = media_follow_up([made])
+    assert follow_up is not None
+    messages += [asked.message, made, follow_up]
+    assert (await complete(provider, ModelRequest(messages=messages, tools=[_LOOKUP]))).content == "Rebuilt."
+
+    fresh, idle, rebuilt = cli.rpc("session.send")
+    assert fresh["sessionId"] == idle["sessionId"] != rebuilt["sessionId"]
+    assert cli.rpc("session.tools.handlePendingToolCall") == []
+    assert '"output": "Captured."' in rebuilt["prompt"]
+    assert "</conversation-checkpoint>\nThe tool call above generated the attached media." in rebuilt["prompt"]
+    for sent, expected in ((fresh, [pdf]), (idle, [docx]), (rebuilt, [pdf, docx, pdf])):
+        assert "private.pdf" not in str(sent)
+        assert [item["type"] for item in sent["attachments"]] == ["blob"] * len(expected)
+        assert [item["mimeType"] for item in sent["attachments"]] == [file.mime_type for file in expected]
+        assert [base64.b64decode(item["data"]) for item in sent["attachments"]] == [
+            path.read_bytes() if file is pdf else docx.content for file in expected
+        ]
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    ["unsupported", "no-mime-info", "no-user-event", "other-turn", "path-fallback", "named-path", "invalid"],
+)
+async def test_copilot_document_rejection_keeps_unaffected_media_and_is_local_to_the_loop(
+    tmp_path: Path,
+    rejection: str,
+) -> None:
+    # The event may echo the exact same blobs and still not say they were sent natively.
+    bad_mime = "application/zip" if rejection == "unsupported" else _PDF
+    bad = File(id="att_bad", content=b"broken", mime_type=bad_mime)
+    good = File(id="att_good", content=b"PK\x03\x04synthetic", mime_type=_DOCX)
+    user_event = {
+        "unsupported": {"supportedNativeDocumentMimeTypes": [_DOCX]},
+        "no-mime-info": {},
+        "no-user-event": None,
+        "other-turn": {"supportedNativeDocumentMimeTypes": [_PDF], "clientTurnId": "past-turn"},
+        "path-fallback": {
+            "supportedNativeDocumentMimeTypes": [_PDF],
+            "nativeDocumentPathFallbackPaths": ["/private/scratch/a.pdf"],
+        },
+        "named-path": {
+            "supportedNativeDocumentMimeTypes": [_PDF, _DOCX],
+            "nativeDocumentPathFallbackPaths": ["/private/scratch/a.pdf"],
+            "attachments": [{"type": "file", "path": "/private/scratch/a.pdf", "displayName": "Document 2"}],
+        },
+        "invalid": {"supportedNativeDocumentMimeTypes": [_PDF, _DOCX]},
+    }[rejection]
+    keep_good = rejection in {"unsupported", "named-path", "invalid"}
+    refused = {
+        "user_message": user_event,
+        "reasoning": ["Must not escape either."],
+        "text": ["Must not escape."],
+        "calls": [["call_a", "a"]],
+    }
+    if rejection == "invalid":
+        refused["session_error"] = {
+            "errorType": "api_error",
+            "statusCode": 400,
+            "errorCode": "invalid_document",
+            "message": "Invalid PDF at /private/scratch/a.pdf",
+        }
+    recovered = {"text": ["Saw the siblings."], "user_message": {"supportedNativeDocumentMimeTypes": [_DOCX]}}
+    cli = fake_cli(tmp_path, refused, recovered, recovered, recovered, models=[], auto=auto_metadata(enabled=True))
+    provider = pipeline_provider(cli.provider(model="auto"))
+    image = Image(content=base64.b64decode(_PNG), format="png")
+    message = replace(_user("Compare these."), files=[bad, good] if keep_good else [bad], images=[image])
+    request = ModelRequest(messages=[message], tools=[_LOOKUP], rejected_inline_files={})
+
+    events = await drain(provider, request)
+    assert [event.text for event in events if isinstance(event, TextDelta)] == ["Saw the siblings."]
+    assert not any(isinstance(event, ReasoningDelta | ToolCallReady) for event in events)
+    assert (await complete(provider, request)).content == "Saw the siblings."
+    # A new loop on Auto still tries a different document; nothing learned a route-wide ban.
+    assert (await complete(provider, replace(request, messages=[replace(message, files=[good])]))).content
+    first, retry, next_step, other_file = cli.rpc("session.send")
+    assert [item["mimeType"] for item in other_file["attachments"]] == ["image/png", _DOCX]
+    kept = ["image/png", _DOCX] if keep_good else ["image/png"]
+    assert [item["mimeType"] for item in first["attachments"]] == ["image/png", bad_mime, *kept[1:]]
+    for sent in (retry, next_step):
+        assert [item["mimeType"] for item in sent["attachments"]] == kept
+        assert "att_bad" in sent["prompt"]
+        assert "/private/" not in sent["prompt"]
+    assert message.files == ([bad, good] if keep_good else [bad])
+
+
 async def test_permission_callback_denies_even_a_read_only_shell_request(tmp_path: Path) -> None:
     cli = fake_cli(tmp_path, {"permission": True, "final": ["Permission denied."]})
 
@@ -454,16 +559,19 @@ async def test_runtime_crash_interrupts_the_stream_without_idle_or_a_false_compl
         pytest.param({"errorCode": "safety"}, "under its policy", id="safety"),
     ],
 )
-async def test_session_refusals_do_not_retry_without_the_image(
+async def test_session_refusals_do_not_retry_without_media(
     tmp_path: Path,
     fields: dict[str, str],
     hint: str,
 ) -> None:
-    error = {"errorType": "runtime", "statusCode": 403, "message": "Rejected by the runtime.", **fields}
+    error = {"errorType": "runtime", "statusCode": 403, "message": "Invalid document.", **fields}
     cli = fake_cli(tmp_path, {"session_error": error}, {"text": ["Answered without the image."]})
     provider = WrappedProvider(cli.provider(), partial(media_fallback_stream, fallback_prompt="Image omitted."))
     image = Image(content=base64.b64decode(_PNG), format="png")
-    request = ModelRequest(messages=[Message(role="user", content="Inspect this image.", images=[image])])
+    document = File(content=b"%PDF-synthetic", mime_type=_PDF)
+    request = ModelRequest(
+        messages=[Message(role="user", content="Inspect these.", images=[image], files=[document])],
+    )
 
     async with asyncio.timeout(10):
         with pytest.raises(ProviderError, match=hint) as raised:
@@ -474,7 +582,18 @@ async def test_session_refusals_do_not_retry_without_the_image(
     assert (raised.value.status_code, raised.value.code) == (403, DLP_BLOCKED if dlp else SAFEGUARD_REFUSAL)
     assert fails_over(raised.value) is not dlp
     [sent] = cli.rpc("session.send")
-    assert sent["attachments"][0]["data"] == _PNG
+    assert [item["mimeType"] for item in sent["attachments"]] == ["image/png", _PDF]
+
+
+async def test_streamed_content_filter_takes_precedence_over_missing_document_support(tmp_path: Path) -> None:
+    filtered = {"usage": {"contentFilterTriggered": True}, "text": ["Must not escape."]}
+    cli = fake_cli(tmp_path, filtered)
+    provider = pipeline_provider(cli.provider())
+    events: list[StreamEvent] = []
+    with pytest.raises(ModelSafeguardRefusal):
+        await drain_into(events, provider, ModelRequest(messages=[replace(_user("Read."), files=[File(content=b"x")])]))
+    assert not any(isinstance(event, TextDelta | ToolCallReady) for event in events)
+    assert len(cli.rpc("session.send")) == 1
 
 
 async def test_cyber_policy_refusal_calls_configured_fallback(tmp_path: Path) -> None:

@@ -36,11 +36,12 @@ from mindroom.llm.errors import (
     STREAM_DEGENERATE,
     AuthenticationFailed,
     ContextWindowExceeded,
+    InvalidRequest,
     ModelStageError,
     ProviderError,
     ProviderUnavailable,
 )
-from mindroom.llm.media import Image
+from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -1788,6 +1789,65 @@ async def test_the_pooled_media_of_a_batch_of_several_calls_reach_a_new_process_
     *_history, said, image = cli.events("user")[1]["content"]
     assert said["text"].endswith("</conversation-checkpoint>\nThe tool call above generated the attached media.")
     assert image["type"] == "image"
+
+
+async def test_documents_survive_fresh_idle_and_parked_tool_user_turns(tmp_path: Path) -> None:
+    cli = fake_cli(
+        tmp_path,
+        {"turns": [text_turn("Ready."), [{"tools": [call("toolu_a", "a")]}]]},
+        {"turns": [text_turn("Rebuilt.")]},
+    )
+    provider = cli.provider(execution_identity=CONVERSATION)
+    pdf = tmp_path / "private.pdf"
+    data = b"%PDF-1.4\nsynthetic"
+    pdf.write_bytes(data)
+    first = replace(user("Read this."), files=[File(filepath=str(pdf), mime_type="application/pdf")])
+    next_user = replace(user("And this?"), files=[File(content="original text", mime_type="text/plain")])
+    messages = [first]
+    answered = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))
+    messages += [answered.message, next_user]
+    asked = await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))
+    made = replace(result("toolu_a", "Captured."), files=first.files)
+    follow_up = media_follow_up([made])
+    assert follow_up is not None
+    messages += [asked.message, made, follow_up]
+    assert (await complete(provider, ModelRequest(messages=messages, tools=[LOOKUP]))).content == "Rebuilt."
+
+    fresh, idle, rebuilt = [event["content"] for event in cli.events("user")]
+    pdf_block = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": base64.b64encode(data).decode()},
+    }
+    text_block = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "original text"}}
+    assert fresh[-1] == pdf_block
+    assert idle == [{"type": "text", "text": "And this?"}, text_block]
+    assert [block for block in rebuilt if block["type"] == "document"] == [pdf_block, text_block, pdf_block]
+    assert tagged_json("\n".join(block["text"] for block in rebuilt if block["type"] == "text"), "tool-result") == [
+        {"id": "toolu_a", "name": "mcp__mindroom__lookup", "output": "Captured."},
+    ]
+    assert rebuilt[-2]["text"].endswith("The tool call above generated the attached media.")
+    assert str(pdf) not in json.dumps(rebuilt)
+    assert len(cli.events("spawn")) == 2
+    assert cli.events("tool_result") == []
+
+
+@pytest.mark.parametrize("mime", [None, "application/zip", "application/pdf"])
+async def test_unsupported_claude_document_does_not_drop_its_sibling(tmp_path: Path, mime: str | None) -> None:
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Saw the sibling.")]})
+    provider = cli.provider()
+    bad = File(id="att_bad", content=b"PK\x03\x04synthetic", mime_type=mime)
+    message = replace(user("Compare these."), images=[Image(content=PNG, format="png")], files=[bad])
+    assert provider.capabilities.omitted_media == {"audio", "video"}
+    request = ModelRequest(messages=[message])
+    with pytest.raises(InvalidRequest) as raised:
+        await complete(provider, request)
+    assert raised.value.rejected_media == {bad.id}
+
+    assert (await complete(pipeline_provider(provider), request)).content == "Saw the sibling."
+    [sent] = cli.events("user")
+    assert "att_bad" in sent["content"][0]["text"]
+    assert [block["type"] for block in sent["content"]] == ["text", "image"]
+    assert message.files == [bad]
 
 
 async def test_a_user_message_after_the_results_of_a_parked_turn_rebuilds_as_a_user_message(tmp_path: Path) -> None:

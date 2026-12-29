@@ -6,9 +6,10 @@ import json
 from itertools import groupby
 from typing import TYPE_CHECKING, Any
 
+from mindroom.llm.media import File
 from mindroom.llm.messages import tool_result_view
 from mindroom.providers import session_prompt
-from mindroom.providers.anthropic.wire import image_block
+from mindroom.providers.anthropic.wire import document_block, image_block
 from mindroom.providers.claude_code.tool_naming import called_name
 
 if TYPE_CHECKING:
@@ -28,11 +29,17 @@ def _text(text: str) -> dict[str, Any]:
 
 
 def _blocks(parts: Sequence[PromptPart], provider: str) -> list[dict[str, Any]]:
-    return [
-        block
-        for part in parts
-        if (block := _text(part) if isinstance(part, str) else image_block(part, provider)) is not None
-    ]
+    blocks: list[dict[str, Any]] = []
+    for part in parts:
+        if isinstance(part, str):
+            block = _text(part)
+        elif isinstance(part, File):
+            block = document_block(part, provider, strict=True)
+        else:
+            block = image_block(part, provider)
+        if block is not None:
+            blocks.append(block)
+    return blocks
 
 
 def _merged(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:

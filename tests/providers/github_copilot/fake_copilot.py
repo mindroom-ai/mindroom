@@ -151,7 +151,7 @@ class Runtime:
         self.event("assistant.turn_end", turnId=str(self.turn_index), model=self.model)
         self.event("session.idle")
 
-    def start_turn(self) -> None:  # noqa: C901
+    def start_turn(self, params: dict[str, Any]) -> None:  # noqa: C901, PLR0912
         """Start the next scripted send, optionally leaving it waiting on SDK callbacks."""
         turns = self.scenario["turns"]
         self.turn_index = sum(
@@ -159,6 +159,16 @@ class Runtime:
         )
         assert 0 < self.turn_index <= len(turns), "Unexpected extra inference request"
         self.turn = turns[self.turn_index - 1]
+        if (user := self.turn.get("user_message", {})) is not None:
+            self.event(
+                "user.message",
+                **{
+                    "content": params["prompt"],
+                    "clientTurnId": params.get("clientTurnId"),
+                    "attachments": params.get("attachments"),
+                    **user,
+                },
+            )
         if error := self.turn.get("session_error"):
             self.event("session.error", **error)
             return
@@ -269,7 +279,7 @@ class Runtime:
                     return
                 assert params["sessionId"] == self.session_id
                 self.answer(request_id, result={"messageId": str(uuid4())})
-                self.start_turn()
+                self.start_turn(params)
             case "session.tools.handlePendingToolCall":
                 assert params["sessionId"] == self.session_id
                 if self.turn.get("stale_result"):

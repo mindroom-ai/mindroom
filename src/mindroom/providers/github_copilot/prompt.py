@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 
 from copilot.tools import ToolBinaryResult, ToolResult
 
-from mindroom.llm.media import image_mime_type
+from mindroom.llm.errors import InvalidRequest
+from mindroom.llm.media import File, canonical_mime_type, image_mime_type, named_mime_type
 from mindroom.llm.messages import tool_result_view
 from mindroom.providers import session_prompt
 from mindroom.providers.github_copilot.tool_naming import wire_name
@@ -23,7 +24,10 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.providers.session_prompt import Answer, PromptPart
 
-__all__ = ["plan_continuation", "rebuild_input"]
+__all__ = ["Documents", "plan_continuation", "rebuild_input"]
+
+# Generic display name -> (scoped media ID, submitted MIME). Neither IDs nor local names go into SDK metadata.
+type Documents = dict[str, tuple[str, str]]
 
 
 def _image(image: Image, provider: str) -> tuple[str, str] | None:
@@ -33,26 +37,54 @@ def _image(image: Image, provider: str) -> tuple[str, str] | None:
     return (base64.b64encode(data).decode("ascii"), image_mime_type(image, data)) if data else None
 
 
-def _render(parts: Iterable[PromptPart], provider: str, attachments: list[Attachment]) -> list[str]:
+def _document(file: File, provider: str) -> tuple[str, str]:
+    data = file.content.encode("utf-8") if isinstance(file.content, str) else file.content
+    if file.filepath is not None:
+        data = read_media_bytes(file.filepath, media_id=file.id, kind="file", provider=provider)
+    if not data:
+        msg = "GitHub Copilot requires document bytes for inline input."
+        raise InvalidRequest(msg, provider=provider, rejected_media=frozenset({file.id}))
+    mime = canonical_mime_type(file.mime_type)
+    if mime in {None, "application/octet-stream"}:
+        mime = named_mime_type(file.filename or file.filepath or "") or "application/octet-stream"
+    return base64.b64encode(data).decode("ascii"), mime
+
+
+def _render(
+    parts: Iterable[PromptPart],
+    provider: str,
+    attachments: list[Attachment],
+    documents: Documents,
+) -> list[str]:
     lines: list[str] = []
     for part in parts:
         if isinstance(part, str):
             lines.append(part)
+            continue
+        index = len(attachments) + 1
+        if isinstance(part, File):
+            data, mime = _document(part, provider)
+            name = f"Document {index}"
+            documents[name] = (part.id, mime)
         elif (image := _image(part, provider)) is not None:
-            name = f"Image {len(attachments) + 1}"
-            attachments.append({"type": "blob", "data": image[0], "mimeType": image[1], "displayName": name})
-            lines.append(f"[{name}]")
+            data, mime = image
+            name = f"Image {index}"
+        else:
+            continue
+        attachments.append({"type": "blob", "data": data, "mimeType": mime, "displayName": name})
+        lines.append(f"[{name}]")
     return lines
 
 
-def rebuild_input(messages: Sequence[Message], provider: str) -> tuple[str, str, list[Attachment]]:
-    """Give a fresh session the system text, checkpoint, and current user prompt with its inline images."""
+def rebuild_input(messages: Sequence[Message], provider: str) -> tuple[str, str, list[Attachment], Documents]:
+    """Give a fresh session its system text, checkpoint, and current user input with inline media."""
     system, history, current = session_prompt.checkpoint_parts(messages, wire_name)
     attachments: list[Attachment] = []
-    lines = _render(history, provider, attachments) + (
-        _render(current, provider, attachments) or [session_prompt.CONTINUE_TEXT]
+    documents: Documents = {}
+    lines = _render(history, provider, attachments, documents) + (
+        _render(current, provider, attachments, documents) or [session_prompt.CONTINUE_TEXT]
     )
-    return system, "\n".join(lines), attachments
+    return system, "\n".join(lines), attachments, documents
 
 
 def _result(message: Message, media: Message | None, provider: str) -> ToolResult:
@@ -77,13 +109,19 @@ def plan_continuation(
     answer: Answer,
     tail: Sequence[Message],
     provider: str,
-) -> tuple[dict[str, ToolResult], str, list[Attachment]] | None:
+) -> tuple[dict[str, ToolResult], str, list[Attachment], Documents] | None:
     """Render new tool results or a new user prompt, or None if the session must be rebuilt."""
     plan = session_prompt.plan_continuation(answer, tail)
     if plan is None:
         return None
     if plan.results:
-        return {call_id: _result(message, plan.media, provider) for call_id, message in plan.results.items()}, "", []
+        return (
+            {call_id: _result(message, plan.media, provider) for call_id, message in plan.results.items()},
+            "",
+            [],
+            {},
+        )
     attachments: list[Attachment] = []
-    prompt = "\n".join(_render(session_prompt.user_parts(plan.users), provider, attachments))
-    return ({}, prompt, attachments) if prompt else None
+    documents: Documents = {}
+    prompt = "\n".join(_render(session_prompt.user_parts(plan.users), provider, attachments, documents))
+    return ({}, prompt, attachments, documents) if prompt else None

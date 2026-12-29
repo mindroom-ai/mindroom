@@ -62,7 +62,8 @@ def build_provider(
         identity=model_identity(model_config),
         capabilities=Capabilities(
             structured_output="json_mode",
-            omitted_media=frozenset({"audio", "video", "file"}),
+            omitted_media=frozenset({"audio", "video"}),
+            media_learning=model_config.id.casefold() != "auto",
             provider_default_sampling=True,
             strict_tool_continuation=True,
             prompt_cache=None,

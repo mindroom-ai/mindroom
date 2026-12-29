@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
+from uuid import uuid4
 
 from copilot import JsonRpcError
 from copilot._jsonrpc import ProcessExitedError
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, StreamEvent, TokenCounter
+    from mindroom.providers.github_copilot.prompt import Documents
     from mindroom.providers.github_copilot.session import LiveSession
     from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
     from mindroom.token_counting.requests import RequestParts
@@ -97,7 +99,7 @@ class GitHubCopilotProvider:
 
     def _token_parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         if request.messages[start:] or not start:
-            system, prompt, _ = rebuild_input(request.messages[start:], self.identity.provider)
+            system, prompt, _, _ = rebuild_input(request.messages[start:], self.identity.provider)
             parts.text(system)
             parts.text(prompt)
         if not start and not disables_tools(request.tool_choice):
@@ -114,14 +116,20 @@ class GitHubCopilotProvider:
         digest = hashlib.sha256(key.encode()).hexdigest() if key is not None else None
         return stable_serialize([self.scope, str(self.storage_root), self.cli_path, digest])
 
-    async def _continue(self, request: ModelRequest, tail: Sequence[Message], session: LiveSession) -> bool:
+    async def _continue(
+        self,
+        request: ModelRequest,
+        tail: Sequence[Message],
+        session: LiveSession,
+        turn_id: str,
+    ) -> Documents | None:
         answer = session.answer
         if answer is None or tuple(session.requests) != answer.call_ids or not _still_waiting(session):
-            return False
+            return None
         plan = await asyncio.to_thread(plan_continuation, answer, tail, session.provider)
         if plan is None or not _still_waiting(session):
-            return False
-        results, prompt, attachments = plan
+            return None
+        results, prompt, attachments, documents = plan
         pending = {
             call_id: HandlePendingToolCallRequest(
                 request_id=session.requests[call_id],
@@ -139,7 +147,7 @@ class GitHubCopilotProvider:
             },
         )
         if not _still_waiting(session):
-            return False
+            return None
         for call in pending.values():
             try:
                 response = await session.session.rpc.tools.handle_pending_tool_call(call)
@@ -148,13 +156,17 @@ class GitHubCopilotProvider:
                     text in error.message.casefold()
                     for text in ("not pending", "no pending", "not found", "already handled", "stale request")
                 ):
-                    return False
+                    return None
                 raise
             if response.success is not True:
-                return False
+                return None
         if not pending:
-            await session.session.send(prompt, attachments=attachments or None)
-        return True
+            await session.session.send(
+                prompt,
+                attachments=attachments or None,
+                client_turn_id=turn_id if documents else None,
+            )
+        return documents
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901 - keep session ownership in one scope
         """Continue the matching conversation, or start fresh with a checkpoint of MindRoom's history."""
@@ -176,9 +188,11 @@ class GitHubCopilotProvider:
         closed_early = False
         no_tools = disables_tools(request.tool_choice)
         keep_idle = self.scope is not None and not is_one_off(request)
+        turn_id = uuid4().hex
         try:
-            if session is None or not await self._continue(request, tail, session):
-                system, prompt, attachments = await asyncio.to_thread(
+            documents = await self._continue(request, tail, session, turn_id) if session is not None else None
+            if session is None or documents is None:
+                system, prompt, attachments, documents = await asyncio.to_thread(
                     rebuild_input,
                     request.messages,
                     self.identity.provider,
@@ -210,8 +224,21 @@ class GitHubCopilotProvider:
                         "attachments": attachments,
                     },
                 )
-                await session.session.send(prompt, attachments=attachments or None)
-            async for event in read_step(session, self.identity, timer):
+                await session.session.send(
+                    prompt,
+                    attachments=attachments or None,
+                    client_turn_id=turn_id if documents else None,
+                )
+            async for event in read_step(
+                session,
+                self.identity,
+                timer,
+                documents=documents,
+                turn_id=turn_id,
+                route=self.cache_route_key,
+            ):
+                if request.stamp_inline_retry_route and isinstance(event, TurnCompleted):
+                    event.message.meta = replace(event.message.meta, cache_routing=self.cache_route_key)
                 answer = session.answer
                 if (
                     isinstance(event, TurnCompleted)

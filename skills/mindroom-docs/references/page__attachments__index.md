@@ -26,7 +26,8 @@ OpenRouter Responses and compatible Responses endpoints can receive audio and vi
 Chat Completions endpoints such as OpenRouter, llama.cpp, Z.ai, and Kimi can be tried with video, but official OpenAI, Azure OpenAI, and DeepSeek Chat omit it.
 Official Groq and Cerebras Chat accept images, but not inline audio, files, or video; Cerebras receives images as inline data rather than remote URLs.
 Native Ollama chat can receive images and original WAV or MP3 audio alongside tools, but not inline video or files.
-Claude Messages do not receive inline audio or video, and Claude Code and Copilot sessions take only text and images.
+Claude Messages, Claude Code, and Copilot sessions do not receive inline audio or video.
+Claude Code takes inline PDF and text documents; Copilot tries inline documents such as PDF and DOCX and falls back when the runtime cannot deliver them natively.
 Whether native input succeeds or falls back, the original remains available under the same attachment ID.
 Claude models (the `anthropic`, `vertexai_claude`, and `bedrock_claude` providers) and models using the `google` provider read documents only as PDF or text; other file types, such as Office files and archives, reach them as a note naming the file type.
 
