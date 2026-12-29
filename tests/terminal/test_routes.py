@@ -62,6 +62,7 @@ def _paths(tmp_path: Path, runner: str, **env: str) -> RuntimePaths:
 async def _served(room: _Room) -> AsyncIterator[tuple[aiohttp.ClientSession, str]]:
     """Serve the room's API with the terminal routes; yield a client and the base URL of the room's routes."""
     room.app.include_router(agent_terminals.router)
+    room.app.include_router(agent_terminals.direct_router)
     async with _serving(room.app) as port, aiohttp.ClientSession() as client:
         yield client, f"http://127.0.0.1:{port}/api/rooms/{quote(ROOM, safe='')}"
 
