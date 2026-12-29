@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
-import os
 import socket
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx2
@@ -35,6 +33,7 @@ from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
+    from pathlib import Path
 
     from mindroom.llm.provider import ModelProvider
 
@@ -60,14 +59,12 @@ class _ModelsServer:
     def __init__(self) -> None:
         self.url = ""
         self.connections = 0
-        self.peer: tuple[str, int] = ("", 0)
         self.closed = asyncio.Event()
         self.redirect: tuple[int, str] | None = None
         self.headers: list[dict[str, str]] = []
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.connections += 1
-        self.peer = writer.get_extra_info("peername")[:2]
         try:
             while True:
                 head = (await reader.readuntil(b"\r\n\r\n")).decode()
@@ -129,21 +126,6 @@ def _provider(tmp_path: Path, provider: str, base_url: str, api: str | None = No
         api,
         client_params={"base_url": f"{base_url}/v1" if provider == "openai" else base_url},
     )
-
-
-def _keepalive_option(local_address: tuple[str, int], option: int) -> int:
-    """Read one keep-alive option from this process's socket bound to the given address."""
-    level = socket.SOL_SOCKET if option == socket.SO_KEEPALIVE else socket.IPPROTO_TCP
-    for path in Path("/dev/fd").iterdir():
-        try:
-            sock = socket.socket(fileno=os.dup(int(path.name)))
-        except OSError:
-            continue
-        with sock:
-            if sock.family == socket.AF_INET and sock.getsockname() == local_address:
-                return sock.getsockopt(level, option)
-    msg = f"no socket bound to {local_address}"
-    raise AssertionError(msg)
 
 
 async def _send(provider: ModelProvider) -> None:
@@ -238,10 +220,16 @@ async def test_knowledge_graph_loop_closes_its_pool_when_it_stops(tmp_path: Path
 async def test_pooled_connections_probe_idle_tcp_connections(tmp_path: Path, server: _ModelsServer) -> None:
     """Pooled connections send TCP keep-alive probes, as the Anthropic SDK's own client does, to survive NAT timeouts."""
     await _send(_provider(tmp_path, "anthropic", server.url))
-    assert _keepalive_option(server.peer, socket.SO_KEEPALIVE)
-    # macOS names the idle time TCP_KEEPALIVE.
-    idle_option = socket.TCP_KEEPIDLE if hasattr(socket, "TCP_KEEPIDLE") else socket.TCP_KEEPALIVE
-    assert _keepalive_option(server.peer, idle_option) == 60
+    assert server.connections == 1
+    # Inspect the model's socket by reusing its pooled connection.
+    async with MODEL_HTTP_CLIENT.stream("GET", f"{server.url}/") as response:
+        assert server.connections == 1
+        sock = response.extensions["network_stream"].get_extra_info("socket")
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+        # macOS names the idle time TCP_KEEPALIVE.
+        idle_option = socket.TCP_KEEPIDLE if hasattr(socket, "TCP_KEEPIDLE") else socket.TCP_KEEPALIVE
+        assert sock.getsockopt(socket.IPPROTO_TCP, idle_option) == 60
+        await response.aread()
 
 
 @pytest.mark.asyncio
