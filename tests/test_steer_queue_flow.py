@@ -68,6 +68,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_record import RevisionSnapshotChangedError, SourceDisposition, TurnRecord
 from mindroom.turn_store import TurnStore
+from mindroom.turns.dispatch import TurnDispatcher
 from mindroom.turns.ingress import TurnIngress
 from mindroom.usage.storage import run_usage_snapshot
 from tests.bot_helpers import make_test_agent_bot
@@ -105,9 +106,9 @@ from tests.test_response_redaction_recovery import _redaction
 from tests.turn_dispatch_helpers import dispatch_test_turn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 
-    from mindroom.coalescing.batch import CoalescingKey
+    from mindroom.coalescing.batch import CoalescingKey, PreparedTurn
     from mindroom.event_journal.goals import Goal
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.context import AfterResponseContext
@@ -131,6 +132,7 @@ _STEER = "$steer"
 _STEER_TEXT = "Also print the date"
 _BRIDGE_REQUESTER = "@bridge_123:localhost"
 _RELAY_SENDER = "@mindroom_writer:localhost"
+_RESEARCH_ID = "@mindroom_research:localhost"
 _RELAY_EVENT = "$relay"
 _FIRST_BATCH = calls(tool_call("echo", "call-1", text="hi"), content="Looking. ")
 _THINKING = "Checking the result."
@@ -140,6 +142,10 @@ _CANNOT_WAIT = '{"decision": true}'
 _APPROVAL_WAIT = "Waiting for approval: `echo`"
 # What a resume that ends with no text of its own shows, so its approval finishes through its acknowledged FINAL.
 _APPROVAL_FALLBACK = "Tool approval continuation completed"
+
+
+def _first_batch_during(step: Callable[[], Awaitable[None]]) -> list[ScriptStep]:
+    return [*_FIRST_BATCH[:-1], Await(step), _FIRST_BATCH[-1]]
 
 
 class _Tools(Toolkit):
@@ -299,6 +305,14 @@ def _room(sender: str = _REQUESTER) -> nio.MatrixRoom:
     return room
 
 
+def _research_room(turn: _Turn, *, joined: bool = True) -> nio.MatrixRoom:
+    turn.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
+    persist_entity_accounts(turn.bot.config, turn.bot.runtime_paths)
+    room = _room(_RESEARCH_ID) if joined else _room()
+    room.members_synced = True
+    return room
+
+
 async def _admit(turn: _Turn, event_id: str = _STEER, *, sender: str = _REQUESTER) -> None:
     """Admit the message to the journal, as its ingress does."""
     await turn.bot.journal_principal().admit(
@@ -451,7 +465,7 @@ async def test_keyless_message_during_a_reply(
             assert queue.pending_mid_turn_snapshot() == ()
 
     model = turn.models["default"]
-    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    model.turns.extend([_first_batch_during(arrive), answer("Finished."), answer("Next.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await turn.runner.generate_response(_first_request())
         old_reply = await _reply(turn, _SOURCE)
@@ -546,7 +560,7 @@ async def test_duplicate_route_or_original_does_not_stop_its_own_reply(
         if ordering == "late-original":
             await route()
         else:
-            model.turns.insert(0, [*_FIRST_BATCH[:-1], Await(while_first_replies), _FIRST_BATCH[-1]])
+            model.turns.insert(0, _first_batch_during(while_first_replies))
             await turn.runner.generate_response(request)
         await drain_coalescing(turn.bot)
 
@@ -641,7 +655,7 @@ async def test_steer_requires_the_running_responder(
             )
 
     model = turn.models["default"]
-    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Done."), answer("Next.")])
+    model.turns.extend([_first_batch_during(arrive), answer("Done."), answer("Next.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await turn.runner.generate_response(_first_request())
         old_reply = await _reply(turn, _SOURCE)
@@ -682,7 +696,7 @@ async def test_bare_zip_uses_its_sent_mode(
         snapshots.append([(pending.mode, pending.text) for pending in queue.pending_message_snapshot()])
 
     model = turn.models["default"]
-    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    model.turns.extend([_first_batch_during(arrive), answer("Finished."), answer("Next.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await turn.runner.generate_response(_first_request())
         await drain_coalescing(turn.bot)
@@ -692,6 +706,17 @@ async def test_bare_zip_uses_its_sent_mode(
     assert not turn.models["judge"].requests
     assert len(model.requests) == (2 if mode in {None, MidTurnMode.STEER} else 3)
     await _assert_settled(turn, _STEER)
+
+
+def _approval_wait_reactions(turn: _Turn, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    reactions = AsyncMock()
+    monkeypatch.setattr(type(turn.runner.lifecycle_coordinator), "approval_holds", lambda *_args: ("$approval",))
+    monkeypatch.setattr(
+        type(unwrap_extracted_collaborator(turn.bot._delivery_gateway)),
+        "send_judgment_reaction",
+        reactions,
+    )
+    return reactions
 
 
 @pytest.mark.usefixtures("tools")
@@ -705,6 +730,7 @@ async def test_bare_zip_uses_its_sent_mode(
         ("transcript", "self", "during reply"),
         ("transcript", "inherited", "during reply"),
         ("transcript", "inherited", "after reply"),
+        ("transcript", "off-room", "during reply"),
     ],
 )
 async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR0915 - exercise both sides of the same readiness boundary
@@ -716,26 +742,25 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
 ) -> None:
     """One send is one message: its first part neither steers nor is answered before the last part gives the address."""
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": []}, judge=True)
-    turn.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
-    persist_entity_accounts(turn.bot.config, turn.bot.runtime_paths)
-    other = "@mindroom_research:localhost"
-    room = _room(other)
-    room.members_synced = True
-    turn.bot.client.rooms[_ROOM] = room
+    other = _RESEARCH_ID
+    turn.bot.client.rooms[_ROOM] = _research_room(turn, joined=recipient != "off-room")
     transcribed = first_kind == "transcript"
     turn.bot.config.voice.enabled = transcribed
     release_voice = asyncio.Event()
     premature_notices = []
     premature_reaction = False
-    reactions = AsyncMock()
-    monkeypatch.setattr(type(turn.runner.lifecycle_coordinator), "approval_holds", lambda *_args: ("$approval",))
-    monkeypatch.setattr(
-        type(unwrap_extracted_collaborator(turn.bot._delivery_gateway)),
-        "send_judgment_reaction",
-        reactions,
-    )
+    reactions = _approval_wait_reactions(turn, monkeypatch)
+    mention_sources = []
+    original_dispatch = TurnDispatcher.dispatch_turn
+
+    async def dispatch(dispatcher: TurnDispatcher, batch: PreparedTurn) -> bool:
+        if _STEER in batch.handled_turn.source_event_ids:
+            mention_sources.extend(batch.payload.mention_sources or ())
+        return await original_dispatch(dispatcher, batch)
+
+    monkeypatch.setattr(TurnDispatcher, "dispatch_turn", dispatch)
     if transcribed:
-        address = "@general" if recipient == "other" else "@research"
+        address = "@general" if recipient in {"other", "off-room"} else "@research"
 
         async def transcribe(*_args: object, **_kwargs: object) -> str:
             await release_voice.wait()
@@ -746,6 +771,10 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
     first_id = "$first-part"
     gate = turn.bot._coalescing_gate
 
+    async def wait_for_lane(event_id: str) -> None:
+        while gate.lanes.has_pending_source_event(event_id):  # noqa: ASYNC110 - wait for real lane handoff
+            await asyncio.sleep(0.001)
+
     async def send_last() -> None:
         last = {
             "msgtype": "m.text" if transcribed else "m.image",
@@ -754,8 +783,10 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
             MID_TURN_MODE_KEY: "steer",
             SUBMISSION_CONTENT_KEY: {"id": "multipart", "more": False},
         }
-        if recipient == "inherited":
+        if recipient in {"inherited", "off-room"}:
             last.pop("m.mentions")
+        if recipient == "off-room":
+            last["body"] = "@research Use the recording"
         if not transcribed:
             last["url"] = "mxc://localhost/photo"
         await _dispatch_room_message(turn, _STEER, 3, last, kind=EventKind.MESSAGE if transcribed else EventKind.MEDIA)
@@ -779,19 +810,17 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
                 await asyncio.sleep(0)  # Run any reaction published by premature ingress.
                 premature_reaction = reactions.called
                 release_voice.set()
-                while gate.lanes.has_pending_source_event(_STEER):  # noqa: ASYNC110
-                    await asyncio.sleep(0.001)
+                await wait_for_lane(_STEER)
             return
         # Wait for actual gate ownership, not just the voice callback's deferred journal handoff.
-        while gate.lanes.has_pending_source_event(first_id):  # noqa: ASYNC110 - wait for voice readiness and lane handoff
-            await asyncio.sleep(0.001)
+        await wait_for_lane(first_id)
         assert gate.has_pending_source_event(first_id)
         assert not turn.runner.lifecycle_coordinator._conversation_for(_target()).interrupting_snapshot()
         if last_arrives == "during reply":
             await send_last()
 
     model = turn.models["default"]
-    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    model.turns.extend([_first_batch_during(arrive), answer("Finished."), answer("Next.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await turn.runner.generate_response(_first_request())
         if last_arrives == "after reply":
@@ -801,8 +830,7 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
             assert gate.has_pending_source_event(first_id)
             await send_last()
             release_voice.set()
-            while gate.lanes.has_pending_source_event(_STEER):  # noqa: ASYNC110
-                await asyncio.sleep(0.001)
+            await wait_for_lane(_STEER)
         await drain_coalescing(turn.bot)
     assert not premature_notices
     assert not premature_reaction
@@ -810,14 +838,121 @@ async def test_marked_media_waits_for_its_final_part_address(  # noqa: C901, PLR
     steers = recipient == "self" and last_arrives == "during reply"
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
-    assert len(model.requests) == (2 if steers or recipient != "self" else 3)
+    # Off-room mentions keep ordinary reply eligibility but cannot stop the running reply.
+    assert len(model.requests) == (2 if steers or recipient in {"other", "inherited"} else 3)
     assert not turn.models["judge"].requests
+    if recipient == "off-room":
+        assert [source["body"] for source in mention_sources] == ["@research Use the recording"]
     for event_id in (first_id, _STEER):
         assert not await turn.bot.journal_principal().is_pending(event_id)
     if recipient == "self":
         record = await turn.bot._turn_store.get_turn_record(_STEER)
         assert record is not None
         assert record.source_event_ids == (first_id, _STEER)
+
+
+@pytest.mark.usefixtures("tools")
+async def test_editing_marked_opener_keeps_final_voice_judgment_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An edit to the first part updates the existing notice without replacing the final transcript with a filename."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_WAIT)]}, judge=True)
+    turn.bot.client.rooms[_ROOM] = _room()
+    turn.bot.config.voice.enabled = True
+    _serve_photo(turn)
+    monkeypatch.setattr("mindroom.voice.handler._handle_voice_message", AsyncMock(return_value="Use blue instead"))
+    snapshots = []
+
+    async def arrive() -> None:
+        opener = {"msgtype": "m.text", "body": "An update", SUBMISSION_CONTENT_KEY: {"id": "send", "more": True}}
+        await _dispatch_room_message(turn, "$opener", 2, opener)
+        voice = {
+            "msgtype": "m.audio",
+            "body": "recording.ogg",
+            "url": "mxc://localhost/audio",
+            MID_TURN_MODE_KEY: "auto",
+            SUBMISSION_CONTENT_KEY: {"id": "send", "more": False},
+        }
+        await _dispatch_room_message(turn, _STEER, 3, voice, kind=EventKind.MEDIA)
+        while turn.bot._coalescing_gate.lanes.has_pending_source_event(_STEER):  # noqa: ASYNC110
+            await asyncio.sleep(0.001)
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        snapshots.append([item.text for item in queue.pending_message_snapshot()])
+        changed = opener | {"body": "A corrected update", "m.mentions": {"user_ids": [_AGENT_ID]}}
+        await _dispatch_room_message(
+            turn,
+            "$edit-opener",
+            4,
+            changed | {"m.new_content": changed, "m.relates_to": {"rel_type": "m.replace", "event_id": "$opener"}},
+        )
+        snapshots.append([item.text for item in queue.pending_message_snapshot()])
+
+    turn.models["default"].turns.extend(
+        [_first_batch_during(arrive), answer("Finished."), answer("Next.")],
+    )
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+    assert snapshots == [["Use blue instead"], ["Use blue instead"]]
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("split", [None, "opener", "closer"])
+async def test_marked_goal_reserves_only_its_eligible_waiting_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    split: str | None,
+) -> None:
+    """A standalone goal honors its own address even when an edit splits it off from a send."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    turn.bot.client.rooms[_ROOM] = _room("@other:localhost")
+    marks = {"id": "multipart", "more": False}
+    closer = {"msgtype": "m.text", "body": "/goal status", MID_TURN_MODE_KEY: "queue", SUBMISSION_CONTENT_KEY: marks}
+    snapshots = []
+    reactions = _approval_wait_reactions(turn, monkeypatch)
+    goals = []
+    original_dispatch = TurnDispatcher.dispatch_turn
+
+    async def dispatch(dispatcher: TurnDispatcher, batch: PreparedTurn) -> bool:
+        if batch.command is not None or batch.handled_turn.disposition_for() is SourceDisposition.GOAL:
+            goals.append(batch.handled_turn.source_event_ids)
+        return await original_dispatch(dispatcher, batch)
+
+    monkeypatch.setattr(TurnDispatcher, "dispatch_turn", dispatch)
+
+    async def arrive() -> None:
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        opener_id = "$opener"
+        other = {"m.mentions": {"user_ids": ["@other:localhost"]}}
+        if split is not None:
+            opening = closer | {"body": "initial", SUBMISSION_CONTENT_KEY: marks | {"more": True}}
+            await _dispatch_room_message(turn, opener_id, 2, opening | (other if split == "opener" else {}))
+        await _dispatch_room_message(turn, _STEER, 3, closer if split is None else closer | {"body": "follow-up"})
+        snapshots.append([item.event_id for item in queue.pending_message_snapshot()])
+        if split is not None:
+            edited_id = opener_id if split == "opener" else _STEER
+            changed = closer | other | {"body": "/goal"}
+            await _dispatch_room_message(
+                turn,
+                "$goal-edit",
+                4,
+                changed | {"m.new_content": changed, "m.relates_to": {"rel_type": "m.replace", "event_id": edited_id}},
+            )
+            snapshots.append([item.event_id for item in queue.pending_message_snapshot()])
+
+    turn.models["default"].turns.extend(
+        [_first_batch_during(arrive), answer("Finished."), answer("Next.")],
+    )
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+    expected = {None: [[_STEER]], "closer": [[_STEER], []], "opener": [[], [_STEER]]}
+    assert snapshots == expected[split]
+    assert [call.kwargs["event_id"] for call in reactions.await_args_list] == [_STEER]
+    assert goals == [("$opener" if split == "opener" else _STEER,)]
+    await _assert_settled(turn, _STEER)
 
 
 @pytest.mark.usefixtures("tools")
@@ -838,12 +973,7 @@ async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
         # The receipt times differ, so the bound has passed by the close; the reply still holds both events.
         monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.0)
     with_other = transcribed or text_position == "between-other"
-    room = _room(other if with_other else _REQUESTER)
-    if with_other:
-        turn.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
-        persist_entity_accounts(turn.bot.config, turn.bot.runtime_paths)
-        room.members_synced = True
-    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.client.rooms[_ROOM] = _research_room(turn) if with_other else _room()
     turn.bot.config.voice.enabled = transcribed
     if transcribed:
         monkeypatch.setattr("mindroom.voice.handler._handle_voice_message", AsyncMock(return_value="@research listen"))
@@ -872,7 +1002,7 @@ async def test_queued_media_send_batches_with_compatible_text_in_receipt_order(
                 await _dispatch_room_message(turn, event_id, timestamp, content)
 
     model = turn.models["default"]
-    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    model.turns.extend([_first_batch_during(arrive), answer("Finished."), answer("Next.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await turn.runner.generate_response(_first_request())
         await drain_coalescing(turn.bot)
@@ -944,7 +1074,7 @@ async def test_missing_submission_close_preserves_waiting_turns(
             )
 
     model = turn.models["default"]
-    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    model.turns.extend([_first_batch_during(arrive), answer("Finished."), answer("Next.")])
     if not upload_first:
         model.turns.append(answer("Looked."))
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
@@ -1075,7 +1205,7 @@ async def test_legacy_caption_uses_the_same_upload_for_attention_and_batching(
                 )
 
     model = turn.models["default"]
-    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    model.turns.extend([_first_batch_during(arrive), answer("Finished."), answer("Next.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await turn.runner.generate_response(_first_request())
         await drain_coalescing(turn.bot)
@@ -1411,11 +1541,7 @@ async def test_untranscribed_audio_keeps_steer_when_the_steward_relays_it(
         assert original.text is None
         await _dispatch_room_message(router, "$audio", 2, audio, kind=EventKind.MEDIA)
         await drain_coalescing(router.bot)
-        [content] = [
-            call.kwargs["content"]
-            for call in router.bot.client.room_send.await_args_list
-            if call.kwargs["message_type"] == ROUTE_EVENT_TYPE
-        ]
+        [content] = _published_routes(router)
         sent_modes.append(content[MID_TURN_MODE_KEY])
         dispatch = turn.bot._journal_dispatcher
         await admit_dispatch_event(
@@ -1429,7 +1555,7 @@ async def test_untranscribed_audio_keeps_steer_when_the_steward_relays_it(
 
     model = turn.models["default"]
     model.turns.extend(
-        [[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Audio follow-up.")],
+        [_first_batch_during(arrive), answer("Finished."), answer("Audio follow-up.")],
     )
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await turn.runner.generate_response(_first_request())
@@ -1591,9 +1717,7 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
     running = asyncio.Event()
     model.turns.extend(
         [
-            [Await(arrive_before_output), *_FIRST_BATCH]
-            if case == "probe"
-            else [*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]],
+            [Await(arrive_before_output), *_FIRST_BATCH] if case == "probe" else _first_batch_during(arrive),
             _streams_then_blocks("Partial steer answer", running) if case == "restart" else answer("General answers."),
         ],
     )
@@ -1815,9 +1939,7 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
     follow_up = text | {"body": "1." if edited else "1" if numbered else _STEER_TEXT}
     if caption:
         follow_up |= {"msgtype": "m.image", "filename": "photo.png", "url": "mxc://localhost/photo"}
-        general.bot.client.download = AsyncMock(
-            return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
-        )
+        _serve_photo(general)
     if explicit_steer:
         follow_up[MID_TURN_MODE_KEY] = "steer"
 
@@ -1860,7 +1982,7 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
     general_model, writer_model = general.models["default"], general.models["writer-model"]
     first_model = writer_model if dm else general_model
     first_model.turns.append(
-        [*_FIRST_BATCH[:-1], Await(deliver), _FIRST_BATCH[-1]] if after_output else [Await(arrive_before_output)],
+        _first_batch_during(deliver) if after_output else [Await(arrive_before_output)],
     )
     if writer_judges:
         action = "respond" if case == "adaptive-writer-joins" else "stay_silent"

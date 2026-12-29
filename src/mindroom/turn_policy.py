@@ -42,6 +42,7 @@ from mindroom.teams.formation import (
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import (
     AgentResponseDecision,
+    RoomMentionAnalysis,
     analyze_message_mentions,
     decide_agent_response,
     explicit_team_request_members,
@@ -899,6 +900,8 @@ class TurnPolicy:
         envelope: MessageEnvelope,
         *,
         steering: bool = False,
+        analysis: RoomMentionAnalysis | None = None,
+        include_unjoined: bool = False,
     ) -> bool:
         """Return whether this agent is sure not to answer this arriving message, before any thread is read.
 
@@ -909,13 +912,17 @@ class TurnPolicy:
         """
         if not self.can_reply_to_sender_in_room(envelope.requester_id, target.room_id):
             return True
-        analysis = analyze_message_mentions(
-            source,
-            self.deps.matrix_id,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-            room=room,
-            trust_skip_mentions=envelope.origin.sender_entity_name is not None,
+        analysis = (
+            analysis
+            if analysis is not None
+            else analyze_message_mentions(
+                source,
+                self.deps.matrix_id,
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                room=room,
+                trust_skip_mentions=envelope.origin.sender_entity_name is not None,
+            )
         )
         if (
             not steering
@@ -932,7 +939,7 @@ class TurnPolicy:
         )
         if explicit_members is not None:
             return not self._surfaces_requested_team(room, envelope, explicit_members)
-        mentions_agent = analysis.raw_mentioned_agents if steering else analysis.mentioned_agents
+        mentions_agent = analysis.raw_mentioned_agents if steering or include_unjoined else analysis.mentioned_agents
         return not analysis.am_i_mentioned and bool(mentions_agent or analysis.has_non_agent_mentions)
 
     def _surfaces_requested_team(

@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
     from mindroom.model_selection import ThreadModelChoice
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
+    from mindroom.thread_utils import RoomMentionAnalysis
     from mindroom.turn_store import TurnClaim
     from mindroom.turns.facts import IngressFacts, RunIdentity
     from mindroom.turns.interactive_selection import InteractiveSelectionDispatch
@@ -127,6 +128,7 @@ class PendingEvent:
     event: PreparedIngress
     room: nio.MatrixRoom
     facts: IngressFacts
+    mention_analysis: RoomMentionAnalysis | None = None
     enqueue_time: float = field(default_factory=time.time)
     text_debounce_seconds: float = 0.0
     claim: TurnClaim | None = None
@@ -354,13 +356,9 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         )
         for pending_event in pending_events
     ]
-    shadowed_mentions = {
-        id(part)
+    address_ids = {
+        id(submission_address(group))
         for group in submission_groups(pending_events, pending_event=lambda pending: pending)
-        if len(group) > 1
-        for address in (submission_address(group),)
-        for part in group
-        if part is not address
     }
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
@@ -375,7 +373,7 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         mention_sources=tuple(
             content
             for pending, metadata in zip(pending_events, event_metadata, strict=True)
-            if id(pending) not in shadowed_mentions
+            if id(pending) in address_ids
             for content in metadata.mention_sources or ()
         ),
     )

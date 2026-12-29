@@ -67,7 +67,7 @@ from tests.support.turn_inputs import (
 from tests.turn_dispatch_helpers import nothing_else_queued
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
 
 async def _wait_for(condition: Callable[[], bool], *, deadline_seconds: float = 0.5) -> None:
@@ -218,7 +218,11 @@ def _voice_pending(
     )
 
 
-def _recording_gate(debounce_seconds: float) -> tuple[CoalescingGate, list[PreparedTurn]]:
+def _recording_gate(
+    debounce_seconds: float,
+    *,
+    wait_for_thread_response_idle: Callable[[str, str | None], Awaitable[None]] | None = None,
+) -> tuple[CoalescingGate, list[PreparedTurn]]:
     """Return a gate that records every dispatched turn."""
     batches: list[PreparedTurn] = []
 
@@ -229,6 +233,7 @@ def _recording_gate(debounce_seconds: float) -> tuple[CoalescingGate, list[Prepa
         dispatch_turn=dispatch_batch,
         debounce_seconds=lambda: debounce_seconds,
         is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_for_thread_response_idle,
     )
     return gate, batches
 
@@ -1080,6 +1085,42 @@ async def test_thread_caption_promotes_only_the_upload_burst_it_started() -> Non
         ("$earlier:localhost", "$earlier-extra:localhost"),
         ("$immediate:localhost",),
         ("$third:localhost", "$fourth:localhost"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room_send", ["closed", "open", "legacy-caption"])
+async def test_thread_caption_cannot_move_a_distinct_room_send(room_send: str) -> None:
+    """A thread cannot steal another marked send or the unmarked upload with its own room caption."""
+    gate, batches = _recording_gate(60.0)
+    owner = RequesterCoalescingOwner("@user:localhost")
+    room_key = CoalescingKey("!room:localhost", None, owner)
+    marked, legacy = "$marked:localhost", "$legacy:localhost"
+    root = marked if room_send == "legacy-caption" else legacy
+    thread_key = CoalescingKey(room_key.room_id, root, owner)
+    await _admit_ready(
+        gate,
+        room_key,
+        _image_pending(marked, 1_000_000, submission=_final() if room_send == "closed" else _open()),
+    )
+    await _admit_ready(gate, room_key, _image_pending(legacy, 1_000_010))
+    if room_send == "legacy-caption":
+        await _admit_ready(gate, room_key, _pending(_text_event("$room-caption:localhost", "room caption", 1_000_020)))
+    await _admit_ready(
+        gate,
+        thread_key,
+        _pending(
+            _text_event(
+                "$thread-caption:localhost",
+                "thread caption",
+                1_000_030,
+                submission=_final() if root == marked else None,
+            ),
+        ),
+    )
+    await gate.drain_all()
+    assert [batch.handled_turn.source_event_ids for batch in batches if batch.coalescing_key == thread_key] == [
+        (root, "$thread-caption:localhost"),
     ]
 
 
@@ -2666,7 +2707,7 @@ async def test_active_follow_up_backlog_ignores_debounce_gaps_after_idle() -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["caption", "bound", "in-flight-voice"])
+@pytest.mark.parametrize("ending", ["caption", "bound", "in-flight-voice", "barrier"])
 async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -2674,14 +2715,13 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
 ) -> None:
     """Bob cannot split Alice's send or extend its hold; a voice received in time can finish preparing."""
     monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.1)
-    gate, batches = _recording_gate(0.0)
     idle = asyncio.Event()
     idle.set()
 
     async def wait_for_idle(_room: str, _thread: str | None) -> None:
         await idle.wait()
 
-    gate._wait_for_thread_response_idle = wait_for_idle
+    gate, batches = _recording_gate(0.0, wait_for_thread_response_idle=wait_for_idle)
     key = active_follow_up_coalescing_key("!room:localhost", "$thread:localhost")
     alice_key = requester_coalescing_key(key.room_id, key.thread_id, "@user:localhost")
     upload, caption, bob = "$upload:localhost", "$caption:localhost", "$bob:localhost"
@@ -2703,7 +2743,7 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
                 active_follow_up=True,
             ),
         )
-        if ending == "in-flight-voice":
+        if ending in {"in-flight-voice", "barrier"}:
             lane = ReceiptLaneKey(key.room_id, "@user:localhost")
             slot = gate.enter_lane(lane, submission_id="upload-1")
             voice = _voice_pending(caption, "look", 1_000_020, submission=_final())
@@ -2713,8 +2753,10 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
                 source_event_id=caption,
                 ready_task=asyncio.create_task(_ready_after(release, voice)),
             )
+        if ending == "barrier":
+            await _admit_ready(gate, key, _pending(_text_event("$goal:localhost", "/goal status", 1_000_030)))
         try:
-            await asyncio.sleep(0.15 if ending == "in-flight-voice" else 0.03)
+            await asyncio.sleep(0.15 if ending in {"in-flight-voice", "barrier"} else 0.03)
             assert batches == []
             if ending == "caption":
                 await _admit_ready(
@@ -2734,11 +2776,12 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
         finally:
             release.set()
             idle.set()
-        await _wait_for(lambda: len(batches) >= 2)
+        await _wait_for(lambda: len(batches) >= (3 if ending == "barrier" else 2))
 
     expected = (upload,) if ending == "bound" else (upload, caption)
     assert [
-        (batch.handled_turn.source_event_ids, batch.facts.run_requester_id, batch.active_follow_up) for batch in batches
+        (batch.handled_turn.source_event_ids, batch.facts.run_requester_id, batch.active_follow_up)
+        for batch in batches[:2]
     ] == [
         (expected, "@user:localhost", True),
         ((bob, next_bob) if ending == "caption" else (bob,), "@bob:localhost", True),
@@ -2746,6 +2789,43 @@ async def test_active_follow_up_backlog_holds_an_open_submission_after_idle(
     timeouts = [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]
     assert len(timeouts) == (1 if ending == "bound" else 0)
     await gate.drain_all()
+
+
+@pytest.mark.asyncio
+async def test_open_submission_tail_arriving_during_post_timeout_idle_wait_gets_its_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After an idle wait, the original timeout may not expire a newly arrived part of the same send."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.3)
+    waiting, idle = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def wait_for_idle(_room: str, _thread: str | None) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            waiting.set()
+            await idle.wait()
+
+    gate, batches = _recording_gate(0.0, wait_for_thread_response_idle=wait_for_idle)
+    key = active_follow_up_coalescing_key("!room:localhost", "$thread:localhost")
+    first, extra, close = "$first:localhost", "$extra:localhost", "$close:localhost"
+    await _admit_ready(
+        gate,
+        key,
+        _image_pending(first, 1_000_000, submission=_open()),
+        receipt_time=time.monotonic() - 1,
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        await _admit_ready(gate, key, _image_pending(extra, 1_000_010, submission=_open()))
+    finally:
+        idle.set()
+    await asyncio.sleep(0.03)
+    assert not batches
+    await _admit_ready(gate, key, _pending(_text_event(close, "Describe them", 1_000_020, submission=_final())))
+    await gate.drain_all()
+    assert [batch.handled_turn.source_event_ids for batch in batches] == [(first, extra, close)]
 
 
 @pytest.mark.asyncio

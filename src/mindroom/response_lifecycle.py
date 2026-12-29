@@ -458,9 +458,11 @@ class _Conversation:
         """Give a waiting message its edited text and mentions, keeping its place and the progress it arrived to."""
         if (entry := self._waiting_entries.get(source_event_id)) is None:
             return
+        if text != entry.message.text:
+            # A verdict covered the text the judge read, not the edit; the mode chosen for the message still stands.
+            entry.stopped_reply = False
         entry.message = replace(entry.message, text=text, mentions_nobody=mentions_nobody)
-        # A verdict covered the text the judge read, not the edit; the mode chosen for the message still stands.
-        entry.stopped_reply = entry.hidden = False
+        entry.hidden = False
         if entry.signaling:
             self._remember_requester_message(entry)
             self._notify_changed()
@@ -588,12 +590,18 @@ class QueuedHumanNoticeReservation:
             return self._closed_stop
         return (entry := self._entry) is not None and entry.has_stopped_reply
 
-    def update(self, response_envelope: MessageEnvelope, *, mentions_nobody: bool) -> None:
+    def update(
+        self,
+        response_envelope: MessageEnvelope,
+        *,
+        mentions_nobody: bool,
+        transcript: str | None = None,
+    ) -> None:
         """Update the waiting entry and show its badge again without re-arming a held notice."""
         if self._closed_stop is None:
             self._state.update_waiting_human_message(
                 self._source_event_id,
-                text=message_text_for_judgment(response_envelope),
+                text=message_text_for_judgment(response_envelope, transcript=transcript),
                 mentions_nobody=mentions_nobody,
             )
 
@@ -611,10 +619,12 @@ class QueuedHumanNoticeReservation:
             self._state._notify_changed()
 
     def hide_for_other_agent(self) -> None:
-        """Hide a held follow-up's badge after an edit addresses another agent."""
-        if (entry := self._entry) is not None:
+        """Hide an edited follow-up without discarding its stop or re-arming a held notice."""
+        if (entry := self._entry) is not None and not entry.hidden:
             entry.hidden = True
             entry.admitted_for_active_requester = False
+            if entry.signaling:
+                self._state._notify_changed()
 
     def release(self) -> None:
         """Close the waiting entry whether or not it is still signaling; idempotent."""
@@ -889,7 +899,7 @@ class ResponseLifecycleCoordinator:
             return None
         if not conversation.add_waiting_human_message(
             response_envelope.source_event_id,
-            text=transcript if transcript is not None else message_text_for_judgment(response_envelope),
+            text=message_text_for_judgment(response_envelope, transcript=transcript),
             requester_id=response_envelope.requester_id,
             mentions_nobody=mentions_nobody,
             mode=mode,

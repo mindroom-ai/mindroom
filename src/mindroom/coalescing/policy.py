@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.commands.parsing import command_input, parse_goal_text
 from mindroom.constants import SUBMISSION_CONTENT_KEY
-from mindroom.dispatch_handoff import DispatchEvent, is_media_dispatch_event
 from mindroom.dispatch_source import (
     IMAGE_SOURCE_KIND,
     MEDIA_SOURCE_KIND,
@@ -18,7 +17,7 @@ from mindroom.dispatch_source import (
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
 
     from mindroom.turns.facts import RunIdentity
 
@@ -27,15 +26,15 @@ if TYPE_CHECKING:
 __all__ = [
     "QueueKind",
     "SubmissionMarker",
+    "pending_event_allows_room_scope_batching",
     "pending_event_is_text",
     "pending_events_sent_together",
     "queue_kind",
-    "source_or_event_allows_room_scope_batching",
     "submission_address",
     "submission_groups",
-    "submission_is_open",
     "submission_marker",
     "submission_marker_from_source",
+    "submission_part_addressing",
 ]
 
 
@@ -86,12 +85,6 @@ def submission_marker_from_source(source: Mapping[str, Any]) -> SubmissionMarker
     return SubmissionMarker(submission_id, more)
 
 
-def submission_is_open(source: Mapping[str, Any]) -> bool:
-    """Return whether this event says its composer submission sends more parts."""
-    marker = submission_marker_from_source(source)
-    return marker is not None and marker.more
-
-
 def submission_marker(pending_event: PendingEvent) -> SubmissionMarker | None:
     """Return the composer submission marker one event carries, or None for an unmarked or malformed one."""
     return submission_marker_from_source(pending_event.event.source)
@@ -126,9 +119,18 @@ def submission_groups[T](
     return groups
 
 
-def submission_address(group: list[PendingEvent]) -> PendingEvent:
-    """Read a send's address from its latest explicit mention, or its last part when none mentions anyone."""
-    return next((part for part in reversed(group) if part.event.for_another_participant is not None), group[-1])
+def submission_part_addressing(pending: PendingEvent) -> bool | None:
+    """Marked parts keep an explicit off-room address even when it is not an ordinary room mention."""
+    if (addressing := pending.event.for_another_participant) is not None:
+        return addressing
+    if pending.mention_analysis is not None and pending.mention_analysis.raw_mentioned_agents:
+        return True
+    return None
+
+
+def submission_address(parts: Sequence[PendingEvent]) -> PendingEvent:
+    """Use the latest addressed part, or the last part when none mentions anyone."""
+    return next((part for part in reversed(parts) if submission_part_addressing(part) is not None), parts[-1])
 
 
 def pending_events_sent_together(earlier: PendingEvent, later: PendingEvent, *, window_seconds: float) -> bool:
@@ -153,12 +155,9 @@ def pending_events_sent_together(earlier: PendingEvent, later: PendingEvent, *, 
     )
 
 
-def source_or_event_allows_room_scope_batching(
-    source_kind: str | None,
-    event: DispatchEvent | None = None,
-) -> bool:
-    """Return whether a source kind or resolved event can batch at room scope."""
-    return source_kind in _ROOM_SCOPE_BATCHING_SOURCE_KINDS or (event is not None and is_media_dispatch_event(event))
+def pending_event_allows_room_scope_batching(pending: PendingEvent) -> bool:
+    """Return whether a resolved event can batch at room scope."""
+    return pending.facts.source_kind in _ROOM_SCOPE_BATCHING_SOURCE_KINDS or pending.event.raw_event is not None
 
 
 def queue_kind(pending_event: PendingEvent) -> QueueKind:

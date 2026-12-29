@@ -90,6 +90,7 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy, TurnPolicyDeps
+from mindroom.turns.queued_notice import message_addressing
 from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import _hook_plugin, dispatch_reaction_durably, make_test_agent_bot, unique_room_send_responses
 from tests.contacts.test_tools import _setup as setup_without_contacts
@@ -697,7 +698,7 @@ async def test_contact_counterparty_cannot_split_a_batch_by_naming_the_owners_pr
             )
             facts = bot._ingress_validator.classify(event, room_id=room.room_id)
             assert facts.run_requester_id == CO_OWNER
-            actual = bot._turn_ingress._mentions_another_participant(room, event.source, facts)
+            actual = message_addressing(bot._turn_ingress.deps, room, event.source, facts)[1]
             assert actual is addressing
             assert not await bot._turn_dispatcher._for_another_participant(room, event.event_id, event.source, facts)
             pending = make_pending_event(

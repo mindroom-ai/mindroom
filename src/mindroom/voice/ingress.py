@@ -4,22 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
 from mindroom.ai_policy import AIPolicyError
-from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
+from mindroom.coalescing.batch import requester_coalescing_key
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.constants import VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.thread_utils import mentions_another_participant
-from mindroom.turns.queued_notice import prepare_waiting_notice
+from mindroom.turns.queued_notice import pending_ingress_event, prepare_waiting_notice
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -152,25 +150,8 @@ class VoiceIngress:
                     coalescing_thread_id=coalescing_thread_id,
                     dispatch_timing=dispatch_timing,
                 )
-                pending = PendingEvent(
-                    event=replace(
-                        normalized_event,
-                        turn_dispatch_recovery=turn_dispatch_recovery_active(),
-                        for_another_participant=mentions_another_participant(
-                            normalized_event.source,
-                            self.deps.matrix_id,
-                            self.deps.runtime.config,
-                            self.deps.runtime_paths,
-                            room=room,
-                            requester_user_id=facts.run_requester_id,
-                            membership_index=self.deps.runtime.agent_reply_memberships,
-                            trust_skip_mentions=facts.sender_is_managed,
-                        ),
-                    ),
-                    room=room,
-                    facts=facts,
-                )
-                eligible = prepare_waiting_notice(self.deps, pending, voice_target)
+                pending = pending_ingress_event(self.deps, room, normalized_event, facts)
+                eligible = prepare_waiting_notice(self.deps, pending, voice_target, check_handoff=lease is not None)
                 queued_notice_reservation = pending.notice
                 if lease is not None and eligible:
                     lease.release_delay_seconds = _VOICE_HANDOFF_GRACE_SECONDS

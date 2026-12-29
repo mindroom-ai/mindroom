@@ -114,8 +114,10 @@ def _is_whole_text(text: str | None) -> TypeGuard[str]:
     return _is_plain_text(text) and len(text) <= MAX_REQUEST_BYTES and is_unredacted(text)
 
 
-def message_text_for_judgment(envelope: MessageEnvelope) -> str | None:
-    """Only complete ordinary text is eligible for the external queued-message judge."""
+def message_text_for_judgment(envelope: MessageEnvelope, *, transcript: str | None = None) -> str | None:
+    """Give the external queued-message judge ordinary text or an explicitly prepared transcript."""
+    if transcript is not None:
+        return transcript
     if envelope.source_kind != MESSAGE_SOURCE_KIND or envelope.attachment_ids:
         return None
     return envelope.body

@@ -20,7 +20,6 @@ from mindroom.matrix.media import (
     is_audio_message_event,
     is_file_message_event,
     is_image_message_event,
-    is_matrix_media_dispatch_event,
     is_video_message_event,
 )
 from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
@@ -32,7 +31,6 @@ __all__ = [
     "MediaDispatchEvent",
     "PreparedIngress",
     "dispatch_prompt_for_event",
-    "is_media_dispatch_event",
     "payload_metadata_from_source",
     "prepare_media_ingress",
     "room_level_context_event",
@@ -95,13 +93,6 @@ class DispatchPayloadMetadata:
     voice_transcript: bool | None = None
     # Visible content of each contributing event, preserving that event's mention semantics.
     mention_sources: tuple[dict[str, object], ...] | None = None
-
-
-def is_media_dispatch_event(event: DispatchEvent) -> bool:
-    """Return whether one dispatch event is image, file, or video media, direct or wrapped."""
-    if isinstance(event, PreparedIngress):
-        return event.raw_event is not None
-    return is_matrix_media_dispatch_event(event)
 
 
 def dispatch_prompt_for_event(event: DispatchEvent) -> str:

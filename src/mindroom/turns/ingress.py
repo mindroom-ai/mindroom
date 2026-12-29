@@ -63,7 +63,6 @@ from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KE
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (
     analyze_message_mentions,
-    mentions_another_participant,
 )
 from mindroom.timing import (
     attach_dispatch_pipeline_timing,
@@ -74,7 +73,12 @@ from mindroom.timing import (
 )
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 from mindroom.turns.facts import command_for, is_voice_echo
-from mindroom.turns.queued_notice import prepare_waiting_notice, refresh_waiting_notice
+from mindroom.turns.queued_notice import (
+    message_addressing,
+    pending_ingress_event,
+    prepare_waiting_notice,
+    refresh_waiting_notice,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -88,9 +92,9 @@ if TYPE_CHECKING:
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.event_journal.store import PrincipalStore
-    from mindroom.hooks.context import MessageEnvelope
     from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.identity import MatrixID
+    from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_policy import TurnPolicy
     from mindroom.turn_store import TurnStore
@@ -227,36 +231,17 @@ class TurnIngress:
         async with self.deps.runtime.admission_fence():
             return await self.deps.ingress.precheck_event(room, event, facts, is_edit=is_edit)
 
-    def _mentions_another_participant(
-        self,
-        room: nio.MatrixRoom,
-        source: dict[str, Any],
-        facts: IngressFacts,
-    ) -> bool | None:
-        """Return whom a message mentions: ``None`` nobody, ``False`` this agent, ``True`` only other agents or people."""
-        return mentions_another_participant(
-            source,
-            self.deps.matrix_id,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-            room=room,
-            requester_user_id=facts.run_requester_id,
-            membership_index=self.deps.runtime.agent_reply_memberships,
-            trust_skip_mentions=facts.sender_is_managed,
-        )
-
     async def _enqueue_prepared_ingress(
         self,
         room: nio.MatrixRoom,
         event: PreparedIngress,
         *,
         facts: IngressFacts,
-        envelope: MessageEnvelope,
+        target: MessageTarget,
         coalescing_thread_id: str | None,
         ticket: IngressTicket,
     ) -> None:
         """Queue one prepared text or media event; the gate decides busy-conversation routing."""
-        target = envelope.target
         conversations = self.deps.response_runner.lifecycle_coordinator
         if (
             ticket.claim is not None
@@ -365,7 +350,7 @@ class TurnIngress:
             room,
             prepared_event,
             facts=facts,
-            envelope=envelope,
+            target=target,
             coalescing_thread_id=coalescing_thread_id,
             ticket=ticket,
         )
@@ -440,17 +425,19 @@ class TurnIngress:
         )
         if body is None or content is None:
             return False
+        analysis, addressing = message_addressing(self.deps, room, {"content": content}, facts)
         edited = self.deps.coalescing_gate.apply_pending_edit(
             room_id=room.room_id,
             source_event_id=original_event_id,
             sender=event.sender,
             body=body,
             new_content={**content, ROUTE_REVISION_KEY: [event.server_timestamp, event.event_id]},
-            for_another_participant=self._mentions_another_participant(room, {"content": content}, facts),
+            for_another_participant=addressing,
         )
         if edited is None:
             return False
-        key, pending_event = edited
+        key, pending_event, previous_addresses = edited
+        pending_event.mention_analysis = analysis
         edited_facts = self.deps.ingress.classify(pending_event.event, room_id=room.room_id)
         # Keep admission-time provenance; only the command's mention facts follow the edited content.
         pending_event.facts = replace(
@@ -459,7 +446,7 @@ class TurnIngress:
             aimed_at_owner=edited_facts.aimed_at_owner,
         )
         self._renew_queued_notice(room, key, pending_event)
-        self.deps.coalescing_gate.refresh_queued_notices(key, original_event_id)
+        self.deps.coalescing_gate.refresh_queued_notices(key, original_event_id, previous_addresses=previous_addresses)
         # The edit settles here, so after a crash only the message replays: the journal keeps it as edited.
         await self.deps.interactive_questions.revise_pending(original_event_id, pending_event.event.source["content"])
         return True
@@ -659,15 +646,7 @@ class TurnIngress:
         return selected.debounce_seconds if selected is not None else 0.0
 
     def _pending_event(self, room: nio.MatrixRoom, event: PreparedIngress, facts: IngressFacts) -> PendingEvent:
-        return PendingEvent(
-            event=replace(
-                event,
-                turn_dispatch_recovery=turn_dispatch_recovery_active(),
-                for_another_participant=self._mentions_another_participant(room, event.source, facts),
-            ),
-            room=room,
-            facts=facts,
-        )
+        return pending_ingress_event(self.deps, room, event, facts)
 
     async def _enqueue_for_dispatch(
         self,
@@ -947,7 +926,7 @@ class TurnIngress:
                         room,
                         prepare_media_ingress(event),
                         facts=facts,
-                        envelope=self.deps.resolver.build_envelope(event=event, facts=facts, target=target),
+                        target=target,
                         coalescing_thread_id=coalescing_thread_id,
                         ticket=ticket,
                     )

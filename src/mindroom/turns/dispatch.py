@@ -89,7 +89,7 @@ from mindroom.thread_summary.schedule import (
     should_queue_thread_summary,
     thread_summary_message_count_hint,
 )
-from mindroom.thread_utils import get_agents_in_thread, mentions_another_participant
+from mindroom.thread_utils import get_agents_in_thread, message_mention_addressing
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.timing import (
     DispatchPipelineTiming,
@@ -115,7 +115,7 @@ if TYPE_CHECKING:
     import structlog
 
     from mindroom.bot_runtime_view import BotRuntimeView
-    from mindroom.coalescing.batch import PendingEvent, PreparedTurn
+    from mindroom.coalescing.batch import PreparedTurn
     from mindroom.command_turn_executor import CommandTurnExecutor
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
     from mindroom.delivery_gateway import DeliveryGateway
@@ -493,7 +493,7 @@ class TurnDispatchDeps:
     retry_dispatch_sources: Callable[[str, tuple[str, ...]], None]
     selections: InteractiveSelections
     visible_voice_echo: VisibleVoiceEchoLifecycle
-    queued_submission_address: Callable[[str, str], PendingEvent | None] = lambda _room, _source: None
+    queued_submission_for_another: Callable[[str, str], bool | None]
 
 
 @dataclass
@@ -1206,11 +1206,11 @@ class TurnDispatcher:
         if marker is not None:
             if marker.more:
                 return True  # An open part is not the newer send, even when it mentions this agent.
-            if (address := self.deps.queued_submission_address(room.room_id, event_id)) is not None:
-                return bool(address.event.for_another_participant)
+            if (other := self.deps.queued_submission_for_another(room.room_id, event_id)) is not None:
+                return other
         voice = await self.deps.turn_store.prepared_voice_for_source(event_id)
         content = voice.to_content() if voice is not None else source.get("content")
-        mentions = mentions_another_participant(
+        _, mentions = message_mention_addressing(
             {**source, "content": content},
             self.deps.matrix_id,
             self.deps.runtime.config,

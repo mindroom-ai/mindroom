@@ -2742,7 +2742,6 @@ async def test_active_follow_up_reservation_cancelled_when_enqueue_is_cancelled(
     room = MagicMock(spec=nio.MatrixRoom)
     room.room_id = "!room:localhost"
     target = MessageTarget.resolve(room.room_id, "$thread", "$cancelled")
-    envelope = _envelope(source_kind=MESSAGE_SOURCE_KIND, source_event_id="$cancelled", target=target)
     event = _prepared_text_event(event_id="$cancelled")
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     lifecycle = coordinator.lifecycle_coordinator
@@ -2765,7 +2764,7 @@ async def test_active_follow_up_reservation_cancelled_when_enqueue_is_cancelled(
                     room,
                     event,
                     facts=make_ingress_facts(event.sender),
-                    envelope=envelope,
+                    target=target,
                     coalescing_thread_id="$thread",
                     ticket=ticket,
                 )

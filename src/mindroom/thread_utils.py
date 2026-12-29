@@ -56,9 +56,9 @@ __all__ = [
     "has_multiple_non_agent_users_in_thread",
     "history_mentioned_user_ids",
     "local_thread_history",
-    "mentions_another_participant",
     "mentions_owner_alone",
     "merge_mention_analyses",
+    "message_mention_addressing",
     "thread_participation_messages",
     "thread_requires_explicit_agent_targeting",
     "unjoined_mentions_in_sources",
@@ -314,7 +314,7 @@ def explicit_team_request_members(
     return members if len(members) >= 2 else None
 
 
-def mentions_another_participant(
+def message_mention_addressing(
     event_source: dict,
     agent_id: MatrixID,
     config: Config,
@@ -324,8 +324,8 @@ def mentions_another_participant(
     requester_user_id: str | None = None,
     membership_index: AgentReplyMembershipIndex | None = None,
     trust_skip_mentions: bool = False,
-) -> bool | None:
-    """Return ``False`` for self, ``True`` for other participants or a visible team request, else ``None``."""
+) -> tuple[RoomMentionAnalysis, bool | None]:
+    """Read raw mentions and the room-relative address used for ordinary messages."""
     analysis = analyze_message_mentions(
         event_source,
         agent_id,
@@ -335,9 +335,9 @@ def mentions_another_participant(
         trust_skip_mentions=trust_skip_mentions,
     )
     if analysis.am_i_mentioned:
-        return False
+        return analysis, False
     if analysis.mentioned_agents or analysis.has_non_agent_mentions:
-        return True
+        return analysis, True
     if (
         requester_user_id is not None
         and membership_index is not None
@@ -353,8 +353,8 @@ def mentions_another_participant(
         )
         is not None
     ):
-        return True
-    return None
+        return analysis, True
+    return analysis, None
 
 
 def local_thread_history(

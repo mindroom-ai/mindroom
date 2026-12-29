@@ -170,7 +170,7 @@ from mindroom.turns.interactive_selection import (
     InteractiveSelections,
     InteractiveSelectionsDeps,
 )
-from mindroom.turns.queued_notice import _mark_waiting_for_approval
+from mindroom.turns.queued_notice import _mark_waiting_for_approval, message_addressing
 from mindroom.visible_response_reconciliation import VisibleResponseReconciler, VisibleResponseReconcilerDeps
 from mindroom.voice import handler as voice_handler
 from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
@@ -927,6 +927,7 @@ def _build_harness(
     )
     dispatcher = TurnDispatcher(
         TurnDispatchDeps(
+            queued_submission_for_another=lambda _room, _source: None,
             runtime=runtime,
             logger=logger,
             runtime_paths=runtime_paths,
@@ -3544,7 +3545,7 @@ def test_a_message_no_human_sent_never_looks_up_the_approvals_holding_its_conver
     conversations = MagicMock()
     support = SimpleNamespace(response_runner=SimpleNamespace(lifecycle_coordinator=conversations))
 
-    _mark_waiting_for_approval(support, envelope.target, envelope)
+    _mark_waiting_for_approval(support, envelope)
 
     conversations.approval_holds.assert_not_called()
 
@@ -11203,7 +11204,7 @@ async def test_hidden_team_mentions_do_not_change_the_live_queue_indicator(confi
                     thread_id=_THREAD_ROOT,
                 )
                 facts = harness.ingress.deps.ingress.classify(event, room_id=room.room_id)
-                assert harness.ingress._mentions_another_participant(room, event.source, facts) is None
+                assert message_addressing(harness.ingress.deps, room, event.source, facts)[1] is None
                 assert not await harness.dispatcher._for_another_participant(
                     room,
                     event.event_id,
@@ -11251,7 +11252,7 @@ async def test_off_room_team_request_does_not_merge_with_a_follow_up_to_me(confi
         pending = make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND, active_follow_up=True, facts=facts)
         pending.event = replace(
             pending.event,
-            for_another_participant=harness.ingress._mentions_another_participant(room, event.source, facts),
+            for_another_participant=message_addressing(harness.ingress.deps, room, event.source, facts)[1],
         )
         assert pending_event_addressing(pending) is other
         assert (

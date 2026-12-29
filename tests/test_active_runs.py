@@ -17,7 +17,7 @@ from mindroom.agent_cli.cli_approval_waits import CliApprovalWaits, CliWaiters
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.constants import ROUTER_AGENT_NAME, SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.store import EventJournalStore
@@ -707,6 +707,8 @@ _VOICE_PREPARED = PreparedIngress(
 
 def _gated_voice_prepare(
     exc: type[BaseException] | None = None,
+    *,
+    marked: bool = False,
 ) -> tuple[asyncio.Event, asyncio.Event, Callable[..., Awaitable[PreparedIngress]]]:
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -715,6 +717,11 @@ def _gated_voice_prepare(
         await release.wait()
         if exc is not None:
             raise exc
+        if marked:
+            return replace(
+                _VOICE_PREPARED,
+                source={"content": {**_VOICE_PREPARED.source["content"], SUBMISSION_CONTENT_KEY: {"id": "send"}}},
+            )
         return _VOICE_PREPARED
 
     return started, release, _prepare
@@ -838,7 +845,7 @@ async def test_voice_ingress_active_run_tracking_handoff_and_immediate_clear(
     monkeypatch.setattr(voice_ingress_module, "_VOICE_HANDOFF_GRACE_SECONDS", 0.06)
 
     # 1. Thread reply publishes in-flight and bridges into reply lease without an intermediate [] write.
-    started, release, prepare = _gated_voice_prepare()
+    started, release, prepare = _gated_voice_prepare(marked=True)
     task = await _admit_voice(tmp_path / "t1", active_runs=publisher, prepare_impl=prepare, thread_id="$root")
     await started.wait()
     await _wait_for_puts(client, 1)
