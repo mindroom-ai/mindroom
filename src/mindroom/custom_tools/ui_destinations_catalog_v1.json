@@ -7017,7 +7017,7 @@
       "question": "What does Activity show?"
     },
     {
-      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. Under “Agent Keys”, expand an agent whose keys you can manage. For a service in its list, choose “Set key”, or open its “More actions” menu (⋯) for “Replace key” or “Use an API key instead”; paste the key and press “Save”. For a new service, choose “Add service” and pick a preset or fill in the details. Choose “Paste a token instead” if the form offers it, enter the key, and press “Save service”. If the form shows accounts instead of a key field, choose “The account your tools use”, save the service, and add the key from its row as above. Services with a separate account or a GitHub App don’t take keys. MindRoom adds each key to matching requests the agent’s commands make; it doesn’t change which model the agent uses.",
+      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. Under “Agent Keys”, if your server offers it, expand an agent whose keys you can manage. For a service in its list, choose “Set key”, or open its “More actions” menu (⋯) for “Replace key” or “Use an API key instead” (“Use an API key instead of the account” if an account is connected); paste the key and press “Save”. For a new service, choose “Add service” and pick a preset or fill in the details. Choose “Paste a token instead” if the form offers it, enter the key, and press “Save service”. If the form shows accounts instead of a key field, choose “The account your tools use”, save the service, and add the key from its row as above. Services with a separate account or a GitHub App don’t take keys. MindRoom adds each key to matching requests the agent’s commands make; it doesn’t change which model the agent uses.",
       "id": "add-api-key",
       "keywords": [
         "connect",
@@ -7292,7 +7292,7 @@
       "question": "How do I let an external app such as Claude Code use my agents’ tools?"
     },
     {
-      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. Under “Model accounts”, press “Connect Codex” (or “Reconnect”). Copy the code it shows, choose “Open OpenAI sign-in”, and enter the code there to finish. Codex is the only model account you can sign in to there; for another provider, such as Claude, ask your server’s admin. If the section is missing, your server doesn’t offer it.",
+      "answer": "Open “Connections” from the sidebar or “Home Options” (⋮) in Home, or choose “Open Connections” in Settings → Agents & servers. Under “Model accounts”, press “Connect Codex” (or “Reconnect”). Copy the code it shows, choose “Open OpenAI sign-in”, and enter the code there to finish. Models that use this sign-in then run on your own ChatGPT account and its Codex limits. Codex is the only model account you can sign in to there; for another provider, such as Claude, ask your server’s admin. If the section is missing, your server doesn’t offer it.",
       "id": "connect-model-account",
       "keywords": [
         "ai",
