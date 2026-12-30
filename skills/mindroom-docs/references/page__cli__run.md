@@ -103,20 +103,21 @@ If MindRoom cannot write a required key there, make `.env` writable, supply a ke
 
 ### API without Matrix
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if `mindroom` is not already on your PATH.
-Start the OpenAI-compatible API on your computer without pairing, bot accounts, or rooms:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for `uvx`, or omit `uvx` if `mindroom` is already on your PATH.
+Use a fresh `~/.mindroom-api/` directory so the API-only setup does not share config or storage with MindRoom Chat.
+Before starting, [configure API authentication](https://docs.mindroom.chat/openai-api/#1-choose-authentication) in `~/.mindroom-api/.env`, creating the directory and file if needed.
+If `MINDROOM_STORAGE_PATH` is exported, unset it before launch or pass `--storage-path` with a separate directory, since the export overrides the default storage path.
+On first run, use an interactive terminal to choose a model provider.
 
 ```bash
-uvx mindroom run --no-matrix --api-host 127.0.0.1 --storage-path ~/.mindroom-api-data
+uvx mindroom run --no-matrix --api-host 127.0.0.1 --config ~/.mindroom-api/config.yaml
 ```
 
-If `mindroom` is already on your PATH, omit `uvx`.
-On first run, use an interactive terminal to choose a model provider.
-For unattended first runs, keep the options above and pass [`--provider`](https://docs.mindroom.chat/getting-started/#set-up-without-a-terminal).
-The `--storage-path` option does not move `config.yaml` or its sibling `.env`, which go in `~/.mindroom/` on a fresh install.
-Do not share this storage with a Matrix-enabled instance: API-only mode refuses storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on storage used by API-only mode.
+Run the same command to restart this instance.
+Its default storage is `mindroom_data/` beside `config.yaml` and `.env` in `~/.mindroom-api/`.
+For unattended first runs, keep the options above and pass [`--provider`](https://docs.mindroom.chat/getting-started/#set-up-from-a-script-or-service).
 This mode requires the API and cannot be installed with `--service`.
-See [OpenAI-compatible API setup](https://docs.mindroom.chat/openai-api/#setup) to configure authentication and send a request.
+See [Verify the API](https://docs.mindroom.chat/openai-api/#3-verify) to send a request.
 
 ### Debug logging
 

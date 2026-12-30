@@ -11,7 +11,8 @@ For runs that continue after the client disconnects or the server restarts, use 
 
 ### 1. Choose authentication
 
-For a direct install, add one of these settings to the `.env` beside your `config.yaml` (`~/.mindroom/.env` by default on a fresh install).
+For the API-only quickstart, add one of these settings to `~/.mindroom-api/.env` before starting MindRoom, creating the directory and file if needed.
+For other direct installs, use the `.env` beside your `config.yaml` (`~/.mindroom/.env` on a default fresh install).
 For a container, pass the setting in the [container environment](https://docs.mindroom.chat/deployment/docker/#environment-variables).
 
 ```bash
