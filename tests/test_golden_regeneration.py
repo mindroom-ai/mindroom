@@ -156,4 +156,4 @@ def test_a_golden_input_message_with_a_storage_flag_is_refused() -> None:
 def test_an_output_schema_that_changed_since_its_golden_is_refused() -> None:
     """A golden's recorded JSON schema must still be its class's, so a changed schema fails instead of replaying."""
     with pytest.raises(AssertionError, match="no longer matches"):
-        output_schema_from_golden({"model": "mindroom.routing:_RoutingSuggestion", "json_schema": {}})
+        output_schema_from_golden({"model": "mindroom.router.selection:_RoutingSuggestion", "json_schema": {}})

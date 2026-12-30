@@ -26,7 +26,7 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.llm.provider import TextDelta
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.tool_system.context_scope import (
     detached_requester_context,
     get_detached_requester_context,

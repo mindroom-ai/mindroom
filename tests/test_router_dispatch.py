@@ -32,8 +32,8 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.orchestration.config_updates import build_config_update_plan
 from mindroom.providers import registry
 from mindroom.response_runner import ResponseRunner
+from mindroom.router.judgment import ResponderSelection
 from mindroom.router.relay import execute_router_relay
-from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.formation import TeamResolution
 from mindroom.thread_utils import AgentResponseDecision
 from mindroom.turn_policy import TurnPolicy

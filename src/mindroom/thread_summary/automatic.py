@@ -53,7 +53,7 @@ from mindroom.thread_summary.state import (
     load_complete_thread_history,
     summary_state,
 )
-from mindroom.thread_tag_vocabulary import (
+from mindroom.thread_summary.tag_vocabulary import (
     format_tag_vocabulary_with_counts,
     maybe_rebuild_tag_vocabulary,
 )

@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import _headless_config
 from mindroom.headless import HeadlessSession, run_agent
+from mindroom.headless_runtime import config as _headless_config
 from mindroom.providers.claude_code import session as session_module
 from tests.providers.claude_code.support import fake_cli, text_turn
 
