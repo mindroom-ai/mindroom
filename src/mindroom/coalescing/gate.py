@@ -1080,12 +1080,8 @@ class CoalescingGate:
                 for window in self._queued_windows(gate):
                     for group in window:
                         if group[-1].source_event_id == source_event_id:
-                            # A caption of another upload cannot stand in for this turn's attachments.
-                            if (
-                                protect_media
-                                and len(group) > 1
-                                and any(item.pending_event.event.raw_event is not None for item in group)
-                            ):
+                            # A multipart close is not a standalone request that can replace this turn's attachments.
+                            if protect_media and len(group) > 1:
                                 return True
                             return pending_event_addressing(self._submission_address(group))
         return None

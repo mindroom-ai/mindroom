@@ -37,6 +37,7 @@ from mindroom.constants import (
 )
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
+from mindroom.dispatch_replay_guard import has_newer_unresponded_journal_thread_event
 from mindroom.dispatch_source import (
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
@@ -1247,7 +1248,7 @@ async def test_off_room_marked_caption_cannot_supersede_the_neighboring_photo(
     ) is (following != "joined")
 
 
-@pytest.mark.parametrize("earlier", ["legacy", "marked", "superseded-by-text"])
+@pytest.mark.parametrize("earlier", ["legacy", "marked", "marked-before-voice", "superseded-by-text"])
 @pytest.mark.parametrize("degraded", [False, True], ids=["full-history", "journal-fallback"])
 async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa: C901, PLR0915 - real dispatch and journal
     tmp_path: Path,
@@ -1274,8 +1275,15 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
         make_visible_message(sender=_AGENT_ID, body="Earlier reply", thread_id=thread),
     ]
     photos = {"first": image_bytes(), "second": image_bytes((80, 61))}
+    voice = earlier == "marked-before-voice"
+    transcript = "Synthetic voice opener transcript"
+    if voice:
+        turn.bot.config.voice.enabled = True
+        monkeypatch.setattr("mindroom.voice.handler._handle_voice_message", AsyncMock(return_value=transcript))
 
     async def download(mxc: str, **_kwargs: object) -> nio.DownloadResponse:
+        if voice and mxc.endswith("/second"):
+            return nio.DownloadResponse(body=b"OggS synthetic fixture", content_type="audio/ogg", filename="voice.ogg")
         return nio.DownloadResponse(body=photos[mxc.rsplit("/", 1)[-1]], content_type="image/png", filename="photo.png")
 
     turn.bot.client.download = AsyncMock(side_effect=download)
@@ -1287,23 +1295,30 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
         await queued.wait()  # Let the first photo and the next opener enter within the same debounce window.
         return await wait_for_debounce(key, entry)
 
-    async def full_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
-        return thread_history_result(visible, is_full_history=True)
-
-    async def dispatch_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
-        reading_history.set()
-        await release_history.wait()
-        if degraded:
+    async def fetch_history(
+        *_args: object,
+        include_cross_room_forks: bool = True,
+        **_kwargs: object,
+    ) -> ThreadHistoryResult:
+        # The strict dispatch retry also excludes cross-room forks; the subsequent model read need not degrade.
+        if degraded and not include_cross_room_forks:
             return thread_history_result(
                 visible[:2],
                 is_full_history=False,
                 diagnostics={THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True},
             )
-        return await full_history()
+        return thread_history_result(visible, is_full_history=True)
+
+    async def dispatch_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+        reading_history.set()
+        await release_history.wait()
+        return await fetch_history(include_cross_room_forks=False)
 
     monkeypatch.setattr(gate, "_wait_for_debounce", debounce)
     monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", dispatch_history)
-    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", full_history)
+    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", fetch_history)
+    journal_guard = AsyncMock(wraps=has_newer_unresponded_journal_thread_event)
+    monkeypatch.setattr("mindroom.turns.dispatch.has_newer_unresponded_journal_thread_event", journal_guard)
     fresh_text = earlier == "superseded-by-text"
     mark = {"id": "second-send", "more": True}
 
@@ -1317,7 +1332,9 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
     first: dict[str, object] = {"msgtype": "m.image", "body": "first.png", "url": "mxc://localhost/first"}
     second = first | {"body": "second.png", "url": "mxc://localhost/second", SUBMISSION_CONTENT_KEY: mark}
     caption: dict[str, object] = {"msgtype": "m.text", "body": "A new request" if fresh_text else "Caption for second"}
-    if earlier == "marked":
+    if voice:
+        second.update(msgtype="m.audio", body="voice.ogg", info={"mimetype": "audio/ogg"})
+    if earlier in {"marked", "marked-before-voice"}:
         first[SUBMISSION_CONTENT_KEY] = {"id": "first-send", "more": False}
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await arrive("$first", 2, first, EventKind.MEDIA)
@@ -1331,9 +1348,13 @@ async def test_queued_media_caption_cannot_supersede_an_in_flight_photo(  # noqa
         release_history.set()
         await drain_coalescing(turn.bot)
 
-    assert [_current_images(request) for request in turn.models["default"].requests] == (
-        [[]] if fresh_text else [[photos["first"]], [photos["second"]]]
+    assert any(call.kwargs["event"].event_id == "$first" for call in journal_guard.await_args_list) is degraded
+    requests = turn.models["default"].requests
+    assert [_current_images(request) for request in requests] == (
+        [[]] if fresh_text else [[photos["first"]], [] if voice else [photos["second"]]]
     )
+    if voice:
+        assert any(transcript in text for text in _contents(requests[-1]))
     first_turn = await turn.bot._turn_store.get_turn_record("$first")
     last_turn = await turn.bot._turn_store.get_turn_record("$caption")
     assert first_turn is None if fresh_text else first_turn is not None and first_turn.source_event_ids == ("$first",)
