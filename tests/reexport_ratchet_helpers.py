@@ -20,14 +20,26 @@ _LEAVES = {ast.Constant, str, type(None)}  # Global/nonlocal names and missing d
 type _ChildScope = tuple[ast.AST, Sequence[ast.AST], set[str]]
 
 
-def statement_nodes(body: Sequence[ast.stmt], *, descend_scopes: bool = False) -> Iterator[ast.stmt]:
-    """Walk statement suites without visiting expressions or, by default, nested scope bodies."""
+def statement_nodes(
+    body: Sequence[ast.stmt],
+    *,
+    descend_scopes: bool = False,
+    runtime_only: bool = False,
+) -> Iterator[ast.stmt]:
+    """Walk statement suites without visiting expressions, optionally skipping type-only branches."""
     pending = list(body)
     while pending:
         node = pending.pop()
         yield node
         kind = type(node)
-        if kind in (ast.If, ast.For, ast.AsyncFor, ast.While):
+        if kind is ast.If:
+            match node.test:
+                case ast.Name(id="TYPE_CHECKING") | ast.Attribute(attr="TYPE_CHECKING") if runtime_only:
+                    pass
+                case _:
+                    pending.extend(node.body)
+            pending.extend(node.orelse)
+        elif kind in (ast.For, ast.AsyncFor, ast.While):
             pending.extend(node.body)
             pending.extend(node.orelse)
         elif kind in (ast.Try, ast.TryStar):

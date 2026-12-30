@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import ast
 import tomllib
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from tests.reexport_ratchet_helpers import (
+    import_source,
     literal_exports,
     mindroom_sources,
     module_definitions,
     module_scope,
     source_package,
+    statement_nodes,
 )
 
 TACH_CONFIG = Path(__file__).resolve().parents[1] / "tach.toml"
@@ -195,3 +198,46 @@ def test_tach_module_graph_is_acyclic() -> None:
         if len(component) > 1 or component[0] in graph[component[0]]
     ]
     assert cycles == [], "Tach modules must form a directed acyclic graph"
+
+
+def _runtime_dependencies(source: Path, sources: dict[str, Path]) -> set[str]:
+    """Find source modules named by imports, including imports in function bodies."""
+    package = source_package(source, MINDROOM_SOURCE)
+    tree = ast.parse(source.read_bytes(), filename=str(source))
+    dependencies = set()
+    for node in statement_nodes(tree.body, descend_scopes=True, runtime_only=True):
+        if isinstance(node, ast.Import):
+            dependencies.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            origin = import_source(node, package)
+            for alias in node.names:
+                target = f"{origin}.{alias.name}"
+                dependencies.add(target if target in sources else origin)
+    return dependencies
+
+
+def test_bundled_runtime_imports_are_acyclic() -> None:
+    """Check intra-package edges hidden by Tach's intentional bundles."""
+    config = tomllib.loads(TACH_CONFIG.read_text(encoding="utf-8"))
+    declared = {module["path"] for module in config["modules"]}
+    sources = mindroom_sources(MINDROOM_SOURCE)
+    cycles = []
+    for package in sorted(INTENTIONALLY_BUNDLED_PACKAGES):
+        separate = {module for module in declared if module.startswith(f"{package}.")}
+        members = {
+            module
+            for module in sources
+            if module == package
+            or (
+                module.startswith(f"{package}.")
+                and not any(module == owner or module.startswith(f"{owner}.") for owner in separate)
+            )
+        }
+        graph = {
+            module: sorted(_runtime_dependencies(sources[module], sources) & members) for module in sorted(members)
+        }
+        try:
+            TopologicalSorter(graph).prepare()
+        except CycleError as error:
+            cycles.append(" -> ".join(error.args[1]))
+    assert not cycles, "Runtime imports within Tach bundles must be acyclic:\n" + "\n".join(cycles)
