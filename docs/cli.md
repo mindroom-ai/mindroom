@@ -179,6 +179,7 @@ If MindRoom cannot write a required key there, make `.env` writable, supply a ke
 
 ### API without Matrix
 
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if `mindroom` is not already on your PATH.
 Start the OpenAI-compatible API on your computer without pairing, bot accounts, or rooms:
 
 ```bash
@@ -186,6 +187,8 @@ uvx mindroom run --no-matrix --api-host 127.0.0.1
 ```
 
 If `mindroom` is already on your PATH, omit `uvx`.
+On first run, use an interactive terminal to choose a model provider.
+For unattended first runs, keep the options above and pass [`--provider`](getting-started.md#set-up-without-a-terminal).
 Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
 This mode requires the API and cannot be installed with `--service`.
 See [OpenAI-compatible API setup](openai-api.md#setup) to configure authentication and send a request.

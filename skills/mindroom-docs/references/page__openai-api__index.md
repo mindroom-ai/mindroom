@@ -18,13 +18,13 @@ For a container, pass the setting in the [container environment](https://docs.mi
 # Require API keys (recommended)
 OPENAI_COMPAT_API_KEYS=sk-my-secret-key-1,sk-my-secret-key-2
 
-# Or allow unauthenticated access (local development only)
+# Or allow unauthenticated access
 OPENAI_COMPAT_ALLOW_UNAUTHENTICATED=true
 ```
 
 With neither set, every `/v1` request returns 401.
+Use unauthenticated access only for development with a loopback listener.
 Unauthenticated access answers only requests addressed to allowed host names and refuses cross-site browser requests; see [Unauthenticated dashboard host names](https://docs.mindroom.chat/authorization/#unauthenticated-dashboard-host-names).
-A client that reaches an unauthenticated `/v1` by another host name, such as LibreChat in Docker using `http://host.docker.internal:8765/v1`, needs that name in `MINDROOM_DASHBOARD_ALLOWED_HOSTS`; with `OPENAI_COMPAT_API_KEYS` set, any host name works.
 
 ### 2. Start MindRoom
 
@@ -64,7 +64,10 @@ curl -N -H "Authorization: Bearer sk-my-secret-key-1" \
 
 ## Client Configuration
 
-Any OpenAI-compatible client works: set the base URL to `http://localhost:8765/v1` and the API key to one of `OPENAI_COMPAT_API_KEYS`.
+The examples use `http://localhost:8765/v1` for a client on the same host as MindRoom's loopback listener.
+For a client on a separate network, such as a Docker container on a bridge network, require API keys and use a MindRoom address reachable from that client.
+Changing the URL or supplying a key does not make a loopback-only listener reachable from another network.
+When using API keys, set the client's key to one of your `OPENAI_COMPAT_API_KEYS`.
 MindRoom implements `GET /v1/models` and `POST /v1/chat/completions`.
 
 ### LibreChat
