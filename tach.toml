@@ -21010,7 +21010,6 @@ depends_on = [
     "mindroom.llm",
     "mindroom.providers.names",
     "mindroom.tool_system.authoring",
-    "mindroom.tool_system.invocation",
     "mindroom.tools.native_helpers",
     "mindroom.background_tasks",
     "mindroom.claude_sdk_process",

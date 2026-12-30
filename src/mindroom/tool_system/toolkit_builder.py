@@ -192,6 +192,7 @@ def build_agent_toolkit(  # noqa: C901, PLR0912, PLR0915 - flat match dispatch o
                 ),
                 tool_output_workspace_root=None if sandboxed else workspace_root,
                 agent_state_root=agent_runtime.state_root,
+                agent_is_private=agent_runtime.execution.is_private,
                 tool_output_auto_save_threshold_bytes=config.defaults.tool_output_auto_save_threshold_bytes,
                 workspace_in_worker=workspace_in_worker,
                 worker_target=agent_runtime.execution.worker_target,

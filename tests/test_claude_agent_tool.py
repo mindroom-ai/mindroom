@@ -11,7 +11,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from typing import TYPE_CHECKING, Any, ClassVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_type_hints
 
 import httpx
 import pytest
@@ -35,26 +35,40 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools import claude_agent as claude_agent_module
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.session_context import load_scope_session
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_shutdown import run_process_shutdown_closers
+from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
+from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction
+from mindroom.tool_system.toolkit_builder import build_agent_toolkit
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.stats import collect_admin_usage
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.history_helpers import _forced_compaction_context, _session
-from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import (
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+)
+from tests.runtime_fixture_helpers import test_runtime_paths as _test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Iterator
 
     from claude_agent_sdk import Message
+
+
+_TEST_STATE_ROOT = Path("/synthetic/agent-state")
+_shared_tools = partial(claude_agent_module.ClaudeAgentTools, agent_state_root=_TEST_STATE_ROOT, agent_is_private=False)
 
 
 @contextmanager
@@ -603,10 +617,158 @@ def test_claude_tool_type_hints_resolve_at_runtime(
         assert param_name in hints
 
 
+_CLAUDE_CALL = ToolCallContext(run_id="synthetic-run", session_id="synthetic-conversation", user_id=None)
+
+
+def _build_claude(
+    root: Path,
+    *,
+    agent: str = "coder",
+    requester: str = "@alice:example.org",
+    private_per: Literal["user", "user_agent"] | None = None,
+    **tool_settings: object,
+) -> claude_agent_module.ClaudeAgentTools:
+    paths = _test_runtime_paths(root)
+    agent_settings: dict[str, object] = {
+        "display_name": "Synthetic coder",
+        "role": "Test Claude sessions",
+        "tools": [{"claude_agent": tool_settings}],
+    }
+    if private_per is not None:
+        agent_settings["private"] = {"per": private_per}
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "synthetic-model"}},
+            "defaults": {"tools": []},
+            "agents": {agent: agent_settings},
+        },
+        paths,
+    )
+    registry = builtin_tool_registry()
+    toolkit = build_agent_toolkit(
+        "claude_agent",
+        agent_tools=resolve_agent_tools(config, agent, registry),
+        placement=tool_placement(paths, registry),
+        runtime_paths=paths,
+        execution_identity=ToolExecutionIdentity(
+            channel="openai_compat",
+            agent_name=agent,
+            requester_id=requester,
+            room_id=None,
+            thread_id=None,
+            resolved_thread_id=None,
+            session_id=_CLAUDE_CALL.session_id,
+        ),
+        tool_config_overrides=tool_settings,
+    )
+    assert isinstance(toolkit, claude_agent_module.ClaudeAgentTools)
+    return toolkit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("private_per", ["user", "user_agent"])
+@pytest.mark.usefixtures("fake_manager")
+async def test_private_claude_lifecycle_is_requester_owned(
+    tmp_path: Path,
+    private_per: Literal["user", "user_agent"],
+) -> None:
+    """The same label in the same conversation does not let two requesters share or control a session."""
+    alice = _build_claude(tmp_path, private_per=private_per, max_sessions=1)
+    bob = _build_claude(tmp_path, private_per=private_per, requester="@bob:example.org", max_sessions=1)
+    call = partial(_in_call, _CLAUDE_CALL)
+    label = "work"
+    assert "Echo: alice" in await call(alice.claude_agent_write(action="send", prompt="alice", session_label=label))
+    assert "No active" in await call(bob.claude_agent_read(session_label=label))
+    for action in ("interrupt", "end"):
+        assert "No active" in await call(bob.claude_agent_write(action=action, session_label=label))
+    assert "Echo: bob" in await call(bob.claude_agent_write(action="send", prompt="bob", session_label=label))
+    alice_again = _build_claude(tmp_path, private_per=private_per, max_sessions=1)
+    assert "Echo: again" in await call(
+        alice_again.claude_agent_write(action="send", prompt="again", session_label=label),
+    )
+    first, second = _FakeClaudeSDKClient.instances
+    assert first.queries == ["alice", "again"]
+    assert second.queries == ["bob"]
+    assert "no-session-persistence" in first.options.extra_args
+    status = await call(alice.claude_agent_read(session_label=label))
+    assert "is active" in status
+    for internal in (str(tmp_path), _CLAUDE_CALL.session_id, "claude-session-123"):
+        assert internal not in status
+    assert "Interrupt sent" in await call(bob.claude_agent_write(action="interrupt", session_label=label))
+    assert second.interrupted
+    assert not first.interrupted
+    assert "Closed" in await call(bob.claude_agent_write(action="end", session_label=label))
+    assert not second.connected
+    assert first.connected
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_manager")
+async def test_detached_claude_shares_only_within_a_shared_agent_and_storage_root(tmp_path: Path) -> None:
+    """Detached calls have no Matrix context but still resolve an agent and storage."""
+    call = partial(_in_call, _CLAUDE_CALL)
+    for root, agent, requester, prompt in (
+        (tmp_path / "first", "coder", "@alice:example.org", "one"),
+        (tmp_path / "first", "coder", "@bob:example.org", "two"),
+        (tmp_path / "first", "writer", "@alice:example.org", "three"),
+        (tmp_path / "second", "coder", "@alice:example.org", "four"),
+    ):
+        tools = _build_claude(root, agent=agent, requester=requester, continue_conversation=True)
+        assert f"Echo: {prompt}" in await call(tools.claude_agent_write(action="send", prompt=prompt))
+    assert [client.queries for client in _FakeClaudeSDKClient.instances] == [["one", "two"], ["three"], ["four"]]
+    for client in _FakeClaudeSDKClient.instances:
+        assert client.options.continue_conversation
+        assert "no-session-persistence" not in client.options.extra_args
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_manager")
+async def test_private_claude_rejects_disk_continuation_before_opening(tmp_path: Path) -> None:
+    """Private calls cannot attach to a persisted Claude session of unverified ownership."""
+    continued = _build_claude(tmp_path, private_per="user", continue_conversation=True)
+    fresh = _build_claude(tmp_path, private_per="user")
+    call = partial(_in_call, _CLAUDE_CALL)
+    assert "private agents" in await call(continued.claude_agent_write(action="start"))
+    assert "private agents" in await call(fresh.claude_agent_write(action="send", prompt="hello", resume="synthetic"))
+    assert "private agents" in await call(fresh.claude_agent_write(action="start", fork_session=True))
+    assert not _FakeClaudeSDKClient.instances
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_manager")
+async def test_claude_refuses_to_open_a_session_without_a_resolved_owner() -> None:
+    """An unscoped toolkit cannot open a process-wide fallback session."""
+    tools = claude_agent_module.ClaudeAgentTools()
+    assert "require a resolved agent" in await _in_call(_CLAUDE_CALL, tools.claude_agent_write(action="start"))
+    assert not _FakeClaudeSDKClient.instances
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_manager")
+async def test_private_claude_setup_errors_do_not_expose_cli_details(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The private CLI can fail with raw details that should stay out of tool results."""
+
+    class _FailedConnect(_FakeClaudeSDKClient):
+        async def connect(self) -> None:
+            msg = f"Claude could not read {tmp_path}/synthetic-transcript.jsonl"
+            raise ClaudeSDKError(msg)
+
+    monkeypatch.setattr(process_module, "ClaudeSDKClient", _FailedConnect)
+    tools = _build_claude(tmp_path, private_per="user")
+    call = partial(_in_call, _CLAUDE_CALL)
+    error = await call(tools.claude_agent_write(action="start"))
+    assert "Failed to start Claude session" in error
+    assert str(tmp_path) not in error
+    assert "No active" in await call(tools.claude_agent_read())
+
+
 @pytest.mark.asyncio
 async def test_claude_send_reuses_session(fake_manager: claude_agent_module._ClaudeSessionManager) -> None:  # noqa: ARG001
     """Repeated calls in the same run context should reuse one SDK client session."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     first = await _in_call(run_context, tools.claude_agent_write(action="send", prompt="hello"))
@@ -623,8 +785,8 @@ async def test_claude_send_replaces_session_when_gateway_changes(
     fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
 ) -> None:
     """A rebuilt toolkit must not send its prompt to the previous gateway's process."""
-    cloud = claude_agent_module.ClaudeAgentTools(anthropic_base_url="https://claude.example.com")
-    local = claude_agent_module.ClaudeAgentTools(anthropic_base_url="http://localhost:8080")
+    cloud = _shared_tools(anthropic_base_url="https://claude.example.com")
+    local = _shared_tools(anthropic_base_url="http://localhost:8080")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     await _in_call(run_context, cloud.claude_agent_write(action="send", prompt="cloud"))
@@ -642,7 +804,7 @@ async def test_claude_send_replaces_session_when_gateway_changes(
 @pytest.mark.asyncio
 async def test_claude_send_sets_gateway_env_vars(fake_manager: claude_agent_module._ClaudeSessionManager) -> None:  # noqa: ARG001
     """Gateway configuration should be propagated to Claude SDK env vars."""
-    tools = claude_agent_module.ClaudeAgentTools(
+    tools = _shared_tools(
         api_key="sk-test",
         anthropic_base_url="http://litellm.local",
         anthropic_auth_token="gateway-token",  # noqa: S106
@@ -666,7 +828,7 @@ async def test_claude_send_sets_session_control_options(
     fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
 ) -> None:
     """Runtime session control fields pass through to ClaudeAgentOptions, the resume ID stripped, and prompts echo."""
-    tools = claude_agent_module.ClaudeAgentTools(
+    tools = _shared_tools(
         api_key="sk-test",
         continue_conversation=True,
     )
@@ -694,7 +856,7 @@ async def test_claude_send_uses_agent_model_when_tool_model_unset(
     fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
 ) -> None:
     """Agent model id should be used when tool-config model is not set."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     with _as_agent("general", model_id="claude-sonnet-5"):
         await _in_call(run_context, tools.claude_agent_write(action="send", prompt="hello"))
@@ -708,7 +870,7 @@ async def test_claude_send_switches_a_reused_session_to_each_reply_model(
     fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
 ) -> None:
     """A reused session runs each turn on that reply's model, such as an over-budget fallback."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     for model_id in ["claude-opus-5-6", "claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-6"]:
@@ -729,7 +891,7 @@ async def test_claude_send_reuses_the_session_after_a_configured_model_edit_with
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     with _as_agent("general"):
         for model in ("claude-opus-5-6", "claude-haiku-5-5"):
-            tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", model=model)
+            tools = _shared_tools(api_key="sk-test", model=model)
             await _in_call(run_context, tools.claude_agent_write(action="send", prompt="hello"))
 
     [client] = _FakeClaudeSDKClient.instances
@@ -745,7 +907,7 @@ async def test_claude_send_switches_models_after_claude_code_sends_many_messages
 ) -> None:
     """Messages Claude Code sends while no call reads never stall the session, so a later call can switch models."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _BufferedFakeClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     with _as_agent("general", model_id="claude-opus-5-6"):
         await _in_call(run_context, tools.claude_agent_write(action="send", prompt="Run the tests in the background"))
@@ -777,7 +939,7 @@ async def test_claude_send_replaces_a_session_whose_control_request_failed(
             raise Exception(message)  # noqa: TRY002 - the SDK raises a plain Exception
 
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _UnansweredControlClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     with _as_agent("general", model_id="claude-opus-5-6"):
         await _in_call(run_context, tools.claude_agent_write(action="send", prompt="Start"))
@@ -797,7 +959,7 @@ async def test_claude_send_tool_model_overrides_agent_model(
     fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
 ) -> None:
     """Explicit tool-config model should override the calling agent model id."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", model="claude-opus-5")
+    tools = _shared_tools(api_key="sk-test", model="claude-opus-5")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     with _as_agent("general", model_id="claude-sonnet-5"):
         await _in_call(run_context, tools.claude_agent_write(action="send", prompt="hello"))
@@ -811,31 +973,13 @@ async def test_claude_send_with_different_session_labels_creates_multiple_sessio
     fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
 ) -> None:
     """Different explicit session labels should map to independent sessions."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     await _in_call(run_context, tools.claude_agent_write(action="send", prompt="first", session_label="a"))
     await _in_call(run_context, tools.claude_agent_write(action="send", prompt="second", session_label="b"))
 
     assert len(_FakeClaudeSDKClient.instances) == 2
-
-
-@pytest.mark.asyncio
-async def test_claude_send_namespaces_sessions_by_agent_id(
-    fake_manager: claude_agent_module._ClaudeSessionManager,
-) -> None:
-    """Agents with the same display name but different IDs should not share sessions."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
-    run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
-
-    with _as_agent("alpha"):
-        await _in_call(run_context, tools.claude_agent_write(action="send", prompt="alpha"))
-    with _as_agent("beta"):
-        await _in_call(run_context, tools.claude_agent_write(action="send", prompt="beta"))
-
-    assert len(_FakeClaudeSDKClient.instances) == 2
-    assert "alpha:session-1" in fake_manager._sessions
-    assert "beta:session-1" in fake_manager._sessions
 
 
 @pytest.fixture
@@ -864,7 +1008,7 @@ async def test_idle_sweep_skips_a_session_whose_call_runs_past_its_ttl(
     monkeypatch.setattr(claude_agent_module, "monotonic", _fake_monotonic)
     monkeypatch.setattr(claude_agent_module, "_SWEEP_INTERVAL_SECONDS", 0)
 
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", session_ttl_minutes=1)
+    tools = _shared_tools(api_key="sk-test", session_ttl_minutes=1)
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     first_send = asyncio.create_task(
@@ -882,7 +1026,7 @@ async def test_idle_sweep_skips_a_session_whose_call_runs_past_its_ttl(
             timeout=1,
         )
         assert "Echo: quick" in second_result
-        assert set(fake_manager._sessions) == {"mindroom:session-1:a", "mindroom:session-1:b"}
+        assert {key.label for key in fake_manager._sessions} == {"a", "b"}
     finally:
         _BlockingPromptFakeClaudeSDKClient.release_blocked_query.set()
         await asyncio.wait_for(first_send, timeout=1)
@@ -898,7 +1042,7 @@ async def test_a_stopped_call_starts_its_sessions_idle_time_when_it_stops(
     clock = {"now": 0.0}
     monkeypatch.setattr(claude_agent_module, "monotonic", lambda: clock["now"])
     monkeypatch.setattr(claude_agent_module, "_SWEEP_INTERVAL_SECONDS", 0)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", session_ttl_minutes=1)
+    tools = _shared_tools(api_key="sk-test", session_ttl_minutes=1)
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     stopped = asyncio.create_task(
@@ -915,10 +1059,10 @@ async def test_a_stopped_call_starts_its_sessions_idle_time_when_it_stops(
 
     # Once the sweep has closed another session idle past its TTL, it has also seen the stopped call's session.
     await _in_call(run_context, tools.claude_agent_write(action="send", prompt="quick", session_label="probe"))
-    probe = fake_manager._sessions["mindroom:session-1:probe"]
+    probe = next(session for key, session in fake_manager._sessions.items() if key.label == "probe")
     probe.last_used_at -= probe.ttl_seconds + 1
     await _until(lambda: probe.key not in fake_manager._sessions)
-    assert "mindroom:session-1:long" in fake_manager._sessions
+    assert {key.label for key in fake_manager._sessions} == {"long"}
 
 
 @pytest.mark.asyncio
@@ -932,7 +1076,7 @@ async def test_claude_send_same_session_is_serialized_by_lock(
     _SlowFakeClaudeSDKClient.max_concurrent_queries = 0
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _SlowFakeClaudeSDKClient)
 
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     first, second = await asyncio.wait_for(
@@ -959,7 +1103,7 @@ async def test_claude_interrupt_does_not_block_while_send_is_running(
     _InterruptibleFakeClaudeSDKClient.created_event = asyncio.Event()
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _InterruptibleFakeClaudeSDKClient)
 
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     send_task = asyncio.create_task(_in_call(run_context, tools.claude_agent_write(action="send", prompt="blocking")))
@@ -1004,7 +1148,7 @@ async def test_claude_send_refreshes_last_used_after_long_query(
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _TimeJumpFakeClaudeSDKClient)
     monkeypatch.setattr(claude_agent_module, "_SWEEP_INTERVAL_SECONDS", 0)
 
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", session_ttl_minutes=1)
+    tools = _shared_tools(api_key="sk-test", session_ttl_minutes=1)
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     await _in_call(run_context, tools.claude_agent_write(action="send", prompt="short"))
@@ -1025,7 +1169,7 @@ async def test_claude_send_refreshes_last_used_after_long_query(
 @pytest.mark.asyncio
 async def test_session_status_interrupt_and_end(fake_manager: claude_agent_module._ClaudeSessionManager) -> None:  # noqa: ARG001
     """Status/interrupt/end management tools should operate on active sessions."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     await _in_call(run_context, tools.claude_agent_write(action="send", prompt="status check"))
@@ -1050,7 +1194,7 @@ async def test_session_opened_during_a_turn_does_not_inherit_the_turn_context(
     """A session outlives its turn, whose contextvars hold the turn's Agent and tools."""
     _ReaderTaskFakeClaudeSDKClient.instances = []
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ReaderTaskFakeClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     token = _TURN_OWNER.set(object())
@@ -1083,7 +1227,7 @@ async def test_cancelled_session_start_waits_for_the_sdk_cleanup(
     _SlowCleanupFakeClaudeSDKClient.instances = []
     _SlowCleanupFakeClaudeSDKClient.connect_started = asyncio.Event()
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _SlowCleanupFakeClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     start = asyncio.create_task(
         _in_call(
             ToolCallContext(run_id="run-1", session_id="session-1", user_id=None),
@@ -1118,7 +1262,7 @@ async def test_cancelled_start_stays_cancelled_when_its_cleanup_fails(
     cancelled_start_client: type[_CancelledStartFakeClaudeSDKClient],
 ) -> None:
     """A disconnect that raises while draining a cancelled start must not replace the cancellation."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     start = asyncio.create_task(
         _in_call(
             ToolCallContext(run_id="run-1", session_id="session-1", user_id=None),
@@ -1141,7 +1285,7 @@ async def test_stuck_cleanup_of_a_cancelled_start_does_not_block_other_sessions(
     monkeypatch.setattr(claude_sdk_process, "_START_CLEANUP_TIMEOUT_SECONDS", 0.05)
     stuck_cleanup = asyncio.Event()
     cancelled_start_client.stuck_cleanup = stuck_cleanup
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     start = asyncio.create_task(_in_call(run_context, tools.claude_agent_write(action="start", session_label="first")))
     cancelled_start_client.on_connected.append(start.cancel)
@@ -1167,7 +1311,7 @@ async def test_idle_session_closes_on_its_own_after_its_ttl(
 ) -> None:
     """Each session idle past its TTL closes with no later call, and the next call starts a new one."""
     monkeypatch.setattr(claude_agent_module, "_SWEEP_INTERVAL_SECONDS", 0)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     for prompt in ["hello", "again"]:
@@ -1184,24 +1328,21 @@ async def test_idle_session_closes_on_its_own_after_its_ttl(
 
 
 @pytest.mark.asyncio
-async def test_session_limits_are_namespace_scoped(
-    fake_manager: claude_agent_module._ClaudeSessionManager,
-) -> None:
-    """Per-agent max_sessions should not overwrite limits for other agents."""
-    tools_alpha = claude_agent_module.ClaudeAgentTools(api_key="sk-test", max_sessions=1)
-    tools_beta = claude_agent_module.ClaudeAgentTools(api_key="sk-test", max_sessions=3)
-    run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
-    with _as_agent("alpha"):
-        await _in_call(run_context, tools_alpha.claude_agent_write(action="send", prompt="one", session_label="a"))
-        await _in_call(run_context, tools_alpha.claude_agent_write(action="send", prompt="two", session_label="b"))
-    with _as_agent("beta"):
-        await _in_call(run_context, tools_beta.claude_agent_write(action="send", prompt="three", session_label="a"))
-        await _in_call(run_context, tools_beta.claude_agent_write(action="send", prompt="four", session_label="b"))
+@pytest.mark.usefixtures("fake_manager")
+async def test_session_limits_are_agent_scoped(tmp_path: Path) -> None:
+    """Opening another label evicts the least recent idle session only within the same agent."""
+    alpha = _build_claude(tmp_path, agent="alpha", max_sessions=1)
+    beta = _build_claude(tmp_path, agent="beta", max_sessions=3)
+    call = partial(_in_call, _CLAUDE_CALL)
+    await call(alpha.claude_agent_write(action="start", session_label="a"))
+    await call(beta.claude_agent_write(action="start", session_label="a"))
+    await call(alpha.claude_agent_write(action="start", session_label="b"))
+    await call(beta.claude_agent_write(action="start", session_label="b"))
 
-    alpha_sessions = [s for s in fake_manager._sessions.values() if s.namespace == "alpha"]
-    beta_sessions = [s for s in fake_manager._sessions.values() if s.namespace == "beta"]
-    assert len(alpha_sessions) == 1
-    assert len(beta_sessions) == 2
+    assert "No active" in await call(alpha.claude_agent_read(session_label="a"))
+    assert "is active" in await call(alpha.claude_agent_read(session_label="b"))
+    assert "is active" in await call(beta.claude_agent_read(session_label="a"))
+    assert "is active" in await call(beta.claude_agent_read(session_label="b"))
 
 
 @pytest.mark.asyncio
@@ -1214,7 +1355,7 @@ async def test_gateway_probe_posts_to_v1_messages_and_reuses_sdk_session(
     _GatewayProbeClaudeSDKClient.instances = []
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _GatewayProbeClaudeSDKClient)
 
-    tools = claude_agent_module.ClaudeAgentTools(
+    tools = _shared_tools(
         api_key="sk-test",
         anthropic_base_url=fake_anthropic_gateway["base_url"],
         anthropic_auth_token="gateway-token",  # noqa: S106
@@ -1249,7 +1390,7 @@ async def test_gateway_probe_can_include_anthropic_beta_header_when_not_disabled
     _GatewayProbeClaudeSDKClient.instances = []
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _GatewayProbeClaudeSDKClient)
 
-    tools = claude_agent_module.ClaudeAgentTools(
+    tools = _shared_tools(
         api_key="sk-test",
         anthropic_base_url=fake_anthropic_gateway["base_url"],
         anthropic_auth_token="gateway-token",  # noqa: S106
@@ -1274,7 +1415,7 @@ async def test_gateway_probe_error_is_propagated_and_session_is_closed(
     _GatewayProbeClaudeSDKClient.instances = []
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _GatewayProbeClaudeSDKClient)
 
-    tools = claude_agent_module.ClaudeAgentTools(
+    tools = _shared_tools(
         api_key="sk-test",
         anthropic_base_url=fake_anthropic_gateway["base_url"],
         anthropic_auth_token="gateway-token",  # noqa: S106
@@ -1298,7 +1439,7 @@ async def test_claude_send_error_does_not_deadlock(
 ) -> None:
     """Errors while querying should close the session without hanging on locks."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _FailingClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     result = await asyncio.wait_for(
@@ -1341,7 +1482,7 @@ async def test_claude_cli_exit_while_reading_response_closes_session(
                 raise exit_error
 
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ExitingClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     result = await asyncio.wait_for(
@@ -1361,7 +1502,7 @@ async def test_claude_send_error_includes_runtime_session_hints(
 ) -> None:
     """Error output should include runtime session hints for LLM self-correction."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _FailingClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(
+    tools = _shared_tools(
         api_key="sk-test",
         continue_conversation=True,
         cwd="/workspace/demo-cwd",
@@ -1384,9 +1525,9 @@ async def test_claude_send_error_includes_runtime_session_hints(
     assert "Claude session error: boom" in result
     assert "Session context:" in result
     assert "- continue_conversation: True" in result
-    assert "- resume: resume-xyz" in result
+    assert "- resume: requested" in result
     assert "- fork_session: True" in result
-    assert "- cwd: /workspace/demo-cwd" in result
+    assert "/workspace/demo-cwd" not in result
     assert "note: `resume` must exist" in result
     assert not fake_manager._sessions
 
@@ -1404,7 +1545,7 @@ async def test_claude_start_session_error_includes_context(
             raise RuntimeError(message)
 
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _FailingConnectClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(
+    tools = _shared_tools(
         api_key="sk-test",
         continue_conversation=True,
         cwd="/workspace/demo-cwd",
@@ -1423,7 +1564,7 @@ async def test_claude_start_session_error_includes_context(
     assert "Failed to start Claude session: connect failed" in result
     assert "Session context:" in result
     assert "- continue_conversation: True" in result
-    assert "- resume: resume-xyz" in result
+    assert "- resume: requested" in result
     assert "- fork_session: False" in result
 
 
@@ -1441,7 +1582,7 @@ async def test_a_call_waiting_on_a_session_whose_message_stream_broke_still_retu
             raise CLIJSONDecodeError(line, ValueError(line))
 
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _BrokenStreamClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     replies = await asyncio.wait_for(
@@ -1479,7 +1620,7 @@ async def test_a_failed_call_closes_only_the_session_it_used(
             raise CLIJSONDecodeError(line, ValueError(line))
 
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _BrokenFirstStreamClaudeSDKClient)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     one = asyncio.create_task(_in_call(run_context, tools.claude_agent_write(action="send", prompt="one")))
@@ -1497,7 +1638,7 @@ async def test_a_failed_call_closes_only_the_session_it_used(
     _first, newer = instances
     assert all("Claude session error: Failed to decode JSON" in reply for reply in failed)
     assert "Echo: three" in three
-    assert fake_manager._sessions["mindroom:session-1"].process.client is newer
+    assert [session.process.client for session in fake_manager._sessions.values()] == [newer]
     assert newer.connected
 
 
@@ -1544,7 +1685,7 @@ async def _send_metered_turns(
         runtime_paths=paths,
         execution_identity=context.execution_identity,
     )
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", model=model)
+    tools = _shared_tools(api_key="sk-test", model=model)
     replies: list[str] = []
     for index, requester in enumerate(requesters, start=1):
         # An OpenAI-compatible request has no Matrix conversation, only its authenticated requester.
@@ -1702,7 +1843,7 @@ async def test_claude_send_returns_the_result_of_a_prompt_that_runs_no_turn(
     """A prompt that runs no turn gets a result but no echo, and its result follows what Claude reported on its own."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [[_BACKGROUND_NOTE, _self_started_result(30), _NO_TURN]])
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     reply = await asyncio.wait_for(
@@ -1740,7 +1881,7 @@ async def test_claude_send_returns_why_a_hook_blocked_its_prompt(
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     next_read = [_ECHO, _claude_response("claude-sonnet-5-6", "msg-3", 500, text="Next."), _claude_result(60)]
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [blocked_read, next_read])
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     blocked = await asyncio.wait_for(
@@ -1789,7 +1930,7 @@ async def test_claude_send_reads_claude_code_messages_that_leave_fields_out(
     """A drop notice without a reason ends the read without text, and an origin without a kind counts as none."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", [read])
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     result = await asyncio.wait_for(
@@ -1842,7 +1983,7 @@ async def test_claude_send_after_a_stopped_call_returns(
     """A call stopped before Claude answered never leaves the next call waiting."""
     monkeypatch.setattr(process_module, "ClaudeSDKClient", _ScriptedClaudeSDKClient)
     monkeypatch.setattr(_ScriptedClaudeSDKClient, "turns", turns)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     await _in_call(run_context, tools.claude_agent_write(action="start"))
@@ -1877,15 +2018,25 @@ async def test_claude_turns_read_by_a_stopped_call_still_count(
     ]
 
 
-async def _expire(manager: claude_agent_module._ClaudeSessionManager, session_key: str) -> None:
+async def _expire(
+    manager: claude_agent_module._ClaudeSessionManager,
+    session_key: claude_agent_module._SessionKey,
+) -> None:
     session = manager._sessions[session_key]
     session.last_used_at -= session.ttl_seconds + 1
 
 
-async def _evict(manager: claude_agent_module._ClaudeSessionManager, session_key: str) -> None:
-    namespace = manager._sessions[session_key].namespace
-    manager.configure_namespace(namespace=namespace, ttl_minutes=60, max_sessions=1)
-    await manager.get_or_create("other-conversation", namespace, ClaudeAgentOptions(), fingerprint="")
+async def _evict(
+    manager: claude_agent_module._ClaudeSessionManager,
+    session_key: claude_agent_module._SessionKey,
+) -> None:
+    await manager.get_or_create(
+        replace(session_key, conversation_id="other-conversation"),
+        ClaudeAgentOptions(),
+        fingerprint="",
+        ttl_seconds=3600,
+        max_sessions=1,
+    )
 
 
 @pytest.mark.asyncio
@@ -1907,7 +2058,7 @@ async def test_unread_turns_count_when_their_session_closes(
     tmp_path: Path,
     fake_manager: claude_agent_module._ClaudeSessionManager,
     monkeypatch: pytest.MonkeyPatch,
-    close: Callable[[claude_agent_module._ClaudeSessionManager, str], Awaitable[object]],
+    close: Callable[[claude_agent_module._ClaudeSessionManager, claude_agent_module._SessionKey], Awaitable[object]],
     stopped: bool,
 ) -> None:
     """Complete turns no call read, such as a stopped call's answer, count toward its requester at session close."""
@@ -1957,7 +2108,7 @@ async def test_shutdown_leaves_a_session_that_a_call_still_uses(
     fake_manager: claude_agent_module._ClaudeSessionManager,
 ) -> None:
     """Shutdown closes the idle sessions without waiting for a call it leaves running, such as an API request's."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     await _in_call(run_context, tools.claude_agent_write(action="send", prompt="quick", session_label="idle"))
     [idle_client] = _FakeClaudeSDKClient.instances
@@ -1969,7 +2120,7 @@ async def test_shutdown_leaves_a_session_that_a_call_still_uses(
         await asyncio.wait_for(_BlockingPromptFakeClaudeSDKClient.blocked_query_started.wait(), timeout=5)
         [_, busy_client] = _FakeClaudeSDKClient.instances
         await asyncio.wait_for(run_process_shutdown_closers(), timeout=5)
-        assert set(fake_manager._sessions) == {"mindroom:session-1:busy"}
+        assert {key.label for key in fake_manager._sessions} == {"busy"}
         assert not idle_client.connected
         assert busy_client.connected
     finally:
@@ -1985,7 +2136,7 @@ async def test_shutdown_does_not_wait_for_a_session_that_a_call_still_opens(
     max_sessions: int,
 ) -> None:
     """Shutdown closes the idle sessions while a call it leaves running, such as an API request's, still opens one."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", max_sessions=max_sessions)
+    tools = _shared_tools(api_key="sk-test", max_sessions=max_sessions)
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     await _in_call(run_context, tools.claude_agent_write(action="send", prompt="quick", session_label="idle"))
     [idle_client] = _FakeClaudeSDKClient.instances
@@ -2017,7 +2168,7 @@ async def test_shutdown_waits_for_a_close_the_idle_sweep_started(
 ) -> None:
     """Shutdown waits for the sweep's close of an expired session, which counts the turns no call read."""
     monkeypatch.setattr(claude_agent_module, "_SWEEP_INTERVAL_SECONDS", 0)
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
     await _in_call(run_context, tools.claude_agent_write(action="send", prompt="hello"))
     [session] = fake_manager._sessions.values()
@@ -2194,7 +2345,7 @@ async def test_claude_agent_write_validates_action_and_params_before_side_effect
     fake_manager: claude_agent_module._ClaudeSessionManager,
 ) -> None:
     """Invalid actions, missing prompt, and cross-action params are rejected without creating sessions."""
-    tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test")
+    tools = _shared_tools(api_key="sk-test")
     run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
 
     assert "Unsupported claude_agent_write action" in await _in_call(

@@ -9,6 +9,7 @@ from mindroom.tool_system.declarations import (
     SetupType,
     ToolCategory,
     ToolFileAccess,
+    ToolManagedInitArg,
     ToolStatus,
     bool_config_field,
 )
@@ -33,6 +34,7 @@ __all__ = ["claude_agent_tools"]
     setup_type=SetupType.API_KEY,
     icon="Bot",
     icon_color="text-orange-500",
+    managed_init_args=(ToolManagedInitArg.AGENT_STATE_ROOT, ToolManagedInitArg.AGENT_IS_PRIVATE),
     config_fields=[
         ConfigField(name="api_key", label="Anthropic API Key", type="password", required=False, default=None),
         ConfigField(

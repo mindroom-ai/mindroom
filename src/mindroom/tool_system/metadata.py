@@ -68,6 +68,7 @@ def _build_managed_tool_init_kwargs(
     saved_output_dir: Path | None,
     workspace_in_worker: bool | None,
     agent_state_root: Path | None,
+    agent_is_private: bool | None,
     in_sandbox_request: bool,
     sandbox: bool = False,
 ) -> dict[str, object]:
@@ -116,6 +117,7 @@ def _build_managed_tool_init_kwargs(
             "workspace" if sandbox else _managed_file_access(runtime_config, worker_target)
         ),
         ToolManagedInitArg.AGENT_STATE_ROOT: lambda: agent_state_root,
+        ToolManagedInitArg.AGENT_IS_PRIVATE: lambda: agent_is_private,
         ToolManagedInitArg.SHARED_DIRECTORY_ROOTS: lambda: no_shared_roots if sandbox else path_tool_roots,
         ToolManagedInitArg.IN_SANDBOX_REQUEST: lambda: in_sandbox_request,
     }
@@ -190,6 +192,7 @@ def get_tool_by_name(
     allowed_shared_services: frozenset[str] | None = None,
     tool_output_workspace_root: Path | None = None,
     agent_state_root: Path | None = None,
+    agent_is_private: bool | None = None,
     tool_output_auto_save_threshold_bytes: int = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
     workspace_in_worker: bool | None = None,
     in_sandbox_request: bool = False,
@@ -205,6 +208,7 @@ def get_tool_by_name(
     settings would, or when the worker tools of the agent ``worker_target`` names would.
     ``agent_state_root`` is the constructing agent's resolved state root in the primary runtime;
     worker runtimes leave it unset because their own storage root is the state they own.
+    ``agent_is_private`` is that resolved agent execution's private status, or None without one.
     ``workspace_in_worker`` says whether the agent's workspace-path tools run in a worker, where attachments are saved;
     None follows the sandbox settings for those tools.
     ``in_sandbox_request`` is set only by the sandbox runner building a toolkit for the request it executes.
@@ -313,6 +317,7 @@ def get_tool_by_name(
                 ),
                 workspace_in_worker=workspace_in_worker,
                 agent_state_root=agent_state_root,
+                agent_is_private=agent_is_private,
                 in_sandbox_request=in_sandbox_request,
                 sandbox=sandbox_required,
             ),
