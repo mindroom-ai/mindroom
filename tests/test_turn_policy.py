@@ -34,6 +34,7 @@ from mindroom.event_journal.models import ResponseRole
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.logging_config import get_logger
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome
@@ -49,7 +50,12 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
 from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turn_store import TurnStore, TurnStoreDeps
-from tests.access_schema_support import membership_index, refresh_memberships, with_responder_access
+from tests.access_schema_support import (
+    joined_members_response,
+    membership_index,
+    refresh_memberships,
+    with_responder_access,
+)
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
@@ -1498,6 +1504,39 @@ async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agen
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_off_room_team_request_can_find_its_fallback_after_admission(config: Config) -> None:
+    """Two visible off-room tags can leave a shared rejection to a responder missing from the partial roster."""
+    config.agents["dev"] = AgentConfig(display_name="Dev")
+    for name in ("general", "research", "dev"):
+        with_responder_access(config, name, users=[_SENDER])
+    persist_entity_accounts(config, runtime_paths_for(config))
+    policy = _policy_for(config, "general")
+    room = _room_with_members(_SENDER)
+    event = _text_event("@research @dev compare these")
+    mentions = analyze_message_mentions(
+        event.source,
+        policy.deps.matrix_id,
+        config,
+        runtime_paths_for(config),
+        room=room,
+    )
+    assert mentions.direct_addressing() is False
+    assert policy.response_role_at_admission(room, event.source, _SENDER) is None
+
+    client = policy.deps.runtime.client
+    assert client is not None
+    client.joined_members.return_value = joined_members_response(room.room_id, _SENDER, policy.deps.matrix_id.full_id)
+    assert await ensure_room_membership_synced(client, room, sender_id=_SENDER)
+    assert policy.response_role_at_admission(room, event.source, _SENDER) is ResponseRole.CANDIDATE
+    context = _with_event_mentions(policy, room, event, _context())
+    plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
+    assert plan.response_action is not None
+    assert plan.response_action.kind == "reject"
+    assert not plan.response_action.independent_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_unlisted_mention_rejection_does_not_advertise_an_absent_room_candidate(config: Config) -> None:
     """A current-room grant must not let an unjoined listed agent into a joined-but-unlisted agent's notice."""
     config.rooms["grant"] = RoomConfig()
@@ -1669,7 +1708,7 @@ async def test_configured_team_rejection_does_not_cover_a_shared_request(
     context = _with_event_mentions(policy, room, event, _context())
     dispatch = _dispatch(context, agent_name="panel")
     role = policy.response_role_at_admission(room, event.source, _SENDER)
-    assert role is (ResponseRole.CANDIDATE if member_available else ResponseRole.INDEPENDENT)
+    assert role is ResponseRole.CANDIDATE
 
     lead_id = journal_principal_id("general", _entity_id(config, "general").full_id)
     panel_id = journal_principal_id("panel", policy.deps.matrix_id.full_id)
@@ -1691,7 +1730,7 @@ async def test_configured_team_rejection_does_not_cover_a_shared_request(
         )
 
     assert await panel.is_pending(event.event_id)
-    assert await outstanding() is (not member_available)
+    assert not await outstanding()
     if member_available:
         assert (await _plan(policy, room, dispatch)).kind == "ignore"
         unavailable.add("editor")
@@ -1700,7 +1739,7 @@ async def test_configured_team_rejection_does_not_cover_a_shared_request(
     assert plan.response_action is not None
     assert plan.response_action.kind == "reject"
     assert plan.response_action.independent_response
-    assert await outstanding() is (not member_available)
+    assert not await outstanding()
     turn_store = TurnStore(
         TurnStoreDeps(
             turn_records=journal_store.turn_records("panel"),

@@ -20,14 +20,15 @@ from nio.durable import DurableSync, DurableSyncConfig, RecordKind, SlidingSyncC
 from nio.durable.transport import HttpError
 
 from mindroom import bot as bot_module
+from mindroom import reply_lifecycle as rl
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.bot_room_lifecycle import BotRoomLifecycle
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.personal_rooms import PersonalRoomsConfig
-from mindroom.constants import AUTOMATION_ORIGIN_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.constants import AUTOMATION_ORIGIN_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import (
     SCHEDULED_SOURCE_KIND,
@@ -53,6 +54,7 @@ from mindroom.matrix_content_keys import (
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
 )
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration import entity_fleet
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.personal_room_lifecycle import PersonalRoomTarget
@@ -61,12 +63,14 @@ from mindroom.room_settings import MODEL, resolve_room_setting
 from mindroom.runtime_shutdown import ShutdownBudget
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.startup_errors import PermanentStartupError
+from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import refresh_memberships, with_responder_access
 from tests.bot_helpers import _hook_plugin, make_matrix_client_mock
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_dispatch_event, membership_position
 from tests.matrix_state_helpers import save_matrix_state
+from tests.reply_span_helpers import reply_span
 from tests.room_settings_helpers import set_room_model_override
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.delivery import legacy_default_store_client, start_call_manager
@@ -1755,6 +1759,21 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
     assert [call.args[2].event_id for call in notify.await_args_list] == ["$after-join"]
 
 
+async def _admit_schedule_batch(bot: AgentBot, event: SyncRecord) -> None:
+    """Checkpoint one live wake through the real batch pump, before a turn callback runs."""
+    principal = bot.journal_principal()
+    batch = SyncBatch(uuid4(), 1, (event,))
+    consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
+    await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=batch.stream_id)
+    await _consume_one_ingestion_batch(
+        Session(batch),
+        principal,
+        account_id=bot.matrix_id.full_id,
+        sender_is_managed=bot._ingress_validator.sender_is_trusted_for_ingress_metadata,
+        observe_response=bot._observe_ingestion_response,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize(
@@ -1832,32 +1851,20 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
         content = await prepare_large_message(client, ROOM, content, room_encrypted=False, sidecar_required=True)
         assert "io.mindroom.long_text" in content
     principal = bot.journal_principal()
-    batch = SyncBatch(
-        uuid4(),
-        1,
-        (
-            SyncRecord(
-                RecordKind.TIMELINE,
-                ROOM,
-                {
-                    "type": event_type,
-                    "sender": human if case == "spoofed" else me,
-                    "content": content,
-                    "event_id": "$physical",
-                    "origin_server_ts": 3,
-                },
-                provenance=nio.TimelineEventProvenance.LIVE,
-            ),
+    await _admit_schedule_batch(
+        bot,
+        SyncRecord(
+            RecordKind.TIMELINE,
+            ROOM,
+            {
+                "type": event_type,
+                "sender": human if case == "spoofed" else me,
+                "content": content,
+                "event_id": "$physical",
+                "origin_server_ts": 3,
+            },
+            provenance=nio.TimelineEventProvenance.LIVE,
         ),
-    )
-    consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
-    await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=batch.stream_id)
-    await _consume_one_ingestion_batch(
-        Session(batch),
-        principal,
-        account_id=me,
-        sender_is_managed=bot._ingress_validator.sender_is_trusted_for_ingress_metadata,
-        observe_response=bot._observe_ingestion_response,
     )
     assert await principal.is_pending("$physical")
     assert await bot.orchestrator.event_journal_store().has_outstanding_response(
@@ -1886,3 +1893,84 @@ async def test_admit_schedule_response_evidence(tmp_path: Path, case: str) -> No
         )
         assert key is not None
         assert key["work_key"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_a_shared_answer_covers_a_team_whose_startup_is_parked(tmp_path: Path) -> None:
+    """A failed team member has not selected a rejection just because the team received the wake."""
+    lead = _agent_bot(tmp_path)
+    runtime = cast("ReadyRuntime", lead.orchestrator)
+    config = lead.config
+    config.agents["research"] = AgentConfig(display_name="Research")
+    config.agents["editor"] = AgentConfig(display_name="Editor")
+    config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["code", "research", "editor"])
+    requester = "@human:localhost"
+    for name in ("code", "research", "panel"):
+        with_responder_access(config, name, users=[requester])
+    ids = entity_ids(config, lead.runtime_paths)
+    panel = _agent_bot(tmp_path, agent_name="panel", orchestrator=runtime)
+    assert runtime.turn_recovery._ready_bot("panel", config) is panel
+    runtime.unavailable.add("editor")
+    assert runtime.turn_recovery._ready_bot("panel", config) is None
+    event = message("$mixed")
+    event_id = event.source["event_id"]
+    event = replace(
+        event,
+        source={
+            **event.source,
+            "sender": ids["code"].full_id,
+            "content": {
+                "msgtype": "m.text",
+                "body": "Review this",
+                SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                ORIGINAL_SENDER_KEY: requester,
+                SCHEDULED_TASK_ID_KEY: "daily",
+                "m.mentions": {"user_ids": [ids[name].full_id for name in ("code", "research", "panel")]},
+            },
+        },
+    )
+    for bot in (lead, panel):
+        account = bot.matrix_id.full_id
+        room = nio.MatrixRoom(ROOM, account)
+        for member in (requester, *(ids[name].full_id for name in ("code", "research", "panel"))):
+            room.add_member(member, None, None)
+        room.members_synced = True
+        bot.client = make_matrix_client_mock(user_id=account)
+        bot.client.rooms[ROOM] = room
+        await _admit_schedule_batch(bot, event)
+
+    lead_principal, panel_principal = lead.journal_principal(), panel.journal_principal()
+    store = runtime.event_journal_store()
+
+    async def outstanding() -> bool:
+        return await store.has_outstanding_response(
+            room_id=ROOM,
+            work_key="daily",
+            principal_ids=(panel_principal.principal_id,),
+            owner_sender=ids["code"].full_id,
+        )
+
+    assert await outstanding()
+    assert await lead._turn_store.record_pending_turn(
+        TurnRecord.create(
+            (event_id,),
+            completed=False,
+            conversation_target=MessageTarget.resolve(ROOM, None, event_id),
+        ),
+        independent_schedule_response=False,
+    )
+    async with reply_span(lead_principal, source_event_id=event_id, room_id=ROOM, entity_name="code") as handle:
+        await lead_principal.replies.decide(
+            reply_id=handle.reply_id,
+            span_id=handle.span_id,
+            decide=lambda reply, span: rl.finish(
+                reply,
+                span,
+                rl.TerminalWrite("Reviewed", reply.revision, rl.ReplyState.COMPLETED),
+                now_ns=12,
+            ),
+        )
+    assert not await lead_principal.is_pending(event_id)
+    assert await panel_principal.is_pending(event_id)
+    assert not await outstanding()
