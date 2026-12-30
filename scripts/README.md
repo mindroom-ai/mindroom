@@ -68,7 +68,9 @@ uv run python scripts/testing/benchmark_tool_call_overhead.py --iterations 1000 
 uv run python -m scripts.testing.benchmark_membership_refresh
 ```
 
-The script compares the current serial refresh with a benchmark-only four-way reader against matched synthetic Matrix responses.
+The script runs the same production snapshot builder in both arms against matched synthetic Matrix responses.
+It records the serial builder's distinct-room reads, then prefetches that exact plan up to four at a time while the second run builds and publishes its own snapshot.
+The harness rejects a comparison if the second run asks for different reads.
 It uses temporary synthetic state and makes no network requests.
 The fixed examples cover 20- and 40-room cold snapshots, three and one invalidated rooms in a mostly-ready snapshot, partial readiness with a membership-race retry, a two-request server capacity, and an observer closing during a held read.
 Each example includes two grant keys for one room and checks one observer and one read per distinct room before any scripted retry.

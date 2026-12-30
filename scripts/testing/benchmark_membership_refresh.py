@@ -6,8 +6,8 @@ import asyncio
 import json
 import time
 from collections import Counter
-from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field, replace
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
@@ -24,7 +24,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.state import matrix_state_for_runtime, update_matrix_state
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Sequence
+    from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.state import MatrixState
@@ -122,57 +122,52 @@ class _Account:
         return await self.transport.read(self.user_id, room_id)
 
 
-async def _build_four_way(
-    runtime_paths: RuntimePaths,
+@dataclass(frozen=True)
+class _RoomRead:
+    observer: str
+    room_key: str
+    room_id: str
+
+
+@asynccontextmanager
+async def _schedule_reads(
     clients: Sequence[nio.AsyncClient],
-    pick_observer: Callable[[str, Sequence[str]], str | None],
-    *,
-    signature: membership._AgentReplyMembershipPolicySignature,
-    previous_rooms: tuple[membership._GrantRoomMembership, ...],
-    pinned_observers: dict[str, str],
-) -> membership._AgentReplyMembershipSnapshot:
-    """Benchmark-only builder for resolved managed grant rooms; publication still belongs to the index."""
-    assert not membership._requires_current_room_memberships(signature)
-    clients_by_user_id = {client.user_id: client for client in clients}
-    joined, rooms_known = await membership._joined_user_ids_by_room_id(clients_by_user_id)
-    reusable = {(row.room_key, row.room_id): row for row in previous_rooms if row.ready}
+    plan: list[_RoomRead] | None,
+) -> AsyncIterator[list[_RoomRead]]:
+    """Record real serial builder reads, or prefetch that plan at the first measured read."""
+    authoritative_read = membership._authoritative_room_members
+    clients_by_id = {client.user_id: client for client in clients}
+    seen: list[_RoomRead] = []
+    tasks: list[asyncio.Task[frozenset[str] | None]] = []
     slots = asyncio.Semaphore(_BOUND)
 
-    async def read(room_id: str, key: str) -> membership._GrantRoomMembership:
-        observers = joined.get(room_id, [])
-        previous = reusable.get((key, room_id))
-        if previous is not None and previous.observer_user_id in observers:
-            return previous
-        pinned = pinned_observers.get(room_id)
-        selected = pinned if pinned in observers else pick_observer(room_id, observers)
-        if selected is None:
-            reason = "no_observer_joined" if rooms_known else "joined_rooms_unavailable"
-            return membership._unready_room(key, room_id, reason=reason)
-        async with slots:  # Retries/backoff keep the room in its slot until its read is finished.
-            members = await membership._authoritative_room_members(
-                clients_by_user_id[selected],
-                room_key=key,
-                room_id=room_id,
+    async def fetch(request: _RoomRead) -> frozenset[str] | None:
+        async with slots:  # Keep each room in its slot through the real reader's retries and backoff.
+            return await authoritative_read(
+                clients_by_id[request.observer],
+                room_key=request.room_key,
+                room_id=request.room_id,
             )
-        if members is None:
-            return membership._unready_room(key, room_id, reason="joined_members_unavailable")
-        return membership._GrantRoomMembership(key, room_id, True, members, selected)
 
-    state = matrix_state_for_runtime(runtime_paths)
-    by_key = {key: state.rooms[key].room_id for key in membership._referenced_room_keys(signature)}
-    first_key_by_room: dict[str, str] = {}
-    for key, room_id in by_key.items():
-        first_key_by_room.setdefault(room_id, key)
-    # Plan by room ID before starting any reads, then reconstruct the deterministic key order.
-    answers = await asyncio.gather(*(read(room_id, key) for room_id, key in first_key_by_room.items()))
-    rows = dict(zip(first_key_by_room, answers, strict=True))
-    rooms = tuple(replace(rows[room_id], room_key=key) for key, room_id in by_key.items())
-    return membership._AgentReplyMembershipSnapshot(
-        policy_signature=signature,
-        rooms=rooms,
-        refresh_required=not rooms_known or any(not row.ready for row in rooms),
-        possible_joined_room_ids=frozenset(joined) if rooms_known else None,
-    )
+    async with asyncio.TaskGroup() as group:
+
+        async def read(client: nio.AsyncClient, *, room_key: str, room_id: str) -> frozenset[str] | None:
+            request = _RoomRead(client.user_id, room_key, room_id)
+            position = len(seen)
+            seen.append(request)
+            if plan is None:
+                return await authoritative_read(client, room_key=room_key, room_id=room_id)
+            # Both arms must visit the same reads; if inputs or builder behavior diverge, do not report a match.
+            assert position < len(plan), (request, plan)
+            assert request == plan[position], (request, plan[position])
+            if not tasks:
+                tasks.extend(group.create_task(fetch(item)) for item in plan)
+            return await tasks[position]
+
+        with patch.object(membership, "_authoritative_room_members", read):
+            yield seen
+        if plan is not None:
+            assert seen == plan, (seen, plan)
 
 
 def _fixture(root: Path, count: int) -> tuple[Config, RuntimePaths, dict[str, str]]:
@@ -207,29 +202,25 @@ async def _measure(
     close_observer: Callable[[], None],
     index: AgentReplyMembershipIndex,
     transport: _Transport,
-    *,
-    four_way: bool,
 ) -> tuple[membership.RefreshOutcome, float]:
-    builder = patch.object(membership, "_build_authoritative_snapshot", _build_four_way) if four_way else nullcontext()
-    with builder:
-        started = time.perf_counter()
-        if (release := transport.release) is None:
-            outcome = await refresh()
-        else:
-            async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-                attempt = tasks.create_task(refresh())
-                await transport.reading.wait()
-                assert transport.active > 0
-                assert not attempt.done()
-                before_close = index.snapshot
-                close_observer()
-                closed_snapshot = index.snapshot
-                release.set()
-            outcome = attempt.result()
-            assert closed_snapshot is not before_close
-            assert outcome == "voided"
-            assert index.snapshot is closed_snapshot
-        elapsed = round((time.perf_counter() - started) * 1000, 3)
+    started = time.perf_counter()
+    if (release := transport.release) is None:
+        outcome = await refresh()
+    else:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            attempt = tasks.create_task(refresh())
+            await transport.reading.wait()
+            assert transport.active > 0
+            assert not attempt.done()
+            before_close = index.snapshot
+            close_observer()
+            closed_snapshot = index.snapshot
+            release.set()
+        outcome = attempt.result()
+        assert closed_snapshot is not before_close
+        assert outcome == "voided"
+        assert index.snapshot is closed_snapshot
+    elapsed = round((time.perf_counter() - started) * 1000, 3)
     return outcome, elapsed
 
 
@@ -240,8 +231,8 @@ async def _sample(
     rooms: dict[str, str],
     *,
     request_ms: float,
-    four_way: bool,
-) -> _Sample:
+    plan: list[_RoomRead] | None = None,
+) -> tuple[_Sample, list[_RoomRead]]:
     room_ids = tuple(dict.fromkeys(rooms.values()))
     index = AgentReplyMembershipIndex()
     sync = AgentReplyMembershipSync(index, lambda: ())
@@ -278,7 +269,8 @@ async def _sample(
         account.transport = transport
 
     matrix_state_for_runtime(paths)  # Neither strategy pays to load the fixture file into the cache.
-    outcome, elapsed = await _measure(refresh, close_observer, index, transport, four_way=four_way)
+    async with _schedule_reads(observers()[0], plan) as reads:
+        outcome, elapsed = await _measure(refresh, close_observer, index, transport)
     expected = Counter(
         (_SECONDARY if room_id == room_ids[-1] else _PRIMARY, room_id)
         for room_id in room_ids[: case.invalidated or None]
@@ -287,7 +279,7 @@ async def _sample(
         expected[_PRIMARY, room_ids[1]] += 1  # One real retry, not another read for the alias.
     assert transport.requests == expected, (case.name, transport.requests, expected)
     unready = tuple(key for key in sorted(rooms) if not index.is_allowed(_REQUESTER, (key,), config, paths))
-    return _Sample(
+    sample = _Sample(
         outcome=outcome,
         refresh_ms=elapsed,
         publication_ms=elapsed if outcome != "voided" else None,
@@ -298,6 +290,7 @@ async def _sample(
         ready_rooms=len(set(room_ids) - {rooms[key] for key in unready}),
         unready_grant_keys=unready,
     )
+    return sample, reads
 
 
 async def run_benchmark(root: Path, *, request_ms: float = 10) -> dict[str, dict[str, _Sample]]:
@@ -306,10 +299,9 @@ async def run_benchmark(root: Path, *, request_ms: float = 10) -> dict[str, dict
     with patch.object(membership, "logger", ReturnLogger()):
         for case in _CASES:
             config, paths, rooms = _fixture(root / case.name, case.rooms)
-            results[case.name] = {
-                label: await _sample(case, config, paths, rooms, request_ms=request_ms, four_way=(label == "four_way"))
-                for label in ("serial", "four_way")
-            }
+            serial, plan = await _sample(case, config, paths, rooms, request_ms=request_ms)
+            four_way, _ = await _sample(case, config, paths, rooms, request_ms=request_ms, plan=plan)
+            results[case.name] = {"serial": serial, "four_way": four_way}
     return results
 
 

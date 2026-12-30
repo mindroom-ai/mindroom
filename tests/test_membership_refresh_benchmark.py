@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom import agent_reply_membership as membership
 from scripts.testing.benchmark_membership_refresh import run_benchmark
 
 if TYPE_CHECKING:
@@ -13,9 +15,14 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-async def test_membership_refresh_examples(tmp_path: Path) -> None:
+async def test_membership_refresh_examples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare request load and published grants, including failures and observer closure."""
+    builder = AsyncMock(wraps=membership._build_authoritative_snapshot)
+    monkeypatch.setattr(membership, "_build_authoritative_snapshot", builder)
     results = await run_benchmark(tmp_path, request_ms=0)
+    cold_paths = tmp_path / "cold_20" / "config.yaml"
+    assert sum(call.args[0].config_path == cold_paths for call in builder.await_args_list) == 2
+
     for name, requests, ready in (
         ("cold_20", 20, 20),
         ("cold_40", 40, 40),
