@@ -17,6 +17,7 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import agent_policy
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.index_metadata import (
     Publication,
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from mindroom.config.knowledge import KnowledgeBaseConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.embeddings.health_state import EmbedderHealthRecorder
     from mindroom.knowledge.index_reader import PublishedIndexReader
     from mindroom.runtime_resolution import ResolvedKnowledgeBinding
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -117,6 +119,7 @@ class _PublishedIndexHandle:
 
     reader: PublishedIndexReader
     embedder_client_signature: str | None
+    health_recorder: EmbedderHealthRecorder
 
 
 @dataclass(frozen=True)
@@ -346,14 +349,16 @@ def _build_published_index_reader(
     *,
     config: Config,
     runtime_paths: RuntimePaths,
+    health_recorder: EmbedderHealthRecorder | None = None,
 ) -> PublishedIndexReader:
     from mindroom.knowledge.index_reader import PublishedIndexReader  # noqa: PLC0415
 
+    health_recorder = health_recorder or capture_embedder_health_recorder(config)
     # Searching needs numpy, which installs on first use.
     ensure_optional_deps(["numpy"], "numpy", runtime_paths)
     return PublishedIndexReader(
         path=published_index_storage_path(key),
-        embedder=create_configured_embedder(config, runtime_paths),
+        embedder=create_configured_embedder(config, runtime_paths, health_recorder=health_recorder),
         settings=key.indexing_settings,
         memory_config=config.memory,
         max_matrix_bytes=(
@@ -451,16 +456,24 @@ def get_published_index(
 
 
 def _cached_reader(key: PublishedIndexKey, *, config: Config, runtime_paths: RuntimePaths) -> PublishedIndexReader:
+    health_recorder = capture_embedder_health_recorder(config)
     signature = embedder_client_signature(config, runtime_paths)
     handle = _published_indexes.get(key)
     if (
         handle is None
         or handle.embedder_client_signature != signature
+        or handle.health_recorder != health_recorder
         or handle.reader.memory_config.embedder != config.memory.embedder
     ):
         handle = _PublishedIndexHandle(
-            reader=_build_published_index_reader(key, config=config, runtime_paths=runtime_paths),
+            reader=_build_published_index_reader(
+                key,
+                config=config,
+                runtime_paths=runtime_paths,
+                health_recorder=health_recorder,
+            ),
             embedder_client_signature=signature,
+            health_recorder=health_recorder,
         )
         # A config change gives the same binding a new key; the old key's handle serves nothing new.
         target = refresh_target_for_published_index_key(key)

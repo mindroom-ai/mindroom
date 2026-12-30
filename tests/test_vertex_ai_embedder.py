@@ -21,7 +21,7 @@ from pydantic import ValidationError
 
 import mindroom.embeddings.vertex_ai_embedder as vertex_ai_embedder_module
 from mindroom.config.main import Config
-from mindroom.embeddings.embedder_health import embedder_in_use, probe_embedder
+from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import (
     EMBEDDER_EMPTY_VECTOR_DETAIL,
     EmbedderRequestError,
@@ -29,7 +29,7 @@ from mindroom.embeddings.errors import (
     embedder_failure_is_transient,
 )
 from mindroom.embeddings.factory import create_configured_embedder
-from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, embedder_in_use, get_embedder_failure
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
 from mindroom.embeddings.vertex_ai_embedder import VertexAIEmbedder
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths

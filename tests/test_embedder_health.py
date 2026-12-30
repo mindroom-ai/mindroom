@@ -10,6 +10,8 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from openai import APIConnectionError, APIStatusError, AuthenticationError, PermissionDeniedError
+from openai.resources.embeddings import Embeddings
+from openai.types import CreateEmbeddingResponse
 
 import mindroom.knowledge.refresh_runner as refresh_runner_module
 from mindroom.background_tasks import wait_for_background_tasks
@@ -17,11 +19,10 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.embeddings import embedder_health, health_state
+from mindroom.embeddings import embedder_health, factory, health_state
 from mindroom.embeddings import errors as embedding_errors
 from mindroom.embeddings.embedder_health import (
     check_embedder_health,
-    embedder_in_use,
     handle_embedder_config_reload,
     probe_embedder,
 )
@@ -33,15 +34,16 @@ from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
     capture_embedder_health_recorder,
+    embedder_in_use,
     get_embedder_failure,
     reset_embedder_health_generation,
 )
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
+from mindroom.knowledge import registry
 from tests.knowledge_test_support import run_refresh_child_in_process
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -49,13 +51,6 @@ if TYPE_CHECKING:
 SECRET = "sk-super-secret-embedder-key"  # noqa: S105
 EMBEDDER_AUTH_FAILED_DETAIL = "embedder authentication failed (HTTP 401)"
 EMBEDDER_PERMISSION_DENIED_DETAIL = "embedder permission denied (HTTP 403)"
-
-
-@pytest.fixture(autouse=True)
-def _reset_embedder_health() -> Iterator[None]:
-    capture_embedder_health_recorder().record(None)
-    yield
-    capture_embedder_health_recorder().record(None)
 
 
 def _status_error(status_code: int, message: str = "boom") -> APIStatusError:
@@ -469,7 +464,14 @@ async def test_reload_with_embedder_change_resets_health_and_reprobes(
     capture_embedder_health_recorder().record(EMBEDDER_AUTH_FAILED_DETAIL)
     probes: list[str] = []
 
-    async def fake_check(_config: Config, _runtime_paths: RuntimePaths, *, reason: str) -> None:
+    async def fake_check(
+        _config: Config,
+        _runtime_paths: RuntimePaths,
+        *,
+        reason: str,
+        health_recorder: EmbedderHealthRecorder,
+    ) -> None:
+        assert health_recorder.is_current()
         probes.append(reason)
 
     monkeypatch.setattr(embedder_health, "check_embedder_health", fake_check)
@@ -491,8 +493,14 @@ async def test_reload_without_embedder_change_keeps_recorded_failure(
     """An unrelated reload never clears a recorded embedder failure."""
     capture_embedder_health_recorder().record(EMBEDDER_AUTH_FAILED_DETAIL)
 
-    async def fake_check(_config: Config, _runtime_paths: RuntimePaths, *, reason: str) -> None:
-        msg = f"no probe expected: {reason}"
+    async def fake_check(
+        _config: Config,
+        _runtime_paths: RuntimePaths,
+        *,
+        reason: str,
+        health_recorder: EmbedderHealthRecorder,
+    ) -> None:
+        msg = f"no probe expected: {reason} (generation {health_recorder.generation})"
         raise AssertionError(msg)
 
     monkeypatch.setattr(embedder_health, "check_embedder_health", fake_check)
@@ -516,7 +524,14 @@ async def test_reload_reprobes_when_use_or_policy_changes(
     """An unchanged embedder block still re-probes when use or the embedding allowlist changes."""
     probes: list[str] = []
 
-    async def fake_check(_config: Config, _runtime_paths: RuntimePaths, *, reason: str) -> None:
+    async def fake_check(
+        _config: Config,
+        _runtime_paths: RuntimePaths,
+        *,
+        reason: str,
+        health_recorder: EmbedderHealthRecorder,
+    ) -> None:
+        assert health_recorder.is_current()
         probes.append(reason)
 
     monkeypatch.setattr(embedder_health, "check_embedder_health", fake_check)
@@ -533,26 +548,33 @@ async def test_reload_reprobes_when_use_or_policy_changes(
     assert probes == ["config_reload"]
 
 
+@pytest.mark.parametrize("provider", ["openai", "ollama"])
 @pytest.mark.asyncio
 async def test_reload_disabling_embedder_use_clears_health_without_probe(
+    provider: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Disabling the last semantic consumer clears stale health instead of pinning it forever."""
     capture_embedder_health_recorder().record(EMBEDDER_AUTH_FAILED_DETAIL)
 
-    async def fake_check(_config: Config, _runtime_paths: RuntimePaths, *, reason: str) -> None:
-        msg = f"no probe expected: {reason}"
+    async def fake_check(
+        _config: Config,
+        _runtime_paths: RuntimePaths,
+        *,
+        reason: str,
+        health_recorder: EmbedderHealthRecorder,
+    ) -> None:
+        msg = f"no probe expected: {reason} (generation {health_recorder.generation})"
         raise AssertionError(msg)
 
     monkeypatch.setattr(embedder_health, "check_embedder_health", fake_check)
 
-    handle_embedder_config_reload(
-        _config(memory={"backend": "mem0"}),
-        _config(memory="none"),
-        _runtime_paths(tmp_path),
-    )
+    old = _config(memory={"backend": "mem0", "embedder": {"provider": provider}})
+    disabled = _config(memory={"backend": "none", "embedder": {"provider": provider}})
+    handle_embedder_config_reload(old, disabled, _runtime_paths(tmp_path))
 
+    assert not capture_embedder_health_recorder(old).record(EMBEDDER_AUTH_FAILED_DETAIL)
     assert get_embedder_failure() is None
 
 
@@ -636,4 +658,106 @@ def test_current_generation_embedder_records_failure_and_recovery() -> None:
     assert recorder.record(EMBEDDER_AUTH_FAILED_DETAIL)
     assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
     assert recorder.record(None)
+    assert get_embedder_failure() is None
+
+
+@pytest.mark.parametrize("old_fails", [True, False])
+@pytest.mark.asyncio
+async def test_late_factory_for_replaced_config_cannot_write_health(
+    old_fails: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Work reaching the factory late still uses its own model without reporting into its replacement's health."""
+    old = _config(memory={"backend": "mem0", "embedder": {"config": {"model": "old", "api_key": SECRET}}})
+    new = _config(memory={"backend": "mem0", "embedder": {"config": {"model": "new", "api_key": SECRET}}})
+    paths = _runtime_paths(tmp_path)
+    failing_models = {"old" if old_fails else "new"}
+
+    def response(_self: Embeddings, *, model: str, **_kwargs: object) -> CreateEmbeddingResponse:
+        return _embedding_response(model, fails=model in failing_models)
+
+    monkeypatch.setattr(Embeddings, "create", response)
+    handle_embedder_config_reload(old, new, paths)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
+    expected = None if old_fails else "embedder returned 0 embeddings for 1 inputs"
+    assert get_embedder_failure() == expected
+
+    retained = create_configured_embedder(old, paths)
+    if old_fails:
+        with pytest.raises(embedding_errors.EmbedderRequestError, match="returned 0 embeddings"):
+            retained.embed(["old request"], purpose="query")
+    else:
+        assert retained.embed(["old request"], purpose="query") == [[0.1]]
+    assert get_embedder_failure() == expected
+
+    failing_models.symmetric_difference_update({"new"})
+    active = create_configured_embedder(new, paths)
+    if old_fails:
+        with pytest.raises(embedding_errors.EmbedderRequestError, match="returned 0 embeddings"):
+            active.embed(["new request"], purpose="query")
+        assert get_embedder_failure() == "embedder returned 0 embeddings for 1 inputs"
+    else:
+        assert active.embed(["new request"], purpose="query") == [[0.1]]
+        assert get_embedder_failure() is None
+
+
+def _embedding_response(model: str, *, fails: bool = False) -> CreateEmbeddingResponse:
+    return CreateEmbeddingResponse(
+        object="list",
+        model=model,
+        data=[] if fails else [{"index": 0, "object": "embedding", "embedding": [0.1]}],
+        usage={"prompt_tokens": 1, "total_tokens": 1},
+    )
+
+
+def test_factory_binds_health_before_credential_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client made with old credentials cannot clear a failure from their replacement."""
+    config = _config(memory={"embedder": {"config": {"api_key": SECRET}}})
+    resolve = factory.resolve_embedder_settings
+
+    def resolve_then_rotate(config: Config, paths: RuntimePaths) -> object:
+        settings = resolve(config, paths)
+        reset_embedder_health_generation(config).record(EMBEDDER_AUTH_FAILED_DETAIL)
+        return settings
+
+    monkeypatch.setattr(factory, "resolve_embedder_settings", resolve_then_rotate)
+    monkeypatch.setattr(Embeddings, "create", lambda *_args, **_kwargs: _embedding_response("test"))
+
+    embedder = create_configured_embedder(config, _runtime_paths(tmp_path))
+
+    assert embedder.embed(["query"], purpose="query") == [[0.1]]
+    assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
+
+
+@pytest.mark.asyncio
+async def test_cached_reader_can_report_after_a_round_trip_config_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An A→B→A reload with no reads on B cannot keep A's retired writer in the cache."""
+    config = _config(
+        memory={"embedder": {"config": {"model": "a", "api_key": SECRET}}},
+        knowledge_bases={"docs": {"mode": "semantic", "path": str(tmp_path / "docs")}},
+    )
+    other = config.model_copy(deep=True)
+    other.memory.embedder.config.model = "b"
+    paths = _runtime_paths(tmp_path)
+    key = registry.resolve_published_index_key("docs", config=config, runtime_paths=paths)
+    monkeypatch.setattr(registry, "_published_indexes", {})
+    # This test exercises reader reuse and its real embedder, not vector search.
+    monkeypatch.setattr(registry, "ensure_optional_deps", lambda *_args: None)
+    monkeypatch.setattr(Embeddings, "create", lambda *_args, **_kwargs: _embedding_response("a"))
+    old = registry._cached_reader(key, config=config, runtime_paths=paths)
+
+    handle_embedder_config_reload(config, other, paths)
+    reloaded = config.model_copy(deep=True)
+    handle_embedder_config_reload(other, reloaded, paths)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
+    capture_embedder_health_recorder(reloaded).record(EMBEDDER_AUTH_FAILED_DETAIL)
+
+    assert old.embedder.embed(["old query"], purpose="query") == [[0.1]]
+    assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
+    latest = registry._cached_reader(key, config=reloaded, runtime_paths=paths)
+    assert latest.embedder.embed(["new query"], purpose="query") == [[0.1]]
     assert get_embedder_failure() is None

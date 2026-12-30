@@ -54,6 +54,7 @@ from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.desktop.share_publication import run_desktop_pairing_share_publication
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
+from mindroom.embeddings.health_state import publish_embedder_health_config
 from mindroom.event_journal.approval_signals import DecidedCard
 from mindroom.event_journal.identity import agent_of_principal, journal_principal_id
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
@@ -1212,7 +1213,7 @@ class _MultiAgentOrchestrator:
         if self.config_reload.shutting_down:
             msg = "Cannot publish configuration during shutdown."
             raise RuntimeError(msg)
-        new_config = plan.new_config
+        current_config, new_config = self.config, plan.new_config
         if staged is None:
             self.config = new_config
             # Equal plugin entries compose the hooks already live.
@@ -1220,6 +1221,7 @@ class _MultiAgentOrchestrator:
             reset_worker_launch_config()
         else:
             self._commit_plugins(staged, new_config)
+        handle_embedder_config_reload(current_config, new_config, self.runtime_paths)
         if plan.reply_membership_policy_changed:
             self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
         for bot in self.agent_bots.values():
@@ -1286,6 +1288,7 @@ class _MultiAgentOrchestrator:
         staged = await self._prepare_startup_plugins(config)
         async with self._plugin_publication(staged):
             self._commit_plugins(staged, config)
+            publish_embedder_health_config(config)
         await self._plugin_lifespans.apply_published()
 
     async def initialize(self, *, sync_mcp: bool = True) -> None:
@@ -1311,6 +1314,7 @@ class _MultiAgentOrchestrator:
                 await self._bind_event_journal()
             await self._tool_job_runtime.initialize()
             self._commit_plugins(staged, config)
+            publish_embedder_health_config(config)
         await self._plugin_lifespans.apply_published()
         warn_about_config_risks(config, self.runtime_paths)
         if sync_mcp:
@@ -1815,7 +1819,6 @@ class _MultiAgentOrchestrator:
         changed_entities: set[str],
     ) -> None:
         """Publish post-reload runtime services and external trigger delivery binding."""
-        handle_embedder_config_reload(current_config, plan.new_config, self.runtime_paths)
         await self._sync_runtime_support_services(plan.new_config, previous_config=current_config)
         await self._approval_recovery.mark_startup_runtime_support_ready()
         self._bind_trigger_runtimes()

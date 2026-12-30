@@ -49,7 +49,7 @@ def publication(
     key = registry.resolve_published_index_key("docs", config=config, runtime_paths=paths)
     space = CollectionSpace("docs", tmp_path / "docs", registry.published_index_storage_path(key))
     _publish(space, key, "original")
-    monkeypatch.setattr(registry, "create_configured_embedder", lambda *_args: _FakeEmbedder())
+    monkeypatch.setattr(registry, "create_configured_embedder", lambda *_args, **_kwargs: _FakeEmbedder())
     monkeypatch.setattr(registry, "_published_indexes", {})
     reader = registry._build_published_index_reader(key, config=config, runtime_paths=paths)
     return space, key, reader
