@@ -484,13 +484,19 @@ async def test_pass_adds_only_a_bounded_preflight_to_ordinary_authorization(
     pre_notes_checks = 0
     slow_check_completed = False
     external_room = world.room.external_room
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    offset = 0.0
 
     async def slow(room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
-        nonlocal pre_notes_checks, slow_check_completed
+        nonlocal offset, pre_notes_checks, slow_check_completed
         if not world.notes.started.is_set():
             pre_notes_checks += 1
             if pre_notes_checks == (1 if slow_check == "before-worker" else 2):
-                await asyncio.sleep(0.25)
+                offset = diarization.REMOTE_PASS_SECONDS + 1
+                outer.reschedule(real_deadline + offset)  # Keep the test's real-time guard unchanged.
+                if slow_check == "before-worker":
+                    await asyncio.Event().wait()  # Only the preflight timeout can end this read.
                 slow_check_completed = True
         return await external_room(room_id, user_id, viewer_id=viewer_id)
 
@@ -500,9 +506,12 @@ async def test_pass_adds_only_a_bounded_preflight_to_ordinary_authorization(
     await world.service.leave(call.id, ANN)
     await world.settled()
     monkeypatch.setattr(world.room, "external_room", slow)
-    monkeypatch.setattr("mindroom.call_transcripts.service.REMOTE_PASS_SECONDS", 0.15)
     world.clock.advance(DELAY)
-    await asyncio.wait_for(world.tick(), 5)
+    real_deadline = real_time() + 5
+    with monkeypatch.context() as time_patch:
+        time_patch.setattr(loop, "time", lambda: real_time() + offset)
+        async with asyncio.timeout_at(real_deadline) as outer:
+            await world.tick()
     assert pre_notes_checks == 2
     assert slow_check_completed == (slow_check == "after-worker")
     assert worker.stopped.is_set() == (slow_check == "after-worker")
