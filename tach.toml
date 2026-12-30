@@ -129,7 +129,6 @@ visibility = [
     "mindroom.knowledge.refresh_scheduler",
     "mindroom.memory._mem0_backend",
     "mindroom.api.main",
-    "mindroom.plugin_graph",
 ]
 
 [[modules]]
@@ -11201,7 +11200,6 @@ path = "mindroom.plugin_graph"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.background_tasks",
-    "mindroom.embeddings.health_state",
     "mindroom.knowledge_graph.async_support",
     "mindroom.knowledge_graph.names",
     "mindroom.knowledge_graph.scope",

@@ -9,11 +9,13 @@ import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from google.genai.errors import ServerError
 from graphiti_core.prompts.dedupe_edges import EdgeDuplicate
 from graphiti_core.prompts.dedupe_nodes import NodeResolutions
 from graphiti_core.prompts.extract_edges import ExtractedEdges
@@ -22,14 +24,15 @@ from structlog.testing import capture_logs
 
 from mindroom import plugin_graph
 from mindroom.agent_loop.helper import HelperResult
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.memory import MemoryTools
+from mindroom.embeddings import vertex_ai_embedder
 from mindroom.embeddings.health_state import (
     capture_embedder_health_recorder,
     get_embedder_failure,
     publish_embedder_health_config,
-    reset_embedder_health_generation,
 )
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
@@ -50,6 +53,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.plugin_check import check_plugin, imports_outside_plugin_api, resolve_plugin_root
 from mindroom.plugin_graph import ScopedGraph, memory_state_root
 from mindroom.redaction import REDACTED
+from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -58,6 +62,7 @@ from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.memory_plugin_support import bound_memory_plugins, loaded_plugins
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import seed_session_row
+from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import make_visible_message
 from tests.test_knowledge_graph_store import _HashEmbedder
 
@@ -331,37 +336,131 @@ async def test_search_reports_graph_outage_but_not_total_note_outage(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_scoped_search_keeps_its_health_recorder_across_dependency_startup(tmp_path: Path) -> None:
-    """An admitted search cannot report into a replacement credential generation."""
-    config, paths = _config(), test_runtime_paths(tmp_path)
+@pytest.mark.parametrize("serving_failure", [None, "serving credentials rejected"])
+async def test_scoped_search_cannot_change_serving_embedder_health(tmp_path: Path, serving_failure: str | None) -> None:
+    """A detached graph with an equal config neither sets nor clears serving health."""
+    config, paths = _config(), test_runtime_paths(tmp_path / "detached")
     ctx = _read_context(config, paths)
     scope = graph_scope("alpha", config, paths, None)
     (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
     graph = ScopedGraph(paths)
-    publish_embedder_health_config(config, new_lifetime=True)
-
-    def rotate(*_args: object) -> None:
-        assert reset_embedder_health_generation(config).record("replacement credentials rejected")
+    serving = config.model_copy(deep=True)
+    publish_embedder_health_config(serving, new_lifetime=True)
+    assert capture_embedder_health_recorder(serving).record(serving_failure)
 
     def build(
         pinned: Config,
         _paths: RuntimePaths,
         *,
         health_recorder: EmbedderHealthRecorder | None = None,
+        **_attempt_options: object,
     ) -> _HashEmbedder:
         recorder = health_recorder or capture_embedder_health_recorder(pinned)
-        recorder.record(None)
+        recorder.record("detached credentials rejected" if serving_failure is None else None)
         return _HashEmbedder()
 
     try:
-        with (
-            patch.object(graph_store, "ensure_tool_deps", side_effect=rotate),
-            patch.object(graph_store, "create_configured_embedder", side_effect=build),
-        ):
+        with patch.object(graph_store, "create_configured_embedder", side_effect=build) as create:
             assert await graph.search(ctx, "Atlas", limit=1) == []
-            assert get_embedder_failure() == "replacement credentials rejected"
-            assert await graph.search(ctx, "Atlas", limit=1) == []
-            assert get_embedder_failure() is None
+        create.assert_called_once()
+        assert create.call_args.kwargs["caller_retries"] is True
+        assert callable(create.call_args.kwargs["check_attempt"])
+        assert get_embedder_failure() == serving_failure
+    finally:
+        await graph.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "body"),
+    [("direct", "Alice: hello"), ("handoff", "Beta: hello"), ("unknown", "hello")],
+)
+async def test_completed_prompt_labels_its_speaker_not_its_requester(tmp_path: Path, kind: str, body: str) -> None:
+    """The ordinary completion handoff separates speaker labeling from accounting and private routing."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    config.knowledge_graph.aliases = {"Alice": [_ALICE], "Beta": ["beta", _BOB]}
+    origin = message_origin(sender_id=_ALICE)
+    if kind == "direct":
+        origin = replace(origin, _human_authored=True)
+    elif kind == "handoff":
+        origin = message_origin(sender_id=_BOB, requester_id=_ALICE, sender_entity_name="beta")
+
+    async with _turn(config, paths, "private") as turn:
+        locked = LockedTurns(MagicMock(runtime_paths=paths))
+        locked.deps.runtime.config = config
+        queue = locked.memory_persistence(
+            agent_name="private",
+            config=config,
+            plugins=turn.plugins,
+            turn_id="turn",
+            memory_exposures=None,
+            session_id="session",
+            execution_identity=turn.execution_identity,
+            prompt="hello",
+            thread_history=(),
+            user_id=_ALICE,
+            hook_source=None,
+            origin=origin,
+        )
+        assert queue is not None
+        with patch.object(graph_store.GraphitiStore, "add_episode", autospec=True) as add:
+            queue()
+            assert await wait_for_background_tasks(timeout=5, owner=locked.deps.runtime)
+        add.assert_awaited_once()
+        _, scope, episode, usage = add.await_args.args
+        assert episode.body == body
+        assert scope == graph_scope("private", config, paths, turn.execution_identity)
+        assert (usage.requester_id, usage.execution_identity, usage.session_id) == (
+            _ALICE,
+            turn.execution_identity,
+            "session",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("revoke_at", "attempts"), [("construction", 0), ("retry", 1), (None, 2)])
+async def test_scoped_vertex_attempts_recheck_policy(
+    tmp_path: Path,
+    revoke_at: str | None,
+    attempts: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only allowed requests reach Vertex after SDK setup or a retry backoff."""
+    config, paths = _config(), test_runtime_paths(tmp_path)
+    config.memory.embedder.provider = "vertex_ai"
+    ctx = _read_context(config, paths)
+    scope = graph_scope("alpha", config, paths, None)
+    (paths.storage_root / "graph_memory" / "relate" / scope.graph_name).mkdir(parents=True)
+    live = config
+    denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})})
+    send = AsyncMock()
+
+    async def respond(**_kwargs: object) -> SimpleNamespace:
+        nonlocal live
+        if send.await_count == 1:
+            if revoke_at == "retry":
+                live = denied
+            raise ServerError(503, {"message": "temporary synthetic failure"})
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[0.1])])
+
+    def sdk(_adapter: vertex_ai_embedder.VertexAIEmbedder) -> object:
+        nonlocal live
+        if revoke_at == "construction":
+            live = denied
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(embed_content=send)))
+
+    send.side_effect = respond
+    monkeypatch.setattr(vertex_ai_embedder, "_RETRY_BASE_SECONDS", 0)
+    monkeypatch.setattr(vertex_ai_embedder.VertexAIEmbedder, "_sdk_client", sdk)
+    graph = ScopedGraph(paths)
+    try:
+        with live_config_context(lambda: live):
+            if revoke_at is None:
+                assert await graph.search(ctx, "Atlas", limit=1) == []
+            else:
+                with pytest.raises(MemoryPolicyError):
+                    await graph.search(ctx, "Atlas", limit=1)
+        assert send.await_count == attempts
     finally:
         await graph.aclose()
 
@@ -369,7 +468,7 @@ async def test_scoped_search_keeps_its_health_recorder_across_dependency_startup
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retired_agent", ["alpha", "beta"])
 async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Path, retired_agent: str) -> None:
-    """A new binding waits for the native handle and survives unrelated config changes."""
+    """Even a cancelled close drains the native handle before any same-path client can reopen it."""
     config, paths = _config(), test_runtime_paths(tmp_path)
     ctx = _read_context(config, paths)
     scope = graph_scope("alpha", config, paths, None)
@@ -388,17 +487,23 @@ async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Pa
         assert await first.search(ctx, "Atlas", limit=1) == []
         with patch.object(graph_clients.MindRoomRelateDriver, "close", pause_close):
             close = asyncio.create_task(first.aclose())
+            repeat = asyncio.create_task(first.aclose())
             try:
                 assert await asyncio.to_thread(closing.wait, 10)
+                close.cancel()
                 with live_config_context(lambda: live):
                     pending = asyncio.create_task(second.search(ctx, "Atlas", limit=1))
                 await asyncio.sleep(0)  # It reached the closing owner's wait, before any graph work.
+                assert not close.done()
+                assert not repeat.done()
                 assert not pending.done()
                 live = config.model_copy(deep=True)
                 del live.agents[retired_agent]
             finally:
                 release.set()
-                await close
+                cancelled, repeated = await asyncio.gather(close, repeat, return_exceptions=True)
+            assert isinstance(cancelled, asyncio.CancelledError)
+            assert repeated is None
             if retired_agent == "alpha":
                 with pytest.raises(MemoryPolicyError):
                     await asyncio.wait_for(pending, 10)
@@ -406,6 +511,9 @@ async def test_new_client_waits_for_native_close_and_rechecks_scope(tmp_path: Pa
                 assert await asyncio.wait_for(pending, 10) == []
         assert await second.search(ctx, "Atlas", limit=1) == []
         await second.aclose()
+        await first.aclose()
+        with pytest.raises(MemoryBackendUnavailableError):
+            await first.search(ctx, "", limit=0)
 
 
 @pytest.mark.asyncio

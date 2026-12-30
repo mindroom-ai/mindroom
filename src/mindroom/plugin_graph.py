@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -14,7 +14,6 @@ from uuid import uuid4
 
 from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, require_embedder_allowed
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, GraphCall
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_scope_for_storage
@@ -26,7 +25,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import Iterator
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -91,12 +90,13 @@ class ScopedGraph:
     def __init__(self, runtime_paths: RuntimePaths) -> None:
         self._root = _graph_root(runtime_paths)
         self._owner: _SharedStore | None = None
-        self._calls: set[Future[None]] = set()
         self._closing: Future[None] | None = None
 
     async def _acquire(self) -> GraphitiStore:
         while True:
             with _LOCK:
+                if self._closing is not None:
+                    raise MemoryBackendUnavailableError
                 if self._owner is not None:
                     return self._owner.store
                 owner = _STORES.get(self._root)
@@ -110,26 +110,22 @@ class ScopedGraph:
                     return owner.store
             await asyncio.shield(asyncio.wrap_future(owner.closed))
 
-    @asynccontextmanager
-    async def _operation(self, ctx: MemoryCallContext) -> AsyncIterator[GraphScope]:
+    @contextmanager
+    def _operation(self, ctx: MemoryCallContext) -> Iterator[GraphScope]:
+        with _LOCK:
+            if self._closing is not None:
+                raise MemoryBackendUnavailableError
         storage = _memory_storage(ctx)
         if _graph_root(ctx.runtime_paths) != self._root:
             raise MemoryPolicyError
         config = ctx.config
         scope = graph_scope_for_storage(config, storage, ctx.identity)
-        # Pin the health writer before waiting for a closing owner, a handle, or dependency startup.
         call = GraphCall(
             lambda: config,
             ctx.runtime_paths,
             asyncio.get_running_loop(),
             scope_check=partial(_check_scope, ctx, storage.state_root),
-            health_recorder=capture_embedder_health_recorder(config),
         )
-        done: Future[None] = Future()
-        with _LOCK:
-            if self._closing is not None:
-                raise MemoryBackendUnavailableError
-            self._calls.add(done)
         token = SCOPED_GRAPH_CALL.set(call)
         try:
             with agent_ai_policy_scope(config, scope.agent_name):
@@ -142,13 +138,10 @@ class ScopedGraph:
             raise MemoryBackendUnavailableError from None
         finally:
             SCOPED_GRAPH_CALL.reset(token)
-            with _LOCK:
-                self._calls.remove(done)
-                done.set_result(None)
 
     async def ingest(self, ctx: MemoryCallContext, text: str) -> None:
         """Extract facts from one already-filtered user prompt, with usage charged to its conversation."""
-        async with self._operation(ctx) as scope:
+        with self._operation(ctx) as scope:
             config = ctx.config
             model = config.knowledge_graph.model
             if model is None or ctx.session_id is None:
@@ -156,11 +149,11 @@ class ScopedGraph:
             require_model_policy(config, model, purpose="memory")
             _check_embedding(config)
             names = entity_names(config, {})
-            speaker = names.speaker(ctx.requester_id, {}, scope.agent_name) if ctx.requester_id else None
+            speaker = names.speaker(ctx.speaker_id, {}, scope.agent_name) if ctx.speaker_id else None
             episode = EpisodeInput(
                 kind="conversation",
                 name=uuid4().hex,
-                body=f"{speaker.name if speaker else 'User'}: {text}"[
+                body=(f"{speaker.name}: {text}" if speaker else text)[
                     : config.knowledge_graph.ingest.max_episode_chars
                 ],
                 source_description="conversation: memory",
@@ -176,7 +169,7 @@ class ScopedGraph:
 
     async def search(self, ctx: MemoryCallContext, query: str, *, limit: int) -> list[tuple[str, str]]:
         """Return up to ``limit`` current (opaque reference, text) matches, without creating a graph on a miss."""
-        async with self._operation(ctx) as scope:
+        with self._operation(ctx) as scope:
             if not query.strip() or limit <= 0:
                 return []
             try:
@@ -190,24 +183,21 @@ class ScopedGraph:
             return facts
 
     async def aclose(self) -> None:
-        """Drain this client's calls and release its share of the physical store."""
+        """Release this client's share of the physical store after its operations finish."""
         with _LOCK:
             closing = self._closing
+            owns_close = closing is None
             if closing is None:
                 closing = self._closing = Future()
-                calls = tuple(self._calls)
-            else:
-                calls = None
-        if calls is None:
+        if not owns_close:
             await asyncio.shield(asyncio.wrap_future(closing))
             return
         try:
-            await run_coroutine_until_complete(self._release(calls))
+            await run_coroutine_until_complete(self._release())
         finally:
             closing.set_result(None)
 
-    async def _release(self, calls: tuple[Future[None], ...]) -> None:
-        await asyncio.gather(*(asyncio.wrap_future(call) for call in calls))
+    async def _release(self) -> None:
         with _LOCK:
             owner = self._owner
             if owner is None:

@@ -100,6 +100,7 @@ class MemorySource:
     room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None
     turn_id: str | None = None
     exposures: tuple[MemoryExposure, ...] | None = None
+    speaker_id: str | None = None
 
 
 def prompt_memory_overlap(config: Config, agent_name: str) -> tuple[MemoryBackend, PromptMemoryOverlap]:
@@ -259,6 +260,7 @@ def _build_call_context(
         room_state_events_querier=reader,
         room_state_snapshot_querier=snapshot_reader,
         turn_id=turn_id,
+        speaker_id=source.speaker_id if source is not None and operation == "store_conversation" else None,
         _exposures=exposures_sink,
         _frozen_exposures=frozen_exposures,
     )

@@ -81,6 +81,7 @@ class MemoryCallContext:
     room_state_events_querier: HookRoomStateEventsQuerier | None
     room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None
     turn_id: str | None = None
+    speaker_id: str | None = None
     _exposures: list[MemoryExposure] | None = field(default=None, repr=False, compare=False)
     _frozen_exposures: tuple[MemoryExposure, ...] | None = field(default=None, repr=False, compare=False)
 

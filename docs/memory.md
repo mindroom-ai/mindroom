@@ -85,6 +85,7 @@ agents:
 Use a model with reliable structured output for `knowledge_graph.model` and configure access to that model and the [embedder](#embedder).
 The graph dependencies load only when learning or searching a graph; install `mindroom[knowledge_graph]` ahead of time when automatic installs are disabled.
 The same [AI Policy & Trust Zones](ai-policy.md#tagging-destinations) apply to the extraction model (`memory`) and the embedder (`embedding`).
+The plugin does not probe the embedder at startup, and scoped embedding failures affect the operation, not `/api/health`.
 
 The provider learns on a best-effort basis from the final redacted user prompt that MindRoom hands off after an eligible reply, not from appended history, assistant replies, or tool output.
 It skips recognizable slash and bang commands, but it can still learn from ordinary prompts asking to save or delete a note.
@@ -234,7 +235,7 @@ With no key at all, keyless local OpenAI-compatible endpoints still work, while 
 An Ollama server that requires a key gets `OLLAMA_API_KEY`.
 For knowledge bases, the knowledge graph, and semantic file-memory search, MindRoom reads it from the process environment, then the `.env` beside `config.yaml`.
 Mem0's own Ollama clients, for its embedder and an `ollama` memory LLM, read it only from the process environment.
-When the embedder rejects its credential, semantic memory search reports the cause in `memory` tool output and in the agent's prompt instead of returning empty results, and `/api/health` includes an `embedder` block until a request succeeds again.
+For non-plugin memory backends with semantic search, a rejected embedder credential is reported in `memory` tool output and the agent's prompt instead of returning empty results, and `/api/health` includes an `embedder` block until a request succeeds again.
 
 ### Memory LLM
 

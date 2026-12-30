@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from mindroom.ai_policy import require_embedder_allowed
 from mindroom.background_tasks import retry_delay_seconds, run_coroutine_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
-from mindroom.embeddings.health_state import capture_embedder_health_recorder
+from mindroom.embeddings.health_state import INERT_EMBEDDER_HEALTH_RECORDER, capture_embedder_health_recorder
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.event_loop_stall import event_loop_stall_stack_threshold_seconds
 from mindroom.knowledge_graph.async_support import SCOPED_GRAPH_CALL, run_on_loop
@@ -414,8 +414,10 @@ class GraphitiStore:
                     # Only the driver is shared; each call constructs its own AI clients from its binding.
                     call = self._call()
                     call.check_scope()
-                    assert call.health_recorder is not None, "scoped calls bind health before entering the store"
-                    yield self._new_graphiti(entry.driver, self._new_embedder(call.config(), call.health_recorder))
+                    yield self._new_graphiti(
+                        entry.driver,
+                        self._new_embedder(call.config(), INERT_EMBEDDER_HEALTH_RECORDER),
+                    )
                 else:
                     yield entry.graphiti
         finally:
@@ -522,12 +524,11 @@ class GraphitiStore:
 
         # Loading an embedder is only needed for AI operations, not database edits or exact lookups.
         async def load_embedder() -> Embedder:
-            return await asyncio.to_thread(
-                create_configured_embedder,
-                config,
-                call.paths,
-                health_recorder=health_recorder,
-            )
+            create = functools.partial(create_configured_embedder, config, call.paths, health_recorder=health_recorder)
+            if self._scoped:
+                # Only attempts visible to MindRoom can recheck the current scope and policy.
+                return await asyncio.to_thread(create, caller_retries=True, check_attempt=check_embedder)
+            return await asyncio.to_thread(create)
 
         return MindRoomEmbedder(load_embedder, check_policy=check_embedder)
 

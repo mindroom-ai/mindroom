@@ -13,18 +13,16 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.embeddings.health_state import EmbedderHealthRecorder
 
 
 @dataclass(frozen=True)
 class GraphCall:
-    """The graph caller's configuration and runtime loop, with authority and health pinned for scoped calls."""
+    """The graph caller's configuration, runtime loop, and optional live scope guard."""
 
     config: Callable[[], Config]
     paths: RuntimePaths
     loop: asyncio.AbstractEventLoop
     scope_check: Callable[[], None] | None = None
-    health_recorder: EmbedderHealthRecorder | None = None
 
     def check_scope(self) -> None:
         """Recheck the caller's authority, if the call belongs to a scoped provider."""

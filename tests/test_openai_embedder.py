@@ -20,7 +20,8 @@ from mindroom.embeddings.errors import (
     extract_classified_embedder_detail,
 )
 from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
-from mindroom.embeddings.openai_embedder import OpenAIEmbedder
+from mindroom.embeddings.openai_embedder import _MAX_TEXTS_PER_REQUEST, OpenAIEmbedder
+from mindroom.memory.contracts import MemoryPolicyError
 from tests.test_helpers import make_test_ca_pem
 
 if TYPE_CHECKING:
@@ -117,6 +118,23 @@ async def test_async_batch_raises_without_per_item_retry() -> None:
     # One batch request only: no per-item retries against the same rejected key.
     assert async_client.embeddings.create.await_count == 1
     assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
+
+
+@pytest.mark.asyncio
+async def test_aembed_rechecks_before_sending_next_batch() -> None:
+    """A refusal between chunks is not classified as a failed provider request."""
+    async_client = MagicMock()
+    async_client.embeddings.create = AsyncMock(
+        side_effect=[_success_response(count=_MAX_TEXTS_PER_REQUEST), _success_response()],
+    )
+    embedder = _async_embedder(async_client)
+    embedder.check_attempt = Mock(side_effect=[None, MemoryPolicyError()])
+
+    with pytest.raises(MemoryPolicyError):
+        await embedder.aembed(["hello"] * (_MAX_TEXTS_PER_REQUEST + 1), purpose="document")
+
+    async_client.embeddings.create.assert_awaited_once()
+    assert get_embedder_failure() is None
 
 
 def test_raised_error_never_carries_the_key() -> None:

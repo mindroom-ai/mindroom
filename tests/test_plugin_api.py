@@ -411,6 +411,10 @@ _SIGNATURES = {
     "ManagedEntity": "(name, kind, display_name, tool_names)",
     "MemoryAddResult": "(status, similar)",
     "MemoryBackendUnavailableError": "()",
+    "MemoryCallContext": (
+        "(*, backend, caller, operation, config, runtime_paths, identity, session_id, requester_id, team_name, scope, "
+        "room_state_events_querier, room_state_snapshot_querier, turn_id, speaker_id)"
+    ),
     "MemoryCapabilities": "(stores_conversations, supports_entrypoint_context, supports_scope_hint)",
     "MemoryEntrypointContext": "(source_path, text)",
     "MemoryExposure": "(backend, token)",
@@ -642,7 +646,6 @@ _ANNOTATION_TYPES = [
     "Config",
     "EventSourceInactiveError",
     "EventSourceReceiptReadError",
-    "MemoryCallContext",
     "MemoryResult",
     "ModelStageError",
     "InteractiveAnswerRefusedError",
@@ -1026,7 +1029,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 77), "5b8e669cea87dfd9eeddeb20ab895555d36e8c7c51038effe10cc7bd9f7994e2")
+_PINNED_VERSION = ((1, 77), "5456d0d4e386297b7cea5fe672b2c84a09a77b4290bde94aefb95feec04322ab")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1275,6 +1278,7 @@ async def test_memory_api_preserves_identity_and_records_opaque_tokens() -> None
     )
     assert ctx.identity is identity
     assert ctx.operation == "get"
+    assert ctx.speaker_id is None
     assert (ctx.agent_name, ctx.team_name, ctx.room_id, ctx.thread_id) == ("writer", None, "!room:x", "$root")
     assert replace(ctx, identity=replace(identity, resolved_thread_id=None)).thread_id == "$source"
     assert await ctx.query_room_state_events("!room:x", "state") == {}

@@ -18,6 +18,8 @@ from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.providers.google_adc import load_google_application_credentials
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
@@ -125,21 +127,25 @@ def create_configured_embedder(
     *,
     health_recorder: EmbedderHealthRecorder | None = None,
     caller_retries: bool = False,
+    check_attempt: Callable[[], None] | None = None,
 ) -> Embedder:
     """Create the configured embedding provider used for semantic indexes.
 
-    ``caller_retries`` turns off the OpenAI embedder's own retries for a caller that retries failed requests itself, as
-    a knowledge refresh does, so its classified failures alone decide what is sent again. Other callers keep those
-    retries, since nothing retries their requests in place: the knowledge graph retries only a whole episode minutes
-    later. The Vertex AI embedder keeps its retries for every caller: it sends one request per text, and a refresh
-    retries a whole file. The Ollama and local embedders do not retry on their own.
+    ``caller_retries`` turns off the OpenAI SDK's internal retries, either to let the caller own its retries or to
+    avoid retrying without rechecking policy. ``check_attempt`` rechecks policy before each async OpenAI or Vertex AI
+    send; Vertex AI's retries are owned by its adapter. The Ollama and local embedders do not retry on their own.
     """
     require_embedder_allowed(config)
     health_recorder = health_recorder or capture_embedder_health_recorder(config)
     settings = resolve_embedder_settings(config, runtime_paths)
 
     if settings.provider == "openai":
-        return _create_openai_embedder(settings, health_recorder=health_recorder, caller_retries=caller_retries)
+        return _create_openai_embedder(
+            settings,
+            health_recorder=health_recorder,
+            caller_retries=caller_retries,
+            check_attempt=check_attempt,
+        )
 
     # Provider SDK modules are imported at first construction so only the configured provider's SDK loads (#1436).
     if settings.provider == "ollama":
@@ -159,6 +165,7 @@ def create_configured_embedder(
         return VertexAIEmbedder(
             model=settings.model,
             health_recorder=health_recorder,
+            check_attempt=check_attempt,
             # A service account key names its own project; user credentials name none.
             project=get_secret_from_env("GOOGLE_CLOUD_PROJECT", runtime_paths=runtime_paths)
             or getattr(credentials, "project_id", None),
@@ -187,6 +194,7 @@ def _create_openai_embedder(
     health_recorder: EmbedderHealthRecorder,
     caller_retries: bool = False,
     pinned_destination: bool = False,
+    check_attempt: Callable[[], None] | None = None,
 ) -> Embedder:
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
 
@@ -200,6 +208,7 @@ def _create_openai_embedder(
         max_retries=0 if caller_retries else None,
         health_recorder=health_recorder,
         pinned_destination=pinned_destination,
+        check_attempt=check_attempt,
     )
 
 

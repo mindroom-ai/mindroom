@@ -395,6 +395,7 @@ class LockedTurns:
                 hooks.room_state_snapshot_querier if hooks is not None else None,
                 turn_id=turn_id,
                 exposures=tuple(memory_exposures) if memory_exposures is not None else None,
+                speaker_id=origin.speaker_id or (origin.transport_sender_id if origin._human_authored else None),
             )
             create_background_task(
                 save(source),

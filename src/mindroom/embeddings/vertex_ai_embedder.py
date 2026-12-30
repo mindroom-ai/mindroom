@@ -20,7 +20,7 @@ from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderReq
 from mindroom.providers.errors import classify_provider_error, provider_failure, retry_after_seconds
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from google.genai.types import EmbedContentResponse
 
@@ -75,6 +75,7 @@ class VertexAIEmbedder:
     #: fails fast.
     timeout: float = 60.0
     client: genai.Client | None = field(default=None, repr=False)
+    check_attempt: Callable[[], None] | None = field(default=None, repr=False)
     _client_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
@@ -133,17 +134,27 @@ class VertexAIEmbedder:
 
     async def _aembed_one(self, text: str, purpose: EmbeddingPurpose) -> list[float]:
         for attempt in range(1, _ATTEMPTS + 1):
+            client = self.client
+            if client is None and self.check_attempt is not None:
+                self.check_attempt()
             try:
                 # Without a project, building the client looks up Application Default Credentials, which blocks.
-                client = self.client if self.client is not None else await asyncio.to_thread(self._sdk_client)
-                response = await client.aio.models.embed_content(**self._request(text, purpose))
+                if client is None:
+                    client = await asyncio.to_thread(self._sdk_client)
             except Exception as exc:
                 error = _request_error(exc)
-                if (delay := self._retry_delay(error, attempt)) is None:
-                    raise self._failed(error) from None
-                await asyncio.sleep(delay)
             else:
-                return self._vector(response)
+                if self.check_attempt is not None:
+                    self.check_attempt()
+                try:
+                    response = await client.aio.models.embed_content(**self._request(text, purpose))
+                except Exception as exc:
+                    error = _request_error(exc)
+                else:
+                    return self._vector(response)
+            if (delay := self._retry_delay(error, attempt)) is None:
+                raise self._failed(error) from None
+            await asyncio.sleep(delay)
         raise AssertionError  # pragma: no cover - the last attempt returns or raises
 
     def _vector(self, response: EmbedContentResponse) -> list[float]:
