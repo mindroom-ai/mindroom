@@ -12,6 +12,7 @@ import queue
 import re
 import sys
 import traceback
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -159,67 +160,63 @@ def _scrub_httpx_request_record(record: logging.LogRecord) -> bool:
     return True
 
 
-def _scrub_httpcore_response_headers(record: logging.LogRecord) -> bool:
-    """Keep the receive trace event, not its rendered response headers."""
-    received = "receive_response_headers.complete"
-    if (
-        record.levelno == logging.DEBUG
-        and isinstance(record.msg, str)
-        and record.msg.startswith(f"{received} return_value=")
-    ):
-        record.msg, record.args = received, ()
+def _scrub_httpcore_trace(record: logging.LogRecord) -> bool:
+    """Keep the lifecycle event, not the repr-valued fields that _trace already embedded in its DEBUG message."""
+    if record.levelno == logging.DEBUG and not record.args and isinstance(record.msg, str):
+        event, _, fields = record.msg.partition(" ")
+        name, _, stage = event.partition(".")
+        key, equals, _ = fields.partition("=")
+        if name.isidentifier() and stage in {"started", "complete", "failed"} and equals and key.isidentifier():
+            record.msg = event
     return True
+
+
+def _keep_anthropic_diagnostic(record: logging.LogRecord) -> bool:
+    """Omit the DEBUG dump of FinalRequestOptions, not scalar transport or retry arguments."""
+    options = record.args
+    if isinstance(options, tuple) and len(options) == 1:
+        options = options[0]  # LogRecord normally unwraps a sole nonempty mapping.
+    return not (
+        record.levelno == logging.DEBUG and isinstance(options, Mapping) and "method" in options and "url" in options
+    )
 
 
 def _scrub_oxylabs_http_error(record: logging.LogRecord) -> bool:
     """The realtime SDK logs both the exception message and raw response body inside its HTTPError handler."""
-    if record.funcName != "_get_http_response" or record.levelno != logging.ERROR:
+    error = sys.exception()
+    if record.levelno != logging.ERROR or error is None or sys.modules.get("requests") is None:
         return True
     from requests import HTTPError  # noqa: PLC0415 - Oxylabs already uses requests here
 
-    if isinstance(error := sys.exception(), HTTPError):
+    if isinstance(error, HTTPError):
         status = error.response.status_code if error.response is not None else None
         record.args = (type(error).__name__, status, text_shape(record.getMessage()))
         record.msg = "Oxylabs request failed: %s status=%s text_shape=%s"
+        record.exc_info = None
     return True
 
 
-# Pinned urllib3, arxiv and DDGS emit these templates with query-bearing URL/target or exception arguments.
-# Each rule lists only the URL positions; exception arguments are recognized by type.
-_SDK_LOG_TARGETS: dict[str, dict[str, tuple[int, ...]]] = {
-    "urllib3.connectionpool": {
-        '%s://%s:%s "%s %s %s" %s %s': (4,),
-        "Retrying (%r) after connection broken by '%r': %s": (2,),
-        "Retry: %s": (0,),
-        "Redirecting %s -> %s": (0, 1),
-    },
-    "urllib3.poolmanager": {"Redirecting %s -> %s": (0, 1)},
-    "urllib3.util.retry": {"Incremented Retry for (url='%s'): %r": (0,)},
-    "arxiv": {
-        "Requesting page (first: %r, try: %d): %s": (2,),
-        "Got error (try %d): %s": (),
-        "Giving up (try %d): %s": (),
-        "Malformed feed; consider handling: %s": (),
-    },
-    "ddgs.ddgs": {"Error in engine %s: %r": ()},
-}
-
-
 def _scrub_sdk_request_record(record: logging.LogRecord) -> bool:
-    """Scrub only the query and error arguments of known outbound request records."""
-    if not isinstance(record.msg, str) or not isinstance(record.args, tuple):
+    """Remove query-bearing targets and exception messages before the SDK's log arguments are formatted."""
+    if not isinstance(record.args, tuple):
         return True
-    targets = _SDK_LOG_TARGETS[record.name].get(record.msg)
-    if targets is None:
-        return True
-    args = list(record.args)
-    for index, arg in enumerate(args):
-        if index in targets:
-            args[index] = str(arg).partition("?")[0]
-        elif isinstance(arg, BaseException):
+
+    def safe_argument(arg: object) -> object:
+        if isinstance(arg, BaseException):
             label = _arxiv_error_label(arg) if record.name == "arxiv" else None
-            args[index] = label or type(arg).__name__
-    record.args = tuple(args)
+            return label or type(arg).__name__
+        if isinstance(arg, str):
+            # urllib3 can log relative redirect targets as well as absolute URLs and origin-form paths.
+            path, delimiter, _ = arg.partition("?")
+            if (
+                delimiter
+                and "#" not in path
+                and (arg.startswith(("/", "http://", "https://", "?")) or not any(char.isspace() for char in arg))
+            ):
+                return path
+        return arg
+
+    record.args = tuple(safe_argument(arg) for arg in record.args)
     return True
 
 
@@ -771,12 +768,12 @@ if not structlog.is_configured():
 logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
 logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
 logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)
-logging.getLogger("anthropic._base_client").addFilter(lambda record: record.msg != "Request options: %s")
+logging.getLogger("anthropic._base_client").addFilter(_keep_anthropic_diagnostic)
 logging.getLogger("oxylabs.internal.api").addFilter(_scrub_oxylabs_http_error)
 for _httpx_logger in ("httpx", "httpx2"):
     logging.getLogger(_httpx_logger).addFilter(_scrub_httpx_request_record)
 for _httpcore in ("httpcore", "httpcore2"):
     for _protocol in ("http11", "http2"):
-        logging.getLogger(f"{_httpcore}.{_protocol}").addFilter(_scrub_httpcore_response_headers)
-for _sdk_logger in _SDK_LOG_TARGETS:
+        logging.getLogger(f"{_httpcore}.{_protocol}").addFilter(_scrub_httpcore_trace)
+for _sdk_logger in ("urllib3.connectionpool", "urllib3.poolmanager", "urllib3.util.retry", "arxiv", "ddgs.ddgs"):
     logging.getLogger(_sdk_logger).addFilter(_scrub_sdk_request_record)

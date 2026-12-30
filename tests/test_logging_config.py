@@ -25,7 +25,9 @@ import nio
 import pytest
 import requests
 import structlog
+import urllib3
 import uvicorn
+from anthropic import Anthropic
 from fastapi import FastAPI, WebSocket
 from fastapi.responses import RedirectResponse
 from mem0 import AsyncMemory
@@ -1356,6 +1358,24 @@ def test_outbound_httpx_get_logs_request_without_its_query(
             ("duckduckgo", ValueError("invented search")),
             "Error in engine duckduckgo: 'ValueError'",
         ),
+        (
+            "urllib3.connectionpool",
+            "Status %d from target %s, method %s: %s",
+            (503, "/find?q=invented+search", "GET", OSError("invented failure")),
+            "Status 503 from target /find, method GET: OSError",
+        ),
+        (
+            "urllib3.poolmanager",
+            "Destination %s, source %s",
+            ("next?q=invented+search", "https://search.example/find?q=invented+search"),
+            "Destination next, source https://search.example/find",
+        ),
+        (
+            "arxiv",
+            "Page %s failed with %s (try %d)",
+            ("https://search.example/query?search_query=invented+search", ValueError("invented failure"), 1),
+            "Page https://search.example/query failed with ValueError (try 1)",
+        ),
     ],
 )
 def test_outbound_sdk_log_records_keep_only_safe_diagnostics(
@@ -1369,6 +1389,32 @@ def test_outbound_sdk_log_records_keep_only_safe_diagnostics(
     with caplog.at_level(logging.DEBUG, logger=logger_name):
         logging.getLogger(logger_name).log(logging.DEBUG, template, *args)
     assert caplog.messages == [expected]
+
+
+def test_urllib3_retry_keeps_the_real_retry_state_without_its_query(caplog: pytest.LogCaptureFixture) -> None:
+    """Use the pinned retry emitter without opening a connection."""
+    url = "/find?q=synthetic-search"
+    retry = urllib3.Retry(total=2)
+    with caplog.at_level(logging.DEBUG, logger="urllib3.util.retry"):
+        remaining = retry.increment(method="GET", url=url, response=urllib3.HTTPResponse(status=503))
+
+    assert remaining.history[-1].url == url
+    [message] = caplog.messages
+    assert "url='/find'" in message
+    assert "Retry(total=1," in message
+    assert "synthetic-search" not in message
+
+
+def test_sdk_filter_leaves_non_targets_and_unrelated_loggers_unchanged(caplog: pytest.LogCaptureFixture) -> None:
+    """Only structured targets on the known emitters are recognized."""
+    with (
+        caplog.at_level(logging.DEBUG, logger="urllib3.connectionpool"),
+        caplog.at_level(logging.DEBUG, logger="urllib3.unrelated"),
+    ):
+        logging.getLogger("urllib3.connectionpool").debug("%s | %s", "Question? No.", "/find#anchor?part")
+        logging.getLogger("urllib3.unrelated").debug("URL: %s", "/find?q=unrelated")
+
+    assert caplog.messages == ["Question? No. | /find#anchor?part", "URL: /find?q=unrelated"]
 
 
 def test_arxiv_log_does_not_require_the_optional_sdk(
@@ -1418,13 +1464,94 @@ def test_httpx_filters_keep_url_arguments_typed(
     assert url.params["q"] == "synthetic-search"
 
 
-def test_anthropic_debug_omits_request_options_only(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("template", ["Request options: %s", "Preparing API call: %r"])
+def test_anthropic_debug_omits_request_options_only(caplog: pytest.LogCaptureFixture, template: str) -> None:
     """The pinned SDK options record can include messages, unlike its separate transport event."""
     logger = logging.getLogger("anthropic._base_client")
     with caplog.at_level(logging.DEBUG, logger=logger.name):
-        logger.debug("Request options: %s", {"json_data": {"messages": [{"content": "synthetic user text"}]}})
+        logger.debug(
+            template,
+            {"method": "POST", "url": "/v1/messages", "json_data": {"messages": [{"content": "synthetic user text"}]}},
+        )
         logger.debug("Sending HTTP Request: %s %s", "POST", "https://api.example/v1/messages")
-    assert caplog.messages == ["Sending HTTP Request: POST https://api.example/v1/messages"]
+        logger.debug("Transport status: %(status)d", {"status": 200})
+    assert caplog.messages == ["Sending HTTP Request: POST https://api.example/v1/messages", "Transport status: 200"]
+
+
+def test_anthropic_sdk_keeps_transport_and_retry_without_request_options(caplog: pytest.LogCaptureFixture) -> None:
+    """Exercise the pinned SDK's real request, transport, and retry emitters without network access."""
+    attempts: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert json.loads(request.content)["messages"][0]["content"] == "synthetic prompt marker"
+        attempts.append(request)
+        if len(attempts) == 1:
+            return httpx2.Response(429, headers={"retry-after-ms": "1"}, json={"error": {"message": "busy"}})
+        return httpx2.Response(200, json={"input_tokens": 7})
+
+    with (
+        httpx2.Client(transport=httpx2.MockTransport(respond), trust_env=False) as transport,
+        Anthropic(api_key="synthetic-api-key", base_url="https://api.example", http_client=transport) as client,
+        caplog.at_level(logging.DEBUG, logger="anthropic._base_client"),
+    ):
+        counted = client.messages.count_tokens(
+            model="fixture",
+            messages=[{"role": "user", "content": "synthetic prompt marker"}],
+        )
+
+    assert counted.input_tokens == 7
+    assert len(attempts) == 2
+    assert caplog.messages.count("Sending HTTP Request: POST https://api.example/v1/messages/count_tokens") == 2
+    assert any(line.startswith("Retrying request to /v1/messages/count_tokens") for line in caplog.messages)
+    assert any('"429 ' in line for line in caplog.messages)
+    assert "synthetic prompt marker" not in caplog.text
+
+
+def test_oxylabs_http_error_uses_active_exception_not_log_site(caplog: pytest.LogCaptureFixture) -> None:
+    """Both a body and a traceback inside a typed HTTP failure can echo query data."""
+    logger = logging.getLogger("oxylabs.internal.api")
+    response = requests.Response()
+    response.status_code = 429
+    with caplog.at_level(logging.ERROR, logger=logger.name):
+        try:
+            msg = "synthetic request failure"
+            raise requests.HTTPError(msg, response=response)  # noqa: TRY301 - exercise the SDK's active handler
+        except requests.HTTPError:
+            logger.exception("The response body was %s", "synthetic response payload")
+        logger.error("Unrelated error")
+
+    [failed, unrelated] = caplog.records
+    assert failed.getMessage().startswith("Oxylabs request failed: HTTPError status=429 text_shape=")
+    assert failed.exc_info is None
+    assert unrelated.getMessage() == "Unrelated error"
+    assert "synthetic" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "name",
+    [f"{package}.{protocol}" for package in ("httpcore", "httpcore2") for protocol in ("http11", "http2")],
+)
+def test_httpcore_debug_trace_keeps_the_event_not_formatted_fields(caplog: pytest.LogCaptureFixture, name: str) -> None:
+    """Do not depend on the response-header value's field name or parse other diagnostic messages."""
+    logger = logging.getLogger(name)
+    with caplog.at_level(logging.DEBUG, logger=name):
+        logger.debug("receive_response_headers.complete headers=[('location', '/find?q=synthetic-search')] status=307")
+        logger.debug("send_request_headers.started request=<synthetic request>")
+        logger.debug("receive_response_headers.failed exception=ValueError('synthetic failure')")
+        logger.debug("receive_response_headers.complete")
+        logger.debug("Unrelated message: diagnostics=retained")
+        logger.debug("values.complete ready")
+        logger.debug("values.complete count=%s", 2)
+
+    assert caplog.messages == [
+        "receive_response_headers.complete",
+        "send_request_headers.started",
+        "receive_response_headers.failed",
+        "receive_response_headers.complete",
+        "Unrelated message: diagnostics=retained",
+        "values.complete ready",
+        "values.complete count=2",
+    ]
 
 
 @pytest.mark.asyncio
