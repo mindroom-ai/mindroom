@@ -1905,6 +1905,27 @@ async def _owned_lobby_router(
         await journal.close()
 
 
+def _lobby_frame(
+    mode: str,
+    token: str,
+    *timeline: dict[str, object],
+    state: tuple[dict[str, object], ...] = (),
+    initial: bool = False,
+) -> bytes:
+    lobby = "!lobby:localhost"
+    if mode == "sliding":
+        room = {
+            "initial": initial,
+            "membership": "join",
+            "required_state": state,
+            "timeline": timeline,
+            "num_live": len(timeline),
+        }
+        return json.dumps({"pos": token, "rooms": {lobby: room}}).encode()
+    room = {"state": {"events": state}, "timeline": {"events": timeline, "limited": False}}
+    return json.dumps({"next_batch": token, "rooms": {"join": {lobby: room}}}).encode()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["classic", "sliding"])
 async def test_first_lobby_sync_does_not_onboard_from_history(
@@ -1912,29 +1933,10 @@ async def test_first_lobby_sync_does_not_onboard_from_history(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    """Characterize the missed first-sync onboarding in #4042, and verify live recovery."""
-    lobby = "!lobby:localhost"
+    """Old joins and commands stay silent; live joins and commands onboard."""
     server = MatrixServer()
     server.lobby_members = {"@alice:localhost", "@existing:localhost", "@earlier:localhost"}
     config = DurableSyncConfig(sliding=SlidingSyncConfig() if mode == "sliding" else None)
-
-    def frame(
-        token: str,
-        *timeline: dict[str, object],
-        state: tuple[dict[str, object], ...] = (),
-        initial: bool = False,
-    ) -> bytes:
-        if mode == "sliding":
-            room = {
-                "initial": initial,
-                "membership": "join",
-                "required_state": state,
-                "timeline": timeline,
-                "num_live": len(timeline),
-            }
-            return json.dumps({"pos": token, "rooms": {lobby: room}}).encode()
-        room = {"state": {"events": state}, "timeline": {"events": timeline, "limited": False}}
-        return json.dumps({"next_batch": token, "rooms": {"join": {lobby: room}}}).encode()
 
     command = {
         "type": "m.room.message",
@@ -1947,28 +1949,27 @@ async def test_first_lobby_sync_does_not_onboard_from_history(
     async with _owned_lobby_router(tmp_path, server, monkeypatch, config) as (router, session):
         own = _room_member_event(event_id="$steward-joined", user_id=router.matrix_id.full_id).source
         state = (_room_member_event(event_id="$state", user_id="@existing:localhost").source,)
-        initial = frame(
+        initial = _lobby_frame(
+            mode,
             "first",
             _room_member_event(event_id="$earlier", user_id="@earlier:localhost").source,
             command,
             own,
-            _room_member_event(event_id="$first-eligible").source,
             _room_member_event(event_id="$invited", user_id="@invited:localhost", membership="invite").source,
             state=(*state, own) if mode == "sliding" else state,
             initial=True,
         )
         await _consume_frame(router, session, initial)
         principal = router.journal_principal()
-        assert await principal.is_settled("$first-eligible")
         assert await principal.is_settled("$older-command")
         await router._journal_dispatcher.drain_once()
         await router._personal_room_lifecycle._reconcile()
-        # Missing the post-steward join is the bug, not a goal; older members and commands should stay silent.
         assert server.create_count == 0
         assert not server.invites
 
         server.lobby_members.update({"@bob:localhost", "@denied:localhost"})
-        live = frame(
+        live = _lobby_frame(
+            mode,
             "live",
             joined.source,
             _room_member_event(event_id="$denied", user_id="@denied:localhost").source,
@@ -1986,19 +1987,47 @@ async def test_first_lobby_sync_does_not_onboard_from_history(
         assert server.invites == [("!personal1:localhost", "@bob:localhost")]
 
     async with _owned_lobby_router(tmp_path, server, monkeypatch, config) as (router, session):
-        await _consume_frame(router, session, frame("restart", joined.source, state=(own,), initial=True))
+        await _consume_frame(router, session, _lobby_frame(mode, "restart", joined.source, state=(own,), initial=True))
         await router._journal_dispatcher.drain_once()
         await router._personal_room_lifecycle._reconcile()
         assert server.create_count == len(server.invites) == 1
 
         recover = {**command, "event_id": "$live-command", "sender": "@alice:localhost"}
-        await _consume_frame(router, session, frame("recover", recover))
+        await _consume_frame(router, session, _lobby_frame(mode, "recover", recover))
         await router._journal_dispatcher.drain_once()
         assert server.create_count == 2
         assert server.invites == [
             ("!personal1:localhost", "@bob:localhost"),
             ("!personal2:localhost", "@alice:localhost"),
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["classic", "sliding"])
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#4042")
+async def test_first_sync_join_after_steward_is_onboarded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Only the member who joins after the steward should receive an invite."""
+    server = MatrixServer()
+    server.lobby_members = {"@alice:localhost", "@earlier:localhost"}
+    config = DurableSyncConfig(sliding=SlidingSyncConfig() if mode == "sliding" else None)
+    async with _owned_lobby_router(tmp_path, server, monkeypatch, config) as (router, session):
+        own = _room_member_event(event_id="$steward-joined", user_id=router.matrix_id.full_id).source
+        initial = _lobby_frame(
+            mode,
+            "first",
+            _room_member_event(event_id="$earlier", user_id="@earlier:localhost").source,
+            own,
+            _room_member_event(event_id="$first-eligible").source,
+            state=(own,) if mode == "sliding" else (),
+            initial=True,
+        )
+        await _consume_frame(router, session, initial)
+        await router._journal_dispatcher.drain_once()
+        assert [user for _, user in server.invites] == ["@alice:localhost"]
 
 
 @pytest.mark.asyncio
