@@ -20798,6 +20798,10 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.tools.webrouter"
+depends_on = ["mindroom.custom_tools.webrouter", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
+
+[[modules]]
 path = "mindroom.tools.website"
 depends_on = ["mindroom.custom_tools.website", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 
@@ -21724,6 +21728,10 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.tool_system.context_scope",
 ]
+
+[[modules]]
+path = "mindroom.custom_tools.webrouter"
+depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.website"

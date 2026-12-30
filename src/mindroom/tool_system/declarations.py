@@ -52,6 +52,7 @@ _BUILTIN_AI_SERVICE_TOOLS: frozenset[str] = frozenset(
         "jina",
         "firecrawl",
         "tinyfish",
+        "webrouter",
     },
 )
 

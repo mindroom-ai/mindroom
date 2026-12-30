@@ -316,6 +316,7 @@ _TEXT_ERROR_PREFIXES = {
     "todo": ("Error: ", "Invalid status '", "Invalid priority '"),
     "twilio": ("Twilio rejected the SMS (HTTP ",),
     "unsplash": ("Error: ", "Error executing Unsplash "),
+    "webrouter": ("Error: ",),
     "workflow": ("Invalid workflow_write arguments:\n",),
     "yfinance": ("Error fetching ",),
     "youtube": ("Error getting video data: ", "Error getting captions for video: ", "Error generating timestamps: "),

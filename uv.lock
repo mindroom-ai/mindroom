@@ -4262,6 +4262,9 @@ visualization = [
 webex = [
     { name = "webexpythonsdk" },
 ]
+webrouter = [
+    { name = "webrouter" },
+]
 website = [
     { name = "beautifulsoup4" },
     { name = "httpx" },
@@ -4529,6 +4532,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.35" },
     { name = "watchfiles", specifier = ">=1" },
     { name = "webexpythonsdk", marker = "extra == 'webex'" },
+    { name = "webrouter", marker = "extra == 'webrouter'", specifier = ">=0.21.0,<1" },
     { name = "websockets", specifier = ">=14" },
     { name = "wikipedia", marker = "extra == 'wikipedia'" },
     { name = "xlrd", marker = "extra == 'knowledge-excel'", specifier = ">=2.0.2" },
@@ -4536,7 +4540,7 @@ requires-dist = [
     { name = "youtube-transcript-api", marker = "extra == 'youtube'" },
     { name = "zep-cloud", marker = "extra == 'zep'", specifier = ">=3.3,<4" },
 ]
-provides-extras = ["agent-manager", "agentql", "airflow", "apify", "approved-egress", "arxiv", "atlassian", "attachments", "aws-bedrock", "aws-lambda", "aws-ses", "baidusearch", "bitbucket", "boxd", "brandfetch", "brightdata", "browser", "browser-mcp", "browserbase", "cal-com", "calculator", "callback-manager", "cartesia", "chat-ui", "chromadb", "claude-agent", "clickup", "code-mode", "coding", "compact-context", "composio", "config-manager", "contacts", "crawl4ai", "csv", "custom-api", "daytona", "delegate", "desktop", "discord", "docker", "duckdb", "duckduckgo", "dynamic-tools", "dynamic-workflow", "e2b", "egress-credentials", "eleven-labs", "email", "email-invite", "exa", "external-trigger-manager", "fal", "file", "file-generation", "filesystem", "financial-datasets-api", "firecrawl", "gemini", "giphy", "github", "github-copilot", "gmail", "google-bigquery", "google-calendar", "google-docs", "google-drive", "google-maps", "google-scholar", "google-sheets", "google-tasks", "googlesearch", "groq", "hackernews", "homeassistant", "invite-router", "jina", "knowledge-excel", "knowledge-graph", "kubernetes", "linear", "linkup", "lumalabs", "matrix-api", "matrix-calls", "matrix-e2ee", "matrix-live-video", "matrix-message", "matrix-room", "matrix-user", "matrix-voice-message", "mem0", "memory", "microsoft-files", "microsoft-meetings", "microsoft-onenote", "microsoft-people", "microsoft-sharepoint", "microsoft-teams", "microsoft-todo", "modelslabs", "moviepy-video-tools", "neo4j", "newspaper", "notion", "numpy", "oauth-connections", "openai", "openclaw-compat", "openweather", "outlook-calendar", "outlook-mail", "oxylabs", "pandas", "personal-status", "polls", "postgres", "pubmed", "python-sandbox", "react", "reasoning", "reddit", "redshift", "reminders", "replicate", "report-publishing", "resend", "scheduler", "scrapegraph", "script", "searxng", "self-config", "sentence-transformers", "serpapi", "serper", "shared-directories", "shell", "shopify", "skill-manage", "slack", "sleep", "spider", "spotify", "sql", "stop-reply", "supabase", "tavily", "telegram", "temporary-secrets", "terminal", "thread-links", "thread-model", "thread-move", "thread-resolution", "thread-snooze", "thread-summary", "thread-tags", "tinyfish", "todo", "todoist", "trafilatura", "trello", "triggers", "twilio", "unsplash", "update-awareness", "usage-stats", "visualization", "webex", "website", "whatsapp", "wikipedia", "workflow", "x", "yfinance", "youtube", "zendesk", "zep", "zoom"]
+provides-extras = ["agent-manager", "agentql", "airflow", "apify", "approved-egress", "arxiv", "atlassian", "attachments", "aws-bedrock", "aws-lambda", "aws-ses", "baidusearch", "bitbucket", "boxd", "brandfetch", "brightdata", "browser", "browser-mcp", "browserbase", "cal-com", "calculator", "callback-manager", "cartesia", "chat-ui", "chromadb", "claude-agent", "clickup", "code-mode", "coding", "compact-context", "composio", "config-manager", "contacts", "crawl4ai", "csv", "custom-api", "daytona", "delegate", "desktop", "discord", "docker", "duckdb", "duckduckgo", "dynamic-tools", "dynamic-workflow", "e2b", "egress-credentials", "eleven-labs", "email", "email-invite", "exa", "external-trigger-manager", "fal", "file", "file-generation", "filesystem", "financial-datasets-api", "firecrawl", "gemini", "giphy", "github", "github-copilot", "gmail", "google-bigquery", "google-calendar", "google-docs", "google-drive", "google-maps", "google-scholar", "google-sheets", "google-tasks", "googlesearch", "groq", "hackernews", "homeassistant", "invite-router", "jina", "knowledge-excel", "knowledge-graph", "kubernetes", "linear", "linkup", "lumalabs", "matrix-api", "matrix-calls", "matrix-e2ee", "matrix-live-video", "matrix-message", "matrix-room", "matrix-user", "matrix-voice-message", "mem0", "memory", "microsoft-files", "microsoft-meetings", "microsoft-onenote", "microsoft-people", "microsoft-sharepoint", "microsoft-teams", "microsoft-todo", "modelslabs", "moviepy-video-tools", "neo4j", "newspaper", "notion", "numpy", "oauth-connections", "openai", "openclaw-compat", "openweather", "outlook-calendar", "outlook-mail", "oxylabs", "pandas", "personal-status", "polls", "postgres", "pubmed", "python-sandbox", "react", "reasoning", "reddit", "redshift", "reminders", "replicate", "report-publishing", "resend", "scheduler", "scrapegraph", "script", "searxng", "self-config", "sentence-transformers", "serpapi", "serper", "shared-directories", "shell", "shopify", "skill-manage", "slack", "sleep", "spider", "spotify", "sql", "stop-reply", "supabase", "tavily", "telegram", "temporary-secrets", "terminal", "thread-links", "thread-model", "thread-move", "thread-resolution", "thread-snooze", "thread-summary", "thread-tags", "tinyfish", "todo", "todoist", "trafilatura", "trello", "triggers", "twilio", "unsplash", "update-awareness", "usage-stats", "visualization", "webex", "webrouter", "website", "whatsapp", "wikipedia", "workflow", "x", "yfinance", "youtube", "zendesk", "zep", "zoom"]
 
 [package.metadata.requires-dev]
 desktop-helper = [
@@ -8872,6 +8876,30 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/d5/da/460a2a74278487120e1338e59748a1714d49c08a8143420b218ef7ac8891/webexpythonsdk-2.0.6.tar.gz", hash = "sha256:f28f5bfbc460208a7704f3adef3d79a4d0d6501ed60638d7ce7e83972346c4a2", size = 67524, upload-time = "2026-04-14T17:32:04.355Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1a/0b/d51e0cc89462eebace17d27d85c2f89f49b6140c35a549eb2683e90317b0/webexpythonsdk-2.0.6-py3-none-any.whl", hash = "sha256:1815db24c9b915278d9fb683b72e55e99f4bb3d9e63f3769b907c6fbf128cfb6", size = 149897, upload-time = "2026-04-14T17:32:02.987Z" },
+]
+
+[[package]]
+name = "webrouter"
+version = "0.21.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "typing-extensions" },
+    { name = "webrouter-data-driven" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/04/28/a4333ebbfaeb9d0e5c59fff4c4c86a3517d01d62a3dc82aabc1e75ea3697/webrouter-0.21.0.tar.gz", hash = "sha256:c985e63b5b103dcc0ce94652ec7b644b02d75719b308e1f320d9a9b8d89d366d", size = 4314667, upload-time = "2026-12-30T12:16:06.523Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1c/f1/cd75edd59e9683cf9c8d7c3b8acdd991be8cf15a256145186189a35b5c20/webrouter-0.21.0-py3-none-any.whl", hash = "sha256:2435fea216b49268ac508d289818c396d14243230835d947b4688118ce16c855", size = 3697335, upload-time = "2026-12-30T12:16:04.503Z" },
+]
+
+[[package]]
+name = "webrouter-data-driven"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/68/5d/d3bb522a45ce680ff2105c931d9723e7cf31fac569a4c7c933b79b5777e6/webrouter_data_driven-0.2.0.tar.gz", hash = "sha256:967811c8eda28889d801f7af42cb1a971adaf1cbd064d1ffb8b090742542925a", size = 536656, upload-time = "2026-12-20T20:51:04.122Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/31/78/c58f5c5601aa39333b7330e826ede97f1acdb5582a340b308c0e8ef882df/webrouter_data_driven-0.2.0-py3-none-any.whl", hash = "sha256:e092ce9051ffb27e36a239bd8871ba929457929f431c63e917ed41afc3e10092", size = 422448, upload-time = "2026-12-20T20:51:02.285Z" },
 ]
 
 [[package]]
