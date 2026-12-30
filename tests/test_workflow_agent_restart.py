@@ -1139,6 +1139,7 @@ async def test_departed_workflow_jobs_room_cannot_restart_a_cached_owner(  # noq
             config, room_id = stack.context.config, stack.context.room_id
             config.matrix_sync = MatrixSyncConfig(mode="sliding")
             coordinator = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, stack.context)
+            coordinator.workflow_engine = lambda: stack.engine
             recipient = coordinator.bot_provider("watcher")
             assert recipient is not None
             assert recipient.client is not None
@@ -1164,15 +1165,16 @@ async def test_departed_workflow_jobs_room_cannot_restart_a_cached_owner(  # noq
             await coordinator._continue_stopped_job(stack.jobs, owner)
             await asyncio.gather(*coordinator._room_roster_probes.values())
             await coordinator._continue_stopped_job(stack.jobs, owner)
-            assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [child_id]
+            assert owner.job_id not in {job.job_id for job in stack.jobs.awaiting_continuation()}
             assert recipient.client.rooms[room_id] is cached_room
             assert bot_in_room(recipient, room_id) is True
 
             assert await stack.maintain() == []
-            run = stack.store.get_run(stack.run_id)
-            assert (run.state, run.attempt) == (WorkflowRunState.CANCELLED, attempt)
             await wait_for_status(stack.jobs, owner.job_id, "cancelled")
             await wait_for_status(stack.jobs, child_id, "cancelled")
+            assert await stack.maintain() == []
+            run = stack.store.get_run(stack.run_id)
+            assert (run.state, run.attempt) == (WorkflowRunState.CANCELLED, attempt)
             assert stack.scripts.launched == []
             assert model.requests == []
         finally:

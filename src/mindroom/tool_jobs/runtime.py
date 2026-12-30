@@ -1528,13 +1528,15 @@ class ToolJobRuntime:
         spec: JobSpec | BackgroundOutcome | None,
         *,
         still_ready: Callable[[], Awaitable[bool]] | None = None,
+        cancel: _Cleanup | None = None,
     ) -> None:
         """Run a job a restart stopped on as ``spec``, settle a decided outcome, or end it interrupted when None.
 
         A job that was continued, cancelled, or settled since it was listed is left alone. A Stop of its reply that
         marked it while it waited ends it, and it stays as it is while its requester's access is no longer allowed:
         revocation cancels it, or a later pass continues it. ``still_ready`` rechecks the admitted transport
-        without waiting for a future sync or making a network request.
+        without waiting for a future sync or making a network request. ``cancel`` requests an owned cancellation
+        instead, letting the cancellation drain settle what the job already did.
         """
         async with self._lock:
             self._ensure_open(accepting=True)
@@ -1543,7 +1545,10 @@ class ToolJobRuntime:
                 return
             if still_ready is not None and not await still_ready():
                 return
-            if isinstance(spec, BackgroundOutcome):
+            if cancel is not None:
+                entry.cancel = cancel
+                await self._request_cancel(entry)
+            elif isinstance(spec, BackgroundOutcome):
                 await self._publish_outcome(entry, spec)
             elif spec is None or entry.control.reply_stopped:
                 await self._publish_outcome(entry, entry.interruption)

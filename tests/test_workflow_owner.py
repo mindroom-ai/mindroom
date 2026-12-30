@@ -13,12 +13,15 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
+import nio
 import pytest
 import pytest_asyncio
 
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.agent import TeamConfig
+from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import ToolConfigEntry
 from mindroom.custom_tools import workflow as workflow_module
 from mindroom.custom_tools.workflow import WorkflowTools
@@ -53,11 +56,11 @@ from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStor
 from tests.access_schema_support import OBSERVER_USER_ID, member_event, membership_index, with_responder_access
 from tests.reply_span_helpers import reply_span
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.tool_job_helpers import job_actor, toolkit_job_tools, wait_for_status
+from tests.tool_job_helpers import job_actor, stopped_job_coordinator, toolkit_job_tools, wait_for_status
 from tests.workflow_helpers import CallFailed, HeldWrite, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from pathlib import Path
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -484,6 +487,58 @@ async def test_stop_that_a_restart_found_saved_delivers_the_report_of_a_run_that
     [job] = stack.jobs.retained_jobs()
     assert (job.status, await stack.collect(job)) == ("completed", "the report")
     assert (_run(stack).state, _run(stack).result) == (WorkflowRunState.COMPLETED, "the report")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled", [True, False], ids=["completed", "exited"])
+async def test_confirmed_recipient_departure_keeps_its_workflows_saved_report(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    settled: bool,
+) -> None:
+    """A run that reported and exited keeps its outcome even if the job never got to publish it."""
+
+    async def park_job(_run_id: str, launch: Callable[[], Awaitable[WorkflowRun]], _owner: str) -> None:
+        await launch()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(stack.engine, "wait", park_job)
+    job_id = (await _started(stack))["job_id"]
+    if settled:
+        await stack.finish_attempt(result="the report")
+    else:
+        await nodes.finish(stack.engine, stack.attempt, result="the report", error=None)
+        await stack.scripts.end(stack.attempt.run_id, ScriptRunState.EXITED)
+    assert _run(stack).state is (WorkflowRunState.COMPLETED if settled else WorkflowRunState.RUNNING)
+    await stack.kill()
+    assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [job_id]
+
+    config, room_id = stack.context.config, stack.context.room_id
+    config.matrix_sync = MatrixSyncConfig(mode="sliding")
+    coordinator = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, stack.context)
+    coordinator.workflow_engine = lambda: stack.engine
+    bot = coordinator.bot_provider("watcher")
+    assert bot is not None
+    assert bot.client is not None
+    cached = nio.MatrixRoom(room_id, "@watcher:test")
+    bot.client.rooms = {room_id: cached}
+    bot.observed_sliding_join.return_value = False
+    bot.current_joined_room_ids = AsyncMock(return_value=frozenset())
+
+    await coordinator._continue_stopped_jobs(stack.jobs)
+    await asyncio.gather(*coordinator._room_roster_probes.values())
+    await coordinator._continue_stopped_jobs(stack.jobs)
+    assert bot.client.rooms[room_id] is cached
+    job = await _ended_job(stack, job_id)
+    assert (job.status, await stack.collect(job)) == ("completed", "the report")
+    assert await stack.maintain() == []
+    assert (_run(stack).state, _run(stack).attempt, stack.scripts.launched) == (WorkflowRunState.COMPLETED, 1, [])
+
+    await stack.restart()
+    assert await stack.maintain() == []
+    [saved] = stack.jobs.retained_jobs()
+    assert (saved.job_id, saved.status, await stack.collect(saved)) == (job_id, "completed", "the report")
+    assert stack.scripts.launched == []
 
 
 @pytest.mark.asyncio
