@@ -208,6 +208,7 @@ class FakeClient:
     # Events the server refuses to this account, by event ID, with the errcode
     # it refuses them with.
     hidden_events: dict[str, str] = field(default_factory=dict)
+    event_failure_statuses: dict[str, list[int]] = field(default_factory=dict)
 
     def decrypt_event(self, event: nio.MegolmEvent) -> nio.Event:
         """Decrypt one event, or refuse the way nio refuses.
@@ -245,6 +246,10 @@ class FakeClient:
         """Return one stored event."""
         del room_id
         self.event_calls += 1
+        if statuses := self.event_failure_statuses.get(event_id):
+            error = nio.RoomGetEventError("Server unavailable")
+            error.http_status = statuses.pop(0)
+            return error
         if event_id in self.hidden_events:
             errcode = self.hidden_events[event_id]
             return nio.RoomGetEventError(f"{errcode}: Event not found.", errcode)
@@ -2534,10 +2539,12 @@ class TestSidecarResolution:
 
         assert client.downloads == ["mxc://s/long"]
 
-    async def test_a_strict_read_refetches_no_more_than_its_page_holds(
+    @pytest.mark.parametrize("first_pass_fails", [False, True], ids=["available", "503-then-available"])
+    async def test_a_strict_read_bounds_refetches_to_its_page(
         self,
         alice: PrincipalStore,
         monkeypatch: pytest.MonkeyPatch,
+        first_pass_fails: bool,
     ) -> None:
         """A message waiting for its attachment costs a page nothing, so the refetch stops at the page's budget.
 
@@ -2554,18 +2561,21 @@ class TestSidecarResolution:
         await admit_all(alice, sources)
         client = FakeClient(
             events={source["event_id"]: source for source in sources},
+            event_failure_statuses={"$long9": [503]} if first_pass_fails else {},
             sidecars={"mxc://s/shared": self._payload("x" * 1_000)},
         )
         reader = await self._reader(alice, client)
 
         page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=50)
 
-        assert len(client.downloads) == 3
+        # The retry fetches only the newest debt still on the bounded page.
+        first_download_count = 4 if first_pass_fails else 3
+        assert len(client.downloads) == first_download_count
         assert [message.logical_event_id for message in page.messages] == ["$long8", "$long9"]
         assert page.next_cursor is not None
         older = await reader.read_strict(room_id=ROOM, thread_id=None, limit=50, before=page.next_cursor)
         assert [message.logical_event_id for message in older.messages] == ["$long6", "$long7"]
-        assert len(client.downloads) == 6
+        assert len(client.downloads) == first_download_count + 3
 
     async def test_an_unedited_message_whose_relations_fill_the_walk_reads_whole(
         self,
@@ -2642,9 +2652,11 @@ class TestSidecarResolution:
         assert [message.content["body"] for message in page.messages] == ["answer v3"]
         assert client.downloads == ["mxc://s/v3"]
 
+    @pytest.mark.parametrize("first_pass_fails", [False, True], ids=["available", "503-then-available"])
     async def test_a_strict_read_retries_when_a_streaming_edit_lands_during_refetch(
         self,
         alice: PrincipalStore,
+        first_pass_fails: bool,
     ) -> None:
         """A newer sidecar edit admitted mid-refetch moves the debt rather than failing the read."""
         original = self._sidecar_source("$m", "p0 [Message continues in attached file]", "mxc://s/v0", ts=1_000)
@@ -2664,6 +2676,7 @@ class TestSidecarResolution:
         client = _StreamingEditClient(
             events={"$m": original},
             relations={"$m": [edit_1]},
+            event_failure_statuses={"$m": [503]} if first_pass_fails else {},
             sidecars={
                 "mxc://s/v1": self._payload("answer v1"),
                 "mxc://s/v2": self._payload("answer v2"),
@@ -2675,6 +2688,7 @@ class TestSidecarResolution:
 
         assert [message.content["body"] for message in page.messages] == ["answer v2"]
         assert page.refresh_pending == ()
+        assert client.event_calls == (3 if first_pass_fails else 2)
         assert client.downloads == ["mxc://s/v1", "mxc://s/v2"]
 
     @pytest.mark.parametrize(
@@ -3805,13 +3819,16 @@ class TestReadModes:
         assert page.messages == ()
         assert client.relation_calls == 0
 
+    @pytest.mark.parametrize("failures", [0, 1], ids=["available", "503-then-available"])
     async def test_a_strict_read_repairs_before_returning(
         self,
         alice: PrincipalStore,
+        failures: int,
     ) -> None:
         """A strict read repairs before returning."""
         await redact_current_edit(alice, edited_body="deleted")
-        client = FakeClient(events={"$m": raw("$m", "first")}, relations={"$m": []})
+        await admit_all(alice, [raw("$next", "next", ts=4_000)])
+        client = FakeClient(events={"$m": raw("$m", "first")}, event_failure_statuses={"$m": [503] * failures})
         await alice.install_hydrated_conversation(
             room_id=ROOM,
             thread_id=None,
@@ -3823,15 +3840,28 @@ class TestReadModes:
 
         page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
 
-        assert [m.content["body"] for m in page.messages] == ["first"]
+        assert [m.content["body"] for m in page.messages] == ["first", "next"]
+        assert page.refresh_pending == ()
+        assert client.event_calls == failures + 1
 
+    @pytest.mark.parametrize(
+        ("event", "failures", "attempts"),
+        [
+            pytest.param(None, 0, 1, id="missing"),
+            pytest.param(encrypted("$m"), 0, 1, id="unreadable"),
+            pytest.param(raw("$m", "first"), 3, 3, id="persistent-503"),
+        ],
+    )
     async def test_a_strict_read_fails_rather_than_omitting(
         self,
         alice: PrincipalStore,
+        event: dict[str, Any] | None,
+        failures: int,
+        attempts: int,
     ) -> None:
         """Prompt assembly cannot tell an omission from an absence."""
         await redact_current_edit(alice, edited_body="deleted")
-        client = FakeClient(events={}, relations={})
+        client = FakeClient(events={"$m": event} if event else {}, event_failure_statuses={"$m": [503] * failures})
         await alice.install_hydrated_conversation(
             room_id=ROOM,
             thread_id=None,
@@ -3843,7 +3873,29 @@ class TestReadModes:
 
         with pytest.raises(ConversationReadError, match="awaiting a server refetch"):
             await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
-        assert client.event_calls == 1
+        assert client.event_calls == attempts
+        assert [request.logical_event_id for request in await refreshes(alice)] == ["$m"]
+
+    async def test_a_strict_read_stops_if_a_permanent_failure_still_blocks_the_page(
+        self,
+        alice: PrincipalStore,
+    ) -> None:
+        """Repairing one message must not cause the permanent or transient failure to be retried."""
+        await redact_current_edit(alice)
+        source = TestSidecarResolution._sidecar_source
+        await admit_all(
+            alice,
+            [source("$missing", "preview", "mxc://s/missing"), source("$busy", "preview", "mxc://s/busy")],
+        )
+        client = FakeClient(events={"$m": raw("$m", "first")}, event_failure_statuses={"$busy": [503]})
+        reader = await TestSidecarResolution._reader(alice, client)
+
+        with pytest.raises(ConversationReadError, match=r"2 message\(s\) awaiting a server refetch"):
+            await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+
+        assert client.event_calls == 3
+        assert await bodies(alice) == ["first"]
+        assert {request.logical_event_id for request in await refreshes(alice)} == {"$busy", "$missing"}
 
     @pytest.mark.parametrize(
         "read",

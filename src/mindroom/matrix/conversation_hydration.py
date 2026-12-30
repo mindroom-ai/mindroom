@@ -74,6 +74,7 @@ from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
+from mindroom.matrix.state_failures import is_transient_homeserver_status, response_http_status
 from mindroom.matrix.transport_progress import is_transport_progress_source, is_unfinished_reply
 from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
@@ -1472,14 +1473,21 @@ class ConversationHydrator:
         token durable, so the next strict read tries again rather than serving
         anything stale.
         """
+        stored_bytes, _ = await self._refresh(request)
+        return stored_bytes
+
+    async def _refresh(self, request: RefreshRequest) -> tuple[int | None, bool]:
+        """Refetch once, returning stored bytes and whether the original's fetch failed transiently."""
         original = await self._client().room_get_event(request.room_id, request.logical_event_id)
         if not isinstance(original, nio.RoomGetEventResponse):
+            status = response_http_status(original)
             logger.info(
                 "conversation_refresh_unavailable",
                 room_id=request.room_id,
                 logical_event_id=request.logical_event_id,
+                http_status=status,
             )
-            return None
+            return None, is_transient_homeserver_status(status)
         readable_original = readable_event(self._client(), original.event)
         if readable_original is None:
             # Unreadable is not deleted, and the branch below would treat it as
@@ -1494,7 +1502,7 @@ class ConversationHydrator:
                 room_id=request.room_id,
                 logical_event_id=request.logical_event_id,
             )
-            return None
+            return None, False
         projected = _projected_from_event(request.room_id, readable_original, self_sender=self.self_sender)
         if projected is None or projected.redacts_event_id is not None:
             # The whole logical message is gone, not just the revision that was
@@ -1502,7 +1510,7 @@ class ConversationHydrator:
             # row is the conditional form of that -- it holds the refresh token
             # and membership epoch this request was issued under, which
             # projecting the redaction would bypass.
-            return 0 if await self.store.drop_refetched_message(request) else None
+            return (0 if await self.store.drop_refetched_message(request) else None), False
         unreadable = _UnreadableHistory(revision_of=(request.logical_event_id, projected.sender))
         # Its direct edits, not its relation tree: they are all the reduction
         # reads, and a recursive walk can drop them.
@@ -1542,7 +1550,7 @@ class ConversationHydrator:
             # own. The original gets the same notice rather than passing as
             # unedited, and the debt still settles: another walk stops there too.
             content = _with_notice(content, UNREADABLE_EDIT_NOTICE)
-        return await self.store.install_refetched_revision(
+        stored_bytes = await self.store.install_refetched_revision(
             request,
             revision_event_id=revision.event_id,
             revision_event_type=revision.event_type,
@@ -1551,6 +1559,7 @@ class ConversationHydrator:
             revision_transaction_id=revision.transaction_id,
             content=content,
         )
+        return stored_bytes, False
 
     async def _resolved_content(
         self,
@@ -1598,8 +1607,8 @@ class ConversationHydrator:
         )
         return _with_notice(without_sidecar_reference(content), UNREADABLE_SIDECAR_NOTICE)
 
-    async def resolve_refreshes(self, requests: Sequence[RefreshRequest]) -> None:
-        """Repair exactly the messages one read found missing.
+    async def resolve_refreshes(self, requests: Sequence[RefreshRequest]) -> set[RefreshRequest]:
+        """Repair exactly the messages one read found missing and report which failed transiently.
 
         The caller passes the debts from its own page rather than naming a
         conversation, because those are not the same set. Re-selecting from the
@@ -1608,9 +1617,8 @@ class ConversationHydrator:
         enough newer unrepairable ones would retry the newer ones on every
         read and never once attempt the message it was actually asked for.
 
-        The next strict read is what runs this. There is no background refresh
-        worker, so an unreachable homeserver degrades reads instead of building
-        up retry state nobody is watching.
+        Each attempted debt is refetched once here. The strict reader decides
+        whether to retry; there is no background refresh worker.
 
         A page lists its debts newest first, and refetching stops once what it
         stored passes the page's content budget. Debts cost that budget nothing
@@ -1619,8 +1627,13 @@ class ConversationHydrator:
         The read that follows ends its page at or before the last message
         refetched here, leaving the rest as history behind its cursor.
         """
+        retryable: set[RefreshRequest] = set()
         stored_bytes = 0
         for request in requests:
             if stored_bytes > PAGE_CONTENT_BUDGET_BYTES:
-                return
-            stored_bytes += await self.refresh(request) or 0
+                break
+            size, failed_transiently = await self._refresh(request)
+            stored_bytes += size or 0
+            if failed_transiently:
+                retryable.add(request)
+        return retryable
