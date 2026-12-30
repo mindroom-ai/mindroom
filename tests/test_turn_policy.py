@@ -1537,6 +1537,54 @@ async def test_off_room_team_request_can_find_its_fallback_after_admission(confi
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("explicit_team", [False, True], ids=["unmentioned", "explicit-team"])
+@pytest.mark.parametrize("wait_started", [False, True], ids=["first-check", "expired-check"])
+async def test_schedule_admission_leaves_join_grace_to_ingress(
+    config: Config,
+    *,
+    explicit_team: bool,
+    wait_started: bool,
+) -> None:
+    """A schedule copy observed separately from dispatch neither starts nor clears the ingress wait."""
+    config.rooms["grant"] = RoomConfig()
+    name = "general"
+    if explicit_team:
+        name = "panel"
+        config.teams[name] = TeamConfig(display_name="Panel", role="Review", agents=["general", "research"])
+        for agent_name in ("general", "research"):
+            with_responder_access(config, agent_name, users=[_SENDER])
+        persist_entity_accounts(config, runtime_paths_for(config))
+    with_responder_access(config, name, current_room_members=True)
+    now = [1_000.0]
+    index = await membership_index(config, {"grant": set()}, clock=lambda: now[0])
+    policy = _policy_for(config, name)
+    policy = replace(policy, deps=replace(policy.deps, agent_reply_memberships=index))
+    room_id = "!grant:example.com"
+    responder = policy.deps.matrix_id.full_id
+    joined = _room_with_members(_SENDER, responder, room_id=room_id)
+    missing = _room_with_members(responder, room_id=room_id)
+    joined.members_synced = missing.members_synced = True
+    event = _text_event("@panel @general @research review the schedule" if explicit_team else "Review the schedule")
+
+    if wait_started:
+        with pytest.raises(ReplyMembershipPendingError):
+            policy.can_reply_to_sender_in_room(_SENDER, room_id, observed_room=joined)
+        now[0] += 16.0
+        policy.response_role_at_admission(missing, event.source, _SENDER)
+        assert not policy.can_reply_to_sender_in_room(_SENDER, room_id, observed_room=joined)
+
+    with capture_logs() as logs:
+        assert policy.response_role_at_admission(joined, event.source, _SENDER) is None
+
+    if not wait_started:
+        now[0] += 16.0  # The schedule's message can stay queued past the ingress grace.
+        with pytest.raises(ReplyMembershipPendingError):
+            policy.can_reply_to_sender_in_room(_SENDER, room_id, observed_room=joined)
+    assert not any(entry["event"] == "reply_authorization_awaits_observer_join" for entry in logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_unlisted_mention_rejection_does_not_advertise_an_absent_room_candidate(config: Config) -> None:
     """A current-room grant must not let an unjoined listed agent into a joined-but-unlisted agent's notice."""
     config.rooms["grant"] = RoomConfig()

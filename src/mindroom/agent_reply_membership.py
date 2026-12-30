@@ -237,6 +237,29 @@ class AgentReplyMembershipIndex:
             if not self._misses_member(sender_id, room_id, config, runtime_paths):
                 return
 
+    def observed_join_for_ready_grant(
+        self,
+        sender_id: str,
+        room_id: str,
+        observed_joined_user_ids: frozenset[str],
+        *,
+        room_keys: Sequence[str],
+        current_room: bool,
+        config: Config,
+        runtime_paths: RuntimePaths,
+    ) -> bool | None:
+        """Check the bot's roster for a join, or return None if no ready same-room grant applies."""
+        snapshot = self._snapshot
+        if snapshot.policy_signature != _agent_reply_membership_policy_signature(config):
+            return None
+        grant_room_keys = frozenset(room_keys)
+        if not any(
+            room.ready and room.room_id == room_id and (current_room or room.room_key in grant_room_keys)
+            for room in snapshot.rooms
+        ):
+            return None
+        return _raw_membership_matches_sender(observed_joined_user_ids, sender_id, config, runtime_paths)
+
     def awaits_observer_join(
         self,
         sender_id: str,
@@ -250,22 +273,22 @@ class AgentReplyMembershipIndex:
     ) -> bool:
         """Return whether a denial in this room should wait briefly for the room's observer to apply a join.
 
-        ``observed_joined_user_ids`` is the answering bot's own roster for the room. It never grants
-        access: the snapshot stays the only grant, and this only defers settling a denial while a
-        ready snapshot of the same room lacks a sender that bot has already seen join. The wait is
-        bounded per room and requester, so a sender whose join never arrives cannot stall the room.
+        The bot's own roster never grants access; the snapshot stays the only grant.
+        The wait is bounded per room and requester, so a sender whose join never arrives cannot stall the room.
         """
-        snapshot = self._snapshot
-        if snapshot.policy_signature != _agent_reply_membership_policy_signature(config):
-            return False
-        grant_room_keys = frozenset(room_keys)
-        if not any(
-            room.ready and room.room_id == room_id and (current_room or room.room_key in grant_room_keys)
-            for room in snapshot.rooms
-        ):
+        observed_join = self.observed_join_for_ready_grant(
+            sender_id,
+            room_id,
+            observed_joined_user_ids,
+            room_keys=room_keys,
+            current_room=current_room,
+            config=config,
+            runtime_paths=runtime_paths,
+        )
+        if observed_join is None:
             return False
         key = (room_id, sender_id)
-        if not _raw_membership_matches_sender(observed_joined_user_ids, sender_id, config, runtime_paths):
+        if not observed_join:
             self._join_lag_started.pop(key, None)  # this bot saw them leave, so a later join waits afresh
             return False
         now = self._clock()

@@ -228,7 +228,13 @@ class TurnPolicy:
             room_id=room_id,
         )
 
-    def _classify_candidates(self, room: nio.MatrixRoom, requester_id: str) -> ResponderCandidatePermissions:
+    def _classify_candidates(
+        self,
+        room: nio.MatrixRoom,
+        requester_id: str,
+        *,
+        observe_only: bool = False,
+    ) -> ResponderCandidatePermissions:
         """Classify the room's responder candidates for one requester from its cached membership."""
         return classify_responder_candidates_from_cached_room(
             room,
@@ -236,6 +242,7 @@ class TurnPolicy:
             self.deps.runtime.config,
             self.deps.runtime_paths,
             self.deps.agent_reply_memberships,
+            observe_only=observe_only,
         )
 
     def may_use_adaptive_participation_before_history(
@@ -917,7 +924,7 @@ class TurnPolicy:
             return ResponseRole.OBSERVER if confirmed else None
         if direct:
             if self.deps.agent_name in self.deps.runtime.config.teams:
-                candidates = self._classify_candidates(room, requester_id)
+                candidates = self._classify_candidates(room, requester_id, observe_only=True)
                 if self.deps.matrix_id in candidates.pending:
                     return None
                 # A startup-parked team cannot act on a rejection inferred from member liveness.
@@ -927,7 +934,7 @@ class TurnPolicy:
                 ):
                     return ResponseRole.INDEPENDENT
             return ResponseRole.INDEPENDENT if _separate_direct_answer(analysis, members) else ResponseRole.CANDIDATE
-        candidates = self._classify_candidates(room, requester_id)
+        candidates = self._classify_candidates(room, requester_id, observe_only=True)
         if self.deps.matrix_id in candidates.allowed or (direct is None and self.is_room_steward(room.room_id)):
             return ResponseRole.CANDIDATE
         # A refresh can discover a missing ad-hoc responder without a membership change.

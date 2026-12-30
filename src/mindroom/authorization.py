@@ -115,12 +115,14 @@ def _responder_reply_authorization(
     membership_index: AgentReplyMembershipIndex,
     *,
     observed_room: nio.MatrixRoom | None = None,
+    observe_only: bool = False,
 ) -> _ReplyAuthorizationDecision:
     """Allow any proven grant before considering unresolved relevant membership.
 
     A responder always admits its own account; other MindRoom accounts need a grant like any requester.
     ``observed_room`` is the answering bot's own synced view of ``room_id``. Its roster never grants
     access; it only lets a same-room denial wait briefly for the room's observer to apply a join.
+    When observing admission, join lag is unresolved regardless of the wait budget.
     """
     allowed = _is_own_account(sender_id, entity_name, runtime_paths)
     resolved_sender = resolve_human_requester_alias(sender_id, config, runtime_paths)
@@ -149,23 +151,24 @@ def _responder_reply_authorization(
         current_room_id=room_id if access.current_room_members else None,
     ):
         return _ReplyAuthorizationDecision.PENDING
-    if (
-        room_id is not None
-        and observed_room is not None
-        and observed_room.room_id == room_id
-        and membership_index.awaits_observer_join(
-            resolved_sender,
-            room_id,
-            cached_joined_member_ids(observed_room),
-            room_keys=access.members_of_rooms,
-            current_room=access.current_room_members,
-            config=config,
-            runtime_paths=runtime_paths,
-        )
+    if room_id is None or observed_room is None or observed_room.room_id != room_id:
+        return _ReplyAuthorizationDecision.DENIED
+    check_join = (
+        membership_index.observed_join_for_ready_grant if observe_only else membership_index.awaits_observer_join
+    )
+    if not check_join(
+        resolved_sender,
+        room_id,
+        cached_joined_member_ids(observed_room),
+        room_keys=access.members_of_rooms,
+        current_room=access.current_room_members,
+        config=config,
+        runtime_paths=runtime_paths,
     ):
+        return _ReplyAuthorizationDecision.DENIED
+    if not observe_only:
         logger.info("reply_authorization_awaits_observer_join", room_id=room_id, entity_name=entity_name)
-        return _ReplyAuthorizationDecision.PENDING
-    return _ReplyAuthorizationDecision.DENIED
+    return _ReplyAuthorizationDecision.PENDING
 
 
 def administrators_pass_access(config: Config, entity_name: str) -> bool:
@@ -412,10 +415,12 @@ def classify_responder_candidates_from_cached_room(
     membership_index: AgentReplyMembershipIndex,
     *,
     require_complete_discovery: bool = False,
+    observe_only: bool = False,
 ) -> ResponderCandidatePermissions:
     """Classify known candidates, requiring complete discovery before strict denial.
 
     A proven grant remains usable when an ad-hoc member snapshot is partial.
+    Observational admission reports possible join lag as pending without touching the wait budget.
     """
     responders = configured_responder_entities_for_room(room, config, runtime_paths)
     complete = room_membership_is_complete(room)
@@ -440,6 +445,7 @@ def classify_responder_candidates_from_cached_room(
             runtime_paths,
             membership_index,
             observed_room=room,
+            observe_only=observe_only,
         )
         if decision is _ReplyAuthorizationDecision.ALLOWED:
             allowed.append(responder)
