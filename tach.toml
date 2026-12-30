@@ -21006,6 +21006,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.claude_agent"
 depends_on = [
+    "mindroom.config.main",
     "mindroom.helper_usage",
     "mindroom.llm",
     "mindroom.providers.names",

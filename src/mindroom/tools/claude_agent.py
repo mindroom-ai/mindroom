@@ -35,9 +35,9 @@ __all__ = ["claude_agent_tools"]
     icon="Bot",
     icon_color="text-orange-500",
     managed_init_args=(
+        ToolManagedInitArg.RUNTIME_CONFIG,
         ToolManagedInitArg.AGENT_NAME,
         ToolManagedInitArg.AGENT_STATE_ROOT,
-        ToolManagedInitArg.RUNTIME_CONFIG,
     ),
     config_fields=[
         ConfigField(name="api_key", label="Anthropic API Key", type="password", required=False, default=None),

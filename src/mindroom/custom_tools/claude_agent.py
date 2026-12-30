@@ -25,6 +25,7 @@ from claude_agent_sdk import (
 
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.claude_sdk_process import ClaudeProcess, user_message
+from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCounts
 from mindroom.logging_config import get_logger
@@ -37,7 +38,6 @@ from mindroom.tools.native_helpers import validate_action_params
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.config.main import Config
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = ["ClaudeAgentTools"]
@@ -514,9 +514,10 @@ class ClaudeAgentTools(Toolkit):
 
     def _session_key(self, *, session_label: str | None) -> _SessionKey | None:
         call = current_call()
-        if self._scope is None or call is None or not call.session_id:
+        if self._scope is None or call is None:
             return None
-        return _SessionKey(self._scope, call.session_id, (session_label or "").strip())
+        key = _SessionKey(self._scope, call.session_id, (session_label or "").strip())
+        return key if key.conversation_id else None
 
     def _resolve_model(self) -> str | None:
         if self.model and self.model.strip():
